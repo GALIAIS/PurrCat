@@ -247,4 +247,44 @@ class ConversationForkTest {
             check(opened.single() == copy)
         }
     }
+
+    @Test fun scrollingPastBothEndsKeepsScrollingWithoutSystemEdgeEffects() {
+        val state = LazyListState()
+        var systemEffect = true
+        show({
+            systemEffect = LocalOverscrollFactory.current != null
+            LazyColumn(Modifier.fillMaxSize().background(Color.White).testTag("edges"), state) {
+                items(50) { BasicText("第 $it 行", Modifier.height(80.dp)) }
+            }
+        }) {
+            val list = compose.onNodeWithTag("edges")
+            fun dragPastEnd(top: Boolean) {
+                list.performTouchInput {
+                    down(center)
+                    moveTo(center.copy(y = center.y * if (top) 1.6f else 0.4f), delayMillis = 200)
+                }
+                try {
+                    val pixels = list.captureToImage().toPixelMap()
+                    val x = pixels.width * 3 / 4
+                    for (offset in 2 until pixels.height / 10) {
+                        val pixel = pixels[x, if (top) offset else pixels.height - 1 - offset]
+                        check(pixel.red > 0.95f && pixel.green > 0.95f && pixel.blue > 0.95f)
+                    }
+                } finally {
+                    list.performTouchInput { up() }
+                }
+            }
+            dragPastEnd(true)
+            compose.waitForIdle()
+            check(!state.canScrollBackward)
+            list.performTouchInput { swipeUp() }
+            compose.waitForIdle()
+            check(state.canScrollBackward)
+            list.performScrollToIndex(49)
+            dragPastEnd(false)
+            compose.waitForIdle()
+            check(!state.canScrollForward)
+            check(!systemEffect) { "Android overscroll is still enabled at the edges" }
+        }
+    }
 }

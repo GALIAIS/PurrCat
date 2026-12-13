@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.net.Uri
 import android.util.LruCache
+import androidx.compose.foundation.LocalOverscrollFactory
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -707,6 +708,7 @@ fun GaliaisTheme(
     }
     val effectiveReducedMotion = reducedMotion ?: rememberSystemReducedMotion()
     CompositionLocalProvider(
+        LocalOverscrollFactory provides null,
         LocalGaliaisColors provides colors,
         LocalDesign provides design,
         LocalSolTypography provides resolvedTypography,
