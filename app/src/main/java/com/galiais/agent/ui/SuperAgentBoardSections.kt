@@ -20,6 +20,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.galiais.agent.engine.DependencyGate
 import com.galiais.agent.engine.ConversationKey
 import com.galiais.agent.engine.ConversationState
 import com.galiais.agent.engine.EngineKind
@@ -32,6 +33,8 @@ import com.galiais.agent.engine.WorkTicket
 import com.galiais.agent.engine.WorkspaceGitProbe
 import com.galiais.agent.ui.ds.SolActionStrip
 import com.galiais.agent.ui.ds.SolSingleLineText
+import com.galiais.agent.engine.dispatchOrder
+import com.galiais.agent.engine.waitsFor
 import com.galiais.agent.engine.reviewStatusLabel
 import com.galiais.agent.engine.roleDisplayName
 
@@ -218,17 +221,10 @@ internal fun SuperAgentPlanTabContent(
         val normTarget = targetCwd.trim().trimEnd('/').ifEmpty { "/" }
         val normPlanCwd = plan.repoCwd.trim().trimEnd('/').ifEmpty { "/" }
         val cwdMismatch = normTarget != normPlanCwd
-        val missingDepTitles = editableTasks.mapIndexedNotNull { idx, task ->
-            if (!task.enabled || task.task.isBlank()) return@mapIndexedNotNull null
-            val depIdx = task.dependsOnIndex ?: return@mapIndexedNotNull null
-            val depTask = editableTasks.getOrNull(depIdx)
-            if (depIdx !in 0 until idx || depTask == null || !depTask.enabled || depTask.task.isBlank()) {
-                "#${idx + 1} 依赖未启用的 #${depIdx + 1}"
-            } else null
-        }
+        val dependencyError = runCatching { editableTasks.dispatchOrder() }.exceptionOrNull()?.message
         CrispCard(
             padding = PaddingValues(13.dp),
-            borderColor = if (cwdMismatch || missingDepTitles.isNotEmpty()) G.warning.copy(alpha = 0.55f) else G.accent.copy(alpha = 0.35f),
+            borderColor = if (cwdMismatch || dependencyError != null) G.warning.copy(alpha = 0.55f) else G.accent.copy(alpha = 0.35f),
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -260,9 +256,9 @@ internal fun SuperAgentPlanTabContent(
                         CompactActionButton(text = "切回规划目录", tonal = true, onClick = { onSelectPlanCwd(plan.repoCwd) })
                     }
                 }
-                if (missingDepTitles.isNotEmpty()) {
+                if (dependencyError != null) {
                     Text(
-                        "依赖检查未通过：${missingDepTitles.joinToString("、")}，请启用前置任务后再派发",
+                        dependencyError,
                         style = SolTheme.typography.bodySmall,
                         color = G.warning,
                     )
@@ -275,15 +271,22 @@ internal fun SuperAgentPlanTabContent(
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text("子任务 #${idx + 1}", style = SolTheme.typography.labelMedium, color = G.inkMuted, fontWeight = FontWeight.SemiBold)
-                        subtask.dependsOnIndex?.let { dep ->
-                            TagPill("依赖 #${dep + 1}", fg = G.accent, bg = G.accentContainer)
-                        }
                         Spacer(Modifier.weight(1f))
                         SelectableChip(
                             text = if (subtask.enabled) "已纳入" else "已跳过",
                             selected = subtask.enabled,
                             onClick = { onUpdateTask(idx, subtask.copy(enabled = !subtask.enabled)) },
                         )
+                    }
+                    if (subtask.dependsOnIndices.isNotEmpty()) {
+                        Text("依赖 " + subtask.dependsOnIndices.joinToString("、") { "#${it + 1}" },
+                            style = SolTheme.typography.labelSmall, color = G.accent)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            DependencyGate.entries.forEach { gate ->
+                                SelectableChip(text = gate.label, selected = gate == subtask.dependencyGate,
+                                    onClick = { onUpdateTask(idx, subtask.copy(dependencyGate = gate)) })
+                            }
+                        }
                     }
                     if (subtask.enabled) {
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -328,7 +331,7 @@ internal fun SuperAgentPlanTabContent(
         val selectedCount = editableTasks.count { it.enabled && it.task.isNotBlank() }
         PrimaryPillButton(
             text = "确认派发 $selectedCount 个子工单",
-            enabled = runtimeReady && selectedCount > 0 && !cwdMismatch && missingDepTitles.isEmpty(),
+            enabled = runtimeReady && selectedCount > 0 && !cwdMismatch && dependencyError == null,
             onClick = onDispatchPlanned,
             modifier = Modifier.fillMaxWidth(),
         )
@@ -361,8 +364,8 @@ internal fun SuperAgentTicketCard(
         TicketStage.MERGED -> G.success to G.successTint
         else -> G.inkMuted to G.surfaceSubtle
     }
-    val depTicket = remember(ticket.dependsOnTicketId, allTickets) {
-        ticket.dependsOnTicketId?.let { depId -> allTickets.firstOrNull { it.id == depId } }
+    val waiting = remember(ticket, allTickets) {
+        allTickets.filter { it.id in ticket.dependsOnTicketIds && ticket.waitsFor(it) }
     }
     val reviewBusy = ticket.reviewStatus == WorkTicket.REVIEW_RUNNING
     var expandReview by remember(ticket.id, ticket.reviewStatus) { mutableStateOf(ticket.reviewStatus == WorkTicket.REVIEW_CHANGES_REQUESTED) }
@@ -370,7 +373,14 @@ internal fun SuperAgentTicketCard(
     CrispCard(padding = PaddingValues(13.dp)) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                TagPill(ticket.stage.label, fg = fg, bg = bg)
+                val stageLabel = when {
+                    ticket.deliveryPending -> "待核对"
+                    ticket.cancelled && ticket.active -> "已停止"
+                    !ticket.isolated && ticket.stage == TicketStage.MERGED -> "已完成"
+                    ticket.stage == TicketStage.QUEUED && waiting.isNotEmpty() -> "等待前置工单"
+                    else -> ticket.stage.label
+                }
+                TagPill(stageLabel, fg = fg, bg = bg)
                 TagPill(
                     "${roleDisplayName(ticket.role)} · ${resolveSuperAgentEngineLabel(ticket.engineId, settings)}",
                     fg = G.inkMuted,
@@ -390,9 +400,14 @@ internal fun SuperAgentTicketCard(
             }
             Text(ticket.title, style = SolTheme.typography.titleSmall, color = G.ink, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
 
-            if (ticket.stage == TicketStage.QUEUED && depTicket != null && depTicket.stage !in setOf(TicketStage.AWAITING_REVIEW, TicketStage.MERGED)) {
+            if (ticket.stage == TicketStage.QUEUED && waiting.isNotEmpty()) {
                 Text(
-                    "等待前置工单完成：${depTicket.title}",
+                    when (ticket.dependencyGate) {
+                        DependencyGate.VERIFIED -> "等待实测通过"
+                        DependencyGate.DELIVERED -> "等待交付"
+                        DependencyGate.FAILURE -> "等待失败结果"
+                        else -> "等待完成"
+                    } + " · " + waiting.joinToString("、") { it.title },
                     style = SolTheme.typography.labelSmall,
                     color = G.accent,
                 )
@@ -419,6 +434,8 @@ internal fun SuperAgentTicketCard(
                 }
             }
 
+            TicketEvidence(ticket)
+
             // 交叉代码审查结论卡
             if (!ticket.reviewStatus.isNullOrBlank()) {
                 val (rFg, rBg) = reviewStatusColors(ticket.reviewStatus)
@@ -432,7 +449,9 @@ internal fun SuperAgentTicketCard(
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             if (reviewBusy) PulsingDot(rFg, size = 6.dp)
                             Text(
-                                reviewStatusLabel(ticket.reviewStatus),
+                                if (ticket.reviewerConversation?.engine?.id == ticket.engineId) {
+                                    "同引擎复核 · " + reviewStatusLabel(ticket.reviewStatus)
+                                } else reviewStatusLabel(ticket.reviewStatus),
                                 style = SolTheme.typography.labelMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 color = rFg,
@@ -467,9 +486,11 @@ internal fun SuperAgentTicketCard(
                     CompactActionButton(text = "打开会话", onClick = { onOpenConversation(child) })
                 }
                 if (ticket.stage == TicketStage.AWAITING_REVIEW || ticket.diffText.isNotBlank()) {
-                    CompactActionButton(text = "查看变更", tonal = true, onClick = onInspectDiff)
+                    CompactActionButton(text = "查看变更", enabled = !busy && !ticket.deliveryPending, tonal = true, onClick = onInspectDiff)
                 }
-                if (ticket.stage == TicketStage.AWAITING_REVIEW) {
+                if (ticket.deliveryPending) {
+                    CompactActionButton(text = "核对合并结果", enabled = !busy && runtimeReady, onClick = onRequestMerge)
+                } else if (ticket.stage == TicketStage.AWAITING_REVIEW) {
                     CompactActionButton(
                         text = if (reviewBusy) "审查中…" else if (ticket.reviewStatus != null) "重新审查" else "交叉审查",
                         enabled = !busy && !reviewBusy && runtimeReady,
@@ -485,7 +506,7 @@ internal fun SuperAgentTicketCard(
                         }) else null,
                     )
                     TagPill(
-                        text = if (busy || reviewBusy) "处理中…" else if (ticket.isolated) "合并分支" else "标记完成",
+                        text = if (busy || reviewBusy) "处理中…" else if (ticket.isolated) "验收与合并" else "标记完成",
                         fg = G.success,
                         bg = G.successTint,
                         onClick = if (!busy && !reviewBusy && runtimeReady) onRequestMerge else null,
@@ -502,9 +523,9 @@ internal fun SuperAgentTicketCard(
                         onClick = { onRequestRevise("") },
                     )
                 }
-                if (ticket.active) {
+                if (ticket.active && !ticket.deliveryPending) {
                     TagPill("丢弃", fg = G.danger, bg = G.dangerTint, onClick = if (!busy && runtimeReady) onDiscard else null)
-                } else {
+                } else if (!ticket.active) {
                     TagPill(
                         if (ticket.cleanupPending) "清理并移除" else "清除记录",
                         fg = G.inkMuted,

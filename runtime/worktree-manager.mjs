@@ -1,6 +1,9 @@
 // PurrCat Mobile Super-Agent 工单隔离与 Git Worktree 管理器（零第三方依赖）。
 // 为并行工单提供独立 git worktree 隔离、增量 Diff 统计、一键合并或安全丢弃，以及工单状态持久化。
 import fs from "node:fs/promises";
+import os from "node:os";
+import {checkGitFile} from "./super-maintenance.mjs";
+import {checkIntegration} from "./worktree-verification.mjs";
 import path from "node:path";
 import {execFile} from "node:child_process";
 import {promisify} from "node:util";
@@ -14,18 +17,18 @@ const SAFE_TICKET = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/;
 const busyRepositories = new Set();
 
 function cleanTicketId(raw) {
-  const id = String(raw || "").trim().replace(/[^a-zA-Z0-9_-]+/g, "-").slice(0, 44);
+  const id = String(raw || "").trim().replace(/[^a-zA-Z0-9_-]+/g, "-").slice(0, 48);
   if (!id || !SAFE_TICKET.test(id)) throw new Error(`无效的工单标识：${raw}`);
   return id;
 }
 
-async function git(args, cwd, timeout = 30_000) {
+async function git(args, cwd, timeout = 30_000, extraEnv = {}) {
   try {
     const res = await execFileAsync("git", args, {
       cwd,
       timeout,
       maxBuffer: 8 * 1024 * 1024,
-      env: {...process.env, GIT_TERMINAL_PROMPT: "0"},
+      env: {...process.env, GIT_TERMINAL_PROMPT: "0", GIT_NO_REPLACE_OBJECTS: "1", ...extraEnv},
     });
     return {ok: true, timedOut: false, stdout: res.stdout || "", stderr: res.stderr || ""};
   } catch (err) {
@@ -40,16 +43,8 @@ async function git(args, cwd, timeout = 30_000) {
   }
 }
 
-async function ensureGitIdentity(cwd) {
-  const check = await git(["config", "user.email"], cwd, 8_000);
-  if (!check.ok || !check.stdout.trim()) {
-    await checkedGit(["config", "user.name", "PurrCat Agent"], cwd, 8_000);
-    await checkedGit(["config", "user.email", "agent@solbraid.local"], cwd, 8_000);
-  }
-}
-
-async function checkedGit(args, cwd, timeout = 8_000) {
-  const result = await git(args, cwd, timeout);
+async function checkedGit(args, cwd, timeout = 8_000, extraEnv = {}) {
+  const result = await git(args, cwd, timeout, extraEnv);
   if (!result.ok) throw new Error(result.stderr.trim() || `Git ${args[0]} 执行失败`);
   return result.stdout;
 }
@@ -95,7 +90,7 @@ async function verifyManagedWorktree({repoRoot, worktreePath, branch}, allowMiss
     throw new Error("工单目录或分支不属于该仓库，已停止操作");
   }
   if (!(await exists(worktreePath))) {
-    if (allowMissing) return;
+    if (allowMissing) return false;
     throw new Error("工单隔离目录不存在，请检查后重试");
   }
   const managedRoot = await fs.realpath(WORKTREES_ROOT);
@@ -104,10 +99,11 @@ async function verifyManagedWorktree({repoRoot, worktreePath, branch}, allowMiss
     throw new Error("工单目录指向托管范围外，已停止操作");
   }
   const worktreeTop = await fs.realpath((await checkedGit(["rev-parse", "--show-toplevel"], actual)).trim());
-  const actualBranch = (await checkedGit(["symbolic-ref", "--short", "HEAD"], actual)).trim();
-  if (worktreeTop !== actual || actualBranch !== branch || await commonGitDir(actual) !== await commonGitDir(root)) {
+  const actualBranch = (await checkedGit(["symbolic-ref", "HEAD"], actual)).trim();
+  if (worktreeTop !== actual || actualBranch !== "refs/heads/" + branch || await commonGitDir(actual) !== await commonGitDir(root)) {
     throw new Error("工单目录的仓库或分支已改变，已停止操作");
   }
+  return true;
 }
 
 async function ensureNoGitOperation(cwd) {
@@ -255,10 +251,6 @@ export async function prepareWorktree({repoCwd, ticketId}) {
     if (!added.ok) {
       throw new Error(`创建隔离目录失败：${added.stderr.trim()}`);
     }
-    const rollbackWorktree = async () => {
-      await git(["worktree", "remove", "--force", worktreePath], repoRoot, 15_000).catch(() => {});
-      await git(["branch", "-D", branch], repoRoot, 8_000).catch(() => {});
-    };
     try {
       const relSub = path.relative(repoRoot, absCwd);
       const targetCwd = relSub ? path.join(worktreePath, relSub) : worktreePath;
@@ -271,14 +263,15 @@ export async function prepareWorktree({repoCwd, ticketId}) {
       }
       return {isolated: true, repoRoot, worktreePath, targetCwd, branch, baseBranch: curBranch, baseCommit};
     } catch (err) {
-      await rollbackWorktree();
+      await discardManagedWorktree({repoRoot, worktreePath, branch}, baseCommit);
       throw err;
     }
   });
 }
 
 /** 返回完整文件清单；超出预览上限或无法读取的内容必须明确报告。 */
-export async function diffWorktree({worktreePath, baseCommit}) {
+export async function diffWorktree(params) {
+  const {worktreePath, baseCommit} = params;
   if (!worktreePath) throw new Error("缺少工单工作目录");
   const managedRoot = await fs.realpath(WORKTREES_ROOT).catch(() => path.resolve(WORKTREES_ROOT));
   const actualWt = await fs.realpath(worktreePath);
@@ -286,6 +279,7 @@ export async function diffWorktree({worktreePath, baseCommit}) {
   if (!relWt || relWt === "." || relWt.startsWith("..") || path.isAbsolute(relWt)) {
     throw new Error("工单工作目录超出托管范围，已拒绝读取 Diff");
   }
+  if (params.repoRoot && params.branch) return frozenDiff(params);
   return collectGitDiff(actualWt, baseCommit);
 }
 
@@ -327,6 +321,10 @@ async function collectGitDiff(actualWt, baseCommit) {
       } catch (error) { throw new Error(`无法读取工单文件：${rel}`, {cause: error}); }
     }
   }
+  return summarizeDiff(diffText, files, incomplete);
+}
+
+function summarizeDiff(diffText, files, incomplete) {
   let added = 0;
   let removed = 0;
   let inHunk = false;
@@ -340,123 +338,327 @@ async function collectGitDiff(actualWt, baseCommit) {
     warning: incomplete || diffText.length > 400_000 ? "文件清单完整；部分内容无法预览，Diff 与行数统计可能不完整。请在工作区核对。" : null};
 }
 
-/** 合并前保护主工作区；失败保留现场，成功后清理托管目录。 */
-export async function mergeWorktree({repoRoot, worktreePath, branch, baseBranch, baseCommit, commitMessage, squash = true}) {
-  if (!repoRoot || !worktreePath || !branch) throw new Error("该工单未使用独立 Git Worktree，无需合并");
-  return withRepositoryLock(repoRoot, async () => {
-    await verifyManagedWorktree({repoRoot, worktreePath, branch});
-    await ensureMergeTarget(repoRoot, baseBranch, baseCommit);
-    await ensureNoGitOperation(worktreePath);
-    await ensureGitIdentity(worktreePath);
-    await checkedGit(["add", "-A"], worktreePath, 20_000);
-    const status = await checkedGit(["status", "--porcelain"], worktreePath, 10_000);
-    if (status.trim()) {
-      const msg = String(commitMessage || `PurrCat ticket: ${branch}`).slice(0, 120);
-      const committed = await git(["commit", "-m", msg], worktreePath, 25_000);
-      if (!committed.ok) throw new Error(`工单分支暂存提交失败：${committed.stderr.trim()}`);
-    }
+const DELIVERY_ROOT = path.join(HOME, ".galiais", "deliveries");
+const digest = data => createHash("sha256").update(JSON.stringify(data)).digest("hex");
+const headOf = async cwd => (await checkedGit(["rev-parse", "HEAD"], cwd)).trim();
+const scopeOf = ({repoRoot, worktreePath, branch, baseBranch, baseCommit}) =>
+  ({repoRoot, worktreePath, branch, baseBranch, baseCommit});
+const optionsOf = ({branch, squash = true, commitMessage, testFile = "", ruleFile = ""}) =>
+  ({squash: squash === true, commitMessage: String(commitMessage || "PurrCat: " + branch).slice(0, 120), testFile, ruleFile});
+const deliveryFile = p => path.join(DELIVERY_ROOT, digest([p.repoRoot, p.worktreePath]) + ".json");
 
-    const sourceHead = (await checkedGit(["rev-parse", "HEAD"], worktreePath)).trim();
-    await ensureMergeTarget(repoRoot, baseBranch, baseCommit);
-    await ensureGitIdentity(repoRoot);
-    const mergeArgs = squash ? ["merge", "--squash", branch] : ["merge", "--no-ff", branch, "-m", commitMessage || `Merge ${branch}`];
-    const merged = await git(mergeArgs, repoRoot, 30_000);
-    if (!merged.ok) {
-      const conflicts = (await git(["diff", "--name-only", "--diff-filter=U"], repoRoot, 8_000)).stdout
-        .trim().split(/\r?\n/).filter(Boolean);
-      // 自动回滚冲突暂存状态，避免主仓库残留脏索引/MERGE_HEAD/SQUASH_MSG 阻塞后续所有工单
-      if (squash) {
-        await checkedGit(["reset", "--merge"], repoRoot, 15_000);
-        await fs.rm(path.join(repoRoot, ".git", "SQUASH_MSG"), {force: true}).catch(() => {});
-      } else {
-        const hasMergeHead = await git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], repoRoot, 5_000);
-        if (hasMergeHead.ok) {
-          await checkedGit(["merge", "--abort"], repoRoot, 15_000);
-        } else {
-          await checkedGit(["reset", "--merge"], repoRoot, 15_000);
-        }
-      }
-      return {ok: false, conflicts, message: `合并冲突，已还原主工作区并保留工单分支 ${branch}。请解决冲突后重试。${merged.stderr.trim()}`};
+async function readJson(file) {
+  try { return JSON.parse(await fs.readFile(file, "utf8")); }
+  catch (error) { if (error.code === "ENOENT") return null; throw error; }
+}
+
+async function writeJson(file, record) {
+  await fs.mkdir(path.dirname(file), {recursive: true, mode: 0o700});
+  const tmp = file + "." + randomUUID() + ".tmp";
+  try {
+    await fs.writeFile(tmp, JSON.stringify(record) + "\n", {mode: 0o600, flush: true});
+    await fs.rename(tmp, file);
+  } finally {
+    await fs.rm(tmp, {force: true}).catch(() => {});
+  }
+}
+
+async function inTempDir(action) {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), "purrcat-verify-"));
+  try { return await action(temp); }
+  finally { await fs.rm(temp, {force: true, recursive: true}); }
+}
+
+// Seed an independent index from the actual index. This includes tracked
+// additions and deletions without disturbing partially staged user edits.
+async function snapshot(p, temp) {
+  await verifyManagedWorktree(p);
+  const {repoRoot, worktreePath} = p;
+  await ensureNoGitOperation(worktreePath);
+  const sourceHead = await headOf(worktreePath);
+  const targetHead = await headOf(repoRoot);
+  const indexTree = (await checkedGit(["write-tree"], worktreePath)).trim();
+  const env = {GIT_INDEX_FILE: path.join(temp, "candidate.index")};
+  await checkedGit(["read-tree", indexTree], worktreePath, 15_000, env);
+  await checkedGit(["add", "-A", "--", "."], worktreePath, 30_000, env);
+  const sourceTree = (await checkedGit(["write-tree"], worktreePath, 15_000, env)).trim();
+  return {sourceHead, targetHead, indexTree, sourceTree};
+}
+
+async function commitTree(cwd, tree, parents, message) {
+  const identity = ["-c", "user.name=PurrCat Agent", "-c", "user.email=agent@solbraid.local"];
+  const configured = await git(["var", "GIT_AUTHOR_IDENT"], cwd);
+  return (await checkedGit([...(configured.ok ? [] : identity), "commit-tree", tree,
+    ...parents.flatMap(parent => ["-p", parent]), "-m", message], cwd, 20_000)).trim();
+}
+
+async function integrate(p, current) {
+  const {sourceHead, sourceTree, targetHead} = current;
+  const sourceCommit = (await checkedGit(["rev-parse", sourceHead + "^{tree}"], p.repoRoot)).trim() === sourceTree
+    ? sourceHead : await commitTree(p.repoRoot, sourceTree, [sourceHead], "PurrCat ticket " + p.branch);
+  const result = await git(["merge-tree", "--write-tree", "--name-only", "-z", targetHead, sourceCommit], p.repoRoot, 30_000);
+  const [integrationTree, ...rest] = result.stdout.split("\0");
+  if (!result.ok) {
+    if (result.code !== 1 || !integrationTree) throw new Error(result.stderr.trim() || "无法生成集成版本");
+    const conflicts = rest.slice(0, rest.indexOf("")).filter(Boolean);
+    return {ok: false, conflicts, message: "合并冲突，请先处理工单分支"};
+  }
+  if (!/^[0-9a-f]{40,64}$/.test(integrationTree)) throw new Error("集成版本无效");
+  return {ok: true, ...current, sourceCommit, integrationTree};
+}
+
+async function frozenDiff(p) {
+  return inTempDir(async temp => {
+    const current = await snapshot(p, temp);
+    const integrated = await integrate(p, current);
+    const from = integrated.ok ? current.targetHead : p.baseCommit;
+    const to = integrated.ok ? integrated.integrationTree : current.sourceTree;
+    if (!/^[0-9a-f]{40,64}$/.test(from)) throw new Error("无效的基线提交");
+    const [raw, names] = await Promise.all([
+      checkedGit(["diff", "--no-color", "--no-ext-diff", "--no-textconv", from, to, "--"], p.repoRoot, 20_000),
+      checkedGit(["diff", "--name-only", "-z", from, to, "--"], p.repoRoot, 15_000),
+    ]);
+    const preview = summarizeDiff(raw, names.split("\0").filter(Boolean), /^Binary files /m.test(raw));
+    if (!integrated.ok) {
+      return {...preview, ...integrated, warning: integrated.message + " · " + integrated.conflicts.join("、")};
     }
-    if (squash) {
-      const msg = String(commitMessage || `PurrCat: ${branch}`).slice(0, 120);
-      const hasStaged = (await checkedGit(["diff", "--cached", "--name-only"], repoRoot)).trim();
-      if (hasStaged) {
-        const c = await git(["commit", "-m", msg], repoRoot, 20_000);
-        if (!c.ok) {
-          await checkedGit(["reset", "--merge"], repoRoot, 15_000);
-          await fs.rm(path.join(repoRoot, ".git", "SQUASH_MSG"), {force: true}).catch(() => {});
-          return {ok: false, conflicts: [], message: `合并提交失败，已还原主工作区并保留工单分支 ${branch}。${c.stderr.trim()}`};
-        }
-      } else {
-        await fs.rm(path.join(repoRoot, ".git", "SQUASH_MSG"), {force: true}).catch(() => {});
-      }
-    }
-    try {
-      const remaining = await checkedGit(["status", "--porcelain", "--untracked-files=all"], worktreePath, 10_000);
-      const currentHead = (await checkedGit(["rev-parse", "HEAD"], worktreePath)).trim();
-      if (remaining.trim() || currentHead !== sourceHead) throw new Error("工单目录在合并期间发生变化，已保留目录和分支");
-      await discardManagedWorktree({repoRoot, worktreePath, branch});
-    } catch (err) {
-      return {ok: true, cleanupPending: true, conflicts: [], message: `已合并，但隔离目录或分支清理失败：${err.message}`};
-    }
-    return {ok: true, cleanupPending: false, conflicts: [], message: "已合并到当前分支并清理隔离工作区"};
+    return {...preview, ok: true, previewId: previewIdFor(p, current, to), targetHead: current.targetHead, integrationTree: to};
   });
+}
+
+function previewIdFor(p, current, integrationTree) {
+  return digest([scopeOf(p), current, integrationTree]);
+}
+
+function matchVersion(p, current, integrationTree) {
+  if (!p.previewId || p.previewId !== previewIdFor(p, current, integrationTree)) throw new Error("工单或目标分支已变化，请刷新变更并重新验收");
+}
+
+// A maintenance grant covers the exact commit inspected by the scheduler.
+function checkRepairHead(p, targetHead) {
+  if (!p.ruleFile && p.requiredHead == null) return;
+  if (!p.ruleFile || p.baseCommit !== targetHead || (p.requiredHead ?? p.baseCommit) !== targetHead) {
+    throw new Error("维护授权与目标提交不匹配，请重新巡检");
+  }
+}
+
+export async function verifyWorktree(p) {
+  return withRepositoryLock(p.repoRoot, () => inTempDir(async temp => {
+    const file = deliveryFile(p);
+    const previous = await readJson(file);
+    if (previous?.intent) throw new Error("该工单有交付记录，请先核对结果");
+    // A failed repeat check must invalidate a previous success as well.
+    await verifyManagedWorktree(p);
+    await fs.rm(file, {force: true});
+    await ensureMergeTarget(p.repoRoot, p.baseBranch, p.baseCommit);
+    const current = await snapshot(p, temp);
+    checkRepairHead(p, current.targetHead);
+    const integrated = await integrate(p, current);
+    if (!integrated.ok) throw new Error(integrated.message);
+    matchVersion(p, current, integrated.integrationTree);
+    const options = optionsOf(p);
+    let result;
+    if (options.ruleFile) {
+      if (options.testFile) throw new Error("维护规则与项目测试需分别验收");
+      if (!options.squash) throw new Error("维护工单只能交付已验收的文件快照");
+      const paths = await checkedGit(["diff", "--no-renames", "--name-only", "-z", current.targetHead, integrated.integrationTree, "--"], p.repoRoot, 15_000);
+      if (paths !== options.ruleFile + "\0") throw new Error("修复范围不符合授权，不能交付");
+      const check = await checkGitFile(p.repoRoot, integrated.integrationTree, options.ruleFile);
+      result = {...check, ruleFile: options.ruleFile, toolchain: "Git · 文本检查 v1",
+        tests: 1, passed: check.ok ? 1 : 0, failed: check.ok ? 0 : 1, exitCode: check.ok ? 0 : 1};
+    } else {
+      result = await checkIntegration({...integrated, repoRoot: p.repoRoot, testFile: options.testFile, temp, checkedGit});
+    }
+    const checkedAt = Date.now();
+    const evidence = {
+      ...result, previewId: p.previewId, sourceCommit: integrated.sourceCommit, targetHead: current.targetHead,
+      integrationTree: integrated.integrationTree, checkedAt, expiresAt: checkedAt + 30 * 60_000,
+      testFile: options.testFile, squash: options.squash,
+    };
+    if (!evidence.ok) return evidence;
+    await ensureMergeTarget(p.repoRoot, p.baseBranch, p.baseCommit);
+    matchVersion(p, await snapshot(p, temp), integrated.integrationTree);
+    const verificationId = digest([randomUUID(), scopeOf(p), options, evidence]);
+    await writeJson(file, {scope: scopeOf(p), options, evidence, verificationId});
+    return {...evidence, verificationId};
+  }));
+}
+
+function checkRecord(p, record) {
+  if (!record?.verificationId || p.verificationId !== record.verificationId ||
+      digest(scopeOf(p)) !== digest(record.scope) || digest(optionsOf(p)) !== digest(record.options) ||
+      p.previewId !== record.evidence.previewId) throw new Error("缺少匹配的验收记录，请重新验收");
+}
+
+async function inspectRecord(p, record) {
+  if (record.receipt) return record.receipt;
+  if (record.invalid) return {ok: false, state: "stale", message: record.invalid};
+  if (!record.intent) return {ok: false, state: "ready", message: "未合并，请核对工单和目标分支后重新验收"};
+  const branch = p.baseBranch === "HEAD" ? "HEAD" : "refs/heads/" + p.baseBranch;
+  const applied = await git(["merge-base", "--is-ancestor", record.intent, branch], p.repoRoot);
+  if (!applied.ok) return {ok: false, state: "unknown", message: "合并结果待核对，请检查目标分支和隔离目录"};
+  const tree = (await checkedGit(["rev-parse", record.intent + "^{tree}"], p.repoRoot)).trim();
+  if (tree !== record.evidence.integrationTree) throw new Error("交付内容与验收记录不一致");
+  return {ok: true, state: "delivered", deliveredCommit: record.intent, cleanupPending: true,
+    message: "已核实合并结果，请检查隔离目录后清理"};
+}
+
+export async function inspectDelivery(p) {
+  return withRepositoryLock(p.repoRoot, async () => {
+    const record = await readJson(deliveryFile(p));
+    checkRecord(p, record);
+    return inspectRecord(p, record);
+  });
+}
+
+export async function mergeWorktree(p) {
+  const {repoRoot, worktreePath, branch, baseBranch, baseCommit} = p;
+  if (!repoRoot || !worktreePath || !branch) throw new Error("缺少工单隔离目录信息");
+  return withRepositoryLock(repoRoot, () => inTempDir(async temp => {
+    const file = deliveryFile(p);
+    const record = await readJson(file);
+    checkRecord(p, record);
+    if (record.intent) return inspectRecord(p, record);
+    const {evidence, options} = record;
+    if (record.invalid) throw new Error(record.invalid);
+    await ensureMergeTarget(repoRoot, baseBranch, baseCommit);
+    const current = await snapshot(p, temp);
+    const {sourceCommit, targetHead, integrationTree} = evidence;
+    try {
+      checkRepairHead(p, current.targetHead);
+      matchVersion(p, current, integrationTree);
+      if (Date.now() < evidence.checkedAt || Date.now() >= evidence.expiresAt) throw new Error("验收已过期，请重新验收");
+    } catch (error) {
+      await writeJson(file, {...record, invalid: error.message});
+      throw error;
+    }
+    const parents = options.squash || sourceCommit === targetHead ? [targetHead] : [targetHead, sourceCommit];
+    const noChange = (await checkedGit(["rev-parse", targetHead + "^{tree}"], repoRoot)).trim() === integrationTree;
+    const intent = noChange ? targetHead : await commitTree(repoRoot, integrationTree, parents, options.commitMessage);
+    await ensureMergeTarget(repoRoot, baseBranch, baseCommit);
+    if (await headOf(repoRoot) !== targetHead) throw new Error("目标分支已变化，请重新验收");
+    await writeJson(file, {...record, intent});
+    // Deliver only the immutable, precomputed commit. Never merge by a moving branch name.
+    if (!noChange) {
+      const merged = await git(["merge", "--ff-only", "--no-overwrite-ignore", intent], repoRoot, 45_000);
+      if (!merged.ok && !merged.timedOut && await headOf(repoRoot) === targetHead) {
+        await writeJson(file, record);
+        return {ok: false, state: "ready", conflicts: [], message: "无法安全更新目标分支，请检查工作区后重试"};
+      }
+    }
+    if (await headOf(repoRoot) !== intent || (await checkedGit(["rev-parse", "HEAD^{tree}"], repoRoot)).trim() !== integrationTree) {
+      return inspectRecord(p, {...record, intent});
+    }
+    let receipt = {ok: true, state: "delivered", deliveredCommit: intent, cleanupPending: false,
+      conflicts: [], message: noChange ? "目标分支已包含本次变更" : "已合并并清理隔离目录"};
+    try {
+      const last = await snapshot(p, temp);
+      const ignored = await checkedGit(["ls-files", "-o", "-i", "--exclude-standard", "--directory", "-z"], worktreePath);
+      const hasGitlinks = (await checkedGit(["ls-tree", "-r", "-z", last.sourceTree], worktreePath))
+        .split("\0").some(line => line.startsWith("160000 "));
+      const sourceBase = (await checkedGit(["rev-parse", current.sourceHead + "^{tree}"], worktreePath)).trim();
+      if (ignored || hasGitlinks || last.sourceHead !== current.sourceHead || last.sourceTree !== current.sourceTree ||
+          last.indexTree !== current.indexTree || (last.indexTree !== sourceBase && last.indexTree !== last.sourceTree)) {
+        throw new Error("隔离目录有额外内容");
+      }
+      await discardManagedWorktree(p, current.sourceHead);
+    } catch {
+      receipt = {...receipt, cleanupPending: true, message: "已合并，隔离目录仍有内容或清理失败，请检查后清理"};
+    }
+    await writeJson(file, {...record, intent, receipt});
+    return receipt;
+  }));
 }
 
 /** 丢弃工单 worktree 并删除临时分支。 */
 export async function discardWorktree({repoRoot, worktreePath, branch}) {
   if (!repoRoot) throw new Error("缺少工单仓库信息");
-  return withRepositoryLock(repoRoot, () => discardManagedWorktree({repoRoot, worktreePath, branch}));
+  return withRepositoryLock(repoRoot, async () => {
+    const file = deliveryFile({repoRoot, worktreePath});
+    const result = await discardManagedWorktree({repoRoot, worktreePath, branch});
+    if (!(await readJson(file))?.intent) await fs.rm(file, {force: true});
+    return result;
+  });
 }
 
-async function discardManagedWorktree({repoRoot, worktreePath, branch}) {
-  await verifyManagedWorktree({repoRoot, worktreePath, branch}, true);
-  if (await exists(worktreePath)) {
-    await checkedGit(["worktree", "remove", "--force", worktreePath], repoRoot, 20_000);
+async function discardManagedWorktree({repoRoot, worktreePath, branch}, expectedHead) {
+  const present = await verifyManagedWorktree({repoRoot, worktreePath, branch}, true);
+  const ref = `refs/heads/${branch}`;
+  if (!present) {
+    // A successful retry needs both resources to be gone. A name alone proves no ownership.
+    const found = await git(["show-ref", "--verify", "--quiet", ref], repoRoot);
+    if (found.ok) throw new Error("隔离目录不存在，无法确认分支归属，已保留分支");
+    if (found.code !== 1) throw new Error(found.stderr.trim() || "无法检查工单分支");
+    return {ok: true};
   }
-  const found = await git(["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], repoRoot, 8_000);
-  if (found.ok) {
-    await checkedGit(["branch", "-D", branch], repoRoot, 10_000);
-  } else if (found.code !== 1) {
-    throw new Error(found.stderr.trim() || "无法检查工单分支");
-  }
+  const head = await headOf(worktreePath);
+  if (expectedHead && expectedHead !== head) throw new Error("工单分支已变化，已保留隔离目录");
+  await checkedGit(["worktree", "remove", "--force", worktreePath], repoRoot, 20_000);
+  // Preserve Git's checked-out-branch protection and compare the ref atomically at deletion.
+  const entries = await checkedGit(["worktree", "list", "--porcelain", "-z"], repoRoot);
+  if (entries.split("\0").includes("branch " + ref)) throw new Error("其他工作区仍在使用该分支，已保留分支");
+  await checkedGit(["update-ref", "--no-deref", "-d", ref, head], repoRoot, 10_000);
   return {ok: true};
 }
 
-export async function saveTicketRecord(ticket) {
-  const id = cleanTicketId(ticket?.id);
-  await fs.mkdir(TICKETS_ROOT, {recursive: true});
-  const file = path.join(TICKETS_ROOT, `${id}.json`);
-  const tmp = `${file}.${randomUUID()}.tmp`;
-  try {
-    await fs.writeFile(tmp, JSON.stringify(ticket, null, 2) + "\n", {mode: 0o600});
-    await fs.rename(tmp, file);
-  } finally {
-    await fs.rm(tmp, {force: true}).catch(() => {});
-  }
-  return {ok: true};
+// A hub owns one ticket store. Serialize read/compare/replace even when
+// independent RPC handlers arrive concurrently.
+let ticketWriter = Promise.resolve();
+function mutateTicket(action) {
+  const next = ticketWriter.then(action);
+  ticketWriter = next.catch(() => {});
+  return next;
 }
 
-export async function listTicketRecords() {
+function ticketPath(raw) {
+  const id = cleanTicketId(raw);
+  if (raw !== id) throw new Error("无效的工单标识");
+  return path.join(TICKETS_ROOT, id + ".json");
+}
+
+export async function saveTicketRecord(ticket, expectedRevision = ticket?.revision - 1) {
+  const file = ticketPath(ticket?.id);
+  return mutateTicket(async () => {
+    const existing = await readJson(file);
+    if (existing?.deleted) throw new Error("工单已删除");
+    if (existing && digest(existing) === digest(ticket)) return {ok: true, revision: existing.revision};
+    if (!Number.isSafeInteger(ticket.revision) || expectedRevision !== (existing?.revision ?? 0) || ticket.revision <= expectedRevision) {
+      throw new Error("工单修订号冲突，请重新加载");
+    }
+    if (["merged", "discarded"].includes(existing?.stage) && existing.stage !== ticket.stage) {
+      throw new Error("已结束的工单不能恢复执行");
+    }
+    await writeJson(file, ticket);
+    return {ok: true, revision: ticket.revision};
+  });
+}
+
+export async function deleteTicketRecord(ticketId, revision) {
+  const file = ticketPath(ticketId);
+  return mutateTicket(async () => {
+    const current = await readJson(file);
+    if (!current || current.deleted) return {ok: true};
+    if ((current.revision ?? 0) !== revision) throw new Error("工单修订号冲突，已保留记录");
+    await writeJson(file, {id: ticketId, revision: revision + 1, deleted: true});
+    return {ok: true};
+  });
+}
+
+export async function listTicketRecords(migration = null) {
   try {
     const entries = await fs.readdir(TICKETS_ROOT);
     const out = [];
     for (const name of entries) {
       if (!name.endsWith(".json")) continue;
       try {
-        out.push(JSON.parse(await fs.readFile(path.join(TICKETS_ROOT, name), "utf8")));
-      } catch {}
+        const ticket = await readJson(path.join(TICKETS_ROOT, name));
+        if (migration && (!ticket || ticket.id + ".json" !== name)) migration.invalid++;
+        else if (ticket && (migration || !ticket.deleted)) out.push(ticket);
+      } catch { if (migration) migration.invalid++; }
     }
     return out.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
   } catch (error) {
     if (error.code === "ENOENT") return [];
     throw error;
   }
-}
-
-export async function deleteTicketRecord(ticketId) {
-  const id = cleanTicketId(ticketId);
-  await fs.rm(path.join(TICKETS_ROOT, `${id}.json`), {force: true});
-  return {ok: true};
 }

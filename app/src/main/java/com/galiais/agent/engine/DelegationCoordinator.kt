@@ -843,8 +843,12 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
                 return
             }
         }
-        accepted += token
         val itemId = delegationItemId(request.engine, request.requestId)
+        if (!repo.executionRegistry.acquire("delegation:$itemId", settings.maxParallelWorkers, request.cwd ?: settings.defaultCwd)) {
+            respond(request.engine, request.requestId, "执行槽位已满或目录正在写入，请稍后重试", false)
+            return
+        }
+        accepted += token
         val entry = ActiveRun(parent, request, launchConfig, itemId, System.currentTimeMillis(), allowTrust = manuallyApproved)
         // 主线程无挂起地预留；不能等 load() 返回后才登记 child。
         if (resumeKey != null) {
@@ -920,6 +924,7 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
     private fun release(entry: ActiveRun) {
         entry.request.resumeSessionId?.let { resumeReservations.remove(ConversationKey(entry.launchConfig.target, it), entry) }
         if (active.remove(entry.itemId, entry)) {
+            repo.executionRegistry.release("delegation:${entry.itemId}")
             accepted -= "${entry.request.engine.id}:${entry.request.requestId}"
         }
         publishActive()
@@ -951,6 +956,7 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
         uncertainInterrupts.clear()
         for (entry in active.values.toList()) {
             entry.invalidated = true
+            repo.executionRegistry.release("delegation:${entry.itemId}")
             entry.responded = true
             entry.cancelled.complete(Unit)
             entry.job?.cancel()
@@ -1107,7 +1113,14 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
             if (launch.target == EngineKind.CLAUDE) {
                 check(cwd in repo.settings.state.value.trustedProjects) { "项目已取消信任，请重新确认" }
             }
-            val result = repo.adapter(launch.target).runTask(child, request.task)
+            val result = repo.executionJournal.execute(child, "委派", cwd,
+                id = fingerprint("delegate", parent.engine.id, parent.id, entry.itemId, request.task),
+                guard = {
+                    check(!entry.invalidated && !entry.cancelling && repo.settings.state.value.delegationEnabled &&
+                        isTargetAvailable(launch.target)) { "委派授权已失效" }
+                    validateDelegationProvider(repo.settings.state.value, launch.target, launch.providerId)?.let { error(it) }
+                    if (launch.target.isClaudeFamily) check(cwd in repo.settings.state.value.trustedProjects) { "项目信任已撤销" }
+                }) { repo.adapter(launch.target).runTask(child, request.task) }
             ensureRunActive(entry)
             observerJob.cancel()
             val finalTelemetry = summarizeDelegationChildProgress(

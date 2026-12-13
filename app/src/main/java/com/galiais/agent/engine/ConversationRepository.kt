@@ -424,11 +424,15 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     val claude = ClaudeEngine(this)
     private val clonedNativeAdapters = mutableMapOf<String, EngineAdapter>()
     val hub = AgentHubController(this)
+    internal val agentStore = SuperAgentStore(runtime.app)
+    internal val executionJournal = ExecutionJournal(this)
+    internal val executionRegistry = ExecutionRegistry()
     val delegation = DelegationCoordinator(this)
     val extensions = ExtensionRepository(runtime, settings, ::notify) { codex.reloadMcpServers() }
     val envSsh = EnvSshRepository(runtime, settings, ::notify, ::nativeCliOptions) { codex.reloadMcpServers() }
     val cliUpdates = CliUpdateRepository(this)
     val superAgent = SuperAgentCoordinator(this, runtime, settings)
+    val maintenance = MaintenanceCoordinator(this)
     private var wasReady = false
     private var lastReadyMode: String? = null
     private var startupSyncJob: Job? = null
@@ -509,6 +513,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     }
 
     init {
+        maintenance.initialize()
         AgentCatalog.setClonedProfiles(settings.state.value.agentProfiles)
         scope.launch {
             settings.state.map { it.agentProfiles }.distinctUntilChanged().collect { profiles ->
@@ -580,7 +585,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                             try { syncSelfBuildConfigNow() }
                             catch (cancel: CancellationException) { throw cancel }
                             catch (error: Exception) { Log.w("GALIAIS", "同步本机构建设置失败", error) }
-                            try { superAgent.loadPersisted() }
+                            try { superAgent.loadPersisted(); maintenance.ready() }
                             catch (cancel: CancellationException) { throw cancel }
                             catch (error: Exception) { Log.w("GALIAIS", "恢复工单失败", error) }
                         } finally {
@@ -598,6 +603,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                     deltaFlushJob?.cancel(); flushAllStreamingDeltas()
                     syncedProvidersFingerprint = null
                     recoveryReloadKeys.clear()
+                    maintenance.disconnected()
                     delegation.reset(); superAgent.resetActiveJobs(); envSsh.resetRuntimeState(); cliUpdates.disconnected(); codex.reset(); claude.reset(); clonedNativeAdapters.values.forEach { it.reset() }; hub.reset()
                     requestsFlow.value = emptyList()
                     val modeChanged = lastReadyMode != null && settings.state.value.effectiveRuntimeMode != lastReadyMode

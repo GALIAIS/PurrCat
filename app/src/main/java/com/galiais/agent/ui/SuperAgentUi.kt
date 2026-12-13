@@ -63,7 +63,7 @@ fun AttentionInboxStrip(
     onOpenBoard: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val scope = rememberCoroutineScope()
+    var acceptanceId by remember { mutableStateOf<String?>(null) }
     val busyTickets by app.superAgent.busyTickets.collectAsState()
     val runtime by app.runtime.snapshot.collectAsState()
     val attentionTickets = remember(tickets) { tickets.filter { it.stage.needsAttention } }
@@ -169,11 +169,11 @@ fun AttentionInboxStrip(
                             }
                             val reviewBusy = ticket.reviewStatus == WorkTicket.REVIEW_RUNNING
                             TagPill(
-                                if (ticket.id in busyTickets || reviewBusy) "处理中…" else "合并",
+                                if (ticket.id in busyTickets || reviewBusy) "处理中…" else if (ticket.deliveryPending) "核对" else "验收",
                                 fg = G.success,
                                 bg = G.successTint,
                                 onClick = if (runtime.ready && ticket.id !in busyTickets && !reviewBusy) ({
-                                    scope.launch { app.superAgent.mergeTicket(ticket.id) }
+                                    acceptanceId = ticket.id
                                 }) else null,
                             )
                         }
@@ -199,6 +199,7 @@ fun AttentionInboxStrip(
         }
     }
 
+    acceptanceId?.let { id -> TicketDeliveryHost(app, id) { acceptanceId = null } }
     diffTicket?.let { t ->
         val parsed by rememberBackgroundValue(emptyList<com.galiais.agent.engine.FileDiff>(), t.diffText) { splitMultiFileDiff(t.diffText) }
         DiffOverviewSheet(
@@ -264,9 +265,9 @@ fun SuperAgentBoardSheet(
 
     var diffTicket by remember { mutableStateOf<WorkTicket?>(null) }
     var trustAction by remember { mutableStateOf<ProjectTrustAction?>(null) }
+    var cleanupTarget by remember { mutableStateOf<WorkTicket?>(null) }
     var confirmDiscardTicket by remember { mutableStateOf<WorkTicket?>(null) }
-    var confirmMergeTicket by remember { mutableStateOf<WorkTicket?>(null) }
-    var mergeSquash by remember { mutableStateOf(true) }
+    var acceptanceId by remember { mutableStateOf<String?>(null) }
     var reviseTarget by remember { mutableStateOf<Pair<WorkTicket, String>?>(null) }
     var reviseInput by remember { mutableStateOf("") }
     var clearingFinished by remember { mutableStateOf(false) }
@@ -332,6 +333,7 @@ fun SuperAgentBoardSheet(
                     "board" to "看板 · ${tickets.size}",
                     "plan" to "自动拆分",
                     "dispatch" to "手动派发",
+                    "maintenance" to "维护",
                 ),
                 selected = tab,
                 onSelect = { tab = it },
@@ -355,12 +357,14 @@ fun SuperAgentBoardSheet(
 
             AnimatedTabContent(
                 targetState = tab,
-                tabOrder = listOf("board", "plan", "dispatch"),
+                tabOrder = listOf("board", "plan", "dispatch", "maintenance"),
                 modifier = Modifier.fillMaxWidth(),
                 label = "superAgentTab",
             ) { activeTab ->
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    if (activeTab == "plan") {
+                    if (activeTab == "maintenance") {
+                        MaintenanceBoard(app, targetCwd, { acceptanceId = it }, onOpenConversation)
+                    } else if (activeTab == "plan") {
                         SuperAgentPlanTabContent(
                             settings = settings,
                             runtimeReady = runtime.ready,
@@ -514,6 +518,8 @@ fun SuperAgentBoardSheet(
                             },
                         )
                     } else {
+                        val invalid by app.superAgent.importWarnings.collectAsState()
+                        if (invalid > 0) Text("$invalid 条旧记录无法导入，已保留原文件", color = G.warning, style = SolTheme.typography.bodySmall)
                         val activeCount = tickets.count { it.active }
                         val finishedCount = tickets.size - activeCount
                         if (tickets.isEmpty()) {
@@ -572,7 +578,7 @@ fun SuperAgentBoardSheet(
                                             tickets.map { t ->
                                                 val st = when (t.stage) {
                                                     TicketStage.MERGED -> "done"
-                                                    TicketStage.AWAITING_REVIEW -> if (t.reviewStatus == WorkTicket.REVIEW_CHANGES_REQUESTED) "review" else "done"
+                                                    TicketStage.AWAITING_REVIEW -> "review"
                                                     TicketStage.WORKING, TicketStage.AWAITING_ANSWER -> "running"
                                                     TicketStage.BLOCKED_FAILED, TicketStage.DISCARDED -> "failed"
                                                     TicketStage.QUEUED -> "pending"
@@ -587,9 +593,8 @@ fun SuperAgentBoardSheet(
                                             }
                                         }
                                         val dagEdges = remember(tickets) {
-                                            tickets.mapNotNull { t ->
-                                                val dep = t.dependsOnTicketId?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-                                                NativeDagEdge(fromId = dep, toId = t.id)
+                                            tickets.flatMap { t ->
+                                                t.dependsOnTicketIds.map { dep -> NativeDagEdge(fromId = dep, toId = t.id) }
                                             }
                                         }
                                         val swimItems = remember(tickets) {
@@ -603,7 +608,8 @@ fun SuperAgentBoardSheet(
                                                     startMs = t.createdAt,
                                                     endMs = endTs,
                                                     status = when (t.stage) {
-                                                        TicketStage.MERGED, TicketStage.AWAITING_REVIEW -> "done"
+                                                        TicketStage.MERGED -> "done"
+                                                        TicketStage.AWAITING_REVIEW -> "review"
                                                         TicketStage.BLOCKED_FAILED, TicketStage.DISCARDED -> "failed"
                                                         TicketStage.WORKING, TicketStage.AWAITING_ANSWER -> "running"
                                                         TicketStage.QUEUED -> "pending"
@@ -680,8 +686,7 @@ fun SuperAgentBoardSheet(
                                                     reviseTarget = t to initialFeedback
                                                 },
                                                 onRequestMerge = {
-                                                    mergeSquash = true
-                                                    confirmMergeTicket = t
+                                                    acceptanceId = t.id
                                                 },
                                                 onCancel = { scope.launch { app.superAgent.cancelTicket(t.id) } },
                                                 onRetry = {
@@ -690,7 +695,10 @@ fun SuperAgentBoardSheet(
                                                     }
                                                 },
                                                 onDiscard = { confirmDiscardTicket = t },
-                                                onRemove = { scope.launch { app.superAgent.removeTicket(t.id) } },
+                                                onRemove = {
+                                                    if (t.cleanupPending) cleanupTarget = t
+                                                    else scope.launch { app.superAgent.removeTicket(t.id) }
+                                                },
                                             )
                                         }
                                     }
@@ -760,51 +768,25 @@ fun SuperAgentBoardSheet(
         }
     }
 
-    confirmMergeTicket?.let { t ->
-        GaliaisAlertDialog(
-            title = if (t.isolated) "合并工单改动？" else "标记工单完成？",
-            onDismissRequest = { confirmMergeTicket = null },
-            confirmText = if (t.isolated) "确认合并" else "确认完成",
-            confirmEnabled = runtime.ready,
-            dismissText = "取消",
+    acceptanceId?.let { id -> TicketDeliveryHost(app, id) { acceptanceId = null } }
+    cleanupTarget?.let { ticket ->
+        GaliaisConfirmDialog(
+            title = "清理已合并工单？",
+            message = "将删除隔离目录、临时分支和工单记录。目录可能含未合并的编辑或暂存内容，请先备份。\n\n" + ticket.worktreePath,
+            confirmText = "删除隔离目录",
+            danger = true,
             onConfirm = {
-                val useSquash = mergeSquash
-                confirmMergeTicket = null
-                scope.launch { app.superAgent.mergeTicket(t.id, squash = useSquash) }
+                cleanupTarget = null
+                scope.launch { app.superAgent.removeTicket(ticket.id) }
             },
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    if (t.isolated) {
-                        "将把「${t.title}」的改动合并到主工作区，共 ${t.filesChanged.size} 个文件，新增 ${t.addedLines} 行，删除 ${t.removedLines} 行。"
-                    } else {
-                        "工单「${t.title}」已在当前目录直接修改完成，确认后将归档为已完成状态。"
-                    },
-                    style = SolTheme.typography.bodySmall,
-                    color = G.inkMuted,
-                )
-                if (t.reviewStatus == WorkTicket.REVIEW_CHANGES_REQUESTED) {
-                    Text(
-                        "审查建议返工。请先处理审查意见，再合并代码。",
-                        style = SolTheme.typography.bodySmall,
-                        color = G.warning,
-                    )
-                }
-                if (t.isolated) {
-                    SegmentedPillBar(
-                        options = listOf(true to "压缩单提交", false to "保留提交历史"),
-                        selected = mergeSquash,
-                        onSelect = { mergeSquash = it },
-                        compact = true,
-                    )
-                }
-            }
-        }
+            onDismiss = { cleanupTarget = null },
+        )
     }
     confirmDiscardTicket?.let { t ->
         GaliaisConfirmDialog(
             title = "丢弃工单与隔离改动？",
-            message = "将永久删除工单「${t.title}」的隔离分支及所有未合并代码改动，无法撤销。",
+            message = if (t.isolated) "将停止下游任务并删除「${t.title}」的隔离目录与临时分支，未合并的修改无法恢复。"
+                else "将停止「${t.title}」及下游任务，当前目录的修改会保留。",
             confirmText = "确认丢弃",
             danger = true,
             onConfirm = {

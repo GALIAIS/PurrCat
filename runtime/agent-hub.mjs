@@ -66,6 +66,7 @@ import * as ociPull from "./oci-pull.mjs";
 import {workspaceExec, workspaceSearch} from "./workspace-service.mjs";
 import {applyClaudeProviderEnv, createCliUpdater, resolveCliInstallation, bundledCliInstallation, cliPathDirectories} from "./cli-components.mjs";
 import * as extSync from "./extension-sync.mjs";
+import {inspectProject, watchProjects, aggregateUsage, resolveResources} from "./super-maintenance.mjs";
 import * as worktreeMgr from "./worktree-manager.mjs";
 import * as envSsh from "./env-ssh-hub.mjs";
 import {createComputerUseHub} from "./computer-use-hub.mjs";
@@ -8389,6 +8390,18 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
     case "extensions/uninstallPlugin":
       return await extSync.uninstallPluginFiles(params);
 
+    case "maintenance/resources":
+      return await resolveResources(params);
+    case "maintenance/usage": {
+      const {since, until = Date.now()} = params;
+      if (!Number.isSafeInteger(since) || !Number.isSafeInteger(until) || since < 0 || until < since || until - since > 93 * 86400000)
+        throw new Error("统计时间范围无效");
+      return aggregateUsage(await usageLedger.readAllUsageRecords(since), {...params, until});
+    }
+    case "maintenance/inspect":
+      return await inspectProject(params);
+    case "maintenance/watch":
+      return await watchProjects(params.projects, id => notify("maintenance/changed", {id}));
     case "worktree/probe":
       return await worktreeMgr.probeWorkspaceGit(params);
     case "worktree/prepare":
@@ -8397,16 +8410,22 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       return await worktreeMgr.diffWorkspace(params);
     case "worktree/diff":
       return await worktreeMgr.diffWorktree(params);
+    case "worktree/verify":
+      return await worktreeMgr.verifyWorktree(params);
+    case "worktree/inspect":
+      return await worktreeMgr.inspectDelivery(params);
     case "worktree/merge":
       return await worktreeMgr.mergeWorktree(params);
     case "worktree/discard":
       return await worktreeMgr.discardWorktree(params);
     case "tickets/save":
-      return await worktreeMgr.saveTicketRecord(params.ticket || params);
-    case "tickets/list":
-      return {tickets: await worktreeMgr.listTicketRecords()};
+      return await worktreeMgr.saveTicketRecord(params.ticket || params, params.expectedRevision);
+    case "tickets/list": {
+      const report = params.migrate ? {invalid:0} : null;
+      return {tickets: await worktreeMgr.listTicketRecords(report), ...report};
+    }
     case "tickets/delete":
-      return await worktreeMgr.deleteTicketRecord(params.ticketId);
+      return await worktreeMgr.deleteTicketRecord(params.ticketId, params.revision);
 
     case "env/validateShell":
       return await envSsh.validateShellSnippet(params);

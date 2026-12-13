@@ -19,6 +19,12 @@ class SuperAgentCoordinatorTest {
         val calls = mutableListOf<String>()
         val created = mutableListOf<Pair<ConversationKey, CreateOptions>>()
         val runs = linkedMapOf<ConversationKey, CompletableDeferred<String>>()
+        var failedSave: CompletableDeferred<Unit>? = null
+        var proofHead = "target"
+        var requiredHead: String? = null
+        var discarding: CompletableDeferred<Unit>? = null
+        var savingIntent: CompletableDeferred<Unit>? = null
+        var verifying: CompletableDeferred<Unit>? = null
         var preparation: CompletableDeferred<Unit>? = null
         var diffGate: CompletableDeferred<Unit>? = null
         var preparing = 0
@@ -26,6 +32,16 @@ class SuperAgentCoordinatorTest {
         var failDelete = false
         var failEffort = false
         var failDiff = false
+        var installed = true
+        var preview = "version-a"
+        var testCount = 1
+        var loseResponse = false
+        var failIntent = false
+        override var environment = "original"
+        var failReceipt = false
+        var failWorking = false
+        var unknown = false
+        override fun isInstalled(engineId: String) = installed
         var mergeOk = true
         var cleanupPending = false
         var probeResponse: JSONObject = jsonOf(
@@ -43,7 +59,18 @@ class SuperAgentCoordinatorTest {
             return when (method) {
                 "worktree/probe" -> probeResponse
                 "tickets/list" -> jsonOf("tickets" to JSONArray(saved.values.toList()))
-                "tickets/save" -> { val t = params.getJSONObject("ticket"); saved[t.getString("id")] = t; jsonOf("ok" to true) }
+                "tickets/save" -> {
+                    val t = params.getJSONObject("ticket")
+                    val id = t.getString("id")
+                    if (t.optString("stage") == "blocked_failed") failedSave?.await()
+                    if (failReceipt && t.optString("stage") == "merged") error("receipt unavailable")
+                    if (failWorking && t.optString("stage") == "working") error("disk full")
+                    if (t.optBoolean("deliveryPending")) savingIntent?.await()
+                    if (failIntent && t.optBoolean("deliveryPending")) error("no space")
+                    assertEquals(saved[id]?.optLong("revision") ?: 0L, params.getLong("expectedRevision"))
+                    saved[id] = t
+                    jsonOf("ok" to true, "revision" to t.getLong("revision"))
+                }
                 "tickets/delete" -> { if (failDelete) error("disk failure"); saved.remove(params.getString("ticketId")); jsonOf("ok" to true) }
                 "worktree/prepare" -> {
                     preparing++; maxPreparing = maxOf(maxPreparing, preparing)
@@ -57,10 +84,33 @@ class SuperAgentCoordinatorTest {
                 "worktree/diff", "workspace/diff" -> {
                     diffGate?.await()
                     if (failDiff) error("diff unavailable")
-                    jsonOf("diff" to "@@ -1 +1 @@\n-old\n+new\n", "files" to JSONArray(listOf("file.txt")), "added" to 1, "removed" to 1)
+                    jsonOf("previewId" to preview, "diff" to "@@ -1 +1 @@\n-old\n+new\n", "files" to JSONArray(listOf("file.txt")), "added" to 1, "removed" to 1)
                 }
-                "worktree/merge" -> jsonOf("ok" to mergeOk, "cleanupPending" to cleanupPending, "message" to if (mergeOk) "merged" else "conflict")
-                "worktree/discard" -> jsonOf("ok" to true)
+                "worktree/verify" -> {
+                    verifying?.await()
+                    val now = System.currentTimeMillis()
+                    val file = params.getString("testFile")
+                    val rule = params.optString("ruleFile")
+                    requiredHead = params.str("requiredHead")
+                    jsonOf("ok" to true, "verificationId" to "proof-$preview", "previewId" to preview,
+                        "checkedAt" to now, "expiresAt" to now + 300_000,
+                        "sourceCommit" to "source", "targetHead" to proofHead, "integrationTree" to "tree",
+                        "testFile" to file, "squash" to params.optBoolean("squash"), "message" to "checked").apply {
+                        if (rule.isNotEmpty()) put("ruleFile", rule).put("input", "fixed").put("code", "pass")
+                            .put("tests", 1).put("passed", 1).put("failed", 0).put("exitCode", 0).put("toolchain", "Git")
+                        if (file.isNotEmpty()) put("tests", testCount).put("passed", testCount)
+                            .put("failed", 0).put("skipped", 0).put("exitCode", 0).put("toolchain", "Node")
+                    }
+                }
+                "worktree/merge", "worktree/inspect" -> {
+                    assertEquals("proof-$preview", params.getString("verificationId"))
+                    if (loseResponse && method == "worktree/merge") error("disconnected")
+                    if (unknown) jsonOf("ok" to false, "state" to "unknown")
+                    else jsonOf("ok" to mergeOk, "state" to if (mergeOk) "delivered" else "ready",
+                        "deliveredCommit" to if (mergeOk) "commit" else null,
+                        "cleanupPending" to cleanupPending, "message" to if (mergeOk) "merged" else "conflict")
+                }
+                "worktree/discard" -> { discarding?.await(); jsonOf("ok" to true) }
                 else -> error("Unexpected RPC $method")
             }
         }
@@ -92,6 +142,11 @@ class SuperAgentCoordinatorTest {
     }
     private fun SuperAgentCoordinator.ticket(id: String) = tickets.value.single { it.id == id }
 
+    private suspend fun SuperAgentCoordinator.accept(id: String, squash: Boolean = true): Pair<Boolean, String> {
+        assertTrue(verifyTicket(id, ticket(id).previewId!!, squash).first)
+        return mergeTicket(id, squash, ticket(id).verification!!.verificationId)
+    }
+
     @Test fun allThreeEnginesCompleteUsingTheirOwnRoutingAndFreshResults() = runBlocking {
         scenario { h, c ->
             for (engineId in listOf("codex", "claude", "antigravity")) {
@@ -107,7 +162,7 @@ class SuperAgentCoordinatorTest {
                 assertEquals(TicketStage.AWAITING_REVIEW, c.ticket(t.id).stage)
                 assertEquals("$engineId completed", c.ticket(t.id).summary)
                 assertEquals(listOf("file.txt"), c.ticket(t.id).filesChanged)
-                assertTrue(c.mergeTicket(t.id).first)
+                assertTrue(c.accept(t.id).first)
                 assertEquals(TicketStage.MERGED, c.ticket(t.id).stage)
             }
         }
@@ -299,10 +354,10 @@ class SuperAgentCoordinatorTest {
             h.failDiff = false
             assertNull(c.refreshTicketDiff(t.id)?.diffWarning)
             h.mergeOk = false
-            assertFalse(c.mergeTicket(t.id).first)
+            assertFalse(c.accept(t.id).first)
             assertEquals(TicketStage.AWAITING_REVIEW, c.ticket(t.id).stage)
             h.mergeOk = true; h.cleanupPending = true
-            assertTrue(c.mergeTicket(t.id).first)
+            assertTrue(c.accept(t.id).first)
             assertEquals(TicketStage.MERGED, c.ticket(t.id).stage)
             assertTrue(c.ticket(t.id).cleanupPending)
             assertTrue(c.removeTicket(t.id).first)
@@ -424,13 +479,16 @@ class SuperAgentCoordinatorTest {
             assertEquals(WorkTicket.REVIEW_APPROVED, c.ticket(firstId).reviewStatus)
             assertEquals(TicketStage.QUEUED, c.ticket(secondId).stage)
 
-            assertTrue(c.mergeTicket(firstId, squash = false).first)
+            assertTrue(c.accept(firstId, squash = false).first)
             assertEquals(TicketStage.MERGED, c.ticket(firstId).stage)
             assertEquals(TicketStage.WORKING, c.ticket(secondId).stage)
             val (cleared, failed) = c.clearFinishedTickets()
             assertEquals(1, cleared)
             assertEquals(0, failed)
             assertFalse(c.tickets.value.any { it.id == firstId })
+            h.runs.getValue(c.ticket(secondId).childConversation!!).complete("checks")
+            assertTrue(c.ticket(secondId).dependsOnTicketIds.isEmpty())
+            assertTrue(WorkTicket.fromJson(h.saved.getValue(secondId)).dependsOnTicketIds.isEmpty())
         }
     }
 
@@ -562,5 +620,355 @@ class SuperAgentCoordinatorTest {
         assertEquals(0, rules[2].grantV2Index)
         assertEquals("fp_002", rules[3].fingerprint)
         assertEquals(1, rules[3].grantV2Index)
+    }
+
+    @Test fun changesInvalidateVerificationAndModelApprovalCannotDeliver() = runBlocking {
+        scenario { h, c ->
+            val t = c.dispatchTicket("proof", "task", "/repo")
+            h.runs.values.single().complete("all tests passed")
+            assertFalse(c.mergeTicket(t.id).first)
+            h.testCount = 0
+            assertFalse(c.verifyTicket(t.id, h.preview, testFile = "bounds.cjs").first)
+            assertNull(c.ticket(t.id).verification?.verificationId)
+            h.testCount = 2
+            assertTrue(c.verifyTicket(t.id, h.preview, testFile = "bounds.cjs").first)
+            val report = c.ticket(t.id).verification!!
+            assertEquals(report, WorkTicket.fromJson(c.ticket(t.id).toJson()).verification)
+            assertFalse(c.mergeTicket(t.id, false, report.verificationId).first)
+            h.preview = "version-b"
+            c.refreshTicketDiff(t.id)
+            assertEquals(2, c.ticket(t.id).verification!!.tests)
+            assertNull(c.ticket(t.id).verification!!.verificationId)
+            assertFalse(c.mergeTicket(t.id, true, report.verificationId).first)
+            assertFalse(c.verifyTicket(t.id, "version-a").first)
+            assertFalse("worktree/merge" in h.calls)
+            assertTrue(c.verifyTicket(t.id, h.preview).first)
+            assertTrue(c.reviseTicket(t.id, "update").first)
+            assertNull(c.ticket(t.id).verification!!.verificationId)
+        }
+    }
+
+    @Test fun savedIntentRecoversLostMergeResponseWithoutSecondDelivery() = runBlocking {
+        scenario { h, c ->
+            val t = c.dispatchTicket("receipt", "task", "/repo")
+            h.runs.values.single().complete("finished")
+            h.failIntent = true
+            assertFalse(c.accept(t.id).first)
+            assertFalse("worktree/merge" in h.calls)
+            h.failIntent = false
+            h.loseResponse = true
+            h.unknown = true
+            assertFalse(c.accept(t.id).first)
+            assertTrue(c.ticket(t.id).deliveryPending)
+            assertFalse(c.discardTicket(t.id).first)
+            assertFalse(c.reviseTicket(t.id, "change").first)
+            assertFalse(c.removeTicket(t.id).first)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+            try {
+                val restored = SuperAgentCoordinator(h, scope)
+                h.unknown = false
+                restored.loadPersisted()
+                assertEquals(TicketStage.MERGED, restored.ticket(t.id).stage)
+                assertEquals("commit", restored.ticket(t.id).deliveredCommit)
+                assertEquals(1, h.calls.count { it == "worktree/merge" })
+            } finally { scope.cancel() }
+        }
+    }
+
+    @Test fun plannerValidatesAllEdgesAndWaitsForEveryParent() = runBlocking {
+        scenario { h, c ->
+            val (_, plan) = parseOrchestrationPlan(
+                """{"tasks":[{"task":"join","dependsOn":[1,2]},{"task":"A"},{"task":"B"}]}""", "goal")
+            assertThrows(IllegalArgumentException::class.java) {
+                parseOrchestrationPlan("""{"tasks":[{"task":"A","dependsOn":[1]},{"task":"B","dependsOn":[0]}]}""", "goal")
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                c.dispatchPlannedBatch("/repo", plan.mapIndexed { i, task -> task.copy(enabled = i != 2) })
+            }
+            assertTrue(h.created.isEmpty())
+            val (join, a, b) = c.dispatchPlannedBatch("/repo", plan)
+            assertEquals(listOf(a.id, b.id), WorkTicket.fromJson(c.ticket(join.id).toJson()).dependsOnTicketIds)
+            h.runs.values.toList().forEach { it.complete("done") }
+            assertTrue(c.accept(a.id).first)
+            assertEquals(TicketStage.QUEUED, c.ticket(join.id).stage)
+            assertTrue(c.removeTicket(a.id).first)
+            assertEquals(listOf(b.id), c.ticket(join.id).dependsOnTicketIds)
+            assertTrue(c.accept(b.id).first)
+            assertEquals(TicketStage.WORKING, c.ticket(join.id).stage)
+        }
+    }
+
+    @Test fun missingAgentsAndSharedDirectoriesNeverStartExtraWriters() = runBlocking {
+        scenario { h, c ->
+            h.installed = false
+            c.planGoal("task", "/repo")
+            assertNotNull(c.planning.value.error)
+            val blocked = c.dispatchTicket("missing", "task", "/repo")
+            assertEquals(TicketStage.BLOCKED_FAILED, c.ticket(blocked.id).stage)
+            assertTrue(h.created.isEmpty())
+            assertFalse("worktree/prepare" in h.calls)
+            h.installed = true
+            c.dispatchTicket("first", "task", "/repo", isolatedWorktree = false)
+            val next = c.dispatchTicket("nested", "task", "/repo/sub", isolatedWorktree = false)
+            assertEquals(TicketStage.QUEUED, c.ticket(next.id).stage)
+            h.runs.values.single().complete("ok")
+            assertEquals(TicketStage.WORKING, c.ticket(next.id).stage)
+        }
+    }
+
+    @Test fun singleSlotIncludesReviewAndThenReleasesTheQueue() = runBlocking {
+        scenario { h, c ->
+            h.settingsState.value = h.settingsState.value.copy(maxParallelWorkers = 1)
+            val first = c.dispatchTicket("first", "task", "/repo", autoReview = true)
+            val next = c.dispatchTicket("next", "task", "/repo")
+            h.runs.values.single().complete("ok")
+            assertEquals(WorkTicket.REVIEW_RUNNING, c.ticket(first.id).reviewStatus)
+            assertEquals(TicketStage.QUEUED, c.ticket(next.id).stage)
+            h.runs.values.last().complete("APPROVE")
+            assertEquals(TicketStage.WORKING, c.ticket(next.id).stage)
+        }
+    }
+
+    @Test fun unsavedExecutionMustNotCreateWorktreeOrStartModel() = runBlocking {
+        scenario { h, c ->
+            h.failWorking = true
+            val ticket = c.dispatchTicket("disk", "test", "/repo")
+            assertFalse("worktree/prepare" in h.calls)
+            assertTrue(h.created.isEmpty())
+            assertTrue(h.runs.isEmpty())
+            assertEquals(TicketStage.BLOCKED_FAILED, c.ticket(ticket.id).stage)
+        }
+    }
+
+    @Test fun cancelledParentStopsQueuedDescendants() = runBlocking {
+        scenario { h, c ->
+            val a = c.dispatchTicket("one", "one", "/repo")
+            val b = c.dispatchTicket("two", "two", "/repo", dependsOnTicketId = a.id)
+            val d = c.dispatchTicket("three", "three", "/repo", dependsOnTicketId = b.id)
+            c.cancelTicket(a.id)
+            assertEquals(TicketStage.BLOCKED_FAILED, c.ticket(b.id).stage)
+            assertEquals(TicketStage.BLOCKED_FAILED, c.ticket(d.id).stage)
+            assertEquals(1, h.created.size)
+        }
+    }
+
+    @Test fun lostReceiptWriteKeepsDeliveryPendingUntilInspected() = runBlocking {
+        scenario { h, c ->
+            val a = c.dispatchTicket("one", "one", "/repo")
+            val b = c.dispatchTicket("after", "two", "/repo", dependsOnTicketId = a.id)
+            h.runs.values.single().complete("ok")
+            h.failReceipt = true
+            assertFalse(c.accept(a.id).first)
+            assertTrue(c.ticket(a.id).deliveryPending)
+            assertEquals(TicketStage.QUEUED, c.ticket(b.id).stage)
+            h.failReceipt = false
+            assertTrue(c.inspectTicket(a.id).first)
+            assertEquals(TicketStage.WORKING, c.ticket(b.id).stage)
+            assertEquals(1, h.calls.count { it == "worktree/merge" })
+        }
+    }
+
+    @Test fun environmentReplacementNeverImportsRunningWorkFromOldCallbacks() = runBlocking {
+        scenario { h, c ->
+            val pending = CompletableDeferred<Unit>()
+            h.preparation = pending
+            val first = c.dispatchTicket("first", "one", "/repo")
+            h.environment = "replacement"
+            h.saved.clear()
+            c.loadPersisted()
+            pending.complete(Unit)
+            assertTrue(c.tickets.value.none { it.id == first.id })
+            assertTrue(h.saved.isEmpty())
+            assertTrue(h.runs.isEmpty())
+        }
+    }
+
+    @Test fun skippedParentPropagatesAcrossAllDescendants() = runBlocking {
+        scenario { h, c ->
+            val a = c.dispatchTicket("parent", "task", "/repo")
+            val b = c.dispatchTicket("failure", "handle failure", "/repo", dependsOnTicketId = a.id, dependencyGate = DependencyGate.FAILURE)
+            val child = c.dispatchTicket("after", "task", "/repo", dependsOnTicketId = b.id)
+            h.runs.values.single().complete("ok")
+            assertTrue(c.ticket(b.id).cancelled)
+            assertTrue(c.ticket(child.id).cancelled)
+            assertEquals(1, h.created.size)
+        }
+    }
+
+    @Test fun removingManuallyAcceptedParentCannotBypassRequiredTests() = runBlocking {
+        scenario { h, c ->
+            val parent = c.dispatchTicket("parent", "p", "/repo")
+            val child = c.dispatchTicket("verified only", "c", "/repo", dependsOnTicketId = parent.id,
+                dependencyGate = DependencyGate.VERIFIED)
+            h.runs.values.single().complete("candidate")
+            assertTrue(c.accept(parent.id).first)
+            assertEquals(TicketStage.QUEUED, c.ticket(child.id).stage)
+            assertFalse(c.removeTicket(parent.id).first)
+            assertEquals(listOf(parent.id), c.ticket(child.id).dependsOnTicketIds)
+            assertEquals(1, h.created.size)
+        }
+    }
+
+    @Test fun parentCancellationInvalidatesAlreadyVerifiedDescendant() = runBlocking {
+        scenario { h, c ->
+            val parent = c.dispatchTicket("parent", "p", "/repo")
+            val child = c.dispatchTicket("child", "c", "/repo", dependsOnTicketId = parent.id,
+                dependencyGate = DependencyGate.FINISHED)
+            h.runs.values.single().complete("parent")
+            h.runs.values.last().complete("child")
+            assertTrue(c.verifyTicket(child.id, h.preview).first)
+            val proof = c.ticket(child.id).verification!!.verificationId
+            assertTrue(c.cancelTicket(parent.id).first)
+            assertFalse(c.mergeTicket(child.id, verificationId = proof).first)
+            assertTrue(c.ticket(child.id).cancelled)
+            assertNull(c.ticket(child.id).verification?.verificationId)
+            assertFalse("worktree/merge" in h.calls)
+        }
+    }
+
+    @Test fun lateVerificationCannotUndoAncestorCancellation() = runBlocking {
+        scenario { h, c ->
+            val parent = c.dispatchTicket("parent", "p", "/repo")
+            val child = c.dispatchTicket("child", "c", "/repo", dependsOnTicketId = parent.id,
+                dependencyGate = DependencyGate.FINISHED)
+            h.runs.values.single().complete("parent")
+            h.runs.values.last().complete("child")
+            val gate = CompletableDeferred<Unit>()
+            h.verifying = gate
+            val pending = async(start = CoroutineStart.UNDISPATCHED) { c.verifyTicket(child.id, h.preview) }
+            assertTrue(c.cancelTicket(parent.id).first)
+            gate.complete(Unit)
+            assertFalse(pending.await().first)
+            assertTrue(c.ticket(child.id).cancelled)
+            assertNull(c.ticket(child.id).verification?.verificationId)
+        }
+    }
+
+    @Test fun failureBranchWaitsForCommitThenRunsWithoutAnotherSignal() = runBlocking {
+        scenario { h, c ->
+            val parent = c.dispatchTicket("p", "p", "/repo")
+            val child = c.dispatchTicket("c", "c", "/repo", dependsOnTicketId = parent.id,
+                dependencyGate = DependencyGate.FAILURE)
+            val saved = CompletableDeferred<Unit>()
+            h.failedSave = saved
+            h.runs.values.single().completeExceptionally(IllegalStateException("failed"))
+            assertEquals(TicketStage.QUEUED, c.ticket(child.id).stage)
+            saved.complete(Unit)
+            yield()
+            assertEquals(TicketStage.WORKING, c.ticket(child.id).stage)
+            assertEquals(2, h.created.size)
+        }
+    }
+
+    @Test fun skippedConditionStopsArbitrarilyDeepBranches() = runBlocking {
+        scenario { h, c ->
+            val parent = c.dispatchTicket("p", "p", "/repo")
+            var t = c.dispatchTicket("failure", "f", "/repo", dependsOnTicketId = parent.id,
+                dependencyGate = DependencyGate.FAILURE)
+            repeat(6) { t = c.dispatchTicket("c", "c", "/repo", dependsOnTicketId = t.id) }
+            h.runs.values.single().complete("success")
+            assertTrue(c.ticket(t.id).cancelled)
+            assertEquals(1, h.created.size)
+        }
+    }
+
+    @Test fun conditionalRootIsNotAnUnconditionalWorker() {
+        assertThrows(InvalidPlan::class.java) {
+            parseOrchestrationPlan("""{"tasks":[{"title":"oops","task":"should not run","dependencyGate":"FAILURE"}]}""","goal")
+        }
+    }
+
+    @Test fun cancellingWhileSavingTheIntentStopsDeliveryBeforeTheRpc() = runBlocking {
+        scenario { h, c ->
+            val parent = c.dispatchTicket("parent", "p", "/repo")
+            val child = c.dispatchTicket("child", "c", "/repo", dependsOnTicketId = parent.id,
+                dependencyGate = DependencyGate.FINISHED)
+            h.runs.values.single().complete("parent")
+            h.runs.values.last().complete("child")
+            assertTrue(c.verifyTicket(child.id, h.preview).first)
+            val proof = c.ticket(child.id).verification!!.verificationId
+            val gate = CompletableDeferred<Unit>()
+            h.savingIntent = gate
+            val merge = async(start = CoroutineStart.UNDISPATCHED) { c.mergeTicket(child.id, verificationId = proof) }
+            val cancel = async(start = CoroutineStart.UNDISPATCHED) { c.cancelTicket(parent.id) }
+            gate.complete(Unit)
+            assertFalse(merge.await().first)
+            assertTrue(cancel.await().first)
+            assertFalse("worktree/merge" in h.calls)
+            assertTrue(c.ticket(child.id).cancelled)
+            assertFalse(c.ticket(child.id).deliveryPending)
+        }
+    }
+
+    @Test fun directSubmissionRejectsEmptyOrBlankDependencies() = runBlocking {
+        scenario { h, c ->
+            for (gate in DependencyGate.entries.filterNot { it == DependencyGate.DEFAULT }) {
+                assertThrows(IllegalArgumentException::class.java) {
+                    c.dispatchTicket("oops", "c", "/repo", dependencyGate = gate)
+                }
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                c.dispatchTicket("oops", "c", "/repo", dependsOnTicketIds = listOf(" "))
+            }
+            assertTrue(h.created.isEmpty())
+        }
+    }
+
+    @Test fun deletingAnActiveParentCannotLeaveAReviewOrphaned() = runBlocking {
+        scenario { h, c ->
+            val p = c.dispatchTicket("parent", "p", "/repo")
+            val t = c.dispatchTicket("child", "c", "/repo", dependsOnTicketId = p.id,
+                dependencyGate = DependencyGate.FINISHED)
+            h.runs.values.single().complete("ok")
+            h.runs.values.last().complete("ok")
+            assertFalse(c.removeTicket(p.id).first)
+            assertTrue(c.cancelTicket(p.id).first)
+            assertFalse(c.verifyTicket(t.id, h.preview).first)
+        }
+    }
+
+    @Test fun maintenanceVerificationCannotAuthorizeAnotherHead() = runBlocking {
+        scenario { h, c ->
+            val grant = RepairAuthorization("g", 1, "file.txt", "base", "empty", "original",
+                System.currentTimeMillis() + HOUR, "run")
+            val t = c.dispatchTicket("fix", "task", "/repo", repair = grant)
+            h.runs.values.single().complete("done")
+            assertFalse(c.verifyTicket(t.id, h.preview).first)
+            assertNull(c.ticket(t.id).verification?.verificationId)
+            assertEquals(grant.head, h.requiredHead)
+            h.proofHead = grant.head
+            assertTrue(c.verifyTicket(t.id, h.preview).first)
+            assertTrue(c.mergeTicket(t.id, verificationId = c.ticket(t.id).verification!!.verificationId).first)
+        }
+    }
+
+    @Test fun removingAnOldWorktreeCannotDeleteItsNamesakeAfterEnvironmentChange() = runBlocking {
+        scenario { h, c ->
+            val t = c.dispatchTicket("old", "task", "/repo")
+            h.runs.values.single().complete("done")
+            val gate = CompletableDeferred<Unit>()
+            h.discarding = gate
+            val removal = async(start = CoroutineStart.UNDISPATCHED) { c.removeTicket(t.id) }
+            h.environment = "replacement"
+            h.saved[t.id] = t.copy(title = "replacement", revision = 1, stage = TicketStage.MERGED).toJson()
+            c.loadPersisted()
+            gate.complete(Unit)
+            assertFalse(removal.await().first)
+            assertEquals("replacement", c.ticket(t.id).title)
+            assertEquals("replacement", h.saved.getValue(t.id).getString("title"))
+            assertFalse("tickets/delete" in h.calls)
+        }
+    }
+
+    @Test fun restoredConditionalRootCannotStartOnRetry() = runBlocking {
+        scenario { h, c ->
+            val t = WorkTicket("stale", "conditional", "task", repoCwd = "/repo", stage = TicketStage.BLOCKED_FAILED,
+                dependencyGate = DependencyGate.FAILURE, revision = 2)
+            h.saved[t.id] = t.toJson()
+            c.loadPersisted()
+            c.retryTicket(t.id)
+            assertTrue(h.created.isEmpty())
+            assertEquals(TicketStage.BLOCKED_FAILED, c.ticket(t.id).stage)
+        }
     }
 }

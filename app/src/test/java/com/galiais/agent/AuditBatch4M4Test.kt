@@ -43,6 +43,7 @@ class AuditBatch4M4Test {
         override val requests = MutableStateFlow<List<PendingRequest>>(emptyList())
         override val conversations = MutableStateFlow<Map<ConversationKey, ConversationState>>(emptyMap())
         override val hubAvailable = true
+        override fun isInstalled(engineId: String) = true
         override suspend fun hubRequest(method: String, params: JSONObject, timeoutMs: Long): JSONObject = when (method) {
             "tickets/list" -> jsonOf("tickets" to JSONArray().put(ticket.toJson()))
             "tickets/save" -> jsonOf("ok" to true)
