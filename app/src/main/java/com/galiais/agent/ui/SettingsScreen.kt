@@ -311,7 +311,7 @@ fun SettingsScreen(app: GaliaisApplication, modifier: Modifier, onNavigate: (Str
         "已保存 ${sshHosts.size} 台主机" + if (activeTunnels.isNotEmpty()) " · ${activeTunnels.size} 条隧道运行中" else " · 终端 · 隧道 · SFTP · 多密钥"
     }
 
-    Column(modifier.fillMaxSize().galiaisCanvasBackground()) {
+    Column(modifier.fillMaxSize()) {
         Row(
             modifier = Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 16.dp),
             verticalAlignment = Alignment.CenterVertically,

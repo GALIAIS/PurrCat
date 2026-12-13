@@ -516,7 +516,6 @@ fun PluginPageTakeoverHost(
     Column(
         modifier
             .fillMaxSize()
-            .galiaisCanvasBackground()
             .let { if (onBack != null) it.windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars)) else it },
     ) {
         GaliaisTopBar(

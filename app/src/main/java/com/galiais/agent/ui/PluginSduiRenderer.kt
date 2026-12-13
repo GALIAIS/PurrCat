@@ -633,7 +633,7 @@ fun PluginFullTabScreen(
     }
 
     val bottomChrome = LocalBottomChromeInset.current
-    Column(modifier.fillMaxSize().galiaisCanvasBackground()) {
+    Column(modifier.fillMaxSize()) {
         if (showTopBar) {
             Row(
                 modifier = Modifier.fillMaxWidth().height(52.dp).padding(start = 16.dp, end = 8.dp),

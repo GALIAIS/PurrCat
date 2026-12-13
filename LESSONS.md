@@ -47,6 +47,14 @@
 - JVM `ToolImagesTest.imageToolsAndFileReads` `ToolImagesTest.fullScreenshotsKeepTheirResolutionWithinPixelBudget` `ActivityStatusTest.aFinishedTrailingItemAndOldFocusDoNotHideAnActiveCommand`
 - 设备 `ToolImagePreviewTest.expandAndPreviewOnDevice` `ActivityStatusAcceptanceTest.codexWireSummaryCommandAndExitStatus` `ActivityStatusAcceptanceTest.claudeWireTaskProgressAndFile`
 
+## 状态栏下方重复显示背景图
+
+2026-12-13 在 Android 16 真机的独立显示上复现。主导航已铺满整屏，SSH、文件、设置和插件页又按扣除系统栏后的高度裁剪同一张图。状态栏下方重复显示图片顶部，切换标签时背景也会错位。之前只验收了图片导入和缩放。
+
+主导航统一绘制背景和纹理，标签只排列内容。独立页面和主题预览保留自己的画布。导入顶端带色带的图片，分别模拟悬浮底栏和固定底栏的留白，切换各标签后与整屏背景逐像素比对顶部两段采样。
+
+- 设备 `BackdropImportAcceptanceTest.floatingTabsKeepOneBackdropBelowTheStatusBar` `BackdropImportAcceptanceTest.dockedTabsKeepOneBackdropBelowTheStatusBar`
+
 ## 聊天顶部持续模糊
 
 2026-12-13 复查发现，长会话松手后仍有黑边。聊天列表只要能往回滚，就在实心顶栏下方绘制 10 dp 磨砂或渐变。白底列表的端点拖动测试没有经过聊天页，漏掉了这层遮罩。只在悬浮输入区后方绘制磨砂，贴底时停止录制列表。用长回复把文字滚到顶边，分别在浅色、深色大字号和生成中切换磨砂，比较同一位置的首行像素，并确认底部效果仍可用。

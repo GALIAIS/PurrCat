@@ -150,7 +150,7 @@ fun SshScreen(
         }
     }
 
-    Column(modifier.fillMaxSize().galiaisCanvasBackground()) {
+    Column(modifier.fillMaxSize()) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val compactHeader = maxWidth < 340.dp
             Column(Modifier.fillMaxWidth()) {

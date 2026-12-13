@@ -266,17 +266,14 @@ fun GaliaisApp(app: GaliaisApplication) {
             modifier = Modifier.fillMaxSize().background(G.canvas),
         ) {
             composable("home") {
+                // 主标签共用整屏背景。状态栏和底栏的留白只作用于标签内容。
+                val tabCanvas = Modifier.fillMaxSize().galiaisCanvasBackground()
                 val isFloatingNav = D.navBarStyle !in setOf("tonal_bar", "editorial_bar")
                 val density = LocalDensity.current
                 var floatingBarHeightDp by remember { mutableStateOf(82.dp) }
                 if (isFloatingNav) {
                     // 悬浮式底栏：去除外围不透明裁切，让主内容区铺满整屏并穿透滚动至半透明悬浮底栏下方
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(G.canvas)
-                            .galiaisCanvasBackground(),
-                    ) {
+                    Box(modifier = tabCanvas) {
                         CompositionLocalProvider(LocalFloatingNavBottomInset provides floatingBarHeightDp) {
                             val modifier = Modifier.fillMaxSize().statusBarsPadding()
                             KeepAliveTabHost(
@@ -394,7 +391,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                 } else {
                     Scaffold(
                         containerColor = Color.Transparent,
-                        modifier = Modifier.fillMaxSize().background(G.canvas).galiaisCanvasBackground(),
+                        modifier = tabCanvas,
                         snackbarHost = { GaliaisSnackbarHost(snackbar) },
                         bottomBar = {
                             GaliaisBottomBar(
@@ -703,6 +700,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                     app = app,
                     replaceSlotName = "chat.replace",
                     cwd = app.conversations.state(key)?.summary?.cwd ?: settings.defaultCwd,
+                    modifier = Modifier.fillMaxSize().galiaisCanvasBackground(),
                     onBack = ::safePopBack,
                 ) {
                     ChatScreen(

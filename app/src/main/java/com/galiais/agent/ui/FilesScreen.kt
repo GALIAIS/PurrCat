@@ -681,7 +681,7 @@ fun FilesScreen(
         entries.filter { !it.isDirectory && it.extension in IMAGE_EXTENSIONS }.map { it.ref }
     }
 
-    Box(modifier.fillMaxSize().galiaisCanvasBackground()) {
+    Box(modifier.fillMaxSize()) {
         SolWorkspaceFrame(Modifier.fillMaxSize(), header = {
             // ── 第 1 层：极简对齐页头（统一 56/64dp，与会话/SSH 页视觉节奏完全一致） ──
             Row(
