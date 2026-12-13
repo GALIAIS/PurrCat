@@ -1,5 +1,6 @@
 import org.gradle.process.ExecOperations
 import com.android.build.api.artifact.SingleArtifact
+import com.android.apksig.ApkVerifier
 import groovy.json.JsonSlurper
 import javax.inject.Inject
 import java.util.Properties
@@ -66,6 +67,17 @@ abstract class VerifyRuntimePackageTask : DefaultTask() {
     @get:Inject abstract val operations: ExecOperations
 
     @TaskAction fun verify() {
+        // API 23 forces JAR verification too, even though the app requires API 28.
+        val apks = apkDirectory.get().asFile.listFiles().orEmpty().filter { it.extension == "apk" }
+        check(apks.isNotEmpty()) { "未生成 APK" }
+        for (apk in apks) {
+            val signer = ApkVerifier.Builder(apk).setMinCheckedPlatformVersion(23).build().verify()
+            check(signer.isVerified && signer.isVerifiedUsingV1Scheme && signer.isVerifiedUsingV2Scheme &&
+                signer.isVerifiedUsingV3Scheme && signer.signerCertificates.size == 1) {
+                "${apk.name} 未通过 V1、V2、V3 单证书签名校验 ${signer.allErrors.take(3)}"
+            }
+            logger.lifecycle("${apk.name} verified APK signatures V1, V2, V3")
+        }
         val nodeCmd = if (System.getProperty("os.name").lowercase().contains("win")) "node.exe" else "node"
         operations.exec {
             commandLine(nodeCmd, verifier.get().asFile, apkDirectory.get().asFile, assetDirectory.get().asFile, report.get().asFile, applicationId.get())
@@ -210,6 +222,12 @@ android {
         // 本机自构建开启 AOT/R8 时会设置 isDebuggable=false，关闭自动 lintVital 避免本地打包额外耗时 1~2 分钟；
         // 发布/CI 仍可显式执行 ./gradlew :app:lintVitalRelease 或 :app:lint。
         checkReleaseBuilds = false
+    }
+    // Also cover the default debug keystore and locally configured self-builds.
+    signingConfigs.configureEach {
+        enableV1Signing = true
+        enableV2Signing = true
+        enableV3Signing = true
     }
     // Debug 与正式 Release 签名解耦：
     // - Debug 继续使用 signing.properties（与现有开发测试环境非破坏兼容）；

@@ -100,6 +100,19 @@ bash gradlew :app:assembleDebug -PsolbraidAbis=arm64-v8a -PsolbraidDesignTools=t
 
 ## 正式签名与构建
 
+Debug、自构建和 Release 均使用各自的原证书同时生成 V1、V2、V3 签名。每次打包后，Gradle 校验三种签名且要求只有一个签名者。升级正式包时要比对新旧证书的 SHA-256，不能用调试密钥替换。
+
+官方发布证书的 SHA-256 为 `d3a8007725d49e156ed0e47904aa6c1568bdb847c94dd4a8a6deb9f4edf4f844`。官方仓库的工作流校验此指纹，派生项目可用自己的证书。
+
+可使用 SDK Build Tools 单独复核。校验下限设为 API 23 可检查完整的 JAR 签名链，应用最低系统版本仍为 API 28。
+
+```sh
+apk=app/build/outputs/apk/release/app-arm64-v8a-release.apk
+tools="$ANDROID_HOME/build-tools/36.0.0"
+"$tools/apksigner" verify --min-sdk-version 23 --verbose --print-certs "$apk"
+"$tools/zipalign" -c -P 16 4 "$apk"
+```
+
 Release 构建需要独立的签名密钥库和 Java properties 配置文件。配置须包含以下字段：
 
 | 字段 | 含义 |
