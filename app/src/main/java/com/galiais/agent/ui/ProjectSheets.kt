@@ -53,12 +53,24 @@ import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.DEFAULT_WORKSPACE
 import com.galiais.agent.engine.FileEntry
 import com.galiais.agent.engine.WorkspaceFiles
+import com.galiais.agent.engine.fs.MountedSafTree
+import com.galiais.agent.engine.fs.externalDisplayPath
 import kotlinx.coroutines.launch
 
-/** 格式化虚拟机内项目路径的显示名与短路径。 */
-fun projectDisplayName(path: String): String =
+internal fun MountedSafTree.workspaceSummary(): String = when {
+    directDocuments.isNotEmpty() -> "已关联 ${directDocuments.size} 个工作区"
+    !workspaceMirrorPath.isNullOrBlank() -> "已创建副本"
+    else -> "已挂载"
+}
+
+internal val LocalExternalTrees = androidx.compose.runtime.compositionLocalOf<List<MountedSafTree>> { emptyList() }
+
+@Composable
+fun projectDisplayName(path: String): String = projectDisplayName(path, LocalExternalTrees.current)
+
+internal fun projectDisplayName(path: String, trees: List<MountedSafTree>): String =
     if (path == UNASSIGNED_PROJECT) "未指定目录"
-    else path.trimEnd('/').substringAfterLast('/').ifBlank { "/" }
+    else (trees.externalDisplayPath(path) ?: path).trimEnd('/').substringAfterLast('/').ifBlank { "/" }
 
 fun projectShortPath(path: String): String =
     if (path == UNASSIGNED_PROJECT) "暂无工作目录"
@@ -88,6 +100,7 @@ fun ProjectGroupHeader(
 ) {
     var menu by remember { mutableStateOf(false) }
     val isRealDir = path != UNASSIGNED_PROJECT
+    val externalPath = LocalExternalTrees.current.externalDisplayPath(path)
 
     val headerBg by androidx.compose.animation.animateColorAsState(
         targetValue = if (expanded) G.surface else G.surfaceSubtle,
@@ -139,8 +152,9 @@ fun ProjectGroupHeader(
                     if (hasRunning) StatusProgressArc(G.warning, size = 12.5.dp, strokeWidth = 1.7.dp)
                     else if (hasPending) StatusGlyph(StatusVisual.WARNING, G.warning, size = 13.5.dp)
                 }
-                if (showParent && isRealDir) Text(
-                    projectShortPath(path.substringBeforeLast('/').ifEmpty { "/" }),
+                if ((showParent || externalPath != null) && isRealDir) Text(
+                    if (externalPath != null) "原文件 · ${externalPath.substringBeforeLast('/')}"
+                    else projectShortPath(path.substringBeforeLast('/').ifEmpty { "/" }),
                     style = SolTextRole.CodeCaption.style(),
                     color = G.inkSubtle,
                     maxLines = 1,
@@ -199,6 +213,7 @@ fun ProjectGroupHeader(
 fun AddProjectSheet(
     app: GaliaisApplication,
     onAdded: (String) -> Unit,
+    onOpenExternal: (MountedSafTree) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val runtime by app.runtime.snapshot.collectAsState()
@@ -206,7 +221,9 @@ fun AddProjectSheet(
     val files = remember { WorkspaceFiles(app.runtime, app.envSsh) }
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboard.current
-    var mode by remember { mutableStateOf("local") } // "local" | "git"
+    var mode by remember { mutableStateOf("local") }
+    val externalTrees by app.fileManager.mountedSafTrees.collectAsState()
+    val pickExternal = rememberExternalTreePicker(app, onOpenExternal)
     var browseDir by remember { mutableStateOf("/home/agent") }
     var pathInput by remember { mutableStateOf(DEFAULT_WORKSPACE) }
     var subdirs by remember { mutableStateOf<List<FileEntry>>(emptyList()) }
@@ -256,7 +273,7 @@ fun AddProjectSheet(
             }
 
             SegmentedPillBar(
-                options = listOf("local" to "本地目录", "git" to "克隆仓库"),
+                options = listOf("local" to "Linux 目录", "external" to "手机目录", "git" to "克隆仓库"),
                 selected = mode,
                 onSelect = { mode = it; error = null },
                 enabled = !saving,
@@ -264,12 +281,25 @@ fun AddProjectSheet(
 
             AnimatedTabContent(
                 targetState = mode,
-                tabOrder = listOf("local", "git"),
+                tabOrder = listOf("local", "external", "git"),
                 modifier = Modifier.fillMaxWidth(),
                 label = "addProjectMode",
             ) { activeMode ->
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    if (activeMode == "git") {
+                    if (activeMode == "external") {
+                        Text(
+                            "打开目录后，可直接用作工作区或同步副本。",
+                            style = SolTheme.typography.bodySmall, color = G.inkMuted,
+                        )
+                        externalTrees.forEach { tree ->
+                            SettingsNavRow(
+                                icon = GaliaisIcons.Folder,
+                                title = tree.displayName,
+                                subtitle = tree.workspaceSummary(),
+                                onClick = { onOpenExternal(tree) },
+                            )
+                        }
+                    } else if (activeMode == "git") {
                         GaliaisTextField(
                             value = repoUrl,
                             onValueChange = { url ->
@@ -442,6 +472,10 @@ fun AddProjectSheet(
 
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 SecondaryPillButton("取消", onClick = onDismiss, enabled = !saving)
+                if (mode == "external") {
+                    PrimaryPillButton("挂载外部目录", modifier = Modifier.weight(1f), onClick = pickExternal)
+                    return@Row
+                }
                 val canSubmit = if (mode == "git") {
                     runtime.ready && repoUrl.isNotBlank() && cloneTarget.trim().startsWith("/home/agent/")
                 } else {

@@ -10,9 +10,10 @@ import com.galiais.agent.engine.WorkspaceFiles
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.security.MessageDigest
 import java.util.UUID
@@ -22,8 +23,16 @@ private val volumeId = Regex("[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}|[A-Fa-f0-9]{8}(?:-[A
 
 internal data class DirectWorkspace(val treeId: String, val docId: String, val source: File, val guest: String)
 
+internal class TreeGrantRequired : IllegalStateException("请重新选择该目录并授予读写权限")
 internal class DirectAccessRequired : IllegalStateException("系统未开放本地路径读写权限，请授权所有文件访问或同步副本")
-internal data class DirectAvailability(val issue: String? = null, val requestAccess: Boolean = false)
+internal data class DirectAvailability(
+    val issue: String? = null,
+    val requestAccess: Boolean = false,
+    val requestTree: Boolean = false,
+    val connected: Boolean = false,
+) {
+    val actionLabel get() = if (connected) "打开工作区" else "直接用作工作区"
+}
 
 private val mountChange = Mutex()
 private val validGuest = Regex("/mnt/purrcat-[a-f0-9]{20}")
@@ -50,15 +59,33 @@ internal fun resolveDirectWorkspace(
         part.isNotBlank() && part != "." && part != ".." &&
             part.none { it.isISOControl() || it in ":|\\" }
     }) { "请选择具体的项目目录" }
+    return DirectWorkspace(treeId, docId, File(base, relative), directGuestPath(treeId, docId))
+}
+
+internal fun directGuestPath(treeId: String, docId: String): String {
     val key = MessageDigest.getInstance("SHA-256").digest("$treeId\u0000$docId".toByteArray())
         .take(10).joinToString("") { "%02x".format(it) }
-    return DirectWorkspace(treeId, docId, File(base, relative), DIRECT_PREFIX + key)
+    return DIRECT_PREFIX + key
+}
+
+internal fun directRoot(path: String): String? {
+    if (!path.startsWith(DIRECT_PREFIX)) return null
+    val end = path.indexOf('/', DIRECT_PREFIX.length)
+    return if (end == -1) path else path.substring(0, end)
+}
+
+/** A display label only. All navigation, trust decisions and commands retain the Linux path. */
+internal fun List<MountedSafTree>.externalDisplayPath(path: String): String? {
+    val guest = directRoot(path) ?: return null
+    val doc = firstNotNullOfOrNull { it.directRoots[guest] } ?: return null
+    val volume = doc.substringBefore(':').let { if (it == "primary") "内部存储" else it }
+    return "$volume/${doc.substringAfter(':')}" + path.removePrefix(guest)
 }
 
 internal fun directWorkspace(context: Context, tree: MountedSafTree, docId: String): DirectWorkspace {
     val uri = Uri.parse(tree.uriString)
     val access = context.contentResolver.persistedUriPermissions.firstOrNull { it.uri == uri }
-    check(access?.isReadPermission == true && access.isWritePermission) { "请重新挂载目录并授予读写权限" }
+    if (access?.isReadPermission != true || !access.isWritePermission) throw TreeGrantRequired()
     val mount = resolveDirectWorkspace(tree.id, uri.authority, DocumentsContract.getTreeDocumentId(uri), docId,
         Environment.getExternalStorageDirectory())
     val dir = mount.source
@@ -101,32 +128,67 @@ private suspend fun <T> changingMounts(action: suspend () -> T): T {
     return try { withContext(NonCancellable) { action() } } finally { mountChange.unlock() }
 }
 
+internal suspend fun GaliaisApplication.recheckExternalGrants() {
+    if (fileManager.mountedSafTrees.value.none { it.directDocuments.isNotEmpty() }) return
+    mountChange.withLock {
+        val revoked = withContext(Dispatchers.IO) { fileManager.revokeMissingDirectGrants() }
+        if (revoked && !runtime.snapshot.value.idle) {
+            // A running PRoot process keeps its original bind list until it exits.
+            runtime.stop()
+            conversations.notify("外部目录授权已撤销，正在停止本地环境。请重新授权。")
+        }
+    }
+}
+
 private fun GaliaisApplication.checkWorkspaceChange() {
-    check(runtime.snapshot.value.ready) { "请先启动运行环境" }
+    val state = runtime.snapshot.value
+    check(state.bound && (state.ready || state.idle)) { "运行环境正在切换，请稍后再试" }
     check(conversations.conversations.value.values.none { it.running } && conversations.requests.value.isEmpty() &&
         conversations.cliUpdates.states.value.values.none { it.installing } &&
         conversations.hub.statuses.value.values.none { it.installing }) { "请先结束当前任务、审批和安装" }
 }
 
-private suspend fun GaliaisApplication.restartForMounts() {
-    runtime.restart()
-    withTimeout(20_000) { runtime.snapshot.first { !it.ready } }
-    val result = withTimeout(120_000) { runtime.snapshot.first { it.ready || it.state == "error" } }
-    check(result.ready) { result.message.ifBlank { "运行环境重启失败" } }
+private suspend fun GaliaisApplication.startForMounts() {
+    val state = runtime.snapshot.value
+    if (state.ready) runtime.restart() else runtime.start()
+    if (state.ready || state.state == "error") {
+        checkNotNull(withTimeoutOrNull(20_000) { runtime.snapshot.first { it.state != state.state } }) {
+            "运行环境未响应，请稍后重试"
+        }
+    }
+    val result = checkNotNull(withTimeoutOrNull(120_000) {
+        runtime.snapshot.first { it.ready || it.state == "error" }
+    }) { "启动运行环境超时，请稍后重试" }
+    check(result.ready) { result.message.ifBlank { "运行环境启动失败" } }
 }
 
-internal suspend fun GaliaisApplication.useExternalWorkspace(path: String): String = changingMounts {
-    val mount = withContext(Dispatchers.IO) {
+// The closest bound ancestor already exposes this folder. Never add a second binding for a child.
+internal fun MountedSafTree.connectedGuest(docId: String, available: (String) -> Boolean): String? {
+    val match = directRoots.entries.asSequence()
+        .filter { (_, doc) -> docId == doc || docId.startsWith("$doc/") }
+        .filter { available(it.key) }
+        .maxByOrNull { it.value.length } ?: return null
+    return match.key + docId.removePrefix(match.value)
+}
+
+internal fun GaliaisApplication.connectedGuest(tree: MountedSafTree, docId: String): String? =
+    tree.connectedGuest(docId) { runtime.snapshot.value.idle || fileManager.directMount(it) != null }
+
+internal suspend fun GaliaisApplication.useExternalWorkspace(path: String, allowNewMount: Boolean): String = changingMounts {
+    val (mount, existing) = withContext(Dispatchers.IO) {
         val (tree, _, docId) = fileManager.parseSafRef(path)
-        directWorkspace(this@useExternalWorkspace, tree, docId)
+        directWorkspace(this@useExternalWorkspace, tree, docId) to connectedGuest(tree, docId)
     }
-    val already = fileManager.directMount(mount.guest) != null
-    if (!already) {
-        checkWorkspaceChange()
+    val guest = existing ?: mount.guest
+    val starting = !runtime.snapshot.value.ready
+    if (existing == null || starting) checkWorkspaceChange()
+    if (existing == null) {
+        check(allowNewMount) { "工作区连接已失效，请重新连接" }
         withContext(Dispatchers.IO) { fileManager.updateDirectMount(mount, true) }
     }
     try {
-        if (!already) restartForMounts()
+        if (existing == null || starting) startForMounts()
+        check(fileManager.directMount(guest) != null) { "外部工作区不可用，请检查目录权限" }
         // A successful cd alone might be an empty mount point. Prove both views see the same file.
         val leaf = ".purrcat-${UUID.randomUUID()}"
         val token = UUID.randomUUID().toString()
@@ -136,17 +198,17 @@ internal suspend fun GaliaisApplication.useExternalWorkspace(path: String): Stri
             try {
                 testFile.writeText(token)
                 val check = WorkspaceFiles(runtime, envSsh).exec(listOf("sh", "-c",
-                    "test -w . && test \"\$(cat -- \"\$1\")\" = \"\$2\"", "check", leaf, token), mount.guest)
+                    "test -w . && test \"\$(cat -- \"\$1\")\" = \"\$2\"", "check", leaf, token), guest)
                 check(check.exitCode == 0) { "Linux 无法直接读写此目录，请同步副本" }
             } finally { testFile.delete() }
         }
-        mount.guest
+        guest
     } catch (error: Exception) {
-        if (!already) {
+        if (existing == null) {
             withContext(Dispatchers.IO) { fileManager.updateDirectMount(mount, false) }
             // A failed probe can occur after the guest has already acquired the new binding.
             runCatching {
-                if (runtime.snapshot.value.ready) restartForMounts() else runtime.stop()
+                if (runtime.snapshot.value.ready) startForMounts() else runtime.stop()
             }.onFailure { runtime.stop(); error.addSuppressed(it) }
         }
         throw error
@@ -157,14 +219,9 @@ internal suspend fun GaliaisApplication.removeExternalTree(tree: MountedSafTree)
     val current = fileManager.mountedSafTrees.value.singleOrNull { it.id == tree.id } ?: return@changingMounts
     val direct = current.directDocuments.isNotEmpty()
     if (direct && !runtime.snapshot.value.idle) checkWorkspaceChange()
-    val paths = withContext(Dispatchers.IO) {
-        val paths = fileManager.directPathsFor(current)
-        fileManager.unmountSafTree(tree.id)
-        paths
-    }
-    settings.state.value.projects.filter { project -> paths.any { project == it || project.startsWith("$it/") } }
-        .forEach { settings.untrust(it); settings.removeProject(it) }
+    withContext(Dispatchers.IO) { fileManager.unmountSafTree(tree.id) }
+    settings.removeExternalProjects(current.directRoots.keys)
     if (direct && runtime.snapshot.value.ready) {
-        try { restartForMounts() } catch (error: Exception) { runtime.stop(); throw error }
+        try { startForMounts() } catch (error: Exception) { runtime.stop(); throw error }
     }
 }

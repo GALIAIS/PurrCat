@@ -234,6 +234,8 @@ data class FileTab(
             if (docSegment.isEmpty()) "SAF·$treeName"
             else ExternalStorageBridge.extractFallbackDisplayName(null, null, docSegment, treeName)
         }
+        path.startsWith(DIRECT_PREFIX) && scope in setOf(FileScope.LINUX_WORKSPACE, FileScope.LINUX_ROOT) ->
+            (safTrees.externalDisplayPath(path) ?: path).trimEnd('/').substringAfterLast('/')
         path == "/" -> scope.shortLabel
         path == DEFAULT_WORKSPACE && scope == FileScope.LINUX_WORKSPACE -> "workspace"
         path == "/storage/emulated/0" -> "内部存储"
@@ -242,11 +244,11 @@ data class FileTab(
 }
 
 /** Removing a grant invalidates both the document tree and its direct Linux bindings. */
-internal class RemovedTree(id: String, private val bindings: List<String>, private val fallback: String) {
-    private val root = "saf://$id"
+internal class RemovedTree(id: String?, private val bindings: List<String>, private val fallback: String) {
+    private val root = id?.let { "saf://$it" }
 
     fun contains(scope: FileScope, path: String): Boolean = when (scope) {
-        FileScope.ANDROID_STORAGE -> path == root || path.startsWith("$root/")
+        FileScope.ANDROID_STORAGE -> root != null && (path == root || path.startsWith("$root/"))
         FileScope.LINUX_WORKSPACE, FileScope.LINUX_ROOT -> bindings.any { path == it || path.startsWith("$it/") }
         FileScope.HOST_ROOT -> false
     }
@@ -368,6 +370,10 @@ data class MountedSafTree(
     val lastSyncedAtMs: Long = 0L,
     val directDocuments: List<String> = emptyList(),
 ) {
+    internal val directRoots: Map<String, String> by lazy {
+        directDocuments.associateBy { directGuestPath(id, it) }
+    }
+
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
         .put("uri", uriString)
@@ -382,12 +388,13 @@ data class MountedSafTree(
         fun fromJson(obj: JSONObject): MountedSafTree? {
             val id = obj.optString("id").takeIf { it.isNotBlank() } ?: return null
             val uri = obj.optString("uri").takeIf { it.isNotBlank() } ?: return null
+            val mirror = localMirrorPath(obj.optString("mirrorPath", ""))
             return MountedSafTree(
                 id = id,
                 uriString = uri,
                 displayName = obj.optString("name", "外部目录"),
-                workspaceMirrorPath = obj.optString("mirrorPath", "").ifBlank { null },
-                lastSyncedAtMs = obj.optLong("lastSyncedAtMs", 0L),
+                workspaceMirrorPath = mirror,
+                lastSyncedAtMs = if (mirror == null) 0L else obj.optLong("lastSyncedAtMs", 0L),
                 directDocuments = obj.optJSONArray("directDocuments")?.let { paths ->
                     (0 until minOf(32, paths.length())).mapNotNull { paths.opt(it) as? String }.distinct()
                 }.orEmpty(),
@@ -432,19 +439,25 @@ internal fun resolveScopeSwitchTarget(
     return cleanRemembered ?: defaultPath
 }
 
+/** A copy must never resolve into the source tree or any other live external workspace. */
+internal fun localMirrorPath(path: String?): String? =
+    path?.trim()?.takeIf { it.startsWith('/') }?.let(::normalizeVfsPath)
+        ?.takeUnless { it == "/" || it == "/mnt" || directRoot(it) != null }
+
 /** 计算外部 SAF 目录在 Linux 工作区中的确定性镜像路径（重名目录自动追加短 ID 区分）。 */
 internal fun resolveSafMirrorPath(
     tree: MountedSafTree,
     existingTrees: List<MountedSafTree>,
     workspaceRoot: String = DEFAULT_WORKSPACE,
 ): String {
-    tree.workspaceMirrorPath?.trim()?.takeIf { it.startsWith("/") }?.let { return normalizeVfsPath(it) }
+    localMirrorPath(tree.workspaceMirrorPath)?.let { return it }
+    val localRoot = localMirrorPath(workspaceRoot) ?: DEFAULT_WORKSPACE
     val safeName = ExternalStorageBridge.sanitizeFilename(tree.displayName)
         .replace(Regex("\\s+"), "_")
         .ifBlank { "mount_${tree.id.take(4)}" }
-    val base = normalizeVfsPath("${workspaceRoot.trimEnd('/')}/mounts/$safeName")
+    val base = normalizeVfsPath("$localRoot/mounts/$safeName")
     val claimed = existingTrees.any { it.id != tree.id && it.workspaceMirrorPath == base }
-    return if (!claimed) base else normalizeVfsPath("${workspaceRoot.trimEnd('/')}/mounts/${safeName}_${tree.id.take(4)}")
+    return if (!claimed) base else normalizeVfsPath("$localRoot/mounts/${safeName}_${tree.id.take(4)}")
 }
 
 /** 按文件大小与整秒修改时间判断增量同步是否可跳过未变动文件。 */

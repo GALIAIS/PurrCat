@@ -1171,6 +1171,20 @@ class AppSettings(context: Context) {
         }
     }
 
+    internal fun removeExternalProjects(roots: Set<String>) {
+        if (roots.isEmpty()) return
+        fun detached(path: String) = roots.any { path == it || path.startsWith("$it/") }
+        val current = stateFlow.value
+        val remaining = current.projects.filterNot(::detached)
+        val nextDefault = current.defaultCwd.takeUnless(::detached) ?: remaining.firstOrNull() ?: DEFAULT_WORKSPACE
+        edit {
+            putString("defaultCwd", nextDefault)
+            putString("projects.list", JSONArray((remaining + nextDefault).distinct()).toString())
+            putStringSet("projects.collapsed", current.collapsedProjects.filterNotTo(mutableSetOf(), ::detached))
+            putStringSet("claude.trusted", current.trustedProjects.filterNotTo(mutableSetOf(), ::detached))
+        }
+    }
+
     fun toggleProjectCollapsed(path: String) {
         val normalized = path.trim().trimEnd('/').ifEmpty { "/" }
         val current = stateFlow.value.collapsedProjects

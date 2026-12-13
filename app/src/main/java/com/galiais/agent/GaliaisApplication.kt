@@ -29,6 +29,7 @@ import com.galiais.agent.engine.fs.PasswordVault
 import com.galiais.agent.engine.fs.RemoteStorageStore
 import com.galiais.agent.engine.fs.RemoteVfsClient
 import com.galiais.agent.engine.fs.UnifiedFileRepository
+import com.galiais.agent.engine.fs.recheckExternalGrants
 import com.galiais.agent.engine.mobile.DevFloatingToolsController
 import com.galiais.agent.engine.mobile.MobileUseEngine
 import com.galiais.agent.engine.server.MobileServerCoordinator
@@ -179,6 +180,16 @@ class GaliaisApplication : Application() {
         appScope.launch {
             dynamicIsland.isAppForeground.collect { fg ->
                 runtime.setAppForeground(fg)
+                if (fg) launch {
+                    try {
+                        recheckExternalGrants()
+                    } catch (cancel: kotlinx.coroutines.CancellationException) {
+                        throw cancel
+                    } catch (failure: Exception) {
+                        Log.w("GALIAIS", "无法核对外部目录权限", failure)
+                        conversations.notify("无法核对外部目录权限，请检查系统授权")
+                    }
+                }
             }
         }
         appScope.launch {

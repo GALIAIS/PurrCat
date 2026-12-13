@@ -1,5 +1,6 @@
 package com.galiais.agent.ui.files
 
+import com.galiais.agent.ui.workspaceSummary
 import com.galiais.agent.ui.SolTheme
 import com.galiais.agent.ui.Surface
 import com.galiais.agent.ui.Text
@@ -453,12 +454,11 @@ fun FileBookmarksAndTrashSheet(
                                     Row(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                             Text(tree.displayName, style = SolTheme.typography.titleSmall, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                            val subtitle = tree.workspaceMirrorPath?.replaceFirst("/home/agent", "~")?.let { "工作区镜像：$it" }
-                                                ?: "SAF 持久化直读挂载"
+                                            val subtitle = tree.workspaceSummary()
                                             Text(subtitle, style = SolTextRole.CodeCaption.style(), color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         }
                                         if (!tree.workspaceMirrorPath.isNullOrBlank()) {
-                                            CompactActionButton(text = "工作区", tonal = true, onClick = {
+                                            CompactActionButton(text = "副本", tonal = true, onClick = {
                                                 onDismiss()
                                                 onNavigate(FileScope.LINUX_WORKSPACE, tree.workspaceMirrorPath)
                                             })

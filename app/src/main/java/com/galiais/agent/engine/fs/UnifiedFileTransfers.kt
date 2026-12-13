@@ -996,10 +996,9 @@ suspend fun UnifiedFileRepository.syncSafTreeToWorkspace(treeId: String): SafSyn
  */
 suspend fun UnifiedFileRepository.pushWorkspaceToSafTree(treeId: String): SafSyncSummary = withContext(Dispatchers.IO) {
     val (tree, treeUri, rootDocId) = parseSafRef("saf://$treeId")
-    val mirrorPath = tree.workspaceMirrorPath?.takeIf { it.isNotBlank() }
-        ?: resolveSafMirrorPath(tree, mountedSafTrees.value, settings.state.value.defaultCwd)
+    val mirrorPath = localMirrorPath(tree.workspaceMirrorPath) ?: error("请先同步副本")
     val mirrorRef = FileRef(FileScope.LINUX_WORKSPACE, mirrorPath)
-    check(stat(mirrorRef).isDirectory) { "工作区尚未存在镜像目录，请先执行「同步到工作区」" }
+    check(stat(mirrorRef).isDirectory) { "找不到副本，请重新同步" }
 
     val localFiles = mutableListOf<Pair<String, FileNode>>()
     suspend fun walkLocal(dir: FileRef, relPrefix: String, depth: Int) {

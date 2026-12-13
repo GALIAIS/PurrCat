@@ -6,12 +6,66 @@ import com.galiais.agent.engine.*
 import com.galiais.agent.engine.fs.*
 import com.galiais.agent.launchPlatformProcess
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.flow.first
 import org.junit.Test
 import java.io.File
 import java.util.concurrent.TimeUnit
 
 /** Requires a provisioned, stopped PRoot in the isolated acceptance package. No broad storage grants. */
 class DirectWorkspaceDeviceTest {
+    @Test fun removingExpiredTreeClearsNestedTrustWithoutTouchingNeighbors() = expiredTree(explicit = true)
+
+    @Test fun runtimeRefreshDropsRevokedBindingsButKeepsTheCopy() = expiredTree(explicit = false)
+
+    private fun expiredTree(explicit: Boolean) = runBlocking {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as GaliaisApplication
+        check(app.packageName == "com.galiais.agent.acceptance")
+        if (!app.runtime.snapshot.value.bound && InstrumentationRegistry.getArguments().getString("liveRuntime") != "true") {
+            app.runtime.bind()
+        }
+        check(withTimeout(10_000) { app.runtime.snapshot.first { it.bound } }.idle)
+        val fm = app.fileManager
+        val settings = app.settings
+        val before = settings.state.value
+        val doc = "primary:Android/media/${app.packageName}/expired-${System.nanoTime()}"
+        val authority = "com.android.externalstorage.documents"
+        val uri = android.provider.DocumentsContract.buildTreeDocumentUri(authority, doc)
+        val tree = fm.mountSafTree(uri, "Expired").copy(
+            directDocuments = listOf(doc), workspaceMirrorPath = "$DEFAULT_WORKSPACE/mounts/expired",
+        )
+        val root = resolveDirectWorkspace(tree.id, authority, doc, doc, android.os.Environment.getExternalStorageDirectory()).guest
+        val child = "$root/子目录 a"
+        val other = "$root-other"
+        try {
+            // Recreate a persisted binding after the provider has revoked its grant.
+            fm.javaClass.getDeclaredMethod("saveSafTrees", List::class.java).apply { isAccessible = true }
+                .invoke(fm, fm.mountedSafTrees.value.map { if (it.id == tree.id) tree else it })
+            check(runCatching { directWorkspace(app, tree, doc) }.isFailure)
+            settings.addProject(root)
+            settings.toggleProjectCollapsed(root)
+            settings.setDefaultCwd(root)
+            listOf(root, child, other).forEach(settings::trust)
+            if (explicit) {
+                app.removeExternalTree(tree)
+                check(fm.mountedSafTrees.value.none { it.id == tree.id })
+            } else {
+                fm.refreshDirectMounts()
+                val retained = fm.mountedSafTrees.value.single { it.id == tree.id }
+                check(retained.workspaceMirrorPath == tree.workspaceMirrorPath)
+                check(retained.directDocuments.isEmpty()) { "Revoked workspace still associated" }
+            }
+            val state = settings.state.value
+            check(root !in state.projects && root !in state.collapsedProjects && state.defaultCwd != root)
+            check(state.trustedProjects == before.trustedProjects + other) { "Unexpected trust after detach: ${state.trustedProjects - before.trustedProjects}" }
+        } finally {
+            if (fm.mountedSafTrees.value.any { it.id == tree.id }) fm.unmountSafTree(tree.id)
+            listOf(root, child, other).forEach(settings::untrust)
+            settings.removeProject(root)
+            settings.setDefaultCwd(before.defaultCwd)
+        }
+    }
+
     @Test fun isolatedExternalDirectory() = runBlocking {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as GaliaisApplication
         check(app.packageName == "com.galiais.agent.acceptance")

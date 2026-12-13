@@ -33,6 +33,9 @@ class FilesScreenTest {
                     }
                 }
             }
+            compose.waitUntil(8_000) {
+                compose.onAllNodesWithContentDescription("更多工具").fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+            }
             compose.onNodeWithContentDescription("更多工具").assertIsDisplayed()
             for (path in listOf("saf://expired", "saf://expired/primary%3ACode%2Fsrc")) {
                 inst.runOnMainSync { fm.navigate(FileScope.ANDROID_STORAGE, path) }

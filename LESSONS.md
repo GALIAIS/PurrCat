@@ -13,6 +13,15 @@
 - JVM `engine.fs.ExternalTreeRegressionTest.fileBrowserDoesNotBypassTheStorageRouter` `engine.fs.ExternalTreeRegressionTest.documentTreesNeverReachPhysicalResolution` `engine.fs.ExternalTreeRegressionTest.localToolsPreserveOrderAndNeverRedirectMissingDestinations` `engine.fs.ExternalTreeRegressionTest.unmountPurgesOnlyItsTreeAndBindingsFromBothDirections` `DirectWorkspacesTest.staysInGrantAndRejectsUnsafeMountNames`
 - 设备 `FilesScreenTest.lostTreeIsRecoverableFromTheFilesScreen` `DirectWorkspaceDeviceTest.isolatedExternalDirectory` `ExternalTreePickerTest.persistBindAndRevoke`
 
+## 直接工作区重入、撤权和副本隔离
+
+2026-12-13 对照 #3 复查。旧测试只检查了首次绑定和读写。文件标签把「子目录 a」显示为挂载编号，重新进入仍给出首次连接提示。设置外部目录为默认项目后，副本目标落到了原目录下的 mounts 中。真机卸载后未列入项目的子目录仍受信任。模拟系统授权丢失时，重启检查跳过了绑定，仍保留关联和信任。
+
+显示名与执行路径分开。已关联的父目录可直接提供子目录，重入不能触发重启。同步副本必须位于独立的 Linux 目录，写回前必须有明确的副本记录。撤权要清理关联、默认项目、折叠和全部下级信任，保留相似前缀和独立副本。系统收回权限时保留可重新授权的目录入口。
+
+- JVM `DirectWorkspacesTest.externalNamesKeepNavigationTargetsAndDistinguishNestedProjects` `DirectWorkspacesTest.reusesTheNearestConnectedAncestorWithinTheGrant` `DirectWorkspacesTest.syncingACopyNeverWritesInsideTheOriginalOrAnotherExternalProject` `DirectWorkspacesTest.projectPickerRoutesOnlyMountedTreesToPhoneStorage`
+- 设备 `DirectWorkspaceDeviceTest.removingExpiredTreeClearsNestedTrustWithoutTouchingNeighbors` `DirectWorkspaceDeviceTest.runtimeRefreshDropsRevokedBindingsButKeepsTheCopy` `ExternalTreePickerTest.persistBindAndRevoke`
+
 ## 安装选择和重复进度
 
 新装时允许选择四个 Agent，未确认前不下载。工作区独立可用。下载、解压和校验共用一个进度来源，管理页和详情页分别只显示一条进度。Pi 保留自己的安装状态。总量未知时不显示百分比。测试同时覆盖冷启动、取消和重复进入。

@@ -37,6 +37,7 @@ import com.galiais.agent.engine.fs.FileNode
 import com.galiais.agent.engine.fs.FileScope
 import com.galiais.agent.engine.fs.FileTab
 import com.galiais.agent.engine.fs.MountedSafTree
+import com.galiais.agent.engine.fs.externalDisplayPath
 import com.galiais.agent.engine.fs.formatFileSize
 import com.galiais.agent.ui.CrispCard
 import com.galiais.agent.ui.D
@@ -178,6 +179,7 @@ internal fun CreateAndImportSheet(
     onCreateSymlink: (() -> Unit)?,
     onBookmarkDir: () -> Unit,
     onExportDirZip: () -> Unit,
+    directAction: SafWorkspaceAction? = null,
     onSyncSafToWorkspace: (() -> Unit)? = null,
     onOpenSafMirror: (() -> Unit)? = null,
     onPushWorkspaceToSaf: (() -> Unit)? = null,
@@ -220,26 +222,33 @@ internal fun CreateAndImportSheet(
             }
 
             if (onSyncSafToWorkspace != null || onOpenSafMirror != null || onPushWorkspaceToSaf != null || onUnmountSaf != null) {
-                SectionLabel("已挂载外部目录桥接")
+                SectionLabel("外部工作区")
                 CrispCard(padding = PaddingValues(0.dp)) {
                     var needSep = false
+                    directAction?.takeIf { it.enabled }?.let { action ->
+                        action.label?.let { label ->
+                            SheetActionRow(label, GaliaisIcons.Link, tint = G.accent) { onDismiss(); action.onClick() }
+                            needSep = true
+                        }
+                    }
                     onSyncSafToWorkspace?.let { sync ->
-                        SheetActionRow("同步到 Linux 工作区", GaliaisIcons.Folders, tint = G.accent) { onDismiss(); sync() }
+                        if (needSep) Hairline(Modifier.padding(start = 46.dp))
+                        SheetActionRow("同步整个挂载目录到副本", GaliaisIcons.Folders) { onDismiss(); sync() }
                         needSep = true
                     }
                     onOpenSafMirror?.let { openMirror ->
                         if (needSep) Hairline(Modifier.padding(start = 46.dp))
-                        SheetActionRow("打开工作区镜像目录", GaliaisIcons.FolderSearch) { onDismiss(); openMirror() }
+                        SheetActionRow("打开副本", GaliaisIcons.FolderSearch) { onDismiss(); openMirror() }
                         needSep = true
                     }
                     onPushWorkspaceToSaf?.let { push ->
                         if (needSep) Hairline(Modifier.padding(start = 46.dp))
-                        SheetActionRow("将工作区改动写回此外部目录", GaliaisIcons.Upload) { onDismiss(); push() }
+                        SheetActionRow("将副本写回原目录", GaliaisIcons.Upload) { onDismiss(); push() }
                         needSep = true
                     }
                     onUnmountSaf?.let { unmount ->
                         if (needSep) Hairline(Modifier.padding(start = 46.dp))
-                        SheetActionRow("卸载此外部挂载目录", GaliaisIcons.Trash, tint = G.danger) { onDismiss(); unmount() }
+                        SheetActionRow("卸载此外部目录", GaliaisIcons.Trash, tint = G.danger) { onDismiss(); unmount() }
                     }
                 }
             }
@@ -334,7 +343,7 @@ internal fun TabManagerSheet(
                             val readablePath = remember(tab.path, safTrees) {
                                 buildPathBreadcrumbs(tab.path, safTrees).joinToString(" / ") { it.first }
                             }
-                            Text(if (tab.path.startsWith("saf://")) readablePath else tab.path, style = SolTextRole.CodeCaption.style(), color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(if (tab.path.startsWith("saf://")) readablePath else safTrees.externalDisplayPath(tab.path) ?: tab.path, style = SolTextRole.CodeCaption.style(), color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         if (tabs.size > 1) {
                             CompactActionButton(text = "关闭", danger = true, onClick = { onCloseTab(tab.id) })

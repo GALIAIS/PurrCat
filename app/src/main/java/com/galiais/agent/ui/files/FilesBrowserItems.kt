@@ -76,6 +76,8 @@ import com.galiais.agent.engine.fs.FileScope
 import com.galiais.agent.engine.fs.FileTab
 import com.galiais.agent.engine.fs.MediaFilter
 import com.galiais.agent.engine.fs.MountedSafTree
+import com.galiais.agent.engine.fs.externalDisplayPath
+import com.galiais.agent.engine.fs.directRoot
 import com.galiais.agent.engine.fs.MountInfo
 import com.galiais.agent.engine.fs.SortField
 import com.galiais.agent.engine.fs.TransferJob
@@ -258,6 +260,18 @@ internal fun buildPathBreadcrumbs(path: String, safTrees: List<MountedSafTree> =
             listOf(rootLabel to rootPath, leafLabel to path)
         }
     }
+    val guest = directRoot(path)
+    if (guest != null) safTrees.externalDisplayPath(guest)?.let { label ->
+        val rootName = label.substringAfterLast('/')
+        return buildList {
+            var target = guest
+            add(rootName to target)
+            path.removePrefix(guest).split('/').filter(String::isNotEmpty).forEach { segment ->
+                target += "/$segment"
+                add(segment to target)
+            }
+        }
+    }
     val parts = path.trim('/').split('/').filter { it.isNotEmpty() }
     return buildList {
         add("/" to "/")
@@ -365,6 +379,7 @@ internal fun PathAndUtilityBar(
 internal fun SafMountStrip(
     safTrees: List<MountedSafTree>,
     currentPath: String,
+    directAction: SafWorkspaceAction?,
     onSelectInternalStorage: () -> Unit,
     onSelectTree: (MountedSafTree) -> Unit,
     onSyncToWorkspace: (MountedSafTree) -> Unit,
@@ -434,13 +449,10 @@ internal fun SafMountStrip(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        if (!tree.workspaceMirrorPath.isNullOrBlank()) {
-                            Box(
-                                modifier = Modifier
-                                    .size(5.dp)
-                                    .clip(CircleShape)
-                                    .background(G.success),
-                            )
+                        if (tree.directDocuments.isNotEmpty()) {
+                            SolIcon(GaliaisIcons.Link, contentDescription = "已关联工作区", tint = G.success, modifier = Modifier.size(13.dp))
+                        } else if (!tree.workspaceMirrorPath.isNullOrBlank()) {
+                            SolIcon(GaliaisIcons.Folders, contentDescription = "已有副本", tint = G.inkMuted, modifier = Modifier.size(13.dp))
                         }
                         Box(
                             modifier = Modifier
@@ -463,14 +475,25 @@ internal fun SafMountStrip(
                     onDismissRequest = { menuTreeId = null },
                 ) {
                     Column(Modifier.padding(horizontal = 6.dp, vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        GaliaisMenuRow("同步到 Linux 工作区", icon = GaliaisIcons.Download, onClick = {
+                        if (active && currentPath == "saf://${tree.id}") {
+                            directAction?.label?.let { label ->
+                                GaliaisMenuRow(label, icon = GaliaisIcons.Link, enabled = directAction.enabled, onClick = {
+                                    menuTreeId = null; directAction.onClick()
+                                })
+                            }
+                        } else {
+                            GaliaisMenuRow("查看挂载目录", icon = GaliaisIcons.Folder, onClick = {
+                                menuTreeId = null; onSelectTree(tree)
+                            })
+                        }
+                        GaliaisMenuRow("同步整个目录到副本", icon = GaliaisIcons.Download, onClick = {
                             menuTreeId = null; onSyncToWorkspace(tree)
                         })
                         if (!tree.workspaceMirrorPath.isNullOrBlank()) {
-                            GaliaisMenuRow("打开工作区镜像目录", icon = GaliaisIcons.Folder, onClick = {
+                            GaliaisMenuRow("打开副本", icon = GaliaisIcons.Folder, onClick = {
                                 menuTreeId = null; onOpenMirror(tree)
                             })
-                            GaliaisMenuRow("将工作区改动写回此目录", icon = GaliaisIcons.Upload, onClick = {
+                            GaliaisMenuRow("将副本写回原目录", icon = GaliaisIcons.Upload, onClick = {
                                 menuTreeId = null; onPushToSaf(tree)
                             })
                         }
@@ -502,20 +525,25 @@ internal fun SafMountStrip(
     }
 }
 
-/** 处于已挂载 SAF 目录内部时的精简上下文操作条：提供免拷贝直读说明与一键同步/写回 Linux 工作区闭环。 */
+internal data class SafWorkspaceAction(
+    val detail: String?,
+    val label: String?,
+    val enabled: Boolean,
+    val onClick: () -> Unit,
+)
+
 @Composable
 internal fun SafActiveBridgeBar(
     tree: MountedSafTree,
-    busy: Boolean,
-    runtimeReady: Boolean,
-    availability: com.galiais.agent.engine.fs.DirectAvailability,
-    onGrant: () -> Unit,
-    onDirect: () -> Unit,
+    atRoot: Boolean,
+    progress: String?,
+    directAction: SafWorkspaceAction,
     onSyncToWorkspace: () -> Unit,
     onOpenMirror: () -> Unit,
     onPushToSaf: () -> Unit,
 ) {
     val hasMirror = !tree.workspaceMirrorPath.isNullOrBlank()
+    val busy = progress != null
     Surface(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 2.dp),
         shape = D.shape(10.dp),
@@ -523,17 +551,17 @@ internal fun SafActiveBridgeBar(
         border = BorderStroke(0.65.dp, G.border),
     ) {
         Column(Modifier.padding(horizontal = 10.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(availability.issue ?: "直接使用将修改原文件。同步副本可独立编辑。", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+            val detail = progress ?: directAction.detail.orEmpty()
+            Text(detail, style = SolTheme.typography.labelSmall, color = G.inkMuted)
             androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (availability.issue == null) {
-                    CompactActionButton(text = if (runtimeReady) "直接用作工作区" else "启动环境", primary = true, enabled = !busy, onClick = onDirect)
-                } else if (availability.requestAccess) {
-                    CompactActionButton(text = "去授权", enabled = !busy, onClick = onGrant)
+                directAction.label?.let { label ->
+                    CompactActionButton(text = label, primary = true, enabled = directAction.enabled, onClick = directAction.onClick)
                 }
-                CompactActionButton(text = if (busy) "处理中…" else if (hasMirror) "更新副本" else "同步副本", enabled = !busy, onClick = onSyncToWorkspace)
+                val copyLabel = if (!atRoot) "同步整个挂载目录" else if (hasMirror) "更新副本" else "同步副本"
+                CompactActionButton(text = copyLabel, enabled = !busy, onClick = onSyncToWorkspace)
                 if (hasMirror) {
                     CompactActionButton(text = "打开副本", tonal = true, enabled = !busy, onClick = onOpenMirror)
-                    CompactActionButton(text = "写回", enabled = !busy, onClick = onPushToSaf)
+                    CompactActionButton(text = "写回原目录", enabled = !busy, onClick = onPushToSaf)
                 }
             }
         }
@@ -561,7 +589,7 @@ internal fun SafWorkspaceMirrorBar(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Text(
-                "外部镜像 · ${tree.displayName}",
+                "副本 · ${tree.displayName}",
                 style = SolTheme.typography.labelSmall,
                 fontWeight = FontWeight.Medium,
                 color = G.ink,
@@ -569,7 +597,7 @@ internal fun SafWorkspaceMirrorBar(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            CompactActionButton(text = "拉取", enabled = !busy, onClick = onPullFromSaf)
+            CompactActionButton(text = "更新", enabled = !busy, onClick = onPullFromSaf)
             CompactActionButton(text = if (busy) "同步中…" else "写回手机", primary = true, enabled = !busy, onClick = onPushToSaf)
             CompactActionButton(text = "外部", tonal = true, enabled = !busy, onClick = onOpenExternal)
         }

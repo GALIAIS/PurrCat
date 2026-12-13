@@ -93,6 +93,13 @@ private data class TerminalLaunchRequest(
     val onClosed: (() -> Unit)? = null,
 )
 
+internal fun GaliaisApplication.selectDirectoryAsProject(cwd: String) {
+    settings.addProject(cwd)
+    settings.setDefaultCwd(cwd)
+    val name = projectDisplayName(cwd, fileManager.mountedSafTrees.value)
+    conversations.notify("已将「$name」设为默认项目")
+}
+
 @Composable
 fun GaliaisApp(app: GaliaisApplication) {
     val settings by app.settings.state.collectAsState()
@@ -241,7 +248,13 @@ fun GaliaisApp(app: GaliaisApplication) {
         SmartRefreshRateController.boostInteractive()
     }
 
+    val externalTrees by app.fileManager.mountedSafTrees.collectAsState()
+    val useDirectory: (String) -> Unit = { cwd ->
+        app.selectDirectoryAsProject(cwd)
+        tab = 0
+    }
     CompositionLocalProvider(
+        LocalExternalTrees provides externalTrees,
         LocalRenderPrefs provides settings,
         LocalPluginNavigator provides openPluginFullPage,
         LocalBottomChromeInset provides bottomChromeInset,
@@ -308,12 +321,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                                                 onConsumeRequestedPath = { pendingBrowseDir = null },
                                                 onOpenSsh = { tab = 1 },
                                                 onOpenTerminal = { dir, onClosed -> openTerminal(dir, null, null, onClosed) },
-                                                onUseDirectory = { cwd ->
-                                                    app.settings.addProject(cwd)
-                                                    app.settings.setDefaultCwd(cwd)
-                                                    app.conversations.notify("已添加到项目并设为默认目录：$cwd")
-                                                    tab = 0
-                                                },
+                                                onUseDirectory = useDirectory,
                                                 onReferenceFile = { cwd, file ->
                                                     app.settings.addProject(cwd)
                                                     app.settings.setDefaultCwd(cwd)
@@ -444,12 +452,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                                             onConsumeRequestedPath = { pendingBrowseDir = null },
                                             onOpenSsh = { tab = 1 },
                                             onOpenTerminal = { dir, onClosed -> openTerminal(dir, null, null, onClosed) },
-                                            onUseDirectory = { cwd ->
-                                                app.settings.addProject(cwd)
-                                                app.settings.setDefaultCwd(cwd)
-                                                app.conversations.notify("已添加到项目并设为默认目录：$cwd")
-                                                tab = 0
-                                            },
+                                            onUseDirectory = useDirectory,
                                             onReferenceFile = { cwd, file ->
                                                 app.settings.addProject(cwd)
                                                 app.settings.setDefaultCwd(cwd)

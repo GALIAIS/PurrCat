@@ -51,6 +51,9 @@ class ExternalTreeRegressionTest {
     @Test fun unmountPurgesOnlyItsTreeAndBindingsFromBothDirections() {
         val guest = "/mnt/purrcat-0123456789abcdef0123"
         val removal = RemovedTree("abc", listOf(guest), "saf://other")
+        val expired = RemovedTree(null, listOf(guest), "saf://other")
+        assertFalse(expired.contains(storage, child.path))
+        assertTrue(expired.contains(FileScope.LINUX_WORKSPACE, "$guest/src"))
         val stale = listOf("android_storage|saf://abc", "android_storage|${child.path}",
             "linux_workspace|$guest", "linux_root|$guest/src")
         val keep = listOf("android_storage|saf://abcd", "linux_root|${guest}0", "host_root|$guest", "android_storage|/sdcard/a|b")

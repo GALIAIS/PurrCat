@@ -27,4 +27,6 @@ INSTRUMENTATION_STATUS_CODE: 0" ] ||
 
 run_mount_case FilesScreenTest lostTreeIsRecoverableFromTheFilesScreen
 run_mount_case DirectWorkspaceDeviceTest isolatedExternalDirectory
+run_mount_case DirectWorkspaceDeviceTest removingExpiredTreeClearsNestedTrustWithoutTouchingNeighbors
+run_mount_case DirectWorkspaceDeviceTest runtimeRefreshDropsRevokedBindingsButKeepsTheCopy
 run_mount_case ExternalTreePickerTest persistBindAndRevoke -e liveRuntime true -e testPicker true

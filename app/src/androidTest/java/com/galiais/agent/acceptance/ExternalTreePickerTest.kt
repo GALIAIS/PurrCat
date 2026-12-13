@@ -23,6 +23,8 @@ import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.*
 import com.galiais.agent.engine.fs.*
 import com.galiais.agent.ui.FilesScreen
+import com.galiais.agent.ui.selectDirectoryAsProject
+import com.galiais.agent.ui.projectDisplayName
 import com.galiais.agent.ui.GaliaisTheme
 import java.io.File
 import kotlinx.coroutines.*
@@ -41,6 +43,9 @@ class ExternalTreePickerTest {
     }
 
     private fun clickIcon(label: String) {
+        compose.waitUntil(8_000) {
+            compose.onAllNodesWithContentDescription(label).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+        }
         compose.onNodeWithContentDescription(label).performSemanticsAction(SemanticsActions.OnClick)
     }
 
@@ -68,6 +73,9 @@ class ExternalTreePickerTest {
         val log = File(app.filesDir, "picker-test.log")
         log.writeText("begin\n")
         val display = IsolatedTestDisplay(allowSystemPicker = true)
+        val settings = app.settings
+        val original = settings.state.value
+        val paths = mutableListOf<String>()
         try {
             check(source.mkdir())
             created = true
@@ -84,7 +92,7 @@ class ExternalTreePickerTest {
             val displayId = display.displayId
             val fm = app.fileManager
             val origin = fm.activeTab
-            val workspace = CompletableDeferred<String>()
+            val opened = java.util.concurrent.CopyOnWriteArrayList<String>()
             val answer = CompletableDeferred<ActivityResult>()
             // Use the production contract and callback. Only select the test display and initial folder here.
             var requests = 0
@@ -114,7 +122,10 @@ class ExternalTreePickerTest {
                 activityHost.setContent {
                     CompositionLocalProvider(LocalActivityResultRegistryOwner provides owner) {
                         GaliaisTheme(dark = false) {
-                            FilesScreen(app, Modifier, onUseDirectory = { workspace.complete(it) }, onReferenceFile = { _, _ -> })
+                            FilesScreen(app, Modifier, onUseDirectory = {
+                                app.selectDirectoryAsProject(it)
+                                opened.add(it)
+                            }, onReferenceFile = { _, _ -> })
                         }
                     }
                 }
@@ -216,9 +227,14 @@ class ExternalTreePickerTest {
                 app.conversations.initialSyncDone.first { it }
             }
             clickText("直接用作工作区")
+            clickText("取消")
+            check(opened.isEmpty() && settings.state.value.defaultCwd == original.defaultCwd)
+            clickText("直接用作工作区")
             clickText("直接使用")
-            compose.waitUntil(45_000) { workspace.isCompleted }
-            val path = workspace.await()
+            compose.waitUntil(45_000) { opened.isNotEmpty() }
+            val path = opened.single()
+            check(settings.state.value.defaultCwd == path && path in settings.state.value.projects)
+            check(projectDisplayName(path, fm.mountedSafTrees.value) == leaf)
             log.appendText("connected\n")
             val files = WorkspaceFiles(runtime, app.envSsh)
             check(files.exec(listOf("cat", "hello.txt"), path).stdout == "read")
@@ -226,6 +242,48 @@ class ExternalTreePickerTest {
             check(File(source, "hello.txt").readText() == "edited")
             val current = fm.mountedSafTrees.value.single { it.id == tree.id }
             check(current.directDocuments == listOf(docId) && current.workspaceMirrorPath == null)
+            val child = "$path/${nested.name}"
+            val unrelated = "$path-other"
+            paths.addAll(listOf(path, child, unrelated))
+            val interruption = async(start = CoroutineStart.UNDISPATCHED) { runtime.snapshot.first { !it.ready } }
+            try {
+                clickText("打开工作区")
+                compose.waitUntil(8_000) { opened.size == 2 }
+                check(opened.last() == path)
+                clickText(nested.name)
+                expectFile("inside.txt")
+                clickText("打开工作区")
+                compose.waitUntil(8_000) { opened.size == 3 }
+                check(opened.last() == child && settings.state.value.defaultCwd == child)
+                check(!interruption.isCompleted && fm.mountedSafTrees.value.single { it.id == tree.id } == current)
+                check(files.exec(listOf("cat", "inside.txt"), child).stdout == "in")
+                clickIcon("返回上级")
+                expectFile("hello.txt")
+                log.appendText("reopened root and child without restart\n")
+            } finally { interruption.cancel() }
+            val mirror = fm.syncSafTreeToWorkspace(tree.id).mirrorPath
+            check(mirror == "$DEFAULT_WORKSPACE/mounts/$leaf")
+            try {
+                check(files.exec(listOf("cat", "hello.txt"), mirror).stdout == "edited")
+                files.write("$mirror/hello.txt", "copy only")
+                check(File(source, "hello.txt").readText() == "edited" && !File(nested, "mounts").exists())
+                clickText("写回原目录")
+                clickText("取消")
+                check(File(source, "hello.txt").readText() == "edited")
+                clickText("写回原目录")
+                clickText("确认写回")
+                compose.waitUntil(10_000) {
+                    runCatching { File(source, "hello.txt").readText() }.getOrNull() == "copy only" &&
+                        compose.onAllNodesWithText("正在写回原目录…").fetchSemanticsNodes().isEmpty()
+                }
+                check(File(source, "hello.txt").readText() == "copy only")
+                files.write("$path/hello.txt", "edited")
+                log.appendText("isolated copy and explicit writeback\n")
+            } finally {
+                files.remove(mirror)
+            }
+            settings.toggleProjectCollapsed(path)
+            paths.forEach(settings::trust)
             clickIcon("管理挂载目录 $leaf")
             clickText("卸载此外部目录")
             clickText("卸载")
@@ -239,7 +297,13 @@ class ExternalTreePickerTest {
             check(fm.directMount(path) == null)
             check(files.exec(listOf("test", "!", "-e", "$path/hello.txt"), DEFAULT_WORKSPACE).exitCode == 0)
             check(File(source, "hello.txt").readText() == "edited")
-            log.appendText("revoked\n")
+            val state = settings.state.value
+            check(path !in state.projects && path !in state.collapsedProjects && state.defaultCwd != path)
+            check(unrelated in state.trustedProjects)
+            val trusted = paths.take(2).filter { it in state.trustedProjects }
+            log.appendText("revoked, residual trusts=${trusted.size}\n")
+            check(child !in state.projects && state.defaultCwd != child)
+            check(trusted.isEmpty()) { "Stale project trust=$trusted" }
             Unit
         } finally {
             app.fileManager.mountedSafTrees.value.singleOrNull { it.uriString == expectedUri.toString() }?.let {
@@ -247,6 +311,8 @@ class ExternalTreePickerTest {
             }
             withContext(Dispatchers.Main) { if (runtime.snapshot.value.ready) runtime.stop() }
             automation.serviceInfo = automation.serviceInfo.apply { this.flags = flags }
+            paths.forEach { settings.untrust(it); settings.removeProject(it) }
+            settings.setDefaultCwd(original.defaultCwd)
             display.close()
             if (created) source.deleteRecursively()
         }

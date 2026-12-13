@@ -319,7 +319,7 @@ class UnifiedFileRepository(
     fun findSafTreeForWorkspacePath(path: String): MountedSafTree? {
         val norm = normalizeVfsPath(path)
         return safTreesFlow.value.firstOrNull { tree ->
-            val mirror = tree.workspaceMirrorPath?.let(::normalizeVfsPath) ?: return@firstOrNull false
+            val mirror = localMirrorPath(tree.workspaceMirrorPath) ?: return@firstOrNull false
             norm == mirror || norm.startsWith("$mirror/")
         }
     }
@@ -327,21 +327,29 @@ class UnifiedFileRepository(
     @Volatile private var directMounts: Map<String, DirectWorkspace> = emptyMap()
 
     internal fun directMount(path: String): DirectWorkspace? {
-        if (!path.startsWith(DIRECT_PREFIX)) return null
+        val root = directRoot(path) ?: return null
         require(path.split('/').none { it == ".." }) { "外部目录路径无效" }
-        val end = path.indexOf('/', DIRECT_PREFIX.length)
-        return directMounts[if (end < 0) path else path.substring(0, end)]
+        return directMounts[root]
     }
 
-    internal fun directPathsFor(tree: MountedSafTree): List<String> = tree.directDocuments.mapNotNull { doc ->
-        runCatching {
-            val uri = Uri.parse(tree.uriString)
-            resolveDirectWorkspace(tree.id, uri.authority, DocumentsContract.getTreeDocumentId(uri), doc,
-                Environment.getExternalStorageDirectory()).guest
-        }.getOrNull()
+    /** Keep the SAF entry and any private copy for reauthorization. Never keep a live binding without its grant. */
+    @Synchronized internal fun revokeMissingDirectGrants(): Boolean {
+        val linked = safTreesFlow.value.filter { it.directDocuments.isNotEmpty() }
+        if (linked.isEmpty()) return false
+        val grants = app.contentResolver.persistedUriPermissions
+            .filter { it.isReadPermission && it.isWritePermission }.mapTo(hashSetOf()) { it.uri.toString() }
+        val expired = linked.filterNot { it.uriString in grants }
+        if (expired.isEmpty()) return false
+        val active = expired.any { tree -> tree.directRoots.keys.any(directMounts::containsKey) }
+        for (tree in expired) {
+            detachTree(tree.id, keepGrantEntry = true)
+            settings.removeExternalProjects(tree.directRoots.keys)
+        }
+        return active
     }
 
     @Synchronized internal fun refreshDirectMounts(): String {
+        revokeMissingDirectGrants()
         val active = safTreesFlow.value.flatMap { tree ->
             tree.directDocuments.mapNotNull { doc -> runCatching { directWorkspace(app, tree, doc) }.getOrNull() }
         }.associateBy { it.guest }
@@ -361,16 +369,24 @@ class UnifiedFileRepository(
         saveSafTrees(safTreesFlow.value.map { if (it.id == mount.treeId) it.copy(directDocuments = docs) else it })
     }
 
-    @Synchronized internal fun unmountSafTree(id: String) {
-        val removed = safTreesFlow.value.firstOrNull { it.id == id }
-        val next = safTreesFlow.value.filterNot { it.id == id }
+    @Synchronized internal fun unmountSafTree(id: String) = detachTree(id, keepGrantEntry = false)
+
+    private fun detachTree(id: String, keepGrantEntry: Boolean) {
+        val removed = safTreesFlow.value.firstOrNull { it.id == id } ?: return
+        val next = safTreesFlow.value.mapNotNull {
+            when {
+                it.id != id -> it
+                keepGrantEntry -> it.copy(directDocuments = emptyList())
+                else -> null
+            }
+        }
         val retained = directMounts.filterValues { it.treeId != id }
-        if (removed?.directDocuments?.isNotEmpty() == true) {
+        if (removed.directDocuments.isNotEmpty()) {
             writeDirectMountList(app, retained.values)
             directMounts = retained
         }
         saveSafTrees(next)
-        if (removed != null && next.none { it.uriString == removed.uriString }) {
+        if (!keepGrantEntry && next.none { it.uriString == removed.uriString }) {
             runCatching {
                 app.contentResolver.releasePersistableUriPermission(
                     Uri.parse(removed.uriString),
@@ -378,13 +394,13 @@ class UnifiedFileRepository(
                 )
             }
         }
-        val detached = removed?.let(::directPathsFor).orEmpty()
+        val detached = removed.directRoots.keys.toList()
         val fallbackPath = if (!LocalFsHelper.hasAllFilesAccess(app) && !hasRoot && next.isNotEmpty()) {
             "saf://${next.last().id}"
         } else {
             Environment.getExternalStorageDirectory().absolutePath
         }
-        val removal = RemovedTree(id, detached, fallbackPath)
+        val removal = RemovedTree(if (keepGrantEntry) null else id, detached, fallbackPath)
         for ((scope, path) in lastPathByScope) {
             if (!removal.contains(scope, path)) continue
             if (scope == FileScope.ANDROID_STORAGE && fallbackPath.startsWith("saf://")) {

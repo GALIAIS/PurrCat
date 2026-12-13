@@ -73,6 +73,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.galiais.agent.GaliaisApplication
+import com.galiais.agent.engine.fs.externalDisplayPath
 import com.galiais.agent.R
 import com.galiais.agent.engine.AgentCatalog
 import com.galiais.agent.ui.ds.solLazyListEdgeFade
@@ -160,10 +161,11 @@ fun ConversationListScreen(
     var selectedFilter by rememberSaveable { mutableStateOf(FILTER_ALL) }
     val activeFilterOrSearch = query.isNotBlank() || selectedFilter != FILTER_ALL
     var expandedLists by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
-    val duplicateProjectNames = remember(summaries, settings.projects) {
+    val trees = LocalExternalTrees.current
+    val duplicateProjectNames = remember(summaries, settings.projects, trees) {
         (settings.projects.asSequence() + summaries.asSequence().mapNotNull { it.cwd })
             .map { it.trim().trimEnd('/').ifEmpty { "/" } }.distinct()
-            .groupingBy(::projectDisplayName).eachCount().filterValues { it > 1 }.keys
+            .groupingBy { projectDisplayName(it, trees) }.eachCount().filterValues { it > 1 }.keys
     }
     var fullTextHits by remember { mutableStateOf<List<com.galiais.agent.engine.HistorySearchHit>>(emptyList()) }
     var historySearchTruncated by remember { mutableStateOf(false) }
@@ -230,7 +232,7 @@ fun ConversationListScreen(
         scope.launch {
             try {
                 val count = WorkspaceArchive.exportDirectoryToZipUri(context, uri, src, files)
-                app.conversations.notify("已导出「${projectDisplayName(src)}」共 $count 个文件")
+                app.conversations.notify("已导出「${projectDisplayName(src, trees)}」共 $count 个文件")
             } catch (e: Exception) {
                 app.conversations.notify("导出失败：${e.message}")
             }
@@ -703,7 +705,7 @@ fun ConversationListScreen(
                         ProjectGroupHeader(
                             path = dir,
                             sessionCount = sessions.size,
-                            showParent = projectDisplayName(dir) in duplicateProjectNames,
+                            showParent = projectDisplayName(dir, trees) in duplicateProjectNames,
                             expanded = expanded,
                             hasRunning = sessions.any { it.running },
                             hasPending = sessions.any { it.key in pendingKeys },
@@ -716,15 +718,15 @@ fun ConversationListScreen(
                             onBrowseFiles = if (dir != UNASSIGNED_PROJECT) ({ onOpenDirectory(dir) }) else null,
                             onExportZip = if (dir != UNASSIGNED_PROJECT) ({
                                 exportingDir = dir
-                                exportZipLauncher.launch("${projectDisplayName(dir)}.zip")
+                                exportZipLauncher.launch("${projectDisplayName(dir, trees)}.zip")
                             }) else null,
                             onSetDefault = if (dir != UNASSIGNED_PROJECT) ({
                                 app.settings.setDefaultCwd(dir)
-                                app.conversations.notify("已将「${projectDisplayName(dir)}」设为默认项目")
+                                app.conversations.notify("已将「${projectDisplayName(dir, trees)}」设为默认项目")
                             }) else null,
                             onRemove = if (canRemove) ({
                                 app.settings.removeProject(dir)
-                                app.conversations.notify("已从项目列表移除「${projectDisplayName(dir)}」")
+                                app.conversations.notify("已从项目列表移除「${projectDisplayName(dir, trees)}」")
                             }) else null,
                         )
                     }
@@ -861,9 +863,13 @@ fun ConversationListScreen(
     if (addingProject) {
         AddProjectSheet(
             app = app,
+            onOpenExternal = { tree ->
+                addingProject = false
+                onOpenDirectory("saf://${tree.id}")
+            },
             onAdded = { path ->
                 addingProject = false
-                app.conversations.notify("已添加项目：${projectDisplayName(path)}")
+                app.conversations.notify("已添加项目：${projectDisplayName(path, trees)}")
             },
             onDismiss = { addingProject = false },
         )
@@ -1493,6 +1499,7 @@ private fun NewConversationSheet(
         "claude" -> "Anthropic 官方"
         else -> "Agent 自带配置"
     }
+    val external = LocalExternalTrees.current.externalDisplayPath(cwd.trim())
     val trusted = cwd.trim() in settings.trustedProjects
     val selectableProviders = settings.allSelectableProviders()
     val needsKey = engine == EngineKind.CLAUDE && selectedProvider == null && !settings.hasClaudeKey && !settings.hasClaudeOauthToken && settings.claudeBaseUrl == null
@@ -1657,7 +1664,9 @@ private fun NewConversationSheet(
                 }
             }
 
-            if (settings.linuxEnvs.size > 1) {
+            if (external != null) {
+                Text("默认 Linux 环境 · 原文件 · $external", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+            } else if (settings.linuxEnvs.size > 1) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("运行 Linux 环境", style = SolTheme.typography.labelMedium, color = G.inkMuted)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1777,7 +1786,8 @@ private fun NewConversationSheet(
                                             model = model.trim().ifBlank { null },
                                         ),
                                     )
-                                    app.settings.setConversationLinuxEnvId(created.route, selectedLinuxEnvId)
+                                    val envId = if (external == null) selectedLinuxEnvId else com.galiais.agent.engine.DEFAULT_LINUX_ENV_ID
+                                    app.settings.setConversationLinuxEnvId(created.route, envId)
                                     onCreated(created)
                                 }
                             } catch (error: Exception) {

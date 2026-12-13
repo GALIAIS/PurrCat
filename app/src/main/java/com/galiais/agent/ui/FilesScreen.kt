@@ -94,8 +94,12 @@ import com.galiais.agent.engine.fs.pushWorkspaceToSafTree
 import com.galiais.agent.engine.fs.useExternalWorkspace
 import com.galiais.agent.engine.fs.removeExternalTree
 import com.galiais.agent.engine.fs.directWorkspace
+import com.galiais.agent.engine.fs.connectedGuest
+import com.galiais.agent.engine.fs.externalDisplayPath
+import com.galiais.agent.ui.files.SafWorkspaceAction
 import com.galiais.agent.engine.fs.DirectAvailability
 import com.galiais.agent.engine.fs.DirectAccessRequired
+import com.galiais.agent.engine.fs.TreeGrantRequired
 import com.galiais.agent.engine.fs.search
 import com.galiais.agent.engine.fs.syncSafTreeToWorkspace
 import com.galiais.agent.ui.files.BatchRenameDialog
@@ -141,6 +145,69 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.regex.PatternSyntaxException
 
+@Composable
+private fun rememberSafWorkspaceAction(
+    app: GaliaisApplication,
+    tree: MountedSafTree,
+    path: String,
+    reload: Int,
+    runtime: com.galiais.agent.engine.RuntimeSnapshot,
+    busy: Boolean,
+    onPickTree: () -> Unit,
+    onUse: (String, Boolean) -> Unit,
+): SafWorkspaceAction {
+    val context = LocalContext.current
+    var revision by remember { mutableIntStateOf(0) }
+    var confirm by remember(tree.id, path) { mutableStateOf(false) }
+    androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_RESUME) { revision++ }
+    val status by rememberBackgroundValue(DirectAvailability("正在检查目录权限…"), tree, path, reload, revision, runtime.ready) {
+        withContext(Dispatchers.IO) {
+            try {
+                val (current, _, docId) = app.fileManager.parseSafRef(path)
+                directWorkspace(app, current, docId)
+                DirectAvailability(connected = app.connectedGuest(current, docId) != null)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                DirectAvailability(
+                    issue = failure.message ?: "无法直接使用该目录",
+                    requestAccess = failure is DirectAccessRequired,
+                    requestTree = failure is TreeGrantRequired,
+                )
+            }
+        }
+    }
+    if (confirm) {
+        val name = buildPathBreadcrumbs(path, listOf(tree)).last().first.removePrefix("SAF · ")
+        val runtimeNotice = if (runtime.idle) "将启动本地环境。" else "将重启本地环境，请先保存终端工作。"
+        GaliaisConfirmDialog(
+            title = "直接使用「$name」？",
+            message = "将设为默认项目。Agent 和终端会直接修改原文件。$runtimeNotice",
+            confirmText = "直接使用",
+            onConfirm = { confirm = false; onUse(path, true) },
+            onDismiss = { confirm = false },
+        )
+    }
+    return when {
+        status.requestTree -> SafWorkspaceAction(status.issue, "重新授权", !busy, onPickTree)
+        status.requestAccess -> SafWorkspaceAction(status.issue, "去授权", !busy) {
+            ExternalStorageBridge.openAllFilesPermissionSettings(context)
+        }
+        status.issue != null -> SafWorkspaceAction(status.issue, null, false) {}
+        else -> {
+            val enabled = runtime.bound && (runtime.ready || runtime.idle)
+            val detail = when {
+                !enabled -> "正在准备本地环境…"
+                status.connected -> "已关联工作区，修改会直接保存到原目录。"
+                else -> "直接使用会修改原文件，副本可单独编辑。"
+            }
+            SafWorkspaceAction(detail, status.actionLabel, enabled && !busy) {
+                if (status.connected) onUse(path, false) else confirm = true
+            }
+        }
+    }
+}
+
 internal fun validateFileSearchRegex(query: String, useRegex: Boolean): String? {
     if (!useRegex || query.isBlank()) return null
     return try {
@@ -171,6 +238,49 @@ private class OpenPersistableDocumentTreeContract : ActivityResultContract<Uri?,
         val uri = intent.data ?: return null
         return SafTreePickResult(uri, intent.flags)
     }
+}
+
+@Composable
+internal fun rememberExternalTreePicker(
+    app: GaliaisApplication,
+    onMounted: (MountedSafTree) -> Unit,
+): () -> Unit {
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val launcher = rememberLauncherForActivityResult(remember { OpenPersistableDocumentTreeContract() }) { picked ->
+        if (picked == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            runCatching {
+                val (treeUri, grantedFlags) = picked
+                withContext(Dispatchers.IO) {
+                    check(DocumentsContract.isTreeUri(treeUri)) { "所选路径不是可挂载的目录" }
+                    runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrElse {
+                        throw IllegalStateException("所选外部目录授权无效，请重新选择", it)
+                    }
+                    ExternalStorageBridge.takePersistableTreePermission(context, treeUri, grantedFlags)
+                    val name = ExternalStorageBridge.queryDisplayName(context, treeUri)
+                    app.fileManager.mountSafTree(treeUri, name)
+                }
+            }.onSuccess { mounted ->
+                app.conversations.notify("已挂载「${mounted.displayName}」")
+                onMounted(mounted)
+            }.onFailure { e ->
+                if (e is CancellationException) throw e
+                app.conversations.notify(e.message ?: "挂载失败，请重新选择目录")
+            }
+        }
+    }
+    return {
+        runCatching { launcher.launch(null) }.onFailure {
+            app.conversations.notify("无法打开系统目录选择器")
+        }
+    }
+}
+
+internal fun projectBrowserScope(path: String, trees: List<MountedSafTree>): FileScope? = when {
+    path.startsWith("/") -> FileScope.LINUX_WORKSPACE
+    path.startsWith("saf://") && trees.any { path == "saf://${it.id}" } -> FileScope.ANDROID_STORAGE
+    else -> null
 }
 
 @Composable
@@ -258,7 +368,7 @@ fun FilesScreen(
     var openingPluginSurface by remember { mutableStateOf<Pair<String, String>?>(null) }
     val proState = remember { FilesProState() }
     var openingPluginPanel by remember { mutableStateOf<Pair<String, ChatArtifact>?>(null) }
-    var safSyncBusy by remember { mutableStateOf(false) }
+    var safProgress by remember { mutableStateOf<String?>(null) }
 
     val activeSafTree = remember(activeScope, path, safTrees) {
         if (activeScope == FileScope.ANDROID_STORAGE && path.startsWith("saf://")) {
@@ -270,28 +380,10 @@ fun FilesScreen(
         if (activeScope == FileScope.LINUX_WORKSPACE) fm.findSafTreeForWorkspacePath(path) else null
     }
 
-    var confirmDirect by remember { mutableStateOf<String?>(null) }
     var confirmDetach by remember { mutableStateOf<MountedSafTree?>(null) }
-    val directStatus = if (activeSafTree == null) null else {
-        var revision by remember { mutableStateOf(0) }
-        androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_RESUME) { revision++ }
-        rememberBackgroundValue(DirectAvailability("正在检查目录权限…"), activeSafTree, path, reload, revision) {
-            withContext(Dispatchers.IO) {
-                try {
-                    val (tree, _, docId) = fm.parseSafRef(path)
-                    directWorkspace(app, tree, docId)
-                    DirectAvailability()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    DirectAvailability(failure.message ?: "无法直接使用该目录", failure is DirectAccessRequired)
-                }
-            }
-        }.value
-    }
-    fun changeWorkspace(action: suspend () -> Unit) {
-        if (safSyncBusy) return
-        safSyncBusy = true
+    fun changeWorkspace(progress: String, action: suspend () -> Unit) {
+        if (safProgress != null) return
+        safProgress = progress
         scope.launch {
             try {
                 action()
@@ -300,72 +392,63 @@ fun FilesScreen(
                 throw cancel
             } catch (failure: Exception) {
                 app.conversations.notify(failure.message ?: "工作区设置失败")
-            } finally { safSyncBusy = false }
+                reload++
+            } finally { safProgress = null }
+        }
+    }
+    val pickExternalTree = rememberExternalTreePicker(app) { tree ->
+        fm.navigate(FileScope.ANDROID_STORAGE, "saf://${tree.id}")
+        reload++
+    }
+    val directAction = activeSafTree?.let { tree ->
+        rememberSafWorkspaceAction(app, tree, path, reload, runtime, safProgress != null, pickExternalTree) { selected, newMount ->
+            changeWorkspace(if (newMount) "正在连接工作区…" else "正在打开工作区…") {
+                onUseDirectory(app.useExternalWorkspace(selected, allowNewMount = newMount))
+            }
         }
     }
     fun detach(tree: MountedSafTree) {
         if (tree.directDocuments.isNotEmpty()) confirmDetach = tree
-        else changeWorkspace { app.removeExternalTree(tree) }
-    }
-    confirmDirect?.let { selected ->
-        GaliaisConfirmDialog(
-            title = "直接用作工作区？",
-            message = "Agent 和终端会直接修改所选目录的原文件。首次挂载需要重启本地环境，请先保存终端工作。",
-            confirmText = "直接使用",
-            onConfirm = {
-                confirmDirect = null
-                changeWorkspace { onUseDirectory(app.useExternalWorkspace(selected)) }
-            },
-            onDismiss = { confirmDirect = null },
-        )
+        else changeWorkspace("正在卸载目录…") { app.removeExternalTree(tree) }
     }
     confirmDetach?.let { tree ->
         GaliaisConfirmDialog(
             title = "卸载外部工作区？",
-            message = "将移除关联项目并重启运行环境。原文件会保留，请先保存终端工作。",
+            message = if (runtime.idle) "将移除「${tree.displayName}」的关联项目和信任记录，保留原文件。"
+                else "将移除「${tree.displayName}」的关联项目和信任记录，保留原文件。运行环境将重启，请先保存终端工作。",
             confirmText = "卸载",
-            onConfirm = { confirmDetach = null; changeWorkspace { app.removeExternalTree(tree) } },
+            onConfirm = { confirmDetach = null; changeWorkspace("正在卸载目录…") { app.removeExternalTree(tree) } },
             onDismiss = { confirmDetach = null },
         )
     }
 
     fun runSyncSafToWorkspace(tree: MountedSafTree, navigateToMirror: Boolean = true) {
-        if (safSyncBusy) return
-        scope.launch {
-            safSyncBusy = true
-            try {
-                val res = fm.syncSafTreeToWorkspace(tree.id)
-                app.conversations.notify("已同步「${tree.displayName}」到工作区：更新 ${res.copiedFiles} 项，跳过 ${res.skippedFiles} 项")
-                if (navigateToMirror) {
-                    fm.navigate(FileScope.LINUX_WORKSPACE, res.mirrorPath)
-                }
-                reload++
-            } catch (c: CancellationException) {
-                throw c
-            } catch (e: Exception) {
-                app.conversations.notify("同步到工作区失败：${e.message ?: "请检查外部目录授权"}")
-            } finally {
-                safSyncBusy = false
-            }
+        changeWorkspace("正在同步副本…") {
+            val res = fm.syncSafTreeToWorkspace(tree.id)
+            app.conversations.notify("已更新「${tree.displayName}」副本，共 ${res.copiedFiles} 项，跳过 ${res.skippedFiles} 项")
+            if (navigateToMirror) fm.navigate(FileScope.LINUX_WORKSPACE, res.mirrorPath)
         }
     }
 
+    var confirmWriteBack by remember { mutableStateOf<MountedSafTree?>(null) }
     fun runPushWorkspaceToSaf(tree: MountedSafTree) {
-        if (safSyncBusy) return
-        scope.launch {
-            safSyncBusy = true
-            try {
-                val res = fm.pushWorkspaceToSafTree(tree.id)
-                app.conversations.notify("已写回外部目录「${tree.displayName}」：写入 ${res.copiedFiles} 项，跳过 ${res.skippedFiles} 项")
-                reload++
-            } catch (c: CancellationException) {
-                throw c
-            } catch (e: Exception) {
-                app.conversations.notify("写回外部目录失败：${e.message ?: "请确认外部目录具备写入权限"}")
-            } finally {
-                safSyncBusy = false
-            }
-        }
+        if (safProgress == null) confirmWriteBack = tree
+    }
+    confirmWriteBack?.let { tree ->
+        GaliaisConfirmDialog(
+            title = "写回「${tree.displayName}」？",
+            message = "将把整个副本的改动写入原目录，可能覆盖同名文件。此操作无法撤销。",
+            confirmText = "确认写回",
+            danger = true,
+            onConfirm = {
+                confirmWriteBack = null
+                changeWorkspace("正在写回原目录…") {
+                    val res = fm.pushWorkspaceToSafTree(tree.id)
+                    app.conversations.notify("已写回「${tree.displayName}」，共 ${res.copiedFiles} 项，跳过 ${res.skippedFiles} 项")
+                }
+            },
+            onDismiss = { confirmWriteBack = null },
+        )
     }
 
     // SAF 启动器
@@ -399,29 +482,6 @@ fun FilesScreen(
         }
     }
 
-    val mountSafLauncher = rememberLauncherForActivityResult(OpenPersistableDocumentTreeContract()) { picked ->
-        if (picked == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            runCatching {
-                val (treeUri, grantedFlags) = picked
-                withContext(Dispatchers.IO) {
-                    check(DocumentsContract.isTreeUri(treeUri)) { "所选路径不是可挂载的目录" }
-                    runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrElse {
-                        throw IllegalStateException("所选外部目录授权无效，请重新选择", it)
-                    }
-                    ExternalStorageBridge.takePersistableTreePermission(context, treeUri, grantedFlags)
-                    val name = ExternalStorageBridge.queryDisplayName(context, treeUri)
-                    fm.mountSafTree(treeUri, name)
-                }
-            }.onSuccess { mounted ->
-                app.conversations.notify("已挂载外部目录：${mounted.displayName}")
-                fm.navigate(FileScope.ANDROID_STORAGE, "saf://${mounted.id}")
-            }.onFailure { e ->
-                if (e is CancellationException) throw e
-                app.conversations.notify("挂载外部目录失败：${e.message ?: "请重新选择目录"}")
-            }
-        }
-    }
     val saveAsLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
         val target = pendingSaveAsRef
         pendingSaveAsRef = null
@@ -445,12 +505,17 @@ fun FilesScreen(
 
     LaunchedEffect(Unit) { app.runtime.probeRoot() }
     LaunchedEffect(requestedPath) {
-        if (!requestedPath.isNullOrBlank() && requestedPath.startsWith("/")) {
+        val target = requestedPath ?: return@LaunchedEffect
+        val scope = projectBrowserScope(target, fm.mountedSafTrees.value)
+        if (scope != null) {
             revealedFile = null
             pendingRevealScroll = null
-            fm.navigate(FileScope.LINUX_WORKSPACE, requestedPath)
-            onConsumeRequestedPath()
+            searching = false
+            fm.navigate(scope, target)
+        } else {
+            app.conversations.notify("目录已失效，请重新选择")
         }
+        onConsumeRequestedPath()
     }
 
     LaunchedEffect(requestedFile) {
@@ -673,7 +738,7 @@ fun FilesScreen(
                                 onReload = { reload++ },
                                 onToggleHidden = { fm.setShowHidden(!showHidden) },
                                 onOpenSecondTab = { fm.openTab(activeScope, path) },
-                                onMountSaf = { launchSafSafely("目录选择器") { mountSafLauncher.launch(null) } },
+                                onMountSaf = pickExternalTree,
                                 onOpenTerminal = { onOpenTerminal(path) { reload++ } },
                                 onOpenSsh = onOpenSsh,
                             )
@@ -681,7 +746,7 @@ fun FilesScreen(
                     }
                 }
             }
-            HeaderProgressSlot(loading || searchBusy)
+            HeaderProgressSlot(loading || searchBusy || safProgress != null)
 
             // ── 第 2 层：统一四域分段条（单标签时不占额外行） ──────────────────
             Spacer(Modifier.height(4.dp))
@@ -790,7 +855,7 @@ fun FilesScreen(
                                 maxLines = 1,
                             )
                             Text(
-                                "· ${path.replaceFirst("/home/agent", "~")}",
+                                "· ${safTrees.externalDisplayPath(path) ?: path.replaceFirst("/home/agent", "~")}",
                                 style = SolTextRole.CodeCaption.style(),
                                 color = G.inkSubtle,
                                 maxLines = 1,
@@ -909,6 +974,7 @@ fun FilesScreen(
                     SafMountStrip(
                         safTrees = safTrees,
                         currentPath = path,
+                        directAction = directAction,
                         onSelectInternalStorage = {
                             fm.navigate(FileScope.ANDROID_STORAGE, Environment.getExternalStorageDirectory().absolutePath)
                         },
@@ -922,18 +988,17 @@ fun FilesScreen(
                         onPushToSaf = { tree -> runPushWorkspaceToSaf(tree) },
                         onOpenInNewTab = { tree -> fm.openTab(FileScope.ANDROID_STORAGE, "saf://${tree.id}") },
                         onUnmount = ::detach,
-                        onMountNew = { launchSafSafely("目录选择器") { mountSafLauncher.launch(null) } },
+                        onMountNew = pickExternalTree,
                     )
                 }
 
-                activeSafTree?.let { tree ->
+                if (activeSafTree != null && directAction != null) {
+                    val tree = activeSafTree
                     SafActiveBridgeBar(
                         tree = tree,
-                        busy = safSyncBusy,
-                        onDirect = { if (runtime.ready) confirmDirect = path else app.runtime.start() },
-                        runtimeReady = runtime.ready,
-                        availability = directStatus ?: DirectAvailability("正在检查目录权限…"),
-                        onGrant = { ExternalStorageBridge.openAllFilesPermissionSettings(context) },
+                        atRoot = path == "saf://${tree.id}",
+                        progress = safProgress,
+                        directAction = directAction,
                         onSyncToWorkspace = { runSyncSafToWorkspace(tree, navigateToMirror = true) },
                         onOpenMirror = {
                             tree.workspaceMirrorPath?.let { fm.navigate(FileScope.LINUX_WORKSPACE, it) }
@@ -945,7 +1010,7 @@ fun FilesScreen(
                 linkedWorkspaceSafTree?.let { tree ->
                     SafWorkspaceMirrorBar(
                         tree = tree,
-                        busy = safSyncBusy,
+                        busy = safProgress != null,
                         onPullFromSaf = { runSyncSafToWorkspace(tree, navigateToMirror = false) },
                         onPushToSaf = { runPushWorkspaceToSaf(tree) },
                         onOpenExternal = { fm.navigate(FileScope.ANDROID_STORAGE, "saf://${tree.id}") },
@@ -961,7 +1026,7 @@ fun FilesScreen(
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 3.dp),
                         actions = {
                             CompactActionButton(text = "去授权", primary = true, onClick = { ExternalStorageBridge.openAllFilesPermissionSettings(context) })
-                            CompactActionButton(text = "挂载 SAF", tonal = true, onClick = { launchSafSafely("目录选择器") { mountSafLauncher.launch(null) } })
+                            CompactActionButton(text = "挂载外部目录", tonal = true, onClick = pickExternalTree)
                         },
                     )
                 }
@@ -1297,7 +1362,7 @@ fun FilesScreen(
 
     if (showCreateSheet) {
         val sheetDisplayPath = remember(path, safTrees) {
-            if (path.startsWith("saf://")) buildPathBreadcrumbs(path, safTrees).joinToString(" / ") { it.first } else path
+            if (path.startsWith("saf://")) buildPathBreadcrumbs(path, safTrees).joinToString(" / ") { it.first } else safTrees.externalDisplayPath(path) ?: path
         }
         CreateAndImportSheet(
             scope = activeScope,
@@ -1307,7 +1372,7 @@ fun FilesScreen(
             onUploadMultiFiles = { launchSafSafely("文件选择器") { uploadFilesLauncher.launch(arrayOf("*/*")) } },
             onUploadFolderTree = { launchSafSafely("目录选择器") { uploadFolderLauncher.launch(null) } },
             onUploadZipExtract = { launchSafSafely("文件选择器") { uploadZipLauncher.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream", "*/*")) } },
-            onMountSafTree = { launchSafSafely("目录选择器") { mountSafLauncher.launch(null) } },
+            onMountSafTree = pickExternalTree,
             onCreateFile = { proState.creatingFile = true },
             onCreateDir = { proState.creatingDir = true },
             onCreateSymlink = if (!path.startsWith("saf://")) ({ proState.creatingSymlink = true }) else null,
@@ -1316,7 +1381,7 @@ fun FilesScreen(
                     val treeId = path.removePrefix("saf://").substringBefore('/')
                     safTrees.firstOrNull { it.id == treeId }?.displayName?.ifBlank { null } ?: FileRef(activeScope, path).name
                 } else {
-                    path.substringAfterLast('/').ifEmpty { activeScope.shortLabel }
+                    activeTab.displayTitle(safTrees)
                 }
                 fm.addBookmark(label, activeScope, path)
                 app.conversations.notify("已收藏当前目录")
@@ -1329,10 +1394,11 @@ fun FilesScreen(
                         safTrees.firstOrNull { it.id == treeId }?.displayName?.ifBlank { null } ?: FileRef(activeScope, path).name,
                     )
                 } else {
-                    path.substringAfterLast('/').ifBlank { activeScope.id }
+                    ExternalStorageBridge.sanitizeFilename(activeTab.displayTitle(safTrees))
                 }
                 launchSafSafely("保存选择器") { exportZipLauncher.launch("$dirName.zip") }
             },
+            directAction = directAction,
             onSyncSafToWorkspace = activeSafTree?.let { tree -> { runSyncSafToWorkspace(tree, navigateToMirror = true) } },
             onOpenSafMirror = activeSafTree?.workspaceMirrorPath?.let { mirror -> { fm.navigate(FileScope.LINUX_WORKSPACE, mirror) } },
             onPushWorkspaceToSaf = (activeSafTree?.takeIf { !it.workspaceMirrorPath.isNullOrBlank() } ?: linkedWorkspaceSafTree)
@@ -1403,7 +1469,7 @@ fun FilesScreen(
             app = app,
             onNavigate = { sc, targetPath -> fm.navigate(sc, targetPath) },
             onOpenRecentFile = { ref -> openNodeSmart(FileNode(ref.scope, ref.path, ref.name, isDirectory = false)) },
-            onMountSafTree = { launchSafSafely("目录选择器") { mountSafLauncher.launch(null) } },
+            onMountSafTree = pickExternalTree,
             onUnmount = ::detach,
             onRestored = { reload++ },
             onDismiss = { showBookmarksSheet = false },
