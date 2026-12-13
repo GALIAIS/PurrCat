@@ -2,6 +2,8 @@
 
 按用户动作找到负责状态的代码，再核实调用方。共享组件、协议字段或生命周期改动要检查所有受影响的行。每行给出重点测试，基础检查仍运行全部 JVM 单测。设备条件见[真机指南](device-testing.md)。
 
+[测试矩阵](../tools/maintenance.json)列出各子系统的路径与测试类。[维护指南](maintenance.md)说明如何核实覆盖范围和实测结果。
+
 | 子系统 | 实际路径和边界 | 重点验证 |
 | --- | --- | --- |
 | 文件与授权 | [创建项目](../app/src/main/java/com/galiais/agent/ui/ProjectSheets.kt)与[文件页](../app/src/main/java/com/galiais/agent/ui/FilesScreen.kt)共用选择器，经 [ExternalStorageBridge](../app/src/main/java/com/galiais/agent/engine/fs/ExternalStorageBridge.kt) 取授权，[仓库](../app/src/main/java/com/galiais/agent/engine/fs/UnifiedFileRepository.kt)持有目录、标签与历史。[工具浮层](../app/src/main/java/com/galiais/agent/ui/files/FilesProOverlayHost.kt)按请求使用本地目录。 | ExternalTreeRegressionTest、FileManagerUnitTest、FilesScreenTest、ExternalTreePickerTest |
@@ -16,3 +18,6 @@
 | 手机与桌面桥接 | [移动端](../app/src/main/java/com/galiais/agent/engine/mobile/)、[连接服务](../runtime/computer-use-hub.mjs)、[桌面脚本](../pc-agent/)和[原生端](../pc-agent-native/)分别负责设备动作、配对与传输。 | MobileUseAndParityTest、DesktopParityAndRemoteTest、原生端执行 `go test ./...` |
 | 持续维护 | [系统调度](../app/src/main/java/com/galiais/agent/engine/MaintenanceJobs.kt)、[计划和授权](../app/src/main/java/com/galiais/agent/engine/MaintenanceCoordinator.kt)、[事务状态库](../app/src/main/java/com/galiais/agent/engine/SuperAgentStore.kt)、[文件检查](../runtime/super-maintenance.mjs)。核实[周期与重试](../app/src/main/java/com/galiais/agent/engine/MaintenancePolicy.kt)、失效、费用预留和合并范围。 | MaintenancePolicyTest、MaintenanceStoreTest、SuperAgentDeliveryTest、[巡检回归](../tools/test-super-agent-maintenance.mjs) |
 | 构建与发布 | [Gradle](../app/build.gradle.kts)生成资源、签名和分包。[包校验](../tools/verify-runtime-package.cjs)检查真实 APK。[工作流](../.github/workflows/android.yml)按标签构建。 | SelfBuildClosedLoopTest、[构建指南](building.md)、签名、对齐、产物摘要 |
+| 内容渲染 | [Markdown](../app/src/main/java/com/galiais/agent/ui/Markdown.kt)、[图片](../app/src/main/java/com/galiais/agent/ui/ToolImages.kt)和[差异](../app/src/main/java/com/galiais/agent/ui/DiffView.kt)检查超长内容、缓存与取消。 | MarkdownRichRenderingTest、ToolImagePreviewTest、LargeContentTest |
+| 公共基础 | [共享设置](../app/src/main/java/com/galiais/agent/engine/AppSettings.kt)和[设备运行器](../app/src/androidTest/java/com/galiais/agent/acceptance/DeviceAcceptanceRunner.kt)影响多个模块。 | CoreAuditFixesTest、ChatTopEdgeTest、ArchiveSignatureTest |
+| 工程维护 | [检查入口](../tools/regressions.py)核对技能、测试矩阵和报告。[设备验收](../tools/acceptance.py)核对批次与实际安装包。[版本巡检](../tools/cli-watch.mjs)只读取上游信息。 | [工具回归](../tools/test_regressions.py)、[版本检查](../tools/test-cli-watch.mjs) |

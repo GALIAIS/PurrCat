@@ -1,0 +1,4 @@
+interface:
+  display_name: "PurrCat 工程维护"
+  short_description: "按变更范围安排风险审查、上游检查、测试核对和缺陷复盘"
+  default_prompt: "请使用 $purrcat-maintenance 审查 PurrCat 当前变更，列出有证据的问题、已运行的检查和未测入口。"

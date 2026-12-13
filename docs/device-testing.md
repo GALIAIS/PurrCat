@@ -46,6 +46,8 @@ The gallery captures `from-left.png`, `from-right.png` and `gallery-to-theme.png
 
 ## Build and install
 
+For per-method evidence, use the [maintenance workflow](maintenance.md) to build the isolated APKs with `device-plan`. Add the generated arguments to the instrument command instead of the original class filter and runtime flag. Keep any scenario-specific flags. Pull `device-acceptance/result.json` before starting another run. The `device-report` command checks both installed APKs, the run ID and each requested test result.
+
 Use an isolated application ID to keep the installed application and its data intact:
 
 ```sh

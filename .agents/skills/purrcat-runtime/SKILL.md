@@ -12,4 +12,4 @@ description: 修改 PurrCat 的 CLI 清单、Agent 适配、安装更新、协�
 - **工作区**。核对 Android 授权、挂载记录、启动脚本和服务代次。PRoot 与 Root 独立验证。没有隔离 Root 环境时明确标记未测。复用已有宿主的设备不得替换或停止正式服务。
 - **扩展和连接**。验证配置作用域、未知字段保留、禁用、重载、撤销和恢复。网络测试默认用本地样本与临时用户目录。桌面端变更在 `pc-agent-native` 运行 `go test ./...`，记录实际操作系统。
 
-基础回归运行 `python3 tools/regressions.py check`。运行时变更另在临时 HOME 中执行 `node tools/self-test.mjs`。用独立终端或子进程限制环境变量作用域，结束时清理本次创建的目录和进程。在线下载、真实模型调用和离线模拟的结果分别报告。
+基础回归运行 `python3 tools/regressions.py check`，其中的 Node 自测和专项测试各用临时 HOME。新增历史用例要确保脚本真实执行并核对完成标记。需要检查上游时运行 `node tools/cli-watch.mjs`。更新失败回退到固定版本时，上游状态仍为未知。在线下载、真实模型调用和离线模拟的结果分别报告。

@@ -4954,9 +4954,13 @@ await testAgentConfig();
 await testAgentModelOptions();
 await testStreamCompletion();
 await testConversationImages();
-await testSuperAgentWorktrees();
-await testSuperMaintenance();
-await testClaudeTurnLifecycle();
+async function runRegisteredRegression(file, run) {
+  await run();
+  console.log("REGRESSION_PASS " + file);
+}
+await runRegisteredRegression("tools/test-super-agent-worktrees.mjs", testSuperAgentWorktrees);
+await runRegisteredRegression("tools/test-super-agent-maintenance.mjs", testSuperMaintenance);
+await runRegisteredRegression("tools/test-claude-turn-lifecycle.mjs", testClaudeTurnLifecycle);
 await testPlanProgress();
 await testToolDetails();
 await testDiffCompactCacheAndPerStepUsage();

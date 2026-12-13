@@ -2,7 +2,16 @@
 
 改动前按受影响的入口查阅。每项保留触发条件、遗漏原因、用户可见结果和能捕获它的测试。复发时更新原条目，记录独立复现日期和新证据。涉及闪退、越权或数据损坏的规则立即写入开发规范。其余同因问题在三个不同日期复发时也写入规范。
 
-每节的 JVM 和设备行列出相对 `com.galiais.agent` 和 `com.galiais.agent.acceptance` 的测试方法。检查脚本验证测试仍在，并从单测报告核对 JVM 方法实际执行。设备行只代表必须验收的入口。
+每节的 JVM 和设备行列出相对 `com.galiais.agent` 和 `com.galiais.agent.acceptance` 的测试方法。Node 行列出脚本路径，Python 行列出维护工具测试类和方法。设备行只代表必须验收的入口。
+
+## 维护检查漏报改动和测试缺项
+
+2026-12-13 在独立仓库复现。只暂存的文件和改名显示为零项。移除设备用例的测试注解后引用检查仍然通过。一份仅含 54 个历史用例、声明有跳过的报告也能通过。旧检查仅查同名函数和部分报告，未核对完整测试清单。旧版只检查 Node 脚本是否存在，未核对实际执行。
+
+改动范围取暂存区、工作区、未跟踪文件和指定提交范围的并集。按测试注解建立清单，逐项核对结果。设备验收核对批次、两份 APK 和每个用例的开始与结束状态。上游连接失败时不能将本地固定版本报告为最新。
+
+- Python `RepositoryTest.test_staged_only` `RepositoryTest.test_staged_rename_and_unicode` `RepositoryTest.test_shared_theme` `RepositoryTest.test_registry_does_not_accept_a_helper_or_comment` `RepositoryTest.test_incomplete_suite_cannot_pass` `RepositoryTest.test_skipped_counter_cannot_pass` `RepositoryTest.test_node_needs_completion_and_each_registered_call` `DeviceReportTest.test_stale_packages_mode_and_wrong_target` `DeviceReportTest.test_ignored_failed_truncated_and_duplicate_events`
+- Node `tools/test-cli-watch.mjs` `tools/test-catalog-frames.mjs`
 
 ## 外部文件夹挂载后闪退
 

@@ -139,6 +139,10 @@ jobs:
           bash gradlew :app:testReleaseUnitTest :app:assembleRelease \
             -Pandroid.onlyEnableUnitTestForTheTestedBuildType=false -PsolbraidAbis=arm64-v8a \
             --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8' --stacktrace --console=plain
+          # Older tags may predate the repository regression checker.
+          if [[ "$GITHUB_EVENT_NAME" == push || -f tools/regressions.py ]]; then
+            python3 tools/regressions.py report Release
+          fi
           apk=app/build/outputs/apk/release/app-arm64-v8a-release.apk
           tools="$ANDROID_HOME/build-tools/36.0.0"
           "$tools/apksigner" verify --min-sdk-version 23 --verbose --print-certs "$apk" > "$RUNNER_TEMP/apk-signatures"

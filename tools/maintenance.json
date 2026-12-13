@@ -1,0 +1,214 @@
+{
+  "priority": {
+    "P0": [
+      "engine/fs/*", "engine/AppSettings.kt", "engine/mobile/*", "engine/*Security*", "engine/*Verification*",
+      "engine/SuperAgentStore*", "engine/Maintenance*", "engine/UsbPc*", "app/src/main/AndroidManifest.xml",
+      "runtime/worktree-*", "runtime/safe-file-io*", "runtime/super-maintenance*", "runtime/security-*",
+      "runtime/self-*", "runtime/components.json", ".github/workflows/android.yml", "tools/*signing*",
+      "app/build.gradle.kts", "RootShell.kt", "ManagedRootProcess.kt", "engine/server/*", "runtime/*install*",
+      "runtime/cli-components.mjs", ".github/workflows/maintenance.yml", "tools/regressions.py"
+    ],
+    "P2": ["docs/*", "*.md", ".agents/*", ".github/*template*", "LICENSE"]
+  },
+  "areas": {
+    "文件与授权": {
+      "paths": [
+        "engine/fs/*", "engine/Workspace*", "ui/files/*", "ui/Files*", "ui/ProjectSheets*", "ui/Git*",
+        "ui/Workspace*", "runtime/*file*", "runtime/*mount*", "runtime/workspace-*", "tools/test-file-mount.sh"
+      ],
+      "jvm": [
+        "ExternalTreeRegressionTest", "FileManagerUnitTest", "FsProCapabilitiesTest", "AuditBatch3M5FsTest",
+        "FilesAndEditorUxTest", "ScreenshotFilesTest"
+      ],
+      "device": ["ExternalTreePickerTest", "FilesScreenTest", "StorageRoundTripTest"]
+    },
+    "工作区与编辑": {
+      "paths": [
+        "engine/fs/*", "engine/AppSettings.kt", "engine/Workspace*", "ui/Workspace*", "ui/files/*",
+        "ui/*Editor*", "ui/Syntax*", "ui/CustomSyntax*", "runtime/workspace-*"
+      ],
+      "jvm": ["DirectWorkspacesTest", "FileTransactionAndEditorTest", "ApkAndSyntaxProTest"],
+      "device": ["DirectWorkspaceDeviceTest", "WorkspaceLayoutAcceptanceTest"]
+    },
+    "CLI 与安装": {
+      "paths": [
+        "runtime/components.json", "runtime/cli-*", "runtime/agent-hub.mjs", "runtime/*download*",
+        "runtime/*install*", "runtime/*pi-*", "engine/Cli*", "engine/Agent*", "ui/Agent*", "ui/Cli*",
+        "ui/SettingsEngine*", "tools/*component*", "tools/*cli*", ".github/scripts/*", "runtime/agent-*",
+        "runtime/solbraid-cli.mjs", "tools/prepare-antigravity.cjs"
+      ],
+      "jvm": [
+        "AgentFeedbackTest", "AgentControlCenterTest", "AgentParityModelTest", "AgentProfileAndLinuxEnvTest",
+        "AgentProtocolAdaptationTest", "PiAndUniversalParityTest", "AuditBatch1M1Test", "AuditBatch1M3Test",
+        "AuditBatch1M4Test", "AuditBatch1M5Test", "AuditBatch1M6Test"
+      ],
+      "device": ["AgentChooserTest", "OnDemandRuntimeTest", "AgentFeedbackDeviceTest"]
+    },
+    "对话与委派": {
+      "paths": [
+        "ui/Chat*", "ui/Conversation*", "ui/*Drawer*", "ui/ProgressiveGlassChrome.kt", "ui/*Composer*",
+        "ui/*Activity*", "ui/Timeline*", "ui/Codex*", "ui/Session*", "ui/*Delegation*", "ui/*Question*",
+        "ui/RequestCard*", "ui/*Streaming*", "ui/*ToolImages*", "ui/*Message*", "ui/Command*",
+        "engine/*Engine.kt", "engine/*Protocol*", "engine/Conversation*", "engine/Delegation*", "engine/*Plan*",
+        "engine/*Streaming*", "engine/Model.kt", "engine/*Message*", "engine/*Question*", "engine/ToolDetails*",
+        "runtime/*history*", "runtime/*claude*", "runtime/*codex*", "runtime/*conversation*",
+        "runtime/*session*", "runtime/*delegat*", "runtime/*agent-hub*", "runtime/*plan*",
+        "runtime/*tool-details*", "tools/test-claude-*", "tools/test-audit-batch2-m2-*", "CliRpcConnection.kt",
+        "engine/CodexCollaboration.kt", "engine/DraftAttachmentStore.kt", "engine/TaskResult.kt",
+        "runtime/acp-driver.mjs", "runtime/agy-hidden-router.mjs", "runtime/ai-reviewer.mjs"
+      ],
+      "jvm": [
+        "ActivityStatusTest", "AsyncUserQuestionsTest", "ChatAgentsDrawerModelTest", "ChatComposerAndDraftTest",
+        "ChatEntryPerfTest", "ChatFileLinksTest", "ChatInteractionSuiteTest", "ChatReadingLayoutTest",
+        "CodexCollaborationTest", "ConversationImagesTest", "ConversationListFilterTest",
+        "ConversationRevertRetryEditTest", "DelegationConfigurationTest", "DelegationCoordinatorTest",
+        "DelegationLaunchGuardsTest", "EffortLabelAndTimelineListTest", "ExecutionPlanLifecycleTest",
+        "MessageImageGalleryMathTest", "PlanProgressTest", "StreamingLifecycleTest", "StreamingOutputTest",
+        "SubagentInspectorAllAgentsTest", "TimelineAndCodeReadingTest", "ToolDetailsTest", "ToolImagesTest",
+        "UniversalAgentTurnLifecycleTest", "AuditBatch2M1Test", "AuditBatch2M2AndroidTest",
+        "AuditBatch2M2RuntimeTest", "AuditBatch2M3ChatTest", "AuditBatch2M4Test"
+      ],
+      "device": [
+        "ActivityRowsAcceptanceTest", "ActivityStatusAcceptanceTest", "AsyncQuestionAcceptanceTest",
+        "ChatAcceptanceTest", "ChatImageAcceptanceTest", "ChatTopEdgeTest",
+        "DelegationAcceptanceTest", "ReasoningEffortAcceptanceTest", "ToolDetailsAcceptanceTest",
+        "ToolImagePreviewTest"
+      ]
+    },
+    "内容渲染": {
+      "paths": [
+        "ui/*Markdown*", "ui/*Native*", "ui/*Image*", "ui/*Artifact*", "ui/*Diff*", "ui/*Inline*", "ui/*Code*",
+        "ui/*Preview*", "ui/*Math*", "ui/Sdui*", "ui/PluginSdui*", "engine/*Diff*", "engine/*Artifact*",
+        "engine/*Image*", "ui/TextLineIndex.kt", "runtime/artifact-*"
+      ],
+      "jvm": [
+        "ArtifactInspectionTest", "DiffInspectionTest", "FlagshipUxBenchmarkTest",
+        "InteractiveVisualComponentsTest", "LargeContentTest", "MarkdownRichRenderingTest",
+        "AuditBatch2M3RenderTest"
+      ],
+      "device": ["ChatImageAcceptanceTest", "ToolImagePreviewTest", "ActivityRowsAcceptanceTest"]
+    },
+    "Super Agent": {
+      "paths": [
+        "engine/SuperAgent*", "engine/Ticket*", "engine/Execution*", "ui/SuperAgent*", "ui/Ticket*",
+        "runtime/worktree-*", "runtime/*delegat*", "tools/*super-agent*", "docs/super-agent-*"
+      ],
+      "jvm": ["SuperAgentCoordinatorTest", "DelegationLaunchGuardsTest"],
+      "device": ["SuperAgentDeliveryTest"]
+    },
+    "主题与导航": {
+      "paths": [
+        "ui/Theme*", "ui/*Motion*", "ui/*Color*", "ui/*Yarn*", "ui/*Icon*", "ui/*Components*",
+        "ui/*UiPrimitives*", "ui/GaliaisApp.kt", "ui/*Backdrop*", "ui/*Background*",
+        "ui/ProgressiveGlassChrome.kt", "ui/Sol*", "ui/ds/*", "ui/*RefreshRate*", "ui/*Settings*",
+        "engine/Theme*", "app/src/main/res/*", "app/src/main/assets/*", "docs/design/*", "tools/*frames*",
+        "tools/UiSnapshotCheck.java", "ThemeArtwork.kt", "island/*", "ui/Haptics.kt", "ui/ScrollableItems.kt",
+        "MainActivity.kt", "app/src/catalogBenchmark/*"
+      ],
+      "jvm": [
+        "BackdropFilesTest", "ChoiceGridTest", "DynamicIslandTest", "PerfAndFlickerTest",
+        "RetryPauseRecallAndThemeTest", "SolAtomicComponentsTest", "SolComponentContractTest",
+        "SolDesignSystemTest", "SolDesignV3Test", "ThemeContrastAndDesignTest", "ThemeInlineStyleTest",
+        "UiTransitionAndTabStabilityTest", "YarnGlyphTest", "YarnThemeTest", "AuditBatch2M3IslandTest"
+      ],
+      "device": [
+        "AdaptiveAppearanceAcceptanceTest", "AtomicComponentsAcceptanceTest", "BackdropImportAcceptanceTest",
+        "DesignSystemAcceptanceTest", "DesignV3AcceptanceTest", "GalleryFramesAcceptanceTest",
+        "MotionAcceptanceTest", "YarnLauncherAcceptanceTest", "ChatTopEdgeTest"
+      ]
+    },
+    "环境与终端": {
+      "paths": [
+        "*RuntimeService*", "engine/*Runtime*", "engine/*Linux*", "engine/*Terminal*", "engine/*Ssh*",
+        "engine/*Toolchain*", "ui/*Terminal*", "ui/*Ssh*", "ui/*Linux*", "ui/*Runtime*", "ui/*Toolchain*",
+        "ui/*Environment*", "ui/Sftp*", "runtime/*.sh", "runtime/*vm-*", "runtime/*terminal*",
+        "runtime/*toolchain*", "runtime/*ssh*", "LinuxRuntime.kt", "ManagedRootProcess.kt", "RootShell.kt",
+        "Runtime*.kt", "VmNetworkBroker.kt", "engine/PortForwardManager.kt", "engine/ssh/*",
+        "engine/terminal/*", "runtime/android-network.c", "runtime/dev-tools-hub.mjs", "runtime/distro-ops.mjs",
+        "runtime/env-pty-*", "runtime/guest-mux.mjs", "runtime/oci-*", "runtime/project-deps-*",
+        "runtime/*-vm.cjs", "app/src/main/jniLibs/*", "tools/TOOLCHAIN_TESTING.md", "tools/qemu-x86_64/*"
+      ],
+      "jvm": [
+        "RuntimeKeepAliveTest", "NativeSshTerminalTest", "SshAndTerminalUiLogicTest",
+        "TerminalColorAndLayoutTest", "SolbraidTerminalEngineTest", "ToolchainModelTest",
+        "AuditBatch3M5TermSshTest", "AuditBatch3M1Test"
+      ],
+      "device": ["OnDemandRuntimeTest", "LiveRuntimeAcceptanceTest"]
+    },
+    "提供商与用量": {
+      "paths": [
+        "engine/*Provider*", "engine/Network*", "ui/*Provider*", "ui/Usage*", "ui/Account*",
+        "runtime/*provider*", "runtime/*usage*", "runtime/*account*", "runtime/*gateway*",
+        "runtime/gemini-signatures.mjs"
+      ],
+      "jvm": [
+        "ProviderEndpointTest", "ProviderModelEffortsTest", "ProviderRequestOptionsTest",
+        "ProviderUiComponentsTest", "NetworkResilienceTest", "SettingsAndProviderUiTest",
+        "AccountTierAndModelSyncTest"
+      ],
+      "device": ["ProviderEditorAcceptanceTest"]
+    },
+    "资源库与插件": {
+      "paths": [
+        "engine/Extension*", "ui/*Extension*", "ui/*Plugin*", "plugins/*", "runtime/*extension*",
+        "runtime/*plugin*", "runtime/*mcp*"
+      ],
+      "jvm": ["ExtensionResourceSuiteTest", "SelfEvolvingPluginModelTest"],
+      "device": ["DesignSystemAcceptanceTest"]
+    },
+    "手机与桌面桥接": {
+      "paths": [
+        "engine/mobile/*", "engine/*Computer*", "engine/*Remote*", "engine/*Usb*", "ui/*Mobile*",
+        "ui/*Computer*", "ui/*Remote*", "pc-agent/*", "pc-agent-native/*", "runtime/*computer*",
+        "runtime/*mobile*", "runtime/*ctl*", "tools/test-native-ctl.mjs", "runtime/*ui-tree*",
+        "app/src/main/aidl/*", "engine/server/*", "ui/QrScannerDialog.kt", "runtime/*remote-*",
+        "runtime/security-policy.mjs", "app/src/androidTest/java/com/galiais/agent/displaytest/*"
+      ],
+      "jvm": [
+        "MobileUseAndParityTest", "DesktopParityAndRemoteTest", "ComputerUseModelTest", "MobileServerAndMcpTest"
+      ],
+      "device": []
+    },
+    "持续维护": {
+      "paths": [
+        "engine/Maintenance*", "engine/SuperAgentStore*", "ui/Maintenance*", "runtime/super-maintenance*",
+        "tools/test-super-agent-maintenance*", "docs/super-agent-*"
+      ],
+      "jvm": ["MaintenancePolicyTest", "SuperAgentCoordinatorTest"],
+      "device": ["MaintenanceStoreTest", "SuperAgentDeliveryTest"]
+    },
+    "构建与发布": {
+      "paths": [
+        "*.gradle.kts", "gradle*", "app/*.pro", "app/src/main/AndroidManifest.xml", "ui/SettingsSelfBuild*",
+        "runtime/self-*", "runtime/components.json", ".github/workflows/*", ".github/scripts/*",
+        "tools/*build*", "tools/*runtime*", "tools/*bundle*", "tools/*component*", "docs/building.md",
+        "app/src/main/baseline-prof.txt", "app/src/androidTest/AndroidManifest.xml",
+        "signing.properties.example", "tools/installer-tools.*", "tools/sync-signing-credentials.mjs"
+      ],
+      "jvm": ["SelfBuildClosedLoopTest", "SelfBuildConfigTest", "SelfBuildWatchdogHardeningTest"],
+      "device": ["ArchiveSignatureTest"]
+    },
+    "工程维护": {
+      "paths": [
+        "AGENTS.md", "GEMINI.md", "CLAUDE.md", "LESSONS.md", "docs/*", ".agents/*", ".github/*", "tools/*.py",
+        "tools/test-*.mjs", "tools/maintenance.json", "tools/self-test.mjs", "tools/*cli*", ".gitignore",
+        "*.md", ".claude/*", ".gitattributes", "LICENSE", "tools/device-acceptance-receiver.mjs"
+      ],
+      "jvm": [],
+      "device": []
+    },
+    "公共基础": {
+      "paths": [
+        "engine/AppSettings.kt", "engine/Json.kt", "ui/Debug*", "app/src/debug/*", "app/src/designTools/*",
+        "app/src/androidTest/*/DeviceAcceptanceRunner.kt", "app/src/androidTest/*/IsolatedTestDisplay.kt",
+        "Common.kt", "GaliaisApplication.kt", "engine/debug/*", "ui/AboutLegalScreens.kt",
+        "ui/ModeSelectionScreen.kt", "runtime/debug-hub.mjs", "runtime/vendor-*"
+      ],
+      "jvm": [
+        "CoreAuditFixesTest", "DebugToolboxTest", "AuditBatch3M6DebugTest", "AuditBatch4M1Test",
+        "AuditBatch4M2Test", "AuditBatch4M3Test", "AuditBatch4M4Test", "AuditBatch4M5Test", "AuditBatch4M6Test"
+      ],
+      "device": ["ChatTopEdgeTest", "ArchiveSignatureTest"]
+    }
+  }
+}

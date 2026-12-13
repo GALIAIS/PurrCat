@@ -1,0 +1,87 @@
+name: Maintenance
+
+on:
+  pull_request:
+  push:
+    branches: ['**']
+  schedule:
+    - cron: '25 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: maintenance-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  regression:
+    name: Project regression
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407
+        with:
+          packages: 'platforms;android-36 build-tools;36.0.0'
+      - name: Check changes, rules, Node and Android tests
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        shell: bash
+        run: |
+          args=()
+          if [[ -n "$BASE" && ! "$BASE" =~ ^0+$ ]]; then
+            git cat-file -e "$BASE^{commit}" || git fetch --no-tags origin "$BASE"
+            args=(--base "$BASE")
+          elif git rev-parse --verify HEAD^ >/dev/null 2>&1; then
+            args=(--base HEAD^)
+          fi
+          python3 tools/regressions.py check "${args[@]}"
+      - name: Summarize checks and outstanding device coverage
+        if: always()
+        run: |
+          python3 tools/regressions.py summary >> "$GITHUB_STEP_SUMMARY"
+
+  desktop:
+    name: Native desktop
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - working-directory: pc-agent-native
+        run: go test ./...
+
+  upstream:
+    name: Read-only CLI watch
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - run: |
+          node tools/cli-watch.mjs | tee "$RUNNER_TEMP/upstream.json"
+        shell: bash
+      - if: always()
+        run: |
+          jq -r '.rows[] | "- \(.id)  \(.pinned // "on-demand") → \(.upstream // "unknown")  \(.status)"' "$RUNNER_TEMP/upstream.json" >> "$GITHUB_STEP_SUMMARY"
+          if jq -e '.rows[] | select(.status == "update")' "$RUNNER_TEMP/upstream.json" >/dev/null; then
+            echo "::warning::Review CLI updates and protocol changes before changing pins."
+          fi
