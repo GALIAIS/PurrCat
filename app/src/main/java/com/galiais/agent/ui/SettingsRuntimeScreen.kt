@@ -338,13 +338,13 @@ fun RuntimeSettingsScreen(
                 ChannelStatusRow(
                     title = "Codex CLI",
                     ok = runtime.ready && codexVer != null,
-                    detail = codexVer ?: if (runtime.ready) "已连接" else "未连接",
+                    detail = codexVer ?: if (runtime.ready) "未安装或未加载" else "未连接",
                 )
                 Hairline(Modifier.padding(start = 38.dp))
                 ChannelStatusRow(
                     title = "Claude Code",
                     ok = runtime.ready && claudeVer != null,
-                    detail = claudeVer ?: if (runtime.ready) "已连接" else "未连接",
+                    detail = claudeVer ?: if (runtime.ready) "未安装或未加载" else "未连接",
                 )
                 Hairline(Modifier.padding(start = 38.dp))
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -373,6 +373,7 @@ fun RuntimeSettingsScreen(
                         val st = cliStates[id]
                         val text = when {
                             st == null -> "$label —"
+                            st.missing -> "$label 未安装"
                             st.pendingRestart -> "$label ${st.installedVersion} · 待重启"
                             st.updateAvailable && !st.latestVersion.isNullOrBlank() -> "$label ${st.currentVersion} → ${st.latestVersion}"
                             st.currentVersion.isNotBlank() -> "$label ${st.currentVersion}"
@@ -436,7 +437,7 @@ fun RuntimeSettingsScreen(
                                     checks += Triple(
                                         "环境组件完整度",
                                         curEnv.fullyInstalled,
-                                        if (curEnv.fullyInstalled) "Ubuntu、Node 和 3 个内置 CLI 已就绪" else "尚有组件未安装，启动环境将自动补齐",
+                                        if (curEnv.fullyInstalled) "Ubuntu 和共享工具已就绪" else "尚有组件未安装，启动环境将自动补齐",
                                     )
                                     val spaceOk = curEnv.freeSpaceBytes >= 1_000_000_000L
                                     checks += Triple(
@@ -463,28 +464,32 @@ fun RuntimeSettingsScreen(
                                             hubOk,
                                             if (hubOk) "在线" else "通道异常，建议点击上方「重启环境」恢复",
                                         )
-                                        val claudeProbe = runCatching {
-                                            app.runtime.requestObject(EngineKind.CLAUDE, "session/list", jsonOf("limit" to 1, "offset" to 0))
+                                        if (!cliStates["claude"]?.currentVersion.isNullOrBlank()) {
+                                            val claudeProbe = runCatching {
+                                                app.runtime.requestObject(EngineKind.CLAUDE, "session/list", jsonOf("limit" to 1, "offset" to 0))
+                                            }
+                                            claudeProbe.onSuccess { res ->
+                                                val activeCnt = res.arr("activeSessions").length()
+                                                checks += Triple(
+                                                    "Claude Code 会话桥接",
+                                                    true,
+                                                    if (activeCnt > 0) "在线 · $activeCnt 个活跃 SDK 会话" else "在线 · 就绪",
+                                                )
+                                            }.onFailure { err ->
+                                                checks += Triple("Claude Code 会话桥接", false, "异常：${err.message}")
+                                            }
                                         }
-                                        claudeProbe.onSuccess { res ->
-                                            val activeCnt = res.arr("activeSessions").length()
-                                            checks += Triple(
-                                                "Claude Code 会话桥接",
-                                                true,
-                                                if (activeCnt > 0) "在线 · $activeCnt 个活跃 SDK 会话" else "在线 · 就绪",
-                                            )
-                                        }.onFailure { err ->
-                                            checks += Triple("Claude Code 会话桥接", false, "异常：${err.message}")
+                                        if (!cliStates["codex"]?.currentVersion.isNullOrBlank()) {
+                                            val codexProbe = runCatching {
+                                                app.runtime.requestObject(EngineKind.CODEX, "thread/list", jsonOf("limit" to 1))
+                                            }
+                                            codexProbe.onSuccess {
+                                                checks += Triple("Codex 会话通道", true, "在线 · 就绪")
+                                            }.onFailure { err ->
+                                                checks += Triple("Codex 会话通道", false, "异常：${err.message}")
+                                            }
                                         }
-                                        val codexProbe = runCatching {
-                                            app.runtime.requestObject(EngineKind.CODEX, "thread/list", jsonOf("limit" to 1))
-                                        }
-                                        codexProbe.onSuccess {
-                                            checks += Triple("Codex 会话通道", true, "在线 · 就绪")
-                                        }.onFailure { err ->
-                                            checks += Triple("Codex 会话通道", false, "异常：${err.message}")
-                                        }
-                                        if (hubOk) {
+                                        if (hubOk && !cliStates["antigravity"]?.currentVersion.isNullOrBlank()) {
                                             val agyProbe = runCatching {
                                                 app.runtime.hubRequest("agents/status", jsonOf("agentId" to "antigravity"), timeoutMs = 15_000)
                                             }
@@ -499,7 +504,7 @@ fun RuntimeSettingsScreen(
                                                     when {
                                                         !errText.isNullOrBlank() -> "异常：$errText"
                                                         installed -> "在线 · ${ver ?: "已就绪"}"
-                                                        else -> "未检测到内置 agy 可执行文件"
+                                                        else -> "未检测到 Antigravity"
                                                     },
                                                 )
                                             }.onFailure { err ->
@@ -713,7 +718,7 @@ fun RuntimeSettingsScreen(
         )
         "reset" -> MaintenanceDialog(
             title = "重置工作区与会话？",
-            body = "备份项目后清空工作区、会话与登录状态，保留系统与内置 CLI；备份失败则取消。",
+            body = "备份项目后清空工作区、会话与登录状态，保留系统。备份失败时取消重置。",
             keyword = "重置",
             options = listOf("完成后启动环境" to true),
             confirm = "确认重置",

@@ -582,12 +582,14 @@ fun UsageScreen(
             agentQuotasJson = fastQuotas
         }
     }
-    LaunchedEffect(runtime.ready, mainTab, manualRefresh, accountVersion) {
+    val codexConnected = runtime.engineInfo?.has("codex") == true
+    val claudeConnected = runtime.engineInfo?.has("claude") == true
+    LaunchedEffect(runtime.ready, mainTab, manualRefresh, accountVersion, codexConnected, claudeConnected) {
         if (!runtime.ready || mainTab != "overview") return@LaunchedEffect
         val accountChanged = UsageScreenCache.lastAccountVersion != accountVersion
         val forceLive = manualRefresh > 0 || accountChanged
         kotlinx.coroutines.coroutineScope {
-            launch {
+            if (codexConnected) launch {
                 try {
                     val limits = app.conversations.codex.rateLimits()
                     UsageScreenCache.codexLimits = limits
@@ -596,7 +598,7 @@ fun UsageScreen(
                     throw cancel
                 } catch (_: Exception) {}
             }
-            launch {
+            if (claudeConnected) launch {
                 try {
                     val claudeKey = app.conversations.conversations.value.keys.firstOrNull { it.engine == EngineKind.CLAUDE }
                         ?: app.conversations.summaries.value.firstOrNull { it.key.engine == EngineKind.CLAUDE }?.key

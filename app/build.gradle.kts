@@ -11,13 +11,12 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-/** 把 runtime/ 平台脚本与校验过的 Claude Agent SDK 打包到 assets/galiais/runtime。 */
+/** 把平台脚本与共享运行组件打包到 assets/galiais/runtime。 */
 abstract class RuntimeAssetsTask : DefaultTask() {
     @get:InputFile abstract val generator: RegularFileProperty
     @get:InputFile abstract val helper: RegularFileProperty
     @get:InputDirectory abstract val runtime: DirectoryProperty
     @get:InputDirectory abstract val pcAgentNative: DirectoryProperty
-    @get:InputFile abstract val claudeSdk: RegularFileProperty
     @get:InputFile abstract val officialPlan: RegularFileProperty
     @get:InputFiles abstract val terminalArchives: ConfigurableFileCollection
     @get:OutputDirectory abstract val outputDirectory: DirectoryProperty
@@ -26,12 +25,12 @@ abstract class RuntimeAssetsTask : DefaultTask() {
     @TaskAction fun generate() {
         val nodeCmd = if (System.getProperty("os.name").lowercase().contains("win")) "node.exe" else "node"
         operations.exec {
-            commandLine(nodeCmd, generator.get().asFile, runtime.get().asFile, claudeSdk.get().asFile, outputDirectory.get().asFile)
+            commandLine(nodeCmd, generator.get().asFile, runtime.get().asFile, officialPlan.get().asFile.parentFile, outputDirectory.get().asFile)
         }
     }
 }
 
-/** 将全量离线预置的 Ubuntu 24.04 根系统与官方原生 CLI 按 ABI 打包进分包 APK 的 jniLibs。 */
+/** 将离线 Ubuntu 24.04 根系统与共享工具 按 ABI 打包进分包 APK 的 jniLibs。 */
 val requestedAbis = (findProperty("solbraidAbis") as? String)
     ?.split(",")
     ?.map { it.trim() }
@@ -88,9 +87,6 @@ abstract class VerifyRuntimePackageTask : DefaultTask() {
 val componentManifest = rootProject.layout.projectDirectory.file("runtime/components.json")
 val componentConfig = JsonSlurper().parseText(providers.fileContents(componentManifest).asText.get()) as? Map<*, *>
     ?: error("Invalid runtime component manifest")
-val sdkConfig = componentConfig["sdk"] as? Map<*, *> ?: error("Missing Claude SDK component")
-val sdkArchive = sdkConfig["archive"] as? String ?: error("Missing Claude SDK archive")
-require(Regex("[a-zA-Z0-9][a-zA-Z0-9._-]*").matches(sdkArchive)) { "Invalid Claude SDK archive name" }
 val planConfig = componentConfig["plan"] as? Map<*, *> ?: error("Missing official Plan component")
 val planArchive = planConfig["archive"] as? String ?: error("Missing official Plan archive")
 require(Regex("[a-zA-Z0-9][a-zA-Z0-9._-]*").matches(planArchive)) { "Invalid official Plan archive name" }
@@ -100,7 +96,6 @@ val prepareRuntimeAssets by tasks.registering(RuntimeAssetsTask::class) {
     helper.set(rootProject.layout.projectDirectory.file("tools/component-manifest.cjs"))
     runtime.set(rootProject.layout.projectDirectory.dir("runtime"))
     pcAgentNative.set(rootProject.layout.projectDirectory.dir("pc-agent-native"))
-    claudeSdk.set(rootProject.layout.projectDirectory.file("downloads/runtime/$sdkArchive"))
     officialPlan.set(rootProject.layout.projectDirectory.file("downloads/runtime/$planArchive"))
     terminalArchives.from((componentConfig["terminal"] as? List<*>)?.map { raw ->
         val archive = (raw as? Map<*, *>)?.get("archive") as? String ?: error("Missing terminal archive")

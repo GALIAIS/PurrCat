@@ -21,6 +21,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -356,11 +357,24 @@ class AgentHubController(val repo: ConversationRepository) {
     fun isInstalled(agentId: String): Boolean {
         val m = AgentCatalog.find(agentId)
         if (m != null) {
-            if (m.protocol.isNative) return true
-            return statusesFlow.value[agentId]?.let { it.installed && it.error == null && !it.installing } == true
+            return statusesFlow.value[AgentCatalog.baseEngineOf(agentId)]?.let { it.installed && it.error == null && !it.installing } == true
         }
         val host = repo.extensions.hostPlugins.value
         return !host.safeMode && host.drivers.any { it.id == agentId && it.executable }
+    }
+
+    internal fun applyCliStatus(state: CliUpdateState) {
+        if (state.id !in setOf("codex", "claude", "antigravity")) return
+        statusesFlow.update { statuses ->
+            val current = statuses[state.id] ?: AgentRuntimeStatus(state.id)
+            val next = current.copy(
+                installed = state.currentVersion.isNotBlank() && (!state.pendingRestart || current.installed),
+                version = state.currentVersion.ifBlank { null },
+                installing = state.installing && state.currentVersion.isBlank(),
+                error = if (state.currentVersion.isNotBlank()) null else current.error,
+            )
+            if (next == current && state.id in statuses) statuses else statuses + (state.id to next)
+        }
     }
 
     private fun buildNetworkPayload(override: DownloadNetworkConfig? = null): JSONObject {
@@ -1234,7 +1248,7 @@ class AgentHubController(val repo: ConversationRepository) {
             "codex" -> {
                 val hasRunning = repo.conversations.value.values.any { it.summary.key.engine == EngineKind.CODEX && it.running }
                 if (!hasRunning && runtime.snapshot.value.ready) {
-                    runCatching { runtime.reloadSingleEngine(clean, failRuntimeOnError = false) }
+                    runCatching { runtime.reloadSingleEngine(clean) }
                 }
                 repo.codex.notifyAccountChanged()
                 repo.scope.launch {
@@ -1244,7 +1258,7 @@ class AgentHubController(val repo: ConversationRepository) {
             "claude" -> {
                 val hasRunning = repo.conversations.value.values.any { it.summary.key.engine == EngineKind.CLAUDE && it.running }
                 if (!hasRunning && runtime.snapshot.value.ready) {
-                    runCatching { runtime.reloadSingleEngine(clean, failRuntimeOnError = false) }
+                    runCatching { runtime.reloadSingleEngine(clean) }
                 }
                 repo.claude.notifyAccountChanged()
                 repo.scope.launch {

@@ -131,7 +131,7 @@ data class AgentInstallSpec(
     val requiredCommands: List<String> = emptyList(),
 ) {
     fun previewCommand(): String = when (strategy) {
-        "builtin" -> "内置组件，随运行环境安装"
+        "builtin" -> "按需下载并校验官方组件"
         "npm" -> "npm install --prefix ~/.galiais/npm-global -g ${packageName.orEmpty()}"
         else -> command.orEmpty()
     }
@@ -262,6 +262,7 @@ data class AgentManifest(
     val profileId: String? = null,
 ) {
     val engineKind: EngineKind get() = EngineKind(id, name)
+    val managedCli: Boolean get() = builtIn && install.strategy == "builtin"
 
     fun toJson(): JSONObject = JSONObject()
         .put("schemaVersion", 1)
@@ -388,7 +389,7 @@ data class CliAuthStatus(
     val raw: String = "",
 )
 
-/** 应用内置的三大原生 Agent。 */
+/** 内置适配清单。所有 Agent 由用户选择安装。 */
 object BuiltInAgents {
     val CODEX = AgentManifest(
         id = "codex",
@@ -398,7 +399,7 @@ object BuiltInAgents {
         accentHex = 0xFF10A37F,
         protocol = AgentProtocol.CODEX_NATIVE,
         builtIn = true,
-        preinstalled = true,
+        preinstalled = false,
         homepage = "https://github.com/openai/codex",
         install = AgentInstallSpec(strategy = "builtin"),
         capabilities = AgentCapabilities.CODEX,
@@ -412,7 +413,7 @@ object BuiltInAgents {
         accentHex = 0xFFD97757,
         protocol = AgentProtocol.CLAUDE_NATIVE,
         builtIn = true,
-        preinstalled = true,
+        preinstalled = false,
         homepage = "https://code.claude.com",
         install = AgentInstallSpec(strategy = "builtin"),
         capabilities = AgentCapabilities.CLAUDE,
@@ -426,7 +427,7 @@ object BuiltInAgents {
         accentHex = 0xFF4285F4,
         protocol = AgentProtocol.ACP,
         builtIn = true,
-        preinstalled = true,
+        preinstalled = false,
         homepage = "https://antigravity.google",
         install = AgentInstallSpec(
             strategy = "builtin",

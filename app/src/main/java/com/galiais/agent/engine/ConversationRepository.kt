@@ -548,6 +548,10 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                                 if (runtime.isServiceReady) notify("同步自定义服务商失败：${error.message}")
                             }
                             if (!runtime.isServiceReady) return@launch
+                            try { cliUpdates.refresh() }
+                            catch (cancel: CancellationException) { throw cancel }
+                            catch (error: Exception) { Log.w("GALIAIS", "读取本地 Agent 安装状态失败", error) }
+                            if (!runtime.isServiceReady) return@launch
                             try { hub.configureAndProbe() }
                             catch (cancel: CancellationException) { throw cancel }
                             catch (error: Exception) {
@@ -741,6 +745,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                 val nativeEngines = listOf<EngineAdapter>(codex, claude) + cloneEngines
                 val nativeEngineIds = nativeEngines.mapTo(HashSet()) { it.kind.id }
                 for (engine in nativeEngines) {
+                    if (!hub.isInstalled(engine.kind.id)) continue
                     if (!runtime.snapshot.value.ready || !runtime.isServiceReady) return@launch
                     val previous = conversationsFlow.value
                     val listed = try {
@@ -2534,6 +2539,8 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                 "agent-hub" -> { hub.reset(); envSsh.resetRuntimeState() }
                 else -> if (event.engine.isCodexFamily || event.engine.isClaudeFamily) adapter(event.engine).reset()
             }
+            val disconnected = event.params.optBoolean("disconnected")
+            if (disconnected) cliUpdates.engineDisconnected(channel)
             fun affected(kind: EngineKind) = restartAffects(event.engine, kind)
             requestsFlow.value = requestsFlow.value.filterNot { affected(it.engine) }
             flushAllStreamingDeltas()
@@ -2546,12 +2553,14 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                 update(key) { it.copy(running = false, activeTurnId = null, loaded = false,
                     items = it.items.map { item -> item.finishStreaming(System.currentTimeMillis()) },
                     loadingEarlier = false, historyCursor = null) }
-                upsertItem(key, TimelineItem.Notice("engine-restarted", "引擎已重启，请核对上一轮执行结果", error = true))
+                upsertItem(key, TimelineItem.Notice("engine-restarted",
+                    if (disconnected) "引擎已断开，请在 Agent 管理页重新加载" else "引擎已重启，请核对上一轮执行结果", error = true))
             }
         } else {
             if (channel == "gateway" || channel == "codex") syncProviderConfigurations(force = true)
             if (channel == "gateway") hub.configureAndProbe()
             if (channel == "agent-hub") {
+                cliUpdates.refresh()
                 hub.configureAndProbe()
                 envSsh.syncAllOnReady()
                 extensions.syncNow()
@@ -2581,6 +2590,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     internal suspend fun syncProviderConfigurations(force: Boolean = false) {
         if (!runtime.snapshot.value.ready) return
         syncProvidersNow(force)
+        if (runtime.snapshot.value.engineInfo?.has("codex") != true) return
         val st = settings.state.value
         val groups = st.routingGroups.filter { it.targets.isNotEmpty() }.mapNotNull { st.provider(it.virtualProviderId) }
         val allProviders = st.providers + groups

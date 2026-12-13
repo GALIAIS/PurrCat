@@ -167,7 +167,7 @@ fun SettingsScreen(app: GaliaisApplication, modifier: Modifier, onNavigate: (Str
     }
     val agentsSummary = remember(installedAgents) {
         buildString {
-            append("已安装 ${installedAgents.size} 个 · ")
+            if (installedAgents.isEmpty()) append("按需安装 Agent") else append("已安装 ${installedAgents.size} 个 · ")
             append(installedAgents.take(3).joinToString("、") { it.name })
         }
     }

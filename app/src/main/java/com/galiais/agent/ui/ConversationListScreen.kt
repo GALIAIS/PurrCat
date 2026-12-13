@@ -101,11 +101,15 @@ fun ConversationListScreen(
     onConsumePendingAddProject: () -> Unit = {},
     onOpenDirectory: (String) -> Unit = {},
     onOpenSuperAgentSettings: (() -> Unit)? = null,
+    onOpenAgents: () -> Unit = {},
 ) {
     val runtime by app.runtime.snapshot.collectAsState()
     val environment by app.runtime.environment.collectAsState()
     val summaries by app.conversations.summaries.collectAsState()
     val hubStatuses by app.conversations.hub.statuses.collectAsState()
+    val available = remember(hubStatuses) {
+        AgentCatalog.baseOnly().filter { hubStatuses[it.id]?.let { s -> s.installed && s.error == null } == true }
+    }
     val requests by app.conversations.requests.collectAsState()
     val tickets by app.superAgent.tickets.collectAsState()
     val loading by app.conversations.loading.collectAsState()
@@ -155,7 +159,7 @@ fun ConversationListScreen(
     var query by rememberSaveable { mutableStateOf("") }
     var selectedFilter by rememberSaveable { mutableStateOf(FILTER_ALL) }
     val activeFilterOrSearch = query.isNotBlank() || selectedFilter != FILTER_ALL
-    var expandedLists by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
+    var expandedLists by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
     val duplicateProjectNames = remember(summaries, settings.projects) {
         (settings.projects.asSequence() + summaries.asSequence().mapNotNull { it.cwd })
             .map { it.trim().trimEnd('/').ifEmpty { "/" } }.distinct()
@@ -519,6 +523,25 @@ fun ConversationListScreen(
                     }
                 }
 
+                if (runtime.ready && initialSyncDone && available.isEmpty()) {
+                    item(key = "agent-setup") {
+                        CrispCard(onClick = onOpenAgents) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("选择要安装的 Agent", style = SolTheme.typography.titleSmall, color = G.ink)
+                                Text("按需下载。编辑文件和使用终端无需安装 Agent。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    AgentCatalog.baseOnly().forEach { agent ->
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            AgentAppIcon(engine = agent.engineKind, size = 20.dp)
+                                            Text(agent.name, style = SolTheme.typography.labelSmall, color = G.ink)
+                                        }
+                                    }
+                                }
+                                CompactActionButton("选择安装", primary = true, onClick = onOpenAgents)
+                            }
+                        }
+                    }
+                }
                 if (!showAttentionStrip && linkedRequests.isNotEmpty()) {
                     item(key = "linked-approvals", contentType = "linked_approvals") {
                         ApprovalCardContainer(badgeText = "${linkedRequests.size} 个请求等待确认") {
@@ -656,17 +679,15 @@ fun ConversationListScreen(
                     runtime.ready &&
                     initialSyncDone &&
                     !loading &&
-                    summaries.isEmpty() &&
+                    summaries.isEmpty() && available.isNotEmpty() &&
                     query.isBlank() &&
                     selectedFilter == FILTER_ALL &&
                     settings.projects.size <= 1 &&
                     settings.projects.all { it == DEFAULT_WORKSPACE }
                 ) {
                     item {
-                        val agyManifest = AgentCatalog.find("antigravity")
-                        val hasAntigravity = agyManifest != null && (agyManifest.preinstalled || hubStatuses["antigravity"]?.installed == true)
                         EmptyWorkspaceWelcome(
-                            showAntigravity = hasAntigravity,
+                            agents = available,
                             onLaunch = { engine ->
                                 creating = PendingCreate(settings.defaultCwd, engine = engine)
                             },
@@ -802,7 +823,7 @@ fun ConversationListScreen(
                             if (hasMore && !activeFilterOrSearch) {
                                 item(key = "project-more-$dir", contentType = "project_more") {
                                     CompactActionButton(text = if (showAll) "收起" else "展开其余 ${sessions.size - visibleCount} 个会话", ghost = true, onClick = {
-                                        expandedLists = ArrayList(if (showAll) expandedLists - dir else expandedLists + dir)
+                                        expandedLists = if (showAll) expandedLists - dir else expandedLists + dir
                                     })
                                 }
                             }
@@ -860,6 +881,7 @@ fun ConversationListScreen(
         NewConversationSheet(
             app = app,
             initial = request,
+            onOpenAgents = onOpenAgents,
             onDismiss = { creating = null },
             onCreated = { key ->
                 request.referenceFile?.let { file -> app.conversations.putInitialDraft(key, "@$file ") }
@@ -964,7 +986,7 @@ fun ConversationListScreen(
 }
 
 @Composable
-private fun EmptyWorkspaceWelcome(showAntigravity: Boolean = false, onLaunch: (EngineKind) -> Unit) {
+private fun EmptyWorkspaceWelcome(agents: List<com.galiais.agent.engine.AgentManifest>, onLaunch: (EngineKind) -> Unit) {
     Column(
         modifier = Modifier.fillMaxWidth().padding(top = 24.dp, bottom = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -979,24 +1001,12 @@ private fun EmptyWorkspaceWelcome(showAntigravity: Boolean = false, onLaunch: (E
             )
         }
         Spacer(Modifier.height(4.dp))
-        QuickEngineCard(
-            engine = EngineKind.CODEX,
-            title = "使用 Codex",
-            subtitle = "代码执行、审查与运行中引导",
-            onClick = { onLaunch(EngineKind.CODEX) },
-        )
-        QuickEngineCard(
-            engine = EngineKind.CLAUDE,
-            title = "使用 Claude Code",
-            subtitle = "计划模式、权限分级与会话分支",
-            onClick = { onLaunch(EngineKind.CLAUDE) },
-        )
-        if (showAntigravity) {
+        agents.forEach { agent ->
             QuickEngineCard(
-                engine = EngineKind.of("antigravity"),
-                title = "使用 Antigravity",
-                subtitle = "思考强度、五档权限与产物工作台",
-                onClick = { onLaunch(EngineKind.of("antigravity")) },
+                engine = agent.engineKind,
+                title = "使用 ${agent.name}",
+                subtitle = agent.description,
+                onClick = { onLaunch(agent.engineKind) },
             )
         }
     }
@@ -1425,6 +1435,7 @@ fun TextInputDialog(title: String, initial: String, onDismiss: () -> Unit, onCon
 private fun NewConversationSheet(
     app: GaliaisApplication,
     initial: PendingCreate,
+    onOpenAgents: () -> Unit,
     onDismiss: () -> Unit,
     onCreated: (ConversationKey) -> Unit,
 ) {
@@ -1432,18 +1443,27 @@ private fun NewConversationSheet(
     val hubStatuses by app.conversations.hub.statuses.collectAsState()
     val hostPlugins by app.extensions.hostPlugins.collectAsState()
     val installedAgents = remember(settings.customAgents, settings.agentProfiles, hubStatuses, hostPlugins, initial.engine) {
-        val builtins = AgentCatalog.all().filter { it.preinstalled || AgentCatalog.isClonedProfile(it.id) || hubStatuses[it.id]?.installed == true }.map { it.engineKind }
+        val builtins = AgentCatalog.all().filter { hubStatuses[AgentCatalog.baseEngineOf(it.id)]?.let { s -> s.installed && s.error == null } == true }.map { it.engineKind }
         val pluginDrivers = if (hostPlugins.safeMode) emptyList() else hostPlugins.drivers
             .filter { it.executable && builtins.none { b -> b.id == it.id } }
             .map { EngineKind(it.id, it.name) }
-        val list = builtins + pluginDrivers
-        if (initial.engine != null && initial.engine !in list) list + initial.engine else list
+        builtins + pluginDrivers
     }
-    val startEngine = initial.engine ?: EngineKind.CODEX
+    if (installedAgents.isEmpty()) {
+        GaliaisConfirmDialog(
+            title = "尚无可用的 Agent",
+            message = "请先在 Agent 管理中安装需要的 Agent。",
+            confirmText = "选择安装",
+            onConfirm = { onDismiss(); onOpenAgents() },
+            onDismiss = onDismiss,
+        )
+        return
+    }
+    val startEngine = initial.engine?.takeIf { it in installedAgents } ?: installedAgents.first()
     var engine by remember { mutableStateOf(startEngine) }
     LaunchedEffect(installedAgents) {
         if (engine !in installedAgents) {
-            engine = installedAgents.firstOrNull() ?: EngineKind.CODEX
+            engine = installedAgents.first()
         }
     }
     var providerId by remember(startEngine, settings.codexProviderId, settings.claudeProviderId, settings.agentProviders) {

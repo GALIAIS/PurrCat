@@ -263,7 +263,7 @@ class CoreAuditFixesTest {
         assertEquals("Antigravity", BuiltInAgents.ANTIGRAVITY.name)
         assertEquals(listOf("codex", "claude", "antigravity", "pi"), BuiltInAgents.ALL.map { it.id })
         assertTrue(BuiltInAgents.ALL.all { it.builtIn })
-        assertTrue(listOf(BuiltInAgents.CODEX, BuiltInAgents.CLAUDE, BuiltInAgents.ANTIGRAVITY).all { it.preinstalled })
-        assertTrue(!BuiltInAgents.PI.preinstalled)
+        assertTrue(BuiltInAgents.ALL.none { it.preinstalled })
+        assertEquals(listOf("codex", "claude", "antigravity"), BuiltInAgents.ALL.filter { it.managedCli }.map { it.id })
     }
 }

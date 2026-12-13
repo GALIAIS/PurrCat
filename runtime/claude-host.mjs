@@ -30,6 +30,7 @@ import {
 } from "./agent-control.mjs";
 net.setDefaultAutoSelectFamilyAttemptTimeout?.(500);
 let installation = await resolveCliInstallation("claude");
+if (!installation.version) throw new Error("请先安装 Claude Code");
 let sdkDirectory = installation.sdkDirectory;
 let executable = installation.binary;
 let sdk;
@@ -44,6 +45,7 @@ try {
 } catch (loadErr) {
   if (!installation.bundled) {
     const bundledInst = bundledCliInstallation("claude");
+    if (!bundledInst.bundled) throw loadErr;
     fallbackWarning = `已更新的 Claude Code SDK · ${installation.version} 加载失败，已自动回退至内置版本 · ${bundledInst.version}：${loadErr?.message || loadErr}`;
     installation = bundledInst;
     sdkDirectory = installation.sdkDirectory;
@@ -1100,6 +1102,7 @@ async function verifyInstallationOrFallback() {
   } catch (err) {
     if (!installation.bundled) {
       const bundledInst = bundledCliInstallation("claude");
+    if (!bundledInst.bundled) throw loadErr;
       fallbackWarning = `已更新的 Claude Code · ${installation.version} 自检失败，已自动回退至内置版本 · ${bundledInst.version}：${err?.message || err}`;
       installation = bundledInst;
       sdkDirectory = installation.sdkDirectory;

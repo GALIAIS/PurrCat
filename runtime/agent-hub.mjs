@@ -63,6 +63,7 @@ import {createDebugHub} from "./debug-hub.mjs";
 import * as profileMgr from "./profile-manager.mjs";
 import * as distroOps from "./distro-ops.mjs";
 import * as ociPull from "./oci-pull.mjs";
+import {workspaceExec, workspaceSearch} from "./workspace-service.mjs";
 import {applyClaudeProviderEnv, createCliUpdater, resolveCliInstallation, bundledCliInstallation, cliPathDirectories} from "./cli-components.mjs";
 import * as extSync from "./extension-sync.mjs";
 import * as worktreeMgr from "./worktree-manager.mjs";
@@ -159,12 +160,13 @@ let gatewayConfig = {port: 0, token: ""};
 let networkConfig = normalizeDownloadNetwork();
 async function resolveAntigravityWithFallback() {
   const inst = await resolveCliInstallation("antigravity");
-  if (inst.bundled) return inst;
+  if (inst.bundled || !inst.version) return inst;
   try {
     await execFileAsync(inst.binary, ["--version"], {timeout: 15_000, maxBuffer: 65_536});
     return inst;
   } catch (err) {
     const fallback = bundledCliInstallation("antigravity");
+    if (!fallback.bundled) return {...fallback, warning: "Antigravity 启动检查失败，请重新安装"};
     return {...fallback, warning: `已更新的 Antigravity CLI · ${inst.version} 自检失败，已自动回退至内置版本 · ${fallback.version}：${err?.message || err}`};
   }
 }
@@ -173,7 +175,9 @@ let antigravityInstallation = await resolveAntigravityWithFallback();
 let CLI_DIRECTORIES = await cliPathDirectories();
 
 async function hotReloadAntigravityCli() {
-  antigravityInstallation = await resolveAntigravityWithFallback();
+  const next = await resolveAntigravityWithFallback();
+  if (!next.version || next.warning) throw new Error(next.warning || "Antigravity 未能启动");
+  antigravityInstallation = next;
   CLI_DIRECTORIES = await cliPathDirectories();
   for (const [mid, m] of manifests.entries()) {
     if (!isAgyEngine(m)) continue;
@@ -474,7 +478,7 @@ async function resolveBinary(manifest) {
 
 async function probeAgent(manifest) {
   const id = manifest.id;
-  const bin = await resolveBinary(manifest);
+  const bin = isAgyEngine(manifest) && !antigravityInstallation.version ? null : await resolveBinary(manifest);
   const running = [...drivers.values()].some(drv => drv.agentId === id && !drv.closed && (drv.child || drv.activeProcs?.size > 0));
   let activeSessions = 0;
   for (const s of sessions.values()) if (s.agentId === id) activeSessions++;
@@ -5333,7 +5337,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         for (const m of params.manifests) {
           if (!m || typeof m.id !== "string" || !SAFE_AGENT_ID_RE.test(m.id)) continue;
           if (isAllowedAgy(m)) {
-            manifests.set(m.id, {...m, protocol: "acp", preinstalled: true,
+            manifests.set(m.id, {...m, protocol: "acp", preinstalled: false,
               install: {...m.install, strategy: "builtin", binaryPath: antigravityInstallation.binary},
               launch: {...m.launch, command: antigravityInstallation.binary, args: Array.isArray(m.launch?.args) && m.launch.args.length ? m.launch.args : ["acp"],
                 authLoginCommand: "'" + antigravityInstallation.binary.replace(/'/g, "'\\''") + "' acp --login"}});
@@ -5428,7 +5432,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       const rawManifest = params.manifest || manifests.get(targetId);
       if (!rawManifest) throw new Error(`未找到 Agent 清单：${targetId}`);
       if (rawManifest.preinstalled === true || rawManifest.install?.strategy === "builtin" || isAgyEngine(rawManifest)) {
-        throw new Error("CLI 已内置，请使用检查更新或恢复内置版本");
+        throw new Error("请在 Agent 管理页安装或更新此 CLI");
       }
       const manifest = isPiEngine(rawManifest)
         ? {
@@ -5477,7 +5481,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       const manifest = params.manifest || manifests.get(targetId);
       if (!manifest) throw new Error(`未找到 Agent 清单：${targetId}`);
       if (manifest.preinstalled === true || manifest.install?.strategy === "builtin" || isAgyEngine(manifest)) {
-        throw new Error("CLI 已内置，不支持卸载");
+        throw new Error("此 CLI 不支持通过包管理器卸载");
       }
       let ownOp = null;
       if (!packageOperation) {
@@ -5499,6 +5503,8 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       }
     }
 
+    case "workspace/exec": return workspaceExec(params, baseEnv(null, null));
+    case "workspace/search": return workspaceSearch(params, baseEnv(null, null));
     case "cli/status": return cliUpdater.status();
     case "cli/check": return cliUpdater.check(params);
     case "cli/install": {

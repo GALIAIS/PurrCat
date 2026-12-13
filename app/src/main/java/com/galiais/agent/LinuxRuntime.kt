@@ -73,7 +73,7 @@ data class EnvironmentStatus(
     val loading: Boolean = true,
     val legacyBackupPresent: Boolean = false,
 ) {
-    val fullyInstalled: Boolean get() = chrootInstalled && vmProvisioned && codexInstalled && claudeInstalled && antigravityInstalled
+    val fullyInstalled: Boolean get() = chrootInstalled && vmProvisioned
     val totalUsedBytes: Long get() = chrootBytes + cacheBytes + appCacheBytes
 
     /** 返回指定模式是否已安装，避免切换模式后巡检尚未返回时界面误闪「安装运行环境」。 */
@@ -221,19 +221,13 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
 
     /** 无需提权即可安全扫描环境组件状态与真实已分配磁盘块大小（跳过符号链接与不可读目录）。 */
     fun inspect(): EnvironmentStatus {
-        val nlib = RuntimeCheckpoint.activeNativeDirectory(context, mode)
         val chrootOk = File(root, ".galiais-ready").isFile
         val vmOk = vmProvisioned
         val sshOk = chrootOk && File(root, "etc/ssl/certs/ca-certificates.crt").isFile
-        val rootProvisioned = !isProot && chrootOk && vmOk
-        val codexOk = File(nlib, "libbin_codex.so").isFile &&
-            File(nlib, "libbin_codex_code_mode_host.so").isFile &&
-            (rootProvisioned || (symlinkOrFileExists(File(root, "opt/galiais-codex/usr/lib/chatgpt/resources/codex")) &&
-                symlinkOrFileExists(File(root, "opt/galiais-codex/usr/lib/chatgpt/resources/codex-code-mode-host"))))
-        val claudeOk = File(nlib, "libbin_claude.so").isFile &&
-            (rootProvisioned || symlinkOrFileExists(File(root, "opt/galiais-codex/claude/current/claude")))
-        val antigravityOk = File(nlib, "libbin_antigravity.so").isFile &&
-            (rootProvisioned || symlinkOrFileExists(File(root, "opt/galiais-codex/usr/lib/chatgpt/resources/agy")))
+        fun installed(id: String) = File(root, "home/agent/.galiais/cli/$id/active.json").isFile
+        val codexOk = installed("codex")
+        val claudeOk = installed("claude")
+        val antigravityOk = installed("antigravity")
         val daemonSock = symlinkOrFileExists(daemonSocketFile)
         val chrootBytes = if (root.exists()) allocatedBytes(root) else 0L
         val vmBytes = if (workspace.exists()) allocatedBytes(workspace) else 0L
@@ -706,7 +700,6 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
             extractTarGzNonRoot(File(runtimeAssetsDir, spec.getString("archive")), target, control, strip)
             check(runCommand(verify, control, 60).code == 0) { "$prefix 解压后文件校验失败" }
         }
-        unpackVerified("sdk", "claude-sdk-files.sha256", "claude-sdk", 1)
         unpackVerified("plan", "official-plan-files.sha256", "official-plan", 0)
     }
 

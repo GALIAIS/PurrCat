@@ -159,12 +159,14 @@ function canConnect(sockPath) {
 
 async function resolveCodexBinaryWithFallback() {
   const inst = await resolveCliInstallation("codex");
+  if (!inst.version) throw new Error("请先安装 Codex");
   try {
     fs.accessSync(inst.binary, fs.constants.X_OK);
     return inst.binary;
   } catch {
     if (!inst.bundled) {
       const fallback = bundledCliInstallation("codex");
+      if (!fallback.bundled) throw new Error("Codex 启动失败，请检查安装");
       return fallback.binary;
     }
     return inst.binary;

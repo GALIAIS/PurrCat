@@ -147,7 +147,7 @@ fun AboutSettingsScreen(
             }
         }
 
-        SectionLabel("内置 Agent 版本")
+        SectionLabel("推荐安装版本")
         CrispCard {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 AgentVersionRow("Codex", BuildConfig.BUNDLED_CODEX_VERSION)

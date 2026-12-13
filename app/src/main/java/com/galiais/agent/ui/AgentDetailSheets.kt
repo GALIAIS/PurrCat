@@ -139,15 +139,25 @@ fun UniversalAgentDetailScreen(
 
     val navSettled = rememberNavTransitionSettled(key = "agent-detail:$agentId")
 
-    LaunchedEffect(runtime.ready, agentId, refreshTick, authCompletedVersion, authState?.done, settings.hasAntigravityKey, selectedProviderId, navSettled) {
+    LaunchedEffect(runtime.ready, installed, agentId, refreshTick, authCompletedVersion, authState?.done, settings.hasAntigravityKey, selectedProviderId, navSettled) {
         if (runtime.ready) {
             if (!navSettled) return@LaunchedEffect
+            if (!installed) {
+                if (status == null || refreshTick != appliedRefresh || app.conversations.hub.statusExpired(agentId)) {
+                    try {
+                        if (manifest.managedCli) app.conversations.cliUpdates.refresh()
+                        app.conversations.hub.refreshStatuses(agentId)
+                    } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+                    catch (error: Exception) { app.conversations.notify(error.message ?: "读取安装状态失败") }
+                }
+                return@LaunchedEffect
+            }
             loadingDetail = true
             try {
                 val tick = refreshTick
                 val version = authCompletedVersion
                 val forceRefresh = tick != appliedRefresh || app.conversations.hub.needsAuthRefresh(agentId, version)
-                val needStatusProbe = status == null || forceRefresh || app.conversations.hub.statusExpired(agentId)
+                val needStatusProbe = forceRefresh || app.conversations.hub.statusExpired(agentId)
                 coroutineScope {
                     val statusDef = if (needStatusProbe) async { runCatching { app.conversations.hub.refreshStatuses(agentId) } } else null
                     val authDef = async { runCatching { app.conversations.hub.queryAuthStatus(agentId) }.getOrNull() }
@@ -229,18 +239,17 @@ fun UniversalAgentDetailScreen(
                             TagPill(if (isAgy) "Antigravity 原生" else manifest.protocol.badge, fg = accent, bg = tint)
                         }
                     }
-                    val builtInReady = manifest.preinstalled && runtime.ready && status?.error == null
                     TagPill(
                         text = when {
-                            installing -> "安装中…"
+                            installing -> "安装中"
                             status?.error != null -> "启动失败"
-                            (installed || builtInReady) && status?.running == true -> "运行中"
-                            installed || builtInReady -> "已连接"
-                            !runtime.ready && manifest.preinstalled -> "待启动"
+                            installed && status.running -> "运行中"
+                            installed -> "已连接"
+                            !runtime.ready && manifest.managedCli -> "待启动"
                             else -> "未安装"
                         },
-                        fg = if (status?.error != null) G.danger else if (installed || builtInReady) G.success else if (installing) G.warning else G.inkMuted,
-                        bg = if (status?.error != null) G.dangerTint else if (installed || builtInReady) G.successTint else if (installing) G.warningTint else G.surfaceSubtle,
+                        fg = if (status?.error != null) G.danger else if (installed) G.success else if (installing) G.warning else G.inkMuted,
+                        bg = if (status?.error != null) G.dangerTint else if (installed) G.successTint else if (installing) G.warningTint else G.surfaceSubtle,
                     )
                 }
                 Spacer(Modifier.height(8.dp))
@@ -252,9 +261,9 @@ fun UniversalAgentDetailScreen(
                 status?.binaryPath?.let {
                     Text("路径：$it", style = SolTextRole.CodeCaption.style(), color = G.inkSubtle, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                if (status?.showInstallationProgress == true) {
+                if (status?.showInstallationProgress(manifest) == true) {
                     Spacer(Modifier.height(12.dp))
-                    AgentInstallProgressView(status)
+                    AgentInstallProgressView(manifest, status)
                 }
                 (status?.installError ?: status?.error)?.let {
                     Spacer(Modifier.height(8.dp))
@@ -262,13 +271,13 @@ fun UniversalAgentDetailScreen(
                 }
                 Spacer(Modifier.height(12.dp))
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (installing) {
+                    if (installing && !manifest.managedCli) {
                         val cancelling = status.installation?.phase == com.galiais.agent.engine.AgentInstallPhase.CANCELLING
                         SecondaryPillButton(if (cancelling) "取消中…" else "取消安装", enabled = !cancelling && runtime.ready, danger = true, onClick = {
                             app.conversations.launchOperation("取消安装失败") { app.conversations.hub.cancelInstall(agentId) }
                         })
                     } else {
-                        if (!manifest.preinstalled && !installed) {
+                        if (!manifest.managedCli && !installed) {
                             PrimaryPillButton("安装 ${manifest.name}", enabled = runtime.ready, onClick = {
                                 app.conversations.launchOperation("安装 ${manifest.name} 失败") {
                                     app.conversations.hub.install(manifest)
@@ -276,7 +285,7 @@ fun UniversalAgentDetailScreen(
                                 }
                             })
                         }
-                        if (!manifest.preinstalled && installed) {
+                        if (!manifest.managedCli && installed) {
                             SecondaryPillButton("更新", enabled = runtime.ready, onClick = {
                                 app.conversations.launchOperation("更新 ${manifest.name} 失败") {
                                     app.conversations.hub.install(manifest)
@@ -296,7 +305,7 @@ fun UniversalAgentDetailScreen(
             }
             }
 
-            if (logs.isNotEmpty() && (status?.showInstallationProgress == true || !status?.installError.isNullOrBlank())) {
+            if (logs.isNotEmpty() && (status?.showInstallationProgress(manifest) == true || !status?.installError.isNullOrBlank())) {
                 item(key = "detail-install-logs") {
                 CrispCard(background = G.codeBg, borderColor = G.codeBorder, padding = PaddingValues(12.dp)) {
                     androidx.compose.runtime.key(installing, status.installError != null) {
@@ -310,8 +319,8 @@ fun UniversalAgentDetailScreen(
                 }
             }
 
-            if (manifest.preinstalled) {
-                item(key = "detail-cli-update") { CrispCard { CliUpdateControls(app, agentId) } }
+            if (manifest.managedCli) {
+                item(key = "detail-cli-update") { CrispCard { CliUpdateControls(app, AgentCatalog.baseEngineOf(agentId)) } }
             }
 
             if (isPi) {

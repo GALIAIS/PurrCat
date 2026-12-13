@@ -11,7 +11,7 @@ import {
   parseLastHttpResponseHeaders,
 } from "../runtime/resumable-download.mjs";
 
-const CURL_BIN = "/opt/galiais-codex/usr/lib/chatgpt/resources/curl";
+const CURL_BIN = process.env.CURL_BIN ?? "curl";
 
 async function startTestServer(payload, {dropOncePerRange = false, ignoreRange = false} = {}) {
   let dropsLeft = dropOncePerRange ? 8 : 0;
@@ -83,7 +83,7 @@ async function runTests() {
       cachedBytes: 94 * 1024 * 1024,
       totalBytes: 119 * 1024 * 1024,
     });
-    assert.ok(errMsg.includes("断点缓存") && errMsg.includes("94.0 MB"));
+    assert.ok(errMsg.includes("已缓存") && errMsg.includes("继续下载") && errMsg.includes("94.0 MB"));
 
     // 3. 10 MB 4-stream parallel Range download + simulated mid-stream drop + resume + mirror failover + SHA-256
     const bigPayload = crypto.randomBytes(10 * 1024 * 1024);

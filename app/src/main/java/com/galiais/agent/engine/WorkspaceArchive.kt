@@ -187,7 +187,7 @@ object WorkspaceArchive {
     }
 
     /** 备份成功落盘后才允许重置；原生文件通道避免 RPC 帧大小截断大型项目。 */
-    fun backupBeforeVmReset(context: Context, codexConn: CliRpcConnection, projectPaths: List<String>, mode: String) {
+    fun backupBeforeVmReset(context: Context, hubConnection: CliRpcConnection, projectPaths: List<String>, mode: String) {
         val pending = pendingBackup(context, mode)
         check(!pending.exists()) { "已有尚未恢复的项目备份，请先重新启动环境完成恢复" }
         val dirs = (projectPaths + DEFAULT_WORKSPACE)
@@ -207,9 +207,8 @@ object WorkspaceArchive {
             add("--"); addAll(existingDirs)
         }
         try {
-            val result = codexConn.request("command/exec", jsonOf(
+            val result = hubConnection.request("workspace/exec", jsonOf(
                 "command" to JSONArray(cmd), "cwd" to "/home/agent", "timeoutMs" to 120_000,
-                "sandboxPolicy" to jsonOf("type" to "dangerFullAccess"),
             ), 125_000).get() as? org.json.JSONObject
             check(result?.optInt("exitCode", -1) == 0) { "项目打包失败，已取消重置：${result?.optString("stderr").orEmpty().takeLast(600)}" }
             check(source.isFile && source.length() > 0) { "项目备份未生成，已取消重置" }
@@ -230,7 +229,7 @@ object WorkspaceArchive {
     }
 
     /** 旧备份未记录模式，必须由用户明确选择恢复目标后迁移。 */
-    fun restoreLegacyBackup(context: Context, codexConn: CliRpcConnection, mode: String) {
+    fun restoreLegacyBackup(context: Context, hubConnection: CliRpcConnection, mode: String) {
         val legacy = File(context.filesDir, "workspace-backups/pending-reset-restore.tgz")
         check(legacy.isFile) { "旧版备份已不存在" }
         val pending = pendingBackup(context, mode)
@@ -243,11 +242,11 @@ object WorkspaceArchive {
             atomic.finishWrite(output)
         } catch (error: Exception) { atomic.failWrite(output); throw error }
         check(legacy.renameTo(File(legacy.parentFile, "legacy-source-$mode-${newId()}.tgz"))) { "无法归档旧备份；原文件仍保留" }
-        restoreAfterVmResetIfNeeded(context, codexConn, mode)
+        restoreAfterVmResetIfNeeded(context, hubConnection, mode)
     }
 
     /** 只恢复同一运行模式的备份，已有文件保留，失败时保留待恢复快照并阻止继续启动。 */
-    fun restoreAfterVmResetIfNeeded(context: Context, codexConn: CliRpcConnection, mode: String): Boolean {
+    fun restoreAfterVmResetIfNeeded(context: Context, hubConnection: CliRpcConnection, mode: String): Boolean {
         val pending = pendingBackup(context, mode)
         if (!pending.isFile) return false
         val tmpTar = "/tmp/galiais-restore-${newId()}.tgz"
@@ -257,10 +256,9 @@ object WorkspaceArchive {
         try {
             check(extracted.mkdir()) { "无法创建恢复暂存目录" }
             pending.inputStream().use { input -> staging.outputStream().use { output -> input.copyTo(output); output.fd.sync() } }
-            val result = codexConn.request("command/exec", jsonOf(
+            val result = hubConnection.request("workspace/exec", jsonOf(
                 "command" to JSONArray(listOf("tar", "--no-same-owner", "-xzf", tmpTar, "-C", guestDirectory)),
                 "cwd" to "/home/agent", "timeoutMs" to 120_000,
-                "sandboxPolicy" to jsonOf("type" to "dangerFullAccess"),
             ), 125_000).get() as? org.json.JSONObject
             check(result?.optInt("exitCode", -1) == 0) { "项目恢复失败；备份已保留，请重新启动后重试：${result?.optString("stderr").orEmpty().takeLast(600)}" }
             mergeRestoredDirectory(extracted, File(LinuxRuntime(context, mode).root, "home/agent"))

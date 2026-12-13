@@ -62,7 +62,7 @@ class LiveRuntimeAcceptanceTest {
             until("安全模式记录", { checkpointPrefs.getString("rejected", null) != null })
             check(RuntimeCheckpoint.activeNativeDirectory(app, mode).name.startsWith("native-"))
             val native = RuntimeCheckpoint.activeNativeDirectory(app, mode)
-            check(File(native, "libbin_node.so").length() > 0 && File(native, "libbin_codex_code_mode_host.so").length() > 0)
+            check(File(native, "libbin_node.so").length() > 0 && File(native, "libbin_rg.so").length() > 0)
             record("nativeBaselineRestored")
         } else if (phase == "resume") {
             until("恢复正常版本", { !RuntimeCheckpoint(app, mode).useBaseline })
@@ -70,6 +70,7 @@ class LiveRuntimeAcceptanceTest {
             record("installedRuntimeRestored")
         } else {
             until("健康版本记录", { checkpointPrefs.getString("healthy", null) != null && checkpointPrefs.getString("rejected", null) == null })
+            check(runtime.snapshot.value.engineInfo?.has("codex") == true) { "请先安装 Codex 再运行模型恢复验收" }
             app.settings.trust("/home/agent/workspace")
             val key = repo.create(EngineKind.CODEX, "/home/agent/workspace")
             prefs.edit().putString("thread-$mode", key.id).commit()
@@ -79,6 +80,7 @@ class LiveRuntimeAcceptanceTest {
             val gateway = runtime.gatewayEndpoint
             for (channel in listOf("gateway", "codex", "claude", "agent-hub")) {
                 val infoKey = if (channel == "agent-hub") "agentHub" else channel
+                if (channel == "claude" && runtime.snapshot.value.engineInfo?.has(channel) != true) continue
                 val generation = runtime.snapshot.value.engineInfo?.getJSONObject(infoKey)?.getString("galiaisGeneration")
                 val root = if (mode == "proot") "linux-proot" else "linux"
                 val pid = File(app.filesDir, "$root/home/agent/.galiais/mux/$channel.pid").readText().trim()

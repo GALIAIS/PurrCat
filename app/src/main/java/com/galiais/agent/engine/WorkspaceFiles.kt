@@ -5,7 +5,6 @@ import androidx.compose.runtime.Immutable
 
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Dispatchers
-import android.util.Base64
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.fs.FileRef
 import com.galiais.agent.engine.fs.FileScope
@@ -38,28 +37,24 @@ data class GitCommit(
 
 data class GitOverview(val isRepo: Boolean, val statusText: String, val diffs: List<FileDiff>)
 
-/**
- * 本地 Linux 工作区操作门面：
- * - 文件读写优先直通 [UnifiedFileRepository] 统一安全事务引擎（支持 8KB 二进制魔数守卫、三段 GBK/UTF-16 编码探测、原子保权保软链写回，彻底告别全量 Base64 传输）；
- * - 命令执行、模糊搜索与 Git 视图仍通过 Codex app-server 提供原生支持。
- */
+/** Linux 文件通过统一文件服务读写。命令、搜索和 Git 由独立的工作区服务执行。 */
 class WorkspaceFiles(private val runtime: RuntimeClient, private val environment: EnvSshRepository) {
     private fun check(path: String) = require(path.startsWith("/") && !path.contains('\u0000') && path.split('/').none { it == ".." }) { "路径无效" }
 
-    private fun fileManager(): UnifiedFileRepository? = (runtime.app as? GaliaisApplication)?.fileManager
+    private val fm: UnifiedFileRepository get() = (runtime.app as GaliaisApplication).fileManager
 
     private fun refFor(path: String): FileRef = FileRef(FileScope.LINUX_WORKSPACE, path)
 
-    suspend fun list(path: String): List<FileEntry> {
+    suspend fun list(path: String): List<FileEntry> = withContext(Dispatchers.IO) {
         check(path)
-        return runtime.requestObject(EngineKind.CODEX, "fs/readDirectory", jsonOf("path" to path)).arr("entries").objects()
-            .map { FileEntry(it.optString("fileName"), path.trimEnd('/') + "/" + it.optString("fileName"), it.optBoolean("isDirectory")) }
+        fm.list(FileScope.LINUX_WORKSPACE, path, includeHidden = true)
+            .map { FileEntry(it.name, it.path, it.isDirectory) }
             .sortedWith(compareBy<FileEntry> { !it.directory }.thenBy { it.name.lowercase() })
     }
 
     suspend fun isSymbolicLink(path: String): Boolean {
         check(path)
-        return runtime.requestObject(EngineKind.CODEX, "fs/getMetadata", jsonOf("path" to path)).getBoolean("isSymlink")
+        return fm.stat(refFor(path)).isSymlink
     }
 
     suspend fun read(path: String, limit: Int = 256 * 1024): FilePreview {
@@ -73,70 +68,50 @@ class WorkspaceFiles(private val runtime: RuntimeClient, private val environment
             "bmp" -> "image/bmp"
             else -> null
         }
-        val fm = fileManager()
-        if (fm != null) {
-            val ref = refFor(path)
-            val node = fm.stat(ref)
-            require(!node.isDirectory) { "无法按文件读取目录" }
-            if (imgMime != null && node.size in 1L..(8L * 1024 * 1024)) {
-                val imgBytes = fm.stageReadableFile(ref, maxBytes = 8L * 1024 * 1024).readBytes()
-                if (imgBytes.isNotEmpty()) return FilePreview.Image(imgBytes, imgMime)
-            }
-            val head = fm.readHeaderBytes(ref, 8192)
-            if (TextCodec.looksBinary(head)) {
-                return FilePreview.Binary(node.size.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
-            }
-            val (doc, _) = fm.readTextDocument(ref, maxBytes = limit.toLong())
-            return FilePreview.Text(doc.text, doc.truncated || node.size > limit.toLong())
+        val ref = refFor(path)
+        val node = fm.stat(ref)
+        require(!node.isDirectory) { "无法按文件读取目录" }
+        if (imgMime != null && node.size in 1L..(8L * 1024 * 1024)) {
+            return FilePreview.Image(readBytes(path), imgMime)
         }
-        val bytes = Base64.decode(runtime.requestObject(EngineKind.CODEX, "fs/readFile", jsonOf("path" to path)).optString("dataBase64"), Base64.DEFAULT)
-        if (imgMime != null && bytes.isNotEmpty() && bytes.size <= 8 * 1024 * 1024) {
-            return FilePreview.Image(bytes, imgMime)
+        if (TextCodec.looksBinary(fm.readHeaderBytes(ref, 8192))) {
+            return FilePreview.Binary(node.size.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
         }
-        val head = bytes.copyOf(minOf(bytes.size, limit))
-        if (TextCodec.looksBinary(head)) return FilePreview.Binary(bytes.size)
-        val doc = TextCodec.decodeBytes(head, totalBytes = bytes.size.toLong(), truncated = bytes.size > limit)
-        return FilePreview.Text(doc.text, bytes.size > limit)
+        val (doc, _) = fm.readTextDocument(ref, maxBytes = limit.toLong())
+        return FilePreview.Text(doc.text, doc.truncated || node.size > limit.toLong())
     }
 
     suspend fun readBytes(path: String, maxBytes: Int = 8 * 1024 * 1024): ByteArray {
         check(path)
-        val fm = fileManager()
-        if (fm != null) {
-            val ref = refFor(path)
-            val node = fm.stat(ref)
-            require(!node.isDirectory) { "无法按文件读取目录" }
-            require(node.size <= maxBytes.toLong()) { "文件大小不能超过 ${maxBytes / (1024 * 1024)} MB" }
-            return fm.stageReadableFile(ref, maxBytes = maxBytes.toLong()).readBytes()
+        require(maxBytes > 0) { "读取上限无效" }
+        return fm.withViewerDescriptor(refFor(path), maxBytes.toLong()) { fd ->
+            val length = android.system.Os.fstat(fd).st_size.coerceAtMost(maxBytes.toLong()).toInt()
+            val bytes = ByteArray(length)
+            var offset = 0
+            while (offset < length) {
+                val count = android.system.Os.read(fd, bytes, offset, length - offset)
+                if (count <= 0) break
+                offset += count
+            }
+            if (offset == length) bytes else bytes.copyOf(offset)
         }
-        val raw = Base64.decode(runtime.requestObject(EngineKind.CODEX, "fs/readFile", jsonOf("path" to path)).optString("dataBase64"), Base64.DEFAULT)
-        require(raw.size <= maxBytes) { "文件大小不能超过 ${maxBytes / (1024 * 1024)} MB" }
-        return raw
     }
 
-    suspend fun writeBytes(path: String, bytes: ByteArray, maxBytes: Int = 8 * 1024 * 1024) {
+    suspend fun writeBytes(path: String, bytes: ByteArray, maxBytes: Int = 8 * 1024 * 1024) = withContext(Dispatchers.IO) {
         check(path)
         require(bytes.size <= maxBytes) { "文件超过 ${maxBytes / (1024 * 1024)} MB，无法直接传入工作区" }
-        val fm = fileManager()
-        if (fm != null) {
-            val tmp = File.createTempFile("ws-write-", ".tmp", runtime.app.cacheDir)
-            try {
-                tmp.writeBytes(bytes)
-                fm.writeLocalFileTo(refFor(path), tmp)
-                return
-            } finally {
-                tmp.delete()
-            }
-        }
-        val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
-        runtime.requestObject(EngineKind.CODEX, "fs/writeFile", jsonOf("path" to path, "dataBase64" to b64))
+        val tmp = File.createTempFile("ws-write-", ".tmp", runtime.app.cacheDir)
+        try {
+            tmp.writeBytes(bytes)
+            fm.writeLocalFileTo(refFor(path), tmp)
+            Unit
+        } finally { tmp.delete() }
     }
 
     suspend fun writePreviewToOriginal(path: String, content: String) {
         check(path)
         val cap = 4L * 1024 * 1024
         require(content.toByteArray(Charsets.UTF_8).size <= cap) { "文件超过 4 MiB，无法原位保存" }
-        val fm = requireNotNull(fileManager()) { "文件服务不可用" }
         val ref = refFor(path)
         val (original, _) = fm.readTextDocument(ref, maxBytes = cap)
         check(!original.truncated) { "原文件超过 4 MiB，请使用分页代码编辑器" }
@@ -144,30 +119,31 @@ class WorkspaceFiles(private val runtime: RuntimeClient, private val environment
     }
 
     suspend fun write(path: String, content: String) {
-        val bytes = content.toByteArray(Charsets.UTF_8)
-        require(bytes.size <= 4 * 1024 * 1024) { "文件超过 4 MB，不支持在线保存" }
-        val fm = fileManager()
-        if (fm != null) {
-            val ref = refFor(path)
-            val existing = runCatching { fm.readTextDocument(ref, maxBytes = 256 * 1024).first }.getOrNull()
-            val enc = existing?.encoding ?: TextEncoding.UTF_8
-            val eol = existing?.lineEnding ?: LineEnding.LF
-            fm.writeTextDocument(ref, content, enc, eol)
-            return
-        }
-        writeBytes(path, bytes)
+        check(path)
+        require(content.toByteArray(Charsets.UTF_8).size <= 4 * 1024 * 1024) { "文件超过 4 MB，不支持在线保存" }
+        val ref = refFor(path)
+        val existing = try { fm.readTextDocument(ref, maxBytes = 256 * 1024).first }
+            catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+            catch (_: Exception) { null }
+        fm.writeTextDocument(ref, content, existing?.encoding ?: TextEncoding.UTF_8, existing?.lineEnding ?: LineEnding.LF)
     }
 
     suspend fun createDirectory(path: String) {
         check(path)
-        runtime.requestObject(EngineKind.CODEX, "fs/createDirectory", jsonOf("path" to path, "recursive" to true))
+        val result = exec(listOf("mkdir", "-p", "--", path), "/")
+        check(result.exitCode == 0) { result.stderr.ifBlank { "无法创建目录" } }
     }
 
-    suspend fun remove(path: String, recursive: Boolean = true) {
+    suspend fun remove(path: String, recursive: Boolean = true) = withContext(Dispatchers.IO) {
         check(path)
         val normalized = path.trimEnd('/').ifEmpty { "/" }
         require(normalized !in setOf("/", "/home", "/home/agent", DEFAULT_WORKSPACE)) { "不允许删除系统或默认工作区根目录" }
-        runtime.requestObject(EngineKind.CODEX, "fs/remove", jsonOf("path" to normalized, "recursive" to recursive, "force" to false))
+        val ref = refFor(normalized)
+        fm.assertWriteAllowed(ref.scope, normalized)
+        if (!recursive && fm.stat(ref).isDirectory) {
+            val result = exec(listOf("rmdir", "--", normalized), "/")
+            check(result.exitCode == 0) { result.stderr.ifBlank { "无法删除目录" } }
+        } else fm.delete(ref)
     }
 
     suspend fun rename(oldPath: String, newPath: String) {
@@ -177,6 +153,10 @@ class WorkspaceFiles(private val runtime: RuntimeClient, private val environment
         val dst = newPath.trimEnd('/').ifEmpty { "/" }
         require(src !in setOf("/", "/home", "/home/agent", DEFAULT_WORKSPACE)) { "不允许重命名系统或默认工作区根目录" }
         if (src == dst) return
+        withContext(Dispatchers.IO) {
+            fm.assertWriteAllowed(FileScope.LINUX_WORKSPACE, src)
+            fm.assertWriteAllowed(FileScope.LINUX_WORKSPACE, dst)
+        }
         val parent = src.substringBeforeLast('/', "").ifEmpty { "/" }
         val checkExists = exec(listOf("test", "-e", dst), parent, timeoutMs = 8_000)
         require(checkExists.exitCode != 0) { "目标名称已存在：${dst.substringAfterLast('/')}" }
@@ -184,14 +164,10 @@ class WorkspaceFiles(private val runtime: RuntimeClient, private val environment
         require(res.exitCode == 0) { res.stderr.ifBlank { res.stdout }.trim().ifBlank { "重命名失败" } }
     }
 
-    /** 利用官方 Codex fuzzyFileSearch 在工作区内跨目录模糊搜索文件。 */
+    /** 在工作区内跨目录模糊搜索文件。 */
     suspend fun fuzzySearch(query: String, root: String): List<FuzzyMatch> {
         check(root)
-        val result = runtime.requestObject(
-            EngineKind.CODEX,
-            "fuzzyFileSearch",
-            jsonOf("query" to query, "roots" to JSONArray().put(root), "cancellationToken" to null),
-        )
+        val result = runtime.hubRequest("workspace/search", jsonOf("query" to query, "cwd" to root))
         return result.arr("files").objects().map {
             FuzzyMatch(path = it.optString("path"), fileName = it.optString("file_name"))
         }.filter { it.path.isNotBlank() }
@@ -201,17 +177,15 @@ class WorkspaceFiles(private val runtime: RuntimeClient, private val environment
     suspend fun exec(command: List<String>, cwd: String, timeoutMs: Int = 30_000): CommandResult {
         check(cwd)
         require(command.isNotEmpty()) { "命令不能为空" }
-        val result = runtime.requestObject(
-            EngineKind.CODEX,
-            "command/exec",
+        val result = runtime.hubRequest(
+            "workspace/exec",
             jsonOf(
                 "command" to JSONArray(command),
                 "cwd" to cwd,
                 "env" to environment.effectiveEnvironment(cwd),
                 "timeoutMs" to timeoutMs,
                 "outputBytesCap" to 256 * 1024,
-                "sandboxPolicy" to jsonOf("type" to "dangerFullAccess"),
-            ),
+            ), timeoutMs = timeoutMs.toLong() + 5000,
         )
         return CommandResult(
             exitCode = result.optInt("exitCode", -1),

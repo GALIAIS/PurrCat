@@ -189,6 +189,7 @@
     "plan-progress.mjs",
     "session-images.mjs",
     "agent-hub.mjs",
+    "workspace-service.mjs",
     "safe-file-io.mjs",
     "acp-driver.mjs",
     "pi-rpc-driver.mjs",
@@ -220,6 +221,8 @@
     "toolchain-versions.mjs",
     "project-deps-hub.mjs",
     "worktree-manager.mjs",
+    "worktree-verification.mjs",
+    "super-maintenance.mjs",
     "guest-mux.mjs",
     "agent-model-options.mjs",
     "agent-config.mjs",
@@ -245,7 +248,7 @@
         "name": "libbin_antigravity.so",
         "size": 318395368,
         "sha256": "7d562636369fb1106e2149c7dc20bfa63e4ef23a8e689acd3bd67aacc4a19e3b",
-        "source": "offline"
+        "source": "download"
       },
       {
         "name": "libpayload_tools.so",
@@ -257,19 +260,19 @@
         "name": "libbin_claude.so",
         "size": 327739136,
         "sha256": "da5e5a2b886c5d1322ceaeb7f187007f7fb43bed5420e570d8de7f136d2f9efb",
-        "source": "offline"
+        "source": "download"
       },
       {
         "name": "libbin_codex_code_mode_host.so",
         "size": 61925720,
         "sha256": "0142e06abfe1f2d4003d8821794dadba9b02011253ba891b9e9760580e3760b5",
-        "source": "offline"
+        "source": "download"
       },
       {
         "name": "libbin_codex.so",
         "size": 296758304,
         "sha256": "84ca8a7c07da3efff57c517d4e7936b73c6297d6be744c2281acebcd48de82f8",
-        "source": "offline"
+        "source": "download"
       },
       {
         "name": "libbin_node.so",
@@ -337,7 +340,7 @@
         "name": "libbin_antigravity.so",
         "size": 338625512,
         "sha256": "1cb441ddb6f4dd38e8c3a1e1bf1e11b9509da7a2deac5d1e9bba9de27111a608",
-        "source": "offline"
+        "source": "download"
       },
       {
         "name": "libpayload_tools.so",
@@ -349,19 +352,19 @@
         "name": "libbin_claude.so",
         "size": 305488744,
         "sha256": "b76dfbed1b73751a5485bb8d44ea15325854909ac82010a77143b6210c220d06",
-        "source": "offline"
+        "source": "download"
       },
       {
         "name": "libbin_codex_code_mode_host.so",
         "size": 58931736,
         "sha256": "3ce2ec422fe8b673d2ca02e5248c317429c8366bd85fa7f279c89a6d4612412a",
-        "source": "offline"
+        "source": "download"
       },
       {
         "name": "libbin_codex.so",
         "size": 300445368,
         "sha256": "09896056e5ecc23fa753f5bc300cdde6bf0226f5d09aa2fe9f3e7271bfc72d5e",
-        "source": "offline"
+        "source": "download"
       },
       {
         "name": "libbin_node.so",

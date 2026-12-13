@@ -2715,7 +2715,7 @@ async function testClaudeFixesAndSelfBuildDefaultOff() {
   for (const id of ["codex", "claude", "antigravity"]) {
     const resolved = await resolveCliInstallation(id);
     const bundledInfo = bundledCliInstallation(id);
-    if (resolved.version === bundledInfo.version) {
+    if (bundledInfo.bundled && resolved.version === bundledInfo.version) {
       assert.equal(resolved.bundled, true, `${id} should default to bundled installation when version equals bundled (${bundledInfo.version})`);
     }
   }
@@ -5276,5 +5276,6 @@ const {testLongTurnLifecycle} = await import("./test-long-turn-lifecycle.mjs");
 await testLongTurnLifecycle();
 await testDesktopParity();
 await import("./test-agent-control.mjs");
+await import("./test-on-demand.mjs");
 await import("./test-retry-pause-recall.mjs");
 console.log("ALL_SELF_TESTS_PASSED");

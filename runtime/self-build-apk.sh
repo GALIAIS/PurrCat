@@ -211,7 +211,7 @@ hydrate_runtime_assets() {
     mkdir -p "$repo/downloads/runtime"
     for rt_src in "/opt/galiais-codex/vm-runtime" "/data/user/0/com.galiais.agent/files/vm-runtime" "$SCRIPT_DIR"; do
         [ -d "$rt_src" ] || continue
-        for tgz in "$rt_src"/claude-agent-sdk-*.tgz "$rt_src"/official-plan-*.tgz "$rt_src"/xterm-*.tgz "$rt_src"/*-terminal-*.tgz; do
+        for tgz in "$rt_src"/official-plan-*.tgz "$rt_src"/xterm-*.tgz "$rt_src"/*-terminal-*.tgz; do
             [ -f "$tgz" ] || continue
             base="${tgz##*/}"
             [ -f "$repo/downloads/runtime/$base" ] || cp -f "$tgz" "$repo/downloads/runtime/$base"

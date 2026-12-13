@@ -6,6 +6,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
@@ -30,11 +31,16 @@ data class CliUpdateState(
     val cachedBytes: Long = 0L,
     val detail: String? = null,
 ) {
-    val working: Boolean get() = phase in setOf("checking", "downloading", "verifying", "publishing", "cancelling")
-    val installing: Boolean get() = phase in setOf("downloading", "verifying", "publishing", "cancelling")
+    val missing: Boolean get() = installedVersion.isBlank()
+    val working: Boolean get() = phase == "checking" || installing
+    val installing: Boolean get() = when (phase) {
+        "downloading", "extracting", "verifying", "publishing", "cancelling" -> true
+        else -> false
+    }
     val label: String get() = when (phase) {
         "checking" -> "正在检查更新"
         "downloading" -> "正在下载"
+        "extracting" -> "正在解包"
         "verifying" -> "正在校验"
         "publishing" -> "正在安装"
         "cancelling" -> "正在取消"
@@ -110,9 +116,20 @@ class CliUpdateRepository(private val repo: ConversationRepository) {
     }
     private fun isEngineBusy(id: String): Boolean =
         repo.conversations.value.values.any { it.summary.key.engine.id == id && it.running }
+    internal fun engineDisconnected(id: String) {
+        statesFlow.update { states ->
+            val current = states[id] ?: return@update states
+            states + (id to current.copy(currentVersion = "", pendingRestart = !current.missing, error = "引擎未连接，请重新加载"))
+        }
+        statesFlow.value[id]?.let(repo.hub::applyCliStatus)
+    }
     private fun accept(value: JSONObject) {
-        val next = CliUpdateState.fromJson(value)
-        statesFlow.value = statesFlow.value + (next.id to next)
+        val raw = CliUpdateState.fromJson(value)
+        val disconnected = raw.id in setOf("codex", "claude") && raw.currentVersion.isNotBlank() &&
+            runtime.snapshot.value.ready && runtime.snapshot.value.engineInfo?.has(raw.id) == false
+        val next = if (disconnected) raw.copy(currentVersion = "", pendingRestart = true) else raw
+        statesFlow.update { it + (next.id to next) }
+        if (runtime.isServiceReady) repo.hub.applyCliStatus(next)
     }
     suspend fun refresh() {
         if (!runtime.hubAvailable) return
@@ -127,10 +144,13 @@ class CliUpdateRepository(private val repo: ConversationRepository) {
     }
     fun install(id: String, version: String) = repo.scope.launch {
         try {
+            repo.hub.syncNetworkConfig()
             val response = runtime.hubRequest("cli/install", jsonOf("agentId" to id, "version" to version), timeoutMs = com.galiais.agent.CliRpcConnection.NO_TIMEOUT_MS)
             val updated = CliUpdateState.fromJson(response.getJSONObject("update"))
-            statesFlow.value = statesFlow.value + (updated.id to updated)
+            statesFlow.update { it + (updated.id to updated) }
             if (!updated.pendingRestart) {
+                repo.hub.applyCliStatus(updated)
+                if (id == "antigravity") repo.hub.refreshStatuses(id)
                 repo.notify("${engineLabel(id)} ${updated.installedVersion} 已生效")
             } else if (id in setOf("codex", "claude")) {
                 if (isEngineBusy(id)) {
@@ -153,7 +173,7 @@ class CliUpdateRepository(private val repo: ConversationRepository) {
     fun restore(id: String) = repo.launchOperation("恢复内置版本失败") {
         val response = runtime.hubRequest("cli/restore", jsonOf("agentId" to id), timeoutMs = 15_000)
         val updated = CliUpdateState.fromJson(response.getJSONObject("update"))
-        statesFlow.value = statesFlow.value + (updated.id to updated)
+        statesFlow.update { it + (updated.id to updated) }
         if (!updated.pendingRestart) {
             repo.notify("已热切回内置版本 ${engineLabel(id)} ${updated.installedVersion}，无需重启")
         } else if (id in setOf("codex", "claude")) {
@@ -187,7 +207,7 @@ class CliUpdateRepository(private val repo: ConversationRepository) {
         }
         reloadingEngineFlow.value = id
         try {
-            val res = runtime.reloadSingleEngine(id)
+            runtime.reloadSingleEngine(id)
             when (id) {
                 "codex" -> {
                     repo.codex.reset()
@@ -199,14 +219,13 @@ class CliUpdateRepository(private val repo: ConversationRepository) {
             }
             val appliedResp = runtime.hubRequest("cli/markApplied", jsonOf("agentId" to id), timeoutMs = 15_000)
             val applied = CliUpdateState.fromJson(appliedResp.getJSONObject("update"))
-            statesFlow.value = statesFlow.value + (applied.id to applied)
-            val rolledBack = res.optBoolean("rolledBack", false)
-            val warn = res.str("warning")
-            if (rolledBack) {
-                repo.notify(warn ?: "${engineLabel(id)} 启动失败，已恢复内置版本 ${applied.currentVersion}")
-            } else {
-                repo.notify("${engineLabel(id)} ${applied.currentVersion} 已生效")
-            }
+            statesFlow.update { it + (applied.id to applied) }
+            repo.hub.applyCliStatus(applied)
+            repo.refresh()
+            repo.notify("${engineLabel(id)} ${applied.currentVersion} 已生效")
+        } catch (error: Exception) {
+            if (error !is CancellationException && runtime.snapshot.value.engineInfo?.has(id) != true) engineDisconnected(id)
+            throw error
         } finally {
             reloadingEngineFlow.value = null
         }

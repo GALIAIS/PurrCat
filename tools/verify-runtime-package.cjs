@@ -181,11 +181,18 @@ async function verify() {
     const runtimePrefix = 'assets/galiais/runtime/';
     const assetNames = new Set(expectedAssets.map(entry => runtimePrefix + entry.name));
     for (const name of entries.keys()) {
+      if (/(?:^|\/)(?:\.agents\/skills|\.claude\/skills|AGENTS\.md|LESSONS\.md|CLAUDE\.md|GEMINI\.md|purrcat-[a-z-]+\/SKILL\.md)(?:\/|$)/i.test(name))
+        throw new Error('Development instructions in APK: ' + name);
       if (name.startsWith(runtimePrefix) && !name.endsWith('/') && !assetNames.has(name)) throw new Error(`Undeclared runtime asset in APK: ${name}`);
       if (name.startsWith('lib/') && name.split('/')[1] !== abi) throw new Error('Unexpected architecture in split APK');
     }
+    const base = components.native[abi].filter(entry => entry.source !== 'download');
+    for (const entry of components.native[abi].filter(entry => entry.source === 'download')) {
+      if (entries.has(`lib/${abi}/${entry.name}`)) throw new Error('Unexpected preinstalled agent: ' + entry.name);
+    }
+    if (entries.has(runtimePrefix + components.sdk.archive)) throw new Error('Unexpected preinstalled Claude SDK');
     const files = [
-      ...components.native[abi].map(expected => [`lib/${abi}/${expected.name}`, expected]),
+      ...base.map(expected => [`lib/${abi}/${expected.name}`, expected]),
       ...expectedAssets.map(expected => [runtimePrefix + expected.name, expected]),
     ];
     const verified = new Array(files.length);
@@ -198,7 +205,7 @@ async function verify() {
     }
     await Promise.all(Array.from({length:4}, verifyNext));
     const dexAudit = verifyDexRegisterBudget(apk, entries);
-    packages.push({file:element.outputFile, abi, nativeFiles:components.native[abi].length, runtimeFiles:expectedAssets.length, maxDexRegisters:dexAudit.maxRegisters, maxDexMethod:dexAudit.maxMethod, verified});
+    packages.push({file:element.outputFile, abi, nativeFiles:base.length, runtimeFiles:expectedAssets.length, maxDexRegisters:dexAudit.maxRegisters, maxDexMethod:dexAudit.maxMethod, verified});
   }
   return {verified:true, engines:components.engines, sdkVersion:components.sdk.version, sdkFiles:manifest.sdkFiles,
     planVersion:components.plan.version, planFiles:manifest.planFiles, packages};

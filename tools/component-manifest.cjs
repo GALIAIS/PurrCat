@@ -48,10 +48,12 @@ function readManifest(file) {
     if (!Array.isArray(entries) || !entries.length || new Set(entries.map(entry => entry.name)).size !== entries.length)
       throw new Error(`Invalid native component list: ${abi}`);
     for (const entry of entries) {
-      if (typeof entry.name !== 'string' || !/^lib[a-zA-Z0-9_-]+\.so$/.test(entry.name) || !['offline', 'jniLibs'].includes(entry.source) ||
+      if (typeof entry.name !== 'string' || !/^lib[a-zA-Z0-9_-]+\.so$/.test(entry.name) || !['offline', 'jniLibs', 'download'].includes(entry.source) ||
           !Number.isSafeInteger(entry.size) || entry.size <= 0 || !/^[a-f0-9]{64}$/.test(entry.sha256))
         throw new Error(`Invalid native component: ${abi}/${entry.name}`);
-      if (data.buildComponents && entry.source === 'offline' && (abi === 'arm64-v8a' || data.buildComponents[abi]?.[entry.name])) {
+      const optional = /^libbin_(?:codex|codex_code_mode_host|claude|antigravity)\.so$/.test(entry.name);
+      if ((entry.source === 'download') !== optional) throw new Error('Invalid installation policy: ' + entry.name);
+      if (data.buildComponents && entry.source !== 'jniLibs' && (abi === 'arm64-v8a' || data.buildComponents[abi]?.[entry.name])) {
         resolveNativeSource(data, abi, entry.name);
       }
     }

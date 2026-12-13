@@ -283,6 +283,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                                                 onConsumePendingCreate = { pendingCreate = null },
                                                 pendingAddProject = pendingAddProject,
                                                 onConsumePendingAddProject = { pendingAddProject = false },
+                                                onOpenAgents = { safeNavigate("settings/agents") },
                                                 onOpenDirectory = { dir -> pendingBrowseDir = dir; tab = 2 },
                                             )
                                         }
@@ -417,6 +418,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                                             onConsumePendingCreate = { pendingCreate = null },
                                             pendingAddProject = pendingAddProject,
                                             onConsumePendingAddProject = { pendingAddProject = false },
+                                            onOpenAgents = { safeNavigate("settings/agents") },
                                             onOpenDirectory = { dir -> pendingBrowseDir = dir; tab = 2 },
                                             onOpenSuperAgentSettings = { safeNavigate("settings/superagent") },
                                         )

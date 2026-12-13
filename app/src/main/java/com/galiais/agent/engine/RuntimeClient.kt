@@ -396,7 +396,7 @@ class RuntimeClient(val app: Application) {
 
     /**
      * 切换运行模式（Root / 免 Root PRoot）：
-     * 默认全自动完成「停止旧模式 → 校验 Root 权限（若需）→ 自动安装离线内置环境（若未安装）→ 启动全部引擎」，
+     * 默认全自动完成「停止旧模式 → 校验 Root 权限（若需）→ 自动安装离线内置环境（若未安装）→ 启动已安装的引擎」，
      * 无需用户切换后再手动点击「安装运行环境」或「启动运行环境」。
      */
     fun switchMode(nextMode: String, autoStart: Boolean = true) {
@@ -552,8 +552,8 @@ class RuntimeClient(val app: Application) {
     }
 
     /** 单引擎进程级热重载（仅重启 codex 或 claude 守护通道，不中断本地终端 PTY、SSH、SFTP 与其它引擎）。 */
-    suspend fun reloadSingleEngine(channel: String, failRuntimeOnError: Boolean = true): JSONObject = try {
-        connected().reloadSingleEngine(channel, failRuntimeOnError).await()
+    suspend fun reloadSingleEngine(channel: String): JSONObject = try {
+        connected().reloadSingleEngine(channel).await()
     } catch (error: CliRpcException) {
         throw EngineException(error.code, error.message ?: "单引擎热重载失败")
     } catch (error: java.util.concurrent.CompletionException) {

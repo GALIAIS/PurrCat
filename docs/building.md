@@ -25,13 +25,15 @@ cd PurrCat
 | 目录 | 内容 |
 | --- | --- |
 | `downloads/offline/arm64-v8a/` | `native.arm64-v8a` 中标记为 `source: "offline"` 的文件 |
-| `downloads/runtime/` | `sdk`、`plan` 和 `terminal` 指定的归档 |
+| `downloads/runtime/` | `plan` 和 `terminal` 指定的归档 |
+
+标记为 `download` 的 Agent 和配套 Claude SDK 仅在用户选择安装后下载。打包不需要这些文件。即使本地仍有旧版文件，打包任务也会排除它们。
 
 保留清单中的文件名和归档格式。构建任务会检查文件大小、摘要和打包内容；缺少文件或校验不符会导致构建失败。
 
 ### 使用下载脚本
 
-[组件下载脚本](../.github/scripts/fetch-components.cjs)从上游下载可直接获取的 CLI、Node.js、ripgrep、SDK 和终端组件。项目封装的 Ubuntu 根文件系统、安装工具、npm 和 Plan 归档另行存放。
+[组件下载脚本](../.github/scripts/fetch-components.cjs)从上游下载可直接获取的 Node.js、ripgrep 和终端组件。项目封装的 Ubuntu 根文件系统、安装工具、npm 和 Plan 归档另行存放。
 
 默认情况下，脚本从本仓库的 `ci-components` Release 草稿获取项目归档。使用此方式需要安装并登录 GitHub CLI（`gh`），且账号具有该仓库的写入权限；公开仓库的匿名访问权限不能读取 Release 草稿。脚本还会调用 `curl`、`tar` 和 `unzip`。
 
@@ -176,14 +178,14 @@ app/build/outputs/apk/release/app-arm64-v8a-release.apk
 
 版本说明保存在 `docs/releases/<tag>.md`。写作约定见[贡献指南](../CONTRIBUTING.md#发布说明)，正文同步由[发布说明工作流](../.github/workflows/release-notes.yml)处理。
 
-## 更新内置组件
+## 更新组件清单
 
 组件版本、下载来源和摘要统一维护在[组件清单](../runtime/components.json)中：
 
-- `engines`：三个 Agent CLI 的版本。Codex 与 Code Mode Host 使用同一版本。
+- `engines`：三个原生 Agent 首次安装的推荐版本。Codex 与 Code Mode Host 使用同一版本。
 - `buildComponents.arm64-v8a`：上游下载地址、归档成员、组件版本或安装工具的软件包版本。下载地址中的 `{version}` 由脚本替换。
-- `native.arm64-v8a`：最终打包文件的大小和 SHA-256。
-- `sdk`、`plan`、`terminal`：SDK、Plan 和 xterm 组件的归档名称、版本与摘要。
+- `native.arm64-v8a`：各组件的安装方式、文件大小和 SHA-256。
+- `sdk`、`plan`、`terminal`：Claude SDK、Plan 和 xterm 的归档名称、版本与摘要。Claude SDK 与 Claude Code 配套安装。
 
 升级时同步更新下载来源、归档摘要及最终文件信息。对于项目封装的组件，先将匹配清单的文件放入 `downloads/`，再打包：
 

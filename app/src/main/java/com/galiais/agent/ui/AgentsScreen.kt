@@ -23,6 +23,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -34,7 +35,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.galiais.agent.BuildConfig
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.AgentCatalog
 import com.galiais.agent.ui.ds.solVerticalScrollFade
@@ -54,17 +54,22 @@ fun AgentsScreen(
     val runtime by app.runtime.snapshot.collectAsState()
     val settings by app.settings.state.collectAsState()
     val statuses by app.conversations.hub.statuses.collectAsState()
-    val cliStates by app.conversations.cliUpdates.states.collectAsState()
+    val cliStates = app.conversations.cliUpdates.states.collectAsState()
+    // Byte updates belong to the active progress row. The list only needs version changes.
+    val cliVersions by remember(cliStates) {
+        derivedStateOf { cliStates.value.mapValues { it.value.currentVersion } }
+    }
     val remoteState by app.remoteConnections.state.collectAsState()
     val scope = rememberCoroutineScope()
     var refreshing by remember { mutableStateOf(false) }
     var showAcceleration by remember { mutableStateOf(false) }
 
     LaunchedEffect(runtime.ready) {
-        if (runtime.ready && statuses.isEmpty()) {
+        if (runtime.ready && (statuses.isEmpty() || cliVersions.isEmpty())) {
             refreshing = true
             try {
-                app.conversations.hub.configureAndProbe()
+                if (cliVersions.isEmpty()) app.conversations.cliUpdates.refresh()
+                if (statuses.isEmpty()) app.conversations.hub.configureAndProbe()
             } catch (cancel: kotlinx.coroutines.CancellationException) {
                 throw cancel
             } catch (e: Exception) {
@@ -75,7 +80,7 @@ fun AgentsScreen(
         }
     }
 
-    val installedAgents = AgentCatalog.all()
+    val agents = AgentCatalog.all()
     val headerActions: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {
         CompactActionButton(
             text = "检查更新",
@@ -88,7 +93,10 @@ fun AgentsScreen(
             onClick = {
                 scope.launch {
                     refreshing = true
-                    try { app.conversations.hub.refreshStatuses() }
+                    try {
+                        app.conversations.cliUpdates.refresh()
+                        app.conversations.hub.refreshStatuses()
+                    } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
                     catch (e: Exception) { app.conversations.notify("刷新 Agent 状态失败：${e.message}") }
                     finally { refreshing = false }
                 }
@@ -104,7 +112,7 @@ fun AgentsScreen(
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text("本地运行环境未就绪", style = SolTheme.typography.titleSmall, color = G.ink)
-                        Text("启动后可使用 Codex、Claude Code、Antigravity 与 Pi。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+                        Text("启动环境后可选择安装 Agent。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
                     }
                     PrimaryPillButton("启动", onClick = app.runtime::start, enabled = runtime.bound && !runtime.busy)
                 }
@@ -144,19 +152,13 @@ fun AgentsScreen(
         }
 
         SectionHeader(
-            title = "内置编码 Agent · ${installedAgents.size}",
+            title = "Agent · 已安装 ${agents.count { statuses[AgentCatalog.baseEngineOf(it.id)]?.installed == true }}/${agents.size}",
             trailing = { CompactActionButton("镜像与代理", onClick = { showAcceleration = true }) },
         )
         CrispCard(padding = PaddingValues(0.dp)) {
-            installedAgents.forEachIndexed { idx, agent ->
-                val status = statuses[agent.id]
-                val bundledVer = when (agent.id) {
-                    "codex" -> BuildConfig.BUNDLED_CODEX_VERSION
-                    "claude" -> BuildConfig.BUNDLED_CLAUDE_VERSION
-                    "antigravity" -> BuildConfig.BUNDLED_ANTIGRAVITY_VERSION
-                    else -> null
-                }
-                val cliVer = cliStates[agent.id]?.currentVersion?.takeIf { it.isNotBlank() } ?: bundledVer
+            agents.forEachIndexed { idx, agent ->
+                val status = statuses[AgentCatalog.baseEngineOf(agent.id)]
+                val cliVer = cliVersions[agent.id]?.takeIf { it.isNotBlank() }
                 val provName = settings.provider(settings.defaultProviderIdFor(agent.engineKind))?.name
                 val modelName = settings.defaultModelFor(agent.engineKind)
                 InstalledAgentRow(
@@ -177,7 +179,7 @@ fun AgentsScreen(
                     },
                     onOpenDetail = { onOpenAgent(agent.id) },
                 )
-                if (idx < installedAgents.lastIndex) {
+                if (idx < agents.lastIndex) {
                     Hairline(Modifier.padding(start = 66.dp))
                 }
             }
@@ -199,7 +201,7 @@ fun AgentsScreen(
         Column(modifier.fillMaxSize().galiaisCanvasBackground()) {
             GaliaisTopBar(
                 title = "Agent 管理",
-                subtitle = "内置编码 Agent 与外部协议接入",
+                subtitle = "按需安装和管理 Agent",
                 loading = refreshing,
                 actions = headerActions,
             )
@@ -233,14 +235,14 @@ private fun InstalledAgentRow(
 ) {
     val accent = agentAccent(manifest.engineKind)
     val tint = agentTint(manifest.engineKind)
-    val isReady = manifest.protocol.isNative || manifest.preinstalled || status?.installed == true
+    val isReady = status?.installed == true
     val stateLabel = when {
         !runtimeReady -> "待启动"
-        status?.installing == true -> "安装中…"
+        status?.installing == true -> "安装中"
         status?.error != null -> "启动失败"
         !isReady -> "未安装"
-        manifest.protocol.isNative || manifest.id == "antigravity" -> if (status?.running == true) "运行中" else "已连接"
-        status?.running == true -> "运行中"
+        manifest.protocol.isNative || manifest.id == "antigravity" -> if (status.running) "运行中" else "已连接"
+        status.running == true -> "运行中"
         else -> "就绪"
     }
     val stateFg = when {
@@ -290,13 +292,37 @@ private fun InstalledAgentRow(
             TagPill(if (manifest.id == "antigravity") "Antigravity 原生" else manifest.protocol.badge, fg = accent, bg = tint)
             versionStr?.let { TagPill(it, fg = G.inkMuted, bg = G.surfaceSubtle) }
         }
-        status?.let { AgentInstallProgressView(it) }
+        status?.let { AgentInstallProgressView(manifest, it) }
         (status?.installError ?: status?.error)?.let {
             Text(it.lineSequence().first(), style = SolTheme.typography.bodySmall, color = G.danger)
         }
-        if (manifest.preinstalled) {
+        if (manifest.managedCli && !AgentCatalog.isClonedProfile(manifest.id)) {
             CliUpdateControls(app, manifest.id, showCheck = false, showVersionLine = false, onlyWhenActionable = true)
+        } else if (manifest.id == "pi") {
+            if (status?.installing == true) {
+                if (status.installation?.phase != com.galiais.agent.engine.AgentInstallPhase.CANCELLING) {
+                    CompactActionButton("取消", danger = true, enabled = runtimeReady, onClick = {
+                        app.conversations.launchOperation("取消安装失败") { app.conversations.hub.cancelInstall(manifest.id) }
+                    })
+                }
+            } else if (!isReady) InstallPiButton(app, manifest, runtimeReady)
         }
     }
 }
 
+
+@Composable
+internal fun InstallPiButton(app: GaliaisApplication, manifest: AgentManifest, ready: Boolean) {
+    var confirm by remember { mutableStateOf(false) }
+    CompactActionButton("安装 Pi", primary = true, enabled = ready, onClick = { confirm = true })
+    if (confirm) GaliaisConfirmDialog(
+        title = "安装 Pi？",
+        message = "从 npm 下载 Pi 和运行依赖，安装到当前环境。",
+        confirmText = "安装",
+        onConfirm = {
+            confirm = false
+            app.conversations.launchOperation("安装 Pi 失败") { app.conversations.hub.install(manifest) }
+        },
+        onDismiss = { confirm = false },
+    )
+}

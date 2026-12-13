@@ -755,6 +755,16 @@ private fun RoutingGroupEditorDialog(
     }
 }
 
+@Composable
+private fun AgentInstallSettings(app: GaliaisApplication, id: String, title: String, snackbar: SnackbarHostState, onBack: () -> Unit) {
+    SubPageScaffold(title = "$title 设置", onBack = onBack, snackbar = snackbar) {
+        CrispCard {
+            Text("安装并加载 $title 后可配置账号和模型。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+            CliUpdateControls(app, id)
+        }
+    }
+}
+
 /** Codex 设置专属设置子页面。 */
 @Composable
 fun CodexSettingsScreen(
@@ -765,6 +775,10 @@ fun CodexSettingsScreen(
     onOpenExtensions: () -> Unit = {},
 ) {
     val runtime by app.runtime.snapshot.collectAsState()
+    if (runtime.ready && runtime.engineInfo?.has("codex") != true) {
+        AgentInstallSettings(app, "codex", "Codex", snackbar, onBack)
+        return
+    }
     val settings by app.settings.state.collectAsState()
     val accountVersion by app.conversations.codex.accountVersion.collectAsState()
     val loginFlow by app.conversations.codex.loginFlow.collectAsState()
@@ -1552,6 +1566,10 @@ fun ClaudeSettingsScreen(
     onOpenExtensions: () -> Unit = {},
 ) {
     val runtime by app.runtime.snapshot.collectAsState()
+    if (runtime.ready && runtime.engineInfo?.has("claude") != true) {
+        AgentInstallSettings(app, "claude", "Claude Code", snackbar, onBack)
+        return
+    }
     val settings by app.settings.state.collectAsState()
     val authMap by app.conversations.hub.authStates.collectAsState()
     val authCompletedVersion by app.conversations.hub.authCompletedVersion("claude").collectAsState()
