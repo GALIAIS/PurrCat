@@ -468,13 +468,14 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
         val rootDev = rootStat.st_dev
         val skippedMounts = setOf("galiais-native", "proc", "dev", "sys")
         val codexMount = File(root, "opt/galiais-codex/usr/lib/chatgpt/resources/codex")
+        val externalMountPrefix = root.path + com.galiais.agent.engine.fs.DIRECT_PREFIX
         val seenInodes = HashSet<Long>()
         var total = 0L
         val stack = ArrayDeque<File>()
         stack.addLast(rootFile)
         while (stack.isNotEmpty()) {
             val current = stack.removeLast()
-            if (current == codexMount) continue
+            if (current == codexMount || current.path.startsWith(externalMountPrefix)) continue
             val stat = try { Os.lstat(current.absolutePath) } catch (_: Exception) { continue }
             if (OsConstants.S_ISLNK(stat.st_mode)) continue
             if (current != rootFile && (stat.st_dev != rootDev || current.name in skippedMounts)) continue

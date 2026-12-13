@@ -88,12 +88,19 @@ if test -n "${GALIAIS_USER_ENV_FILE:-}" && test -f "$GALIAIS_USER_ENV_FILE"; the
     done < "$GALIAIS_USER_ENV_FILE"
 fi
 
+generation="$nlib"
+if test "$env_id" = default && test -s "$base/workspace-mounts.list"; then
+    test ! -L "$base/workspace-mounts.list" || exit 126
+    digest=$(sha256sum < "$base/workspace-mounts.list")
+    generation="$nlib:${digest%% *}"
+fi
+
 if test "$mode_root" = 1; then
-    set -- -w / "$env_bin" -i HOME=/root PATH=/opt/galiais-codex/usr/lib/chatgpt/resources:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 SSL_CERT_FILE="$ca_cert" GALIAIS_RUNTIME_MODE=proot GALIAIS_ENV_ID="$env_id" GALIAIS_LAUNCH_ID="${GALIAIS_LAUNCH_ID:-}" GALIAIS_RUNTIME_GENERATION="$nlib" HTTP_PROXY="${GALIAIS_HTTP_PROXY:-}" HTTPS_PROXY="${GALIAIS_HTTPS_PROXY:-}" ALL_PROXY="${GALIAIS_ALL_PROXY:-}" NO_PROXY="${GALIAIS_NO_PROXY:-127.0.0.1,localhost}" "$@"
+    set -- -w / "$env_bin" -i HOME=/root PATH=/opt/galiais-codex/usr/lib/chatgpt/resources:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 SSL_CERT_FILE="$ca_cert" GALIAIS_RUNTIME_MODE=proot GALIAIS_ENV_ID="$env_id" GALIAIS_LAUNCH_ID="${GALIAIS_LAUNCH_ID:-}" GALIAIS_RUNTIME_GENERATION="$generation" HTTP_PROXY="${GALIAIS_HTTP_PROXY:-}" HTTPS_PROXY="${GALIAIS_HTTPS_PROXY:-}" ALL_PROXY="${GALIAIS_ALL_PROXY:-}" NO_PROXY="${GALIAIS_NO_PROXY:-127.0.0.1,localhost}" "$@"
     set -- -0 "$@"
 else
     run_home="/home/$run_user"
-    set -- -w "$run_home/workspace" "$env_bin" -i HOME="$run_home" USER="$run_user" LOGNAME="$run_user" PATH="/opt/galiais-codex/usr/lib/chatgpt/resources:$run_home/.local/bin:$run_home/.galiais/npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" LANG=C.UTF-8 SSL_CERT_FILE="$ca_cert" GALIAIS_RUNTIME_MODE=proot GALIAIS_ENV_ID="$env_id" GALIAIS_LAUNCH_ID="${GALIAIS_LAUNCH_ID:-}" GALIAIS_RUNTIME_GENERATION="$nlib" HTTP_PROXY="${GALIAIS_HTTP_PROXY:-}" HTTPS_PROXY="${GALIAIS_HTTPS_PROXY:-}" ALL_PROXY="${GALIAIS_ALL_PROXY:-}" NO_PROXY="${GALIAIS_NO_PROXY:-127.0.0.1,localhost}" "$@"
+    set -- -w "$run_home/workspace" "$env_bin" -i HOME="$run_home" USER="$run_user" LOGNAME="$run_user" PATH="/opt/galiais-codex/usr/lib/chatgpt/resources:$run_home/.local/bin:$run_home/.galiais/npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" LANG=C.UTF-8 SSL_CERT_FILE="$ca_cert" GALIAIS_RUNTIME_MODE=proot GALIAIS_ENV_ID="$env_id" GALIAIS_LAUNCH_ID="${GALIAIS_LAUNCH_ID:-}" GALIAIS_RUNTIME_GENERATION="$generation" HTTP_PROXY="${GALIAIS_HTTP_PROXY:-}" HTTPS_PROXY="${GALIAIS_HTTPS_PROXY:-}" ALL_PROXY="${GALIAIS_ALL_PROXY:-}" NO_PROXY="${GALIAIS_NO_PROXY:-127.0.0.1,localhost}" "$@"
     set -- -i 60000:60000 "$@"
 fi
 
@@ -102,6 +109,17 @@ test ! -L "$base/ap" && test -w "$base/ap" || { echo "应用分身目录不可�
 chmod 0700 "$base/ap"
 set -- -b "$base/ap:/opt/solbraid-profiles" "$@"
 if test "$env_id" = "default"; then
+    if test -s "$base/workspace-mounts.list"; then
+        while IFS='|' read -r src dst; do
+            case "$src" in *:*|*'|'*|*'\'*|*/../*|*/..|*//*|*/./*|*/.|*/) continue ;; esac
+            printf '%s\n' "$src" | grep -Eq '^/storage/(emulated/[0-9]+|[0-9a-fA-F]{4}-[0-9a-fA-F]{4}|[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})/.+' || continue
+            id=${dst#/mnt/purrcat-}
+            case "$id" in *[!0-9a-f]*) continue ;; esac
+            test "${#id}" = 20 && test "$dst" = "/mnt/purrcat-$id" || continue
+            test -d "$src" && test -r "$src" && test -w "$src" && test "$(readlink -f "$src")" = "$src" || continue
+            set -- -b "$src:$dst" "$@"
+        done < "$base/workspace-mounts.list"
+    fi
     mkdir -p "$base/lx-stage" "$root/opt/solbraid-oci-stage" "$root/opt/galiais-codex/vm-runtime"
     test -d "$base/proot-archives" && test ! -L "$base/proot-archives" || { echo "PRoot 离线资源目录无效" >&2; exit 1; }
     set -- -b "$base/lx-stage:/opt/solbraid-oci-stage" -b "$base/proot-archives:/opt/galiais-codex/vm-runtime" "$@"

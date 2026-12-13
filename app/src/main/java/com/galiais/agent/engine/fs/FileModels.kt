@@ -241,6 +241,30 @@ data class FileTab(
     }
 }
 
+/** Removing a grant invalidates both the document tree and its direct Linux bindings. */
+internal class RemovedTree(id: String, private val bindings: List<String>, private val fallback: String) {
+    private val root = "saf://$id"
+
+    fun contains(scope: FileScope, path: String): Boolean = when (scope) {
+        FileScope.ANDROID_STORAGE -> path == root || path.startsWith("$root/")
+        FileScope.LINUX_WORKSPACE, FileScope.LINUX_ROOT -> bindings.any { path == it || path.startsWith("$it/") }
+        FileScope.HOST_ROOT -> false
+    }
+
+    private fun removedEntry(entry: String) =
+        contains(FileScope.of(entry.substringBefore('|')), entry.substringAfter('|', "/"))
+
+    fun cleanTab(tab: FileTab): FileTab = tab.copy(
+        path = when {
+            !contains(tab.scope, tab.path) -> tab.path
+            tab.scope == FileScope.ANDROID_STORAGE -> fallback
+            else -> DEFAULT_WORKSPACE
+        },
+        backStack = tab.backStack.filterNot(::removedEntry),
+        forwardStack = tab.forwardStack.filterNot(::removedEntry),
+    )
+}
+
 enum class ClipboardMode { COPY, CUT }
 
 @Immutable
@@ -342,6 +366,7 @@ data class MountedSafTree(
     val displayName: String,
     val workspaceMirrorPath: String? = null,
     val lastSyncedAtMs: Long = 0L,
+    val directDocuments: List<String> = emptyList(),
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
@@ -349,6 +374,7 @@ data class MountedSafTree(
         .put("name", displayName)
         .apply {
             if (!workspaceMirrorPath.isNullOrBlank()) put("mirrorPath", workspaceMirrorPath)
+            if (directDocuments.isNotEmpty()) put("directDocuments", org.json.JSONArray(directDocuments))
             if (lastSyncedAtMs > 0L) put("lastSyncedAtMs", lastSyncedAtMs)
         }
 
@@ -362,6 +388,9 @@ data class MountedSafTree(
                 displayName = obj.optString("name", "外部目录"),
                 workspaceMirrorPath = obj.optString("mirrorPath", "").ifBlank { null },
                 lastSyncedAtMs = obj.optLong("lastSyncedAtMs", 0L),
+                directDocuments = obj.optJSONArray("directDocuments")?.let { paths ->
+                    (0 until minOf(32, paths.length())).mapNotNull { paths.opt(it) as? String }.distinct()
+                }.orEmpty(),
             )
         }
     }

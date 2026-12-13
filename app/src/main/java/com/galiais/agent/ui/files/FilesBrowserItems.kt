@@ -507,6 +507,10 @@ internal fun SafMountStrip(
 internal fun SafActiveBridgeBar(
     tree: MountedSafTree,
     busy: Boolean,
+    runtimeReady: Boolean,
+    availability: com.galiais.agent.engine.fs.DirectAvailability,
+    onGrant: () -> Unit,
+    onDirect: () -> Unit,
     onSyncToWorkspace: () -> Unit,
     onOpenMirror: () -> Unit,
     onPushToSaf: () -> Unit,
@@ -518,35 +522,19 @@ internal fun SafActiveBridgeBar(
         color = G.surfaceSubtle,
         border = BorderStroke(0.65.dp, G.border),
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                Text(
-                    if (hasMirror) "已关联工作区镜像 · 可供 AI/终端读写" else "外部 SAF 直读目录 · 同步后可供 AI/终端使用",
-                    style = SolTheme.typography.labelSmall,
-                    color = G.ink,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (hasMirror) {
-                    Text(
-                        tree.workspaceMirrorPath.orEmpty().replaceFirst("/home/agent", "~"),
-                        style = SolTextRole.CodeCaption.style(),
-                        color = G.inkMuted,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+        Column(Modifier.padding(horizontal = 10.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(availability.issue ?: "直接使用将修改原文件。同步副本可独立编辑。", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+            androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (availability.issue == null) {
+                    CompactActionButton(text = if (runtimeReady) "直接用作工作区" else "启动环境", primary = true, enabled = !busy, onClick = onDirect)
+                } else if (availability.requestAccess) {
+                    CompactActionButton(text = "去授权", enabled = !busy, onClick = onGrant)
                 }
-            }
-            if (hasMirror) {
-                CompactActionButton(text = "工作区", tonal = true, enabled = !busy, onClick = onOpenMirror)
-                CompactActionButton(text = if (busy) "同步中…" else "拉取", enabled = !busy, onClick = onSyncToWorkspace)
-                CompactActionButton(text = "写回", primary = true, enabled = !busy, onClick = onPushToSaf)
-            } else {
-                CompactActionButton(text = if (busy) "同步中…" else "同步到工作区", primary = true, enabled = !busy, onClick = onSyncToWorkspace)
+                CompactActionButton(text = if (busy) "处理中…" else if (hasMirror) "更新副本" else "同步副本", enabled = !busy, onClick = onSyncToWorkspace)
+                if (hasMirror) {
+                    CompactActionButton(text = "打开副本", tonal = true, enabled = !busy, onClick = onOpenMirror)
+                    CompactActionButton(text = "写回", enabled = !busy, onClick = onPushToSaf)
+                }
             }
         }
     }

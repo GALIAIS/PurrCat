@@ -644,10 +644,11 @@ class VmRuntimeService : Service() {
         }
         writeNativeLibMarker()
         val linux = LinuxRuntime(this, mode)
+        val mountGeneration = (application as GaliaisApplication).fileManager.refreshDirectMounts()
         linux.syncResolvConf(installControl)
         if (linux.ready && linux.vmProvisioned && (daemonPresent(mode) || linux.hasAnyMuxArtifacts())) {
             syncHotRuntimeScripts(mode)
-            if (daemonPresent(mode) && linux.daemonGenerationMatches(RuntimeCheckpoint.activeNativeDirectory(this, mode).absolutePath)) {
+            if (daemonPresent(mode) && linux.daemonGenerationMatches(RuntimeCheckpoint.activeNativeDirectory(this, mode).absolutePath + mountGeneration)) {
                 reattached = true
                 update("starting-engine", "正在重新连接后台引擎", progress = 0.68f, step = 2, label = "连接引擎")
                 startEngine(mode, recovered = recovered)

@@ -41,6 +41,22 @@ class AuditBatch1M5Test {
         assertThrows(SecurityException::class.java) { LocalFsHelper.resolveGuestPath(alias, "/file") }
     }
 
+    @Test fun missingImageDirectoryIsDistinctFromRedirectedParent() {
+        val root = temp.newFolder("root").canonicalFile
+        val directory = File(root, "gallery's images")
+        fun enter(): Pair<Int, String> {
+            val process = ProcessBuilder("sh", "-c",
+                RootFsDaemon.enterGuestDirectory(directory, root, reportMissing = true)).start()
+            return process.waitFor() to process.inputStream.bufferedReader().use { it.readText().trim() }
+        }
+        assertEquals(2 to "源文件不存在", enter())
+        Files.createSymbolicLink(directory.toPath(), temp.newFolder("outside").toPath())
+        assertEquals(23 to "", enter())
+        Files.delete(directory.toPath())
+        assertTrue(directory.mkdir())
+        assertEquals(0 to "", enter())
+    }
+
     @Test fun privilegedGuestDirectoryRejectsRedirectedParentBeforeCreatingFile() {
         val root = temp.newFolder("root").canonicalFile
         val directory = File(root, "child").apply { mkdir() }

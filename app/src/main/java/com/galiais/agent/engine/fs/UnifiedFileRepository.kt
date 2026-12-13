@@ -6,6 +6,9 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Environment
 import android.provider.DocumentsContract
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
 import com.galiais.agent.engine.AppSettings
 import com.galiais.agent.engine.DEFAULT_WORKSPACE
 import com.galiais.agent.engine.RUNTIME_MODE_PROOT
@@ -289,7 +292,7 @@ class UnifiedFileRepository(
         saveCustomBookmarks(bookmarksFlow.value.filterNot { it.builtIn || it.id == id })
     }
 
-    fun mountSafTree(uri: Uri, displayName: String): MountedSafTree {
+    @Synchronized fun mountSafTree(uri: Uri, displayName: String): MountedSafTree {
         val uriStr = uri.toString()
         val cleanName = displayName.ifBlank { "外部目录" }
         val existing = safTreesFlow.value.firstOrNull { it.uriString == uriStr }
@@ -300,7 +303,7 @@ class UnifiedFileRepository(
         return entry
     }
 
-    internal fun updateSafTreeMetadata(treeId: String, workspaceMirrorPath: String?, lastSyncedAtMs: Long): MountedSafTree? {
+    @Synchronized internal fun updateSafTreeMetadata(treeId: String, workspaceMirrorPath: String?, lastSyncedAtMs: Long): MountedSafTree? {
         var updated: MountedSafTree? = null
         val next = safTreesFlow.value.map { tree ->
             if (tree.id == treeId) {
@@ -321,9 +324,51 @@ class UnifiedFileRepository(
         }
     }
 
-    fun unmountSafTree(id: String) {
+    @Volatile private var directMounts: Map<String, DirectWorkspace> = emptyMap()
+
+    internal fun directMount(path: String): DirectWorkspace? {
+        if (!path.startsWith(DIRECT_PREFIX)) return null
+        require(path.split('/').none { it == ".." }) { "外部目录路径无效" }
+        val end = path.indexOf('/', DIRECT_PREFIX.length)
+        return directMounts[if (end < 0) path else path.substring(0, end)]
+    }
+
+    internal fun directPathsFor(tree: MountedSafTree): List<String> = tree.directDocuments.mapNotNull { doc ->
+        runCatching {
+            val uri = Uri.parse(tree.uriString)
+            resolveDirectWorkspace(tree.id, uri.authority, DocumentsContract.getTreeDocumentId(uri), doc,
+                Environment.getExternalStorageDirectory()).guest
+        }.getOrNull()
+    }
+
+    @Synchronized internal fun refreshDirectMounts(): String {
+        val active = safTreesFlow.value.flatMap { tree ->
+            tree.directDocuments.mapNotNull { doc -> runCatching { directWorkspace(app, tree, doc) }.getOrNull() }
+        }.associateBy { it.guest }
+        val generation = writeDirectMountList(app, active.values)
+        directMounts = active
+        return generation
+    }
+
+    @Synchronized internal fun updateDirectMount(mount: DirectWorkspace, add: Boolean) {
+        val tree = safTreesFlow.value.firstOrNull { it.id == mount.treeId } ?: error("外部目录已卸载")
+        val docs = if (add) (tree.directDocuments + mount.docId).distinct() else tree.directDocuments - mount.docId
+        require(docs.size <= 32) { "该目录的直接工作区数量已达上限" }
+        if (add) check(directWorkspace(app, tree, mount.docId) == mount)
+        val next = if (add) directMounts + (mount.guest to mount) else directMounts - mount.guest
+        writeDirectMountList(app, next.values)
+        directMounts = next
+        saveSafTrees(safTreesFlow.value.map { if (it.id == mount.treeId) it.copy(directDocuments = docs) else it })
+    }
+
+    @Synchronized internal fun unmountSafTree(id: String) {
         val removed = safTreesFlow.value.firstOrNull { it.id == id }
         val next = safTreesFlow.value.filterNot { it.id == id }
+        val retained = directMounts.filterValues { it.treeId != id }
+        if (removed?.directDocuments?.isNotEmpty() == true) {
+            writeDirectMountList(app, retained.values)
+            directMounts = retained
+        }
         saveSafTrees(next)
         if (removed != null && next.none { it.uriString == removed.uriString }) {
             runCatching {
@@ -333,27 +378,22 @@ class UnifiedFileRepository(
                 )
             }
         }
-        val prefix = "saf://$id"
+        val detached = removed?.let(::directPathsFor).orEmpty()
         val fallbackPath = if (!LocalFsHelper.hasAllFilesAccess(app) && !hasRoot && next.isNotEmpty()) {
             "saf://${next.last().id}"
         } else {
             Environment.getExternalStorageDirectory().absolutePath
         }
-        val rememberedAndroid = lastPathByScope[FileScope.ANDROID_STORAGE]
-        if (rememberedAndroid != null && (rememberedAndroid == prefix || rememberedAndroid.startsWith("$prefix/"))) {
-            if (next.isNotEmpty() && fallbackPath.startsWith("saf://")) {
-                rememberScopePath(FileScope.ANDROID_STORAGE, fallbackPath)
+        val removal = RemovedTree(id, detached, fallbackPath)
+        for ((scope, path) in lastPathByScope) {
+            if (!removal.contains(scope, path)) continue
+            if (scope == FileScope.ANDROID_STORAGE && fallbackPath.startsWith("saf://")) {
+                rememberScopePath(scope, fallbackPath)
             } else {
-                clearRememberedScopePath(FileScope.ANDROID_STORAGE)
+                clearRememberedScopePath(scope)
             }
         }
-        tabsFlow.value = tabsFlow.value.map { tab ->
-            if (tab.scope == FileScope.ANDROID_STORAGE && (tab.path == prefix || tab.path.startsWith("$prefix/"))) {
-                tab.copy(path = fallbackPath)
-            } else {
-                tab
-            }
-        }
+        tabsFlow.value = tabsFlow.value.map(removal::cleanTab)
     }
 
     private fun saveSafTrees(next: List<MountedSafTree>) {
@@ -370,20 +410,28 @@ class UnifiedFileRepository(
         transfersFlow.value = transfersFlow.value.filterNot { it.id == jobId && !it.active }
     }
 
-    private fun linuxDomainRoot(scope: FileScope): File? = when (scope) {
-        FileScope.LINUX_WORKSPACE, FileScope.LINUX_ROOT -> LocalFsHelper.linuxRootDir(app, runtimeMode).let { File(it.parentFile!!.canonicalFile, it.name) }
+    private fun linuxDomainRoot(scope: FileScope, path: String): File? = when (scope) {
+        FileScope.LINUX_WORKSPACE, FileScope.LINUX_ROOT -> if (path.startsWith(DIRECT_PREFIX)) {
+            directMount(path)?.source ?: error("外部工作区不可用，请重新挂载目录")
+        } else LocalFsHelper.linuxRootDir(app, runtimeMode).let { File(it.parentFile!!.canonicalFile, it.name) }
         else -> null
     }
 
+    internal suspend fun localToolDirectories(refs: List<FileRef>): List<File> = withContext(Dispatchers.IO) {
+        resolveToolDirectories(refs) { ref -> File(physicalPathFor(ref.scope, ref.path)) }
+    }
+
     internal fun physicalPathFor(scope: FileScope, virtualPath: String, followLeaf: Boolean = true, forWrite: Boolean = false): String {
-        val root = linuxDomainRoot(scope)
+        val root = linuxDomainRoot(scope, virtualPath)
             ?: return LocalFsHelper.resolvePhysicalFile(app, scope, virtualPath, runtimeMode).absolutePath
         val checkLinkTarget: ((File) -> Unit)? = if (!forWrite) null else { target ->
             if (!target.exists() && !(hasRoot && rootDaemon.guestTargetExists(target, root))) {
                 throw SecurityException("链接目标在 Linux 根目录内不存在，已拒绝写入：$virtualPath")
             }
         }
-        return LocalFsHelper.resolveGuestPath(root, virtualPath, followLeaf, checkLinkTarget) { component ->
+        val mount = directMount(virtualPath)
+        val relative = if (mount == null) virtualPath else virtualPath.removePrefix(mount.guest).ifEmpty { "/" }
+        return LocalFsHelper.resolveGuestPath(root, relative, followLeaf, checkLinkTarget) { component ->
             try {
                 LocalFsHelper.localLinkTarget(component)
             } catch (e: java.nio.file.AccessDeniedException) {
@@ -394,7 +442,8 @@ class UnifiedFileRepository(
     }
 
     private fun assertRemovable(ref: FileRef, file: File) {
-        val root = linuxDomainRoot(ref.scope) ?: return
+        val root = linuxDomainRoot(ref.scope, ref.path) ?: return
+        require(file != root) { "不允许移动或删除工作区挂载点" }
         val path = "/" + file.relativeTo(root).invariantSeparatorsPath
         require(!rootDaemon.isUnremovablePath(ref.scope, normalizeVfsPath(path))) { "不允许移动或删除 Linux 核心目录" }
     }
@@ -408,10 +457,13 @@ class UnifiedFileRepository(
 
     internal fun assertWriteAllowed(scope: FileScope, virtualPath: String) {
         val norm = normalizeVfsPath(virtualPath)
+        if (scope == FileScope.LINUX_WORKSPACE || scope == FileScope.LINUX_ROOT) {
+            require(norm != "/mnt" && directMount(norm)?.guest != norm) { "不允许修改工作区挂载点" }
+        }
         if (scope == FileScope.HOST_ROOT && rootDaemon.isProtectedSystemPath(norm) && !rootWriteUnlockedFlow.value) {
             throw IllegalStateException("系统分区 $norm 受写保护。请先开启「允许写入系统区」")
         }
-        if (linuxDomainRoot(scope) != null) {
+        if (linuxDomainRoot(scope, norm) != null) {
             physicalPathFor(scope, virtualPath)
         } else if (!isSafPath(scope, norm)) {
             val phys = File(physicalPathFor(scope, norm))
@@ -520,14 +572,14 @@ class UnifiedFileRepository(
         }
         val phys = physicalPathFor(scope, path)
         val rawNodes = when {
-            usesRootBackend(scope) -> rootDaemon.listDirectory(phys, scope, norm, linuxDomainRoot(scope))
+            usesRootBackend(scope) -> rootDaemon.listDirectory(phys, scope, norm, linuxDomainRoot(scope, norm))
             scope == FileScope.ANDROID_STORAGE && !LocalFsHelper.hasAllFilesAccess(app) && hasRoot ->
-                rootDaemon.listDirectory(phys, scope, norm, linuxDomainRoot(scope))
+                rootDaemon.listDirectory(phys, scope, norm, linuxDomainRoot(scope, norm))
             else -> {
                 val local = LocalFsHelper.listLocalDirectoryOrNull(File(phys), scope, norm) { File(physicalPathFor(scope, it)) }
                 when {
                     local != null && !(scope == FileScope.ANDROID_STORAGE && !LocalFsHelper.hasAllFilesAccess(app) && local.isEmpty()) -> local
-                    hasRoot -> rootDaemon.listDirectory(phys, scope, norm, linuxDomainRoot(scope))
+                    hasRoot -> rootDaemon.listDirectory(phys, scope, norm, linuxDomainRoot(scope, norm))
                     scope == FileScope.ANDROID_STORAGE && !LocalFsHelper.hasAllFilesAccess(app) ->
                         throw IllegalStateException("尚未授予「所有文件访问权限」，请点击上方按钮授权或挂载外部 SAF 目录")
                     else -> throw IllegalStateException("无权访问目录或目录不存在：$norm")
@@ -590,10 +642,10 @@ class UnifiedFileRepository(
         val phys = physicalPathFor(ref.scope, ref.path, followLeaf = false)
         val target = physicalPathFor(ref.scope, ref.path)
         if (usesRootBackend(ref.scope)) {
-            rootDaemon.statNode(phys, ref.scope, norm, target, linuxDomainRoot(ref.scope))
+            rootDaemon.statNode(phys, ref.scope, norm, target, linuxDomainRoot(ref.scope, ref.path))
         } else {
             runCatching { LocalFsHelper.statLocalFile(File(phys), ref.scope, norm) { File(target) } }
-                .getOrElse { if (hasRoot) rootDaemon.statNode(phys, ref.scope, norm, target, linuxDomainRoot(ref.scope)) else throw it }
+                .getOrElse { if (hasRoot) rootDaemon.statNode(phys, ref.scope, norm, target, linuxDomainRoot(ref.scope, ref.path)) else throw it }
         }
     }
 
@@ -638,7 +690,7 @@ class UnifiedFileRepository(
             }
         }
         val phys = File(physicalPathFor(ref.scope, ref.path))
-        if (linuxDomainRoot(ref.scope) == null && !usesRootBackend(ref.scope) && phys.isFile && phys.canRead()) {
+        if (linuxDomainRoot(ref.scope, ref.path) == null && !usesRootBackend(ref.scope) && phys.isFile && phys.canRead()) {
             phys.inputStream().use { input ->
                 val buf = ByteArray(maxBytes)
                 var got = 0
@@ -650,8 +702,10 @@ class UnifiedFileRepository(
                 return@withContext buf.copyOf(got)
             }
         }
-        val staged = stageReadableFile(ref, maxBytes = maxBytes.toLong())
-        staged.readBytes().let { if (it.size > maxBytes) it.copyOf(maxBytes) else it }
+        val staged = stageViewerFile(ref, maxBytes = maxBytes.toLong())
+        try {
+            staged.file.readBytes().let { if (it.size > maxBytes) it.copyOf(maxBytes) else it }
+        } finally { if (staged.temporary) staged.file.delete() }
     }
 
     suspend fun queryMountInfo(scope: FileScope, path: String): MountInfo? = withContext(Dispatchers.IO) {
@@ -718,7 +772,38 @@ class UnifiedFileRepository(
     /** 将任意存储域的文件准备为本地可直接读的 File（普通文件零拷贝返回原路径，Root/SAF/伪文件高速暂存到缓存）。 */
     suspend fun stageReadableFile(ref: FileRef, maxBytes: Long = -1L): File = stageViewerFile(ref, maxBytes).file
 
-    data class ViewerFile(val file: File, val writableOriginal: Boolean = false)
+    data class ViewerFile(val file: File, val writableOriginal: Boolean = false, val temporary: Boolean = false)
+
+    /** Keep both bounds and pixel reads on the same pinned inode. Fall back to staging only for privileged reads. */
+    internal suspend fun <T> withViewerDescriptor(
+        ref: FileRef, maxBytes: Long, read: (java.io.FileDescriptor) -> T,
+    ): T = withContext(Dispatchers.IO) {
+        val norm = ref.normalizedPath
+        if (!isSafPath(ref.scope, norm) && !usesRootBackend(ref.scope)) {
+            val root = linuxDomainRoot(ref.scope, norm)
+            val phys = File(physicalPathFor(ref.scope, norm))
+            try {
+                return@withContext LocalFsHelper.withGuestParent(root, phys) { pinned ->
+                    val fd = Os.open(pinned.path, OsConstants.O_RDONLY or OsConstants.O_NONBLOCK or OsConstants.O_NOFOLLOW, 0)
+                    try {
+                        val stat = Os.fstat(fd)
+                        require((stat.st_mode and OsConstants.S_IFMT) == OsConstants.S_IFREG) { "仅支持读取普通文件" }
+                        require(stat.st_size in 0..maxBytes) { "文件超过 ${maxBytes / 1048576} MB" }
+                        read(fd)
+                    } finally { Os.close(fd) }
+                }
+            } catch (error: ErrnoException) {
+                if (error.errno == OsConstants.ENOENT || error.errno == OsConstants.ENOTDIR) throw java.io.FileNotFoundException(norm)
+                if (!hasRoot || error.errno !in listOf(OsConstants.EACCES, OsConstants.EPERM))
+                    throw IOException("无法读取文件，请检查路径和权限", error)
+            }
+        }
+        val staged = stageViewerFile(ref, maxBytes + 1)
+        try {
+            require(staged.file.length() in 0..maxBytes) { "文件超过 ${maxBytes / 1048576} MB" }
+            staged.file.inputStream().use { read(it.fd) }
+        } finally { if (staged.temporary) staged.file.delete() }
+    }
 
     suspend fun stageViewerFile(ref: FileRef, maxBytes: Long = -1L): ViewerFile = withContext(Dispatchers.IO) {
         val norm = ref.normalizedPath
@@ -726,19 +811,19 @@ class UnifiedFileRepository(
             val (_, treeUri, docId) = parseSafRef(norm)
             val viewerDir = File(app.cacheDir, "file-viewer").apply { mkdirs() }
             val safeName = ExternalStorageBridge.sanitizeFilename(docId.substringAfterLast('/').ifBlank { "saf_file" })
-            val dst = File(viewerDir, "${UUID.randomUUID().toString().take(6)}_$safeName")
-            LocalFsHelper.openSafInput(app, treeUri, docId).use { input ->
-                dst.outputStream().use { out ->
-                    if (maxBytes > 0L) copyAtMost(input, out, maxBytes) else input.copyTo(out)
+            val dst = File.createTempFile("stage-", "_$safeName", viewerDir)
+            return@withContext stagedCopy(dst) {
+                LocalFsHelper.openSafInput(app, treeUri, docId).use { input ->
+                    dst.outputStream().use { out ->
+                        if (maxBytes > 0L) copyAtMost(input, out, maxBytes) else input.copyTo(out)
+                    }
                 }
             }
-            com.galiais.agent.LinuxRuntime.pruneViewerCacheDir(app, keepFile = dst)
-            return@withContext ViewerFile(dst)
         }
         val phys = File(physicalPathFor(ref.scope, ref.path))
         val isPseudoFs = norm.startsWith("/proc/") || norm.startsWith("/sys/") ||
             phys.absolutePath.startsWith("/proc/") || phys.absolutePath.startsWith("/sys/")
-        if (linuxDomainRoot(ref.scope) == null && !usesRootBackend(ref.scope) && !isPseudoFs && phys.isFile && phys.canRead() && (maxBytes <= 0L || phys.length() <= maxBytes)) {
+        if (linuxDomainRoot(ref.scope, ref.path) == null && !usesRootBackend(ref.scope) && !isPseudoFs && phys.isFile && phys.canRead() && (maxBytes <= 0L || phys.length() <= maxBytes)) {
             return@withContext ViewerFile(phys, writableOriginal = phys.canWrite() && !Files.isSymbolicLink(phys.toPath()))
         }
         val viewerDir = File(app.cacheDir, "file-viewer").apply { mkdirs() }
@@ -749,24 +834,34 @@ class UnifiedFileRepository(
             isPseudoFs -> 1_048_576L
             else -> -1L
         }
-        if (!usesRootBackend(ref.scope) && phys.exists() && !phys.isDirectory && phys.canRead()) {
-            val root = linuxDomainRoot(ref.scope)
-            LocalFsHelper.withGuestParent(root, phys) { pinned ->
-                val stream = if (root == null) pinned.inputStream() else Files.newInputStream(pinned.toPath(), LinkOption.NOFOLLOW_LINKS)
-                stream.use { input ->
-                    outFile.outputStream().use { out ->
-                        if (effectiveCap > 0L) copyAtMost(input, out, effectiveCap) else input.copyTo(out)
+        stagedCopy(outFile) {
+            if (!usesRootBackend(ref.scope) && phys.exists() && !phys.isDirectory && phys.canRead()) {
+                val root = linuxDomainRoot(ref.scope, ref.path)
+                LocalFsHelper.withGuestParent(root, phys) { pinned ->
+                    val stream = if (root == null) pinned.inputStream() else Files.newInputStream(pinned.toPath(), LinkOption.NOFOLLOW_LINKS)
+                    stream.use { input ->
+                        outFile.outputStream().use { out ->
+                            if (effectiveCap > 0L) copyAtMost(input, out, effectiveCap) else input.copyTo(out)
+                        }
                     }
                 }
+            } else if (hasRoot) {
+                rootDaemon.stageFileToReadable(phys.absolutePath, outFile, effectiveCap, linuxDomainRoot(ref.scope, ref.path))
+            } else {
+                if (!phys.exists() && phys.parentFile?.canRead() == true) throw java.io.FileNotFoundException(ref.path)
+                throw IllegalStateException("无权读取文件，请检查访问权限")
             }
-            com.galiais.agent.LinuxRuntime.pruneViewerCacheDir(app, keepFile = outFile)
-            ViewerFile(outFile)
-        } else if (hasRoot) {
-            rootDaemon.stageFileToReadable(phys.absolutePath, outFile, effectiveCap, linuxDomainRoot(ref.scope))
-            com.galiais.agent.LinuxRuntime.pruneViewerCacheDir(app, keepFile = outFile)
-            ViewerFile(outFile)
-        } else {
-            throw IllegalStateException("无权读取文件：${ref.path}")
+        }
+    }
+
+    private inline fun stagedCopy(dst: File, copy: () -> Unit): ViewerFile {
+        try {
+            copy()
+            com.galiais.agent.LinuxRuntime.pruneViewerCacheDir(app, keepFile = dst)
+            return ViewerFile(dst, temporary = true)
+        } catch (error: Throwable) {
+            dst.delete()
+            throw error
         }
     }
 
@@ -796,7 +891,7 @@ class UnifiedFileRepository(
             return "document:${uri.authority}:$id"
         }
         val resolved = File(physicalPathFor(ref.scope, ref.path, forWrite = true))
-        return if (linuxDomainRoot(ref.scope) != null) resolved.absolutePath else resolved.canonicalPath
+        return if (linuxDomainRoot(ref.scope, ref.path) != null) resolved.absolutePath else resolved.canonicalPath
     }
 
     suspend fun writeLocalFileTo(
@@ -833,12 +928,12 @@ class UnifiedFileRepository(
             rootDaemon.commitStagedFileAtomic(
                 stagedSrc = stagedSrc,
                 physicalDst = phys.absolutePath,
-                domainRoot = linuxDomainRoot(ref.scope),
+                domainRoot = linuxDomainRoot(ref.scope, ref.path),
                 createBackup = backupOnRootEditFlow.value && ref.scope.isRootElevated,
                 createModeOctal = createModeOctal ?: "644",
             )
         } else {
-            val root = linuxDomainRoot(ref.scope)
+            val root = linuxDomainRoot(ref.scope, ref.path)
             LocalFsHelper.withGuestParent(root, phys, createParents = true) { pinned ->
                 val (targetFile, origMode) = LocalFsHelper.resolveWritableTargetPreservingSymlink(pinned, root)
                 targetFile.parentFile?.mkdirs()
@@ -1015,7 +1110,7 @@ class UnifiedFileRepository(
         val norm = normalizeVfsPath(path)
         assertWriteAllowed(scope, path)
         val phys = File(physicalPathFor(scope, path))
-        val root = linuxDomainRoot(scope)
+        val root = linuxDomainRoot(scope, norm)
         if (root != null && phys == root) return@withContext
         if (usesRootBackend(scope) || !LocalFsHelper.withGuestParent(root, phys, createParents = true) {
                 if (root == null) it.mkdirs() else it.mkdir()
@@ -1156,7 +1251,7 @@ class UnifiedFileRepository(
             while (runCatching {
                     val p = File(physicalPathFor(candidate.scope, candidate.path, followLeaf = false))
                     if (usesRootBackend(candidate.scope)) {
-                        runCatching { rootDaemon.statNode(p.absolutePath, candidate.scope, candidate.normalizedPath, domainRoot = linuxDomainRoot(candidate.scope)); true }.getOrDefault(false)
+                        runCatching { rootDaemon.statNode(p.absolutePath, candidate.scope, candidate.normalizedPath, domainRoot = linuxDomainRoot(candidate.scope, candidate.path)); true }.getOrDefault(false)
                     } else Files.exists(p.toPath(), LinkOption.NOFOLLOW_LINKS)
                 }.getOrDefault(false)
             ) {
@@ -1200,7 +1295,7 @@ class UnifiedFileRepository(
                 rootDaemon.commitStagedFileAtomic(
                     stagedSrc = tmp,
                     physicalDst = phys.absolutePath,
-                    domainRoot = linuxDomainRoot(targetRef.scope),
+                    domainRoot = linuxDomainRoot(targetRef.scope, targetRef.path),
                     createBackup = false,
                     createModeOctal = safeMode,
                     failIfExists = true,
@@ -1213,7 +1308,7 @@ class UnifiedFileRepository(
             }
         } else {
             try {
-                LocalFsHelper.withGuestParent(linuxDomainRoot(ref.scope), phys, createParents = true) { pinned ->
+                LocalFsHelper.withGuestParent(linuxDomainRoot(ref.scope, ref.path), phys, createParents = true) { pinned ->
                     LocalFsHelper.createFileExclusiveLocal(pinned, initialBytes, modeInt)
                 }
             } catch (_: FileAlreadyExistsException) {
@@ -1244,7 +1339,7 @@ class UnifiedFileRepository(
             require(!rootDaemon.isUnremovablePath(FileScope.HOST_ROOT, srcCanon)) { "不允许重命名受保护的系统或工作区根目录" }
         }
         val dstFile = File(physicalPathFor(ref.scope, dstPath, followLeaf = false))
-        val root = linuxDomainRoot(ref.scope)
+        val root = linuxDomainRoot(ref.scope, ref.path)
         if (usesRootBackend(ref.scope) || !LocalFsHelper.withGuestParent(root, srcFile) { src ->
                 LocalFsHelper.withGuestParent(root, dstFile) { dst -> src.renameTo(dst) }
             }) {
@@ -1305,26 +1400,26 @@ class UnifiedFileRepository(
             val attrs = Files.readAttributes(phys.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
             val isDir = attrs.isDirectory
             val size = if (isDir) 0L else attrs.size()
-            check(LocalFsHelper.withGuestParent(linuxDomainRoot(ref.scope), phys) { it.renameTo(trashTarget) }) { "无法移入回收站，文件已保留" }
+            check(LocalFsHelper.withGuestParent(linuxDomainRoot(ref.scope, ref.path), phys) { it.renameTo(trashTarget) }) { "无法移入回收站，文件已保留" }
             val entry = TrashEntry(id, ref.scope, norm, ref.name, isDir, size, System.currentTimeMillis(), trashTarget.absolutePath)
             saveTrash(listOf(entry) + trashFlow.value)
             return@withContext
         }
         if (usesRootBackend(ref.scope)) {
-            rootDaemon.remove(phys.absolutePath, linuxDomainRoot(ref.scope))
+            rootDaemon.remove(phys.absolutePath, linuxDomainRoot(ref.scope, ref.path))
         } else {
             try {
-                val root = linuxDomainRoot(ref.scope)
+                val root = linuxDomainRoot(ref.scope, ref.path)
                 LocalFsHelper.withGuestParent(root, phys) {
                     if (root == null) deleteLocalTree(it) else LocalFsHelper.deleteGuestTree(it)
                 }
             } catch (error: IOException) {
-                if (hasRoot) rootDaemon.remove(phys.absolutePath, linuxDomainRoot(ref.scope)) else throw error
+                if (hasRoot) rootDaemon.remove(phys.absolutePath, linuxDomainRoot(ref.scope, ref.path)) else throw error
             }
         }
     }
 
-    internal fun supportsTrash(ref: FileRef): Boolean = !ref.scope.isRootElevated && !isSafPath(ref.scope, ref.normalizedPath)
+    internal fun supportsTrash(ref: FileRef): Boolean = !ref.scope.isRootElevated && !isSafPath(ref.scope, ref.normalizedPath) && directMount(ref.path) == null
 
     private fun deleteLocalTree(file: File) {
         val target = file.toPath()
@@ -1348,7 +1443,7 @@ class UnifiedFileRepository(
         val src = File(entry.trashFilePath)
         check(Files.exists(src.toPath(), LinkOption.NOFOLLOW_LINKS)) { "回收站文件已不存在" }
         val dst = File(physicalPathFor(entry.originalScope, entry.originalPath, followLeaf = false))
-        val root = linuxDomainRoot(entry.originalScope)
+        val root = linuxDomainRoot(entry.originalScope, entry.originalPath)
         LocalFsHelper.withGuestParent(root, dst, createParents = true) { pinned ->
             if (root == null) pinned.parentFile?.mkdirs()
             val finalDst = ExternalStorageBridge.uniqueFile(requireNotNull(pinned.parentFile), pinned.name)
@@ -1408,5 +1503,13 @@ class UnifiedFileRepository(
     suspend fun computeHashes(ref: FileRef): FileHashes = withContext(Dispatchers.IO) {
         val f = stageReadableFile(ref)
         TextCodec.computeHashes(f)
+    }
+}
+
+/** A document tree is not a local directory, even with all-files access. Check both panes before any lookup. */
+internal fun resolveToolDirectories(refs: List<FileRef>, resolve: (FileRef) -> File): List<File> {
+    require(refs.none { it.path.trimStart().startsWith("saf://") }) { "此工具仅支持本地目录，请先切换目录" }
+    return refs.map { ref ->
+        resolve(ref).also { check(it.isDirectory) { "目录不可用，请重新选择" } }
     }
 }

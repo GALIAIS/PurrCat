@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -45,20 +46,22 @@ import com.galiais.agent.ui.LivePreviewSheet
 import com.galiais.agent.ui.QrScannerDialog
 import com.galiais.agent.ui.QuickTransferQrDialog
 import com.galiais.agent.ui.galiaisTextFieldColors
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
+internal enum class LocalTool { REMOTE, EXTRACT, RECEIVE, COMPARE }
+internal data class LocalToolRequest(val tool: LocalTool, val directory: FileRef, val peer: FileRef? = null)
+
 /** 统一托管文件管理器 Pro 浮层与双栏状态，避免宿主 FilesScreen 局部寄存器膨胀。 */
 @Stable
 internal class FilesProState {
     var dualPaneEnabled by mutableStateOf(false)
-    var showRemoteVfs by mutableStateOf(false)
-    var showInstalledApps by mutableStateOf(false)
+    var localTool by mutableStateOf<LocalToolRequest?>(null)
     var showSyntaxManager by mutableStateOf(false)
-    var showQuickReceiveScanner by mutableStateOf(false)
     var showHeaderMore by mutableStateOf(false)
     var showDiskUsage by mutableStateOf(false)
     var showGit by mutableStateOf(false)
@@ -71,7 +74,6 @@ internal class FilesProState {
     var deleteTargets by mutableStateOf<List<FileRef>?>(null)
     var compressTargets by mutableStateOf<List<FileRef>?>(null)
     var diffTargets by mutableStateOf<Pair<FileRef, FileRef>?>(null)
-    var folderCompareDirs by mutableStateOf<Pair<File, File>?>(null)
     var archiveCompareRefs by mutableStateOf<Pair<FileRef, FileRef>?>(null)
     var hexCompareRefs by mutableStateOf<Pair<FileRef, FileRef>?>(null)
     var quickShareItem by mutableStateOf<QuickTransferItem?>(null)
@@ -89,10 +91,6 @@ internal fun FilesProOverlayHost(
 ) {
     val fm = app.fileManager
     val scope = rememberCoroutineScope()
-    val currentLocalDir = File(fm.physicalPathFor(activeScope, currentPath)).let {
-        if (it.isDirectory) it else File(fm.physicalPathFor(FileScope.LINUX_WORKSPACE, FileScope.LINUX_WORKSPACE.defaultRoot))
-    }
-
     if (state.showDiskUsage) {
         DiskUsageAnalyzerSheet(
             app = app,
@@ -137,35 +135,10 @@ internal fun FilesProOverlayHost(
     }
     FilesBasicDialogsHost(app = app, state = state, activeScope = activeScope, currentPath = currentPath, onReload = onReload)
 
-    if (state.showRemoteVfs) {
-        RemoteVfsBrowserSheet(
-            app = app,
-            localDownloadDir = currentLocalDir,
-            onDownloaded = onReload,
-            onDismiss = { state.showRemoteVfs = false },
-        )
-    }
-    if (state.showInstalledApps) {
-        InstalledAppsManagerSheet(
-            app = app,
-            destDir = currentLocalDir,
-            onExtracted = onReload,
-            onDismiss = { state.showInstalledApps = false },
-        )
-    }
     if (state.showSyntaxManager) {
         CustomSyntaxManagerSheet(
             app = app,
             onDismiss = { state.showSyntaxManager = false },
-        )
-    }
-    state.folderCompareDirs?.let { (left, right) ->
-        FolderCompareSheet(
-            app = app,
-            leftDir = left,
-            rightDir = right,
-            onSynced = onReload,
-            onDismiss = { state.folderCompareDirs = null },
         )
     }
     state.archiveCompareRefs?.let { (a, b) ->
@@ -191,24 +164,50 @@ internal fun FilesProOverlayHost(
             onDismiss = { state.quickShareItem = null },
         )
     }
-    if (state.showQuickReceiveScanner) {
-        QrScannerDialog(
+    val request = state.localTool ?: return
+    var resolved by remember(request) { mutableStateOf<List<File>?>(null) }
+    LaunchedEffect(request) {
+        try {
+            resolved = fm.localToolDirectories(listOfNotNull(request.directory, request.peer))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            state.localTool = null
+            app.conversations.notify(when (failure) {
+                is IllegalArgumentException, is IllegalStateException -> failure.message ?: "请选择可用的本地目录"
+                else -> "无法访问本地目录，请检查权限"
+            })
+        }
+    }
+    val dirs = resolved ?: return
+    val dismiss = { state.localTool = null }
+    when (request.tool) {
+        LocalTool.REMOTE -> RemoteVfsBrowserSheet(
+            app = app, localDownloadDir = dirs.first(), onDownloaded = onReload, onDismiss = dismiss,
+        )
+        LocalTool.EXTRACT -> InstalledAppsManagerSheet(
+            app = app, destDir = dirs.first(), onExtracted = onReload, onDismiss = dismiss,
+        )
+        LocalTool.COMPARE -> FolderCompareSheet(
+            app = app, leftDir = dirs.first(), rightDir = dirs[1], onSynced = onReload, onDismiss = dismiss,
+        )
+        LocalTool.RECEIVE -> QrScannerDialog(
             title = "扫码接收文件到当前目录",
             subtitle = "扫描另一台 $APP_NAME 生成的局域网快传二维码并自动校验 SHA-256",
-            onDismiss = { state.showQuickReceiveScanner = false },
+            onDismiss = dismiss,
             onScanned = { url ->
-                state.showQuickReceiveScanner = false
+                dismiss()
                 scope.launch {
-                    runCatching {
-                        withContext(Dispatchers.IO) {
-                            currentLocalDir.mkdirs()
-                            val target = File(currentLocalDir, "received_${System.currentTimeMillis()}.bin")
+                    try {
+                        val res = withContext(Dispatchers.IO) {
+                            val target = File(dirs.first(), "received_${System.currentTimeMillis()}.bin")
                             app.mobileServers.webServer.receiveQuickTransferFromUrl(url.trim(), target)
                         }
-                    }.onSuccess { res ->
                         app.conversations.notify("已接收 ${res.file.name} · ${formatFileSize(res.size)}")
                         onReload()
-                    }.onFailure { err ->
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (err: Exception) {
                         app.conversations.notify("扫码接收失败：${err.message}")
                     }
                 }
@@ -252,7 +251,7 @@ internal suspend fun triggerQuickShareFile(
 internal fun FilesHeaderMoreMenuContent(
     showHidden: Boolean,
     runtimeReady: Boolean,
-    activeScope: FileScope,
+    directory: FileRef,
     tabsCount: Int,
     proState: FilesProState,
     onReload: () -> Unit,
@@ -263,6 +262,10 @@ internal fun FilesHeaderMoreMenuContent(
     onOpenSsh: () -> Unit,
 ) {
     val close = { proState.showHeaderMore = false }
+    fun openLocalTool(tool: LocalTool) {
+        close()
+        proState.localTool = LocalToolRequest(tool, directory)
+    }
     Column(Modifier.padding(horizontal = 6.dp, vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         GaliaisMenuRow("刷新当前目录", icon = GaliaisIcons.Refresh, onClick = { close(); onReload() })
         GaliaisMenuRow(if (showHidden) "隐藏 .点文件" else "显示 .点文件", icon = if (showHidden) GaliaisIcons.EyeOff else GaliaisIcons.Eye, onClick = { close(); onToggleHidden() })
@@ -276,13 +279,13 @@ internal fun FilesHeaderMoreMenuContent(
                 proState.dualPaneEnabled = !proState.dualPaneEnabled
             },
         )
-        GaliaisMenuRow("远程存储 · WebDAV、S3、FTP", icon = GaliaisIcons.Globe, onClick = { close(); proState.showRemoteVfs = true })
-        GaliaisMenuRow("应用管理与 APK 提取", icon = GaliaisIcons.Smartphone, onClick = { close(); proState.showInstalledApps = true })
-        GaliaisMenuRow("局域网扫码接收文件", icon = GaliaisIcons.QrCode, onClick = { close(); proState.showQuickReceiveScanner = true })
+        GaliaisMenuRow("远程存储 · WebDAV、S3、FTP", icon = GaliaisIcons.Globe, onClick = { openLocalTool(LocalTool.REMOTE) })
+        GaliaisMenuRow("应用管理与 APK 提取", icon = GaliaisIcons.Smartphone, onClick = { openLocalTool(LocalTool.EXTRACT) })
+        GaliaisMenuRow("局域网扫码接收文件", icon = GaliaisIcons.QrCode, onClick = { openLocalTool(LocalTool.RECEIVE) })
         GaliaisMenuRow("JSON 语法扩展", icon = GaliaisIcons.Code, onClick = { close(); proState.showSyntaxManager = true })
         GaliaisMenuRow("磁盘空间占用分析", icon = GaliaisIcons.BarChart, onClick = { close(); proState.showDiskUsage = true })
         GaliaisMenuRow("挂载外部目录", icon = GaliaisIcons.FolderSearch, onClick = { close(); onMountSaf() })
-        if (runtimeReady && activeScope in setOf(FileScope.LINUX_WORKSPACE, FileScope.LINUX_ROOT)) {
+        if (runtimeReady && directory.scope in setOf(FileScope.LINUX_WORKSPACE, FileScope.LINUX_ROOT)) {
             GaliaisMenuRow("在此打开终端", icon = GaliaisIcons.Terminal, onClick = { close(); onOpenTerminal() })
             GaliaisMenuRow("Git 改动与提交", icon = GaliaisIcons.GitBranch, onClick = { close(); proState.showGit = true })
         }
@@ -475,10 +478,9 @@ internal fun FilesDualPaneDock(
             }
         },
         onComparePanes = {
-            val left = File(fm.physicalPathFor(activeScope, path))
-            val right = File(fm.physicalPathFor(peerTab.scope, peerTab.path))
-            if (left.isDirectory && right.isDirectory) proState.folderCompareDirs = left to right
-            else app.conversations.notify("双栏对比需要两侧均为本地目录")
+            proState.localTool = LocalToolRequest(
+                LocalTool.COMPARE, FileRef(activeScope, path), FileRef(peerTab.scope, peerTab.path),
+            )
         },
         onNavigatePeer = { targetPath ->
             fm.selectTab(peerTab.id)
@@ -490,7 +492,6 @@ internal fun FilesDualPaneDock(
 }
 
 internal fun dispatchSelectedDiff(
-    app: GaliaisApplication,
     selectedNodes: List<FileNode>,
     proState: FilesProState,
     onTextDiff: (Pair<FileRef, FileRef>) -> Unit,
@@ -498,10 +499,7 @@ internal fun dispatchSelectedDiff(
     val files = selectedNodes.filter { !it.isDirectory }.map { it.ref }
     val dirs = selectedNodes.filter { it.isDirectory }.map { it.ref }
     if (dirs.size == 2 && files.isEmpty()) {
-        val l = File(app.fileManager.physicalPathFor(dirs[0].scope, dirs[0].path))
-        val r = File(app.fileManager.physicalPathFor(dirs[1].scope, dirs[1].path))
-        if (l.isDirectory && r.isDirectory) proState.folderCompareDirs = l to r
-        else app.conversations.notify("文件夹对比仅支持本地目录")
+        proState.localTool = LocalToolRequest(LocalTool.COMPARE, dirs[0], dirs[1])
     } else if (files.size == 2) {
         val archiveExts = setOf("zip", "apk", "apks", "xapk", "jar", "aar")
         val e1 = files[0].name.substringAfterLast('.', "").lowercase()

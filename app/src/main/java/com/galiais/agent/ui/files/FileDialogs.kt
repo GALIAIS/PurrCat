@@ -382,6 +382,7 @@ fun FileBookmarksAndTrashSheet(
     onNavigate: (FileScope, String) -> Unit,
     onOpenRecentFile: (FileRef) -> Unit,
     onMountSafTree: () -> Unit,
+    onUnmount: (com.galiais.agent.engine.fs.MountedSafTree) -> Unit,
     onRestored: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -462,7 +463,7 @@ fun FileBookmarksAndTrashSheet(
                                                 onNavigate(FileScope.LINUX_WORKSPACE, tree.workspaceMirrorPath)
                                             })
                                         }
-                                        CompactActionButton(text = "卸载", danger = true, onClick = { fm.unmountSafTree(tree.id) })
+                                        CompactActionButton(text = "卸载", danger = true, onClick = { onDismiss(); onUnmount(tree) })
                                     }
                                 }
                             }

@@ -108,6 +108,13 @@ IFS= read -r nlib < "$base/native-lib.path"
 test -d "$nlib" && test -f "$nlib/libbin_codex.so"
 test -f "$nlib/libbin_codex_code_mode_host.so"
 
+generation="$nlib"
+if test "$env_id" = default && test -s "$base/workspace-mounts.list"; then
+    test ! -L "$base/workspace-mounts.list" || exit 126
+    digest=$(sha256sum < "$base/workspace-mounts.list")
+    generation="$nlib:${digest%% *}"
+fi
+
 run_user="${SOLBRAID_TARGET_USER:-${GALIAIS_RUN_USER:-${GALIAIS_ENV_USER:-agent}}}"
 case "$run_user" in
     ''|[!a-z_]*|*[!a-z0-9_-]*) echo "非法 Linux 登录名" >&2; exit 126 ;;
@@ -376,6 +383,43 @@ setup_mounts() {
         done < "$GALIAIS_EXTRA_MOUNTS_FILE"
     fi
 
+    if test "$env_id" = default && test ! -L "$root/mnt"; then
+        # Remove only mounts managed here. Never delete files at a mount point.
+        for point in "$root"/mnt/purrcat-*; do
+            test -d "$point" && test ! -L "$point" || continue
+            id=${point##*/purrcat-}
+            case "$id" in *[!0-9a-f]*) continue ;; esac
+            test "${#id}" = 20 || continue
+            dst="/mnt/purrcat-$id"
+            is_mounted "$dst" || continue
+            selected=$(grep -E "\|$dst$" "$base/workspace-mounts.list" 2>/dev/null || true)
+            source_dir=${selected%|*}
+            if test -z "$selected" || ! test "$point" -ef "$source_dir" || ! test "$(readlink -f "$source_dir")" = "$source_dir"; then
+                umount "$point" 2>/dev/null || umount -l "$point"
+                rmdir "$point" 2>/dev/null || true
+            fi
+        done
+        if test -s "$base/workspace-mounts.list"; then
+            while IFS='|' read -r src dst; do
+                case "$src" in *:*|*'|'*|*'\'*|*/../*|*/..|*//*|*/./*|*/.|*/) continue ;; esac
+                printf '%s\n' "$src" | grep -Eq '^/storage/(emulated/[0-9]+|[0-9a-fA-F]{4}-[0-9a-fA-F]{4}|[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})/.+' || continue
+                id=${dst#/mnt/purrcat-}
+                case "$id" in *[!0-9a-f]*) continue ;; esac
+                test "${#id}" = 20 && test "$dst" = "/mnt/purrcat-$id" || continue
+                test -d "$src" && test "$(readlink -f "$src")" = "$src" && test ! -L "$root$dst" || continue
+                if ! is_mounted "$dst"; then
+                    if test -d "$root$dst"; then
+                        test "$(stat -c '%u:%a' "$root$dst")" = "0:0" || continue
+                        test -z "$(ls -A "$root$dst")" || continue
+                    else
+                        mkdir -m 000 "$root$dst" 2>/dev/null || continue
+                    fi
+                    mount -o bind "$src" "$root$dst" || { rmdir "$root$dst" 2>/dev/null || true; continue; }
+                fi
+            done < "$base/workspace-mounts.list"
+        fi
+    fi
+
     # Codex 按 /proc/self/exe 查找同目录的 Code Mode Host，文件挂载可保留入口路径。
     resources="$root/opt/galiais-codex/usr/lib/chatgpt/resources"
     codex_entry="$resources/codex"
@@ -494,7 +538,7 @@ set -- \
     GALIAIS_RUNTIME_MODE=root \
     GALIAIS_ENV_ID="$env_id" \
     GALIAIS_LAUNCH_ID="${GALIAIS_LAUNCH_ID:-}" \
-    GALIAIS_RUNTIME_GENERATION="$nlib" \
+    GALIAIS_RUNTIME_GENERATION="$generation" \
     HTTP_PROXY="${GALIAIS_HTTP_PROXY:-}" HTTPS_PROXY="${GALIAIS_HTTPS_PROXY:-}" \
     ALL_PROXY="${GALIAIS_ALL_PROXY:-}" NO_PROXY="${GALIAIS_NO_PROXY:-127.0.0.1,localhost}" \
     "$@"

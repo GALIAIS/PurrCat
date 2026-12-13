@@ -31,6 +31,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.fs.FileNode
+import com.galiais.agent.engine.fs.FileRef
 import com.galiais.agent.engine.fs.FileTab
 import com.galiais.agent.engine.fs.formatFileSize
 import com.galiais.agent.ui.CompactActionButton
@@ -98,9 +99,9 @@ internal fun DualPaneSecondaryStrip(
                 }
             }
             if (expanded) {
-                val parentPath = peerTab.path.trimEnd('/').substringBeforeLast('/', "").ifBlank { "/" }
+                val parentPath = FileRef(peerTab.scope, peerTab.path).parentPath
                 LazyColumn(Modifier.fillMaxWidth().heightIn(max = 156.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    if (peerTab.path != "/" && peerTab.path != peerTab.scope.defaultRoot) {
+                    if (peerTab.path != parentPath && peerTab.path != peerTab.scope.defaultRoot) {
                         item(key = "..") {
                             Row(
                                 modifier = Modifier.fillMaxWidth().clickable { onNavigatePeer(parentPath) }.padding(horizontal = 6.dp, vertical = 5.dp),

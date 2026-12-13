@@ -448,8 +448,9 @@ internal class RootFsDaemon(
             val src = File(physicalSrc)
             val qLeaf = shQuote("./" + src.name)
             """
-                ${enterGuestDirectory(requireNotNull(src.parentFile), domainRoot).trimEnd()}
-                [ ! -L $qLeaf ] && [ -f $qLeaf ] || exit 23
+                ${enterGuestDirectory(requireNotNull(src.parentFile), domainRoot, reportMissing = true).trimEnd()}
+                [ -e $qLeaf ] || { echo "源文件不存在"; exit 2; }
+                [ ! -L $qLeaf ] && [ -f $qLeaf ] || { echo "无法读取此文件"; exit 23; }
                 (
                   [ "${'$'}(readlink -n /proc/self/fd/8 && printf .)" = ${shQuote(physicalSrc + ".")} ] || { echo 'Linux 读取目标已变更'; exit 23; }
                   [ -e $qSrc ] || { echo "源文件不存在"; exit 2; }
@@ -469,7 +470,8 @@ internal class RootFsDaemon(
             """.trimIndent()
         }
         val out = exec(script)
-        if (out.exitCode != 0) throw IllegalStateException(out.stdout.ifBlank { "Root 读取文件失败：$physicalSrc" })
+        if (out.exitCode == 2 && out.stdout.trim() == "源文件不存在") throw java.io.FileNotFoundException(physicalSrc)
+        if (out.exitCode != 0) throw IllegalStateException(out.stdout.ifBlank { "无法读取文件，请检查路径和权限" })
     }
 
     /** 将任意 Root 权限目录递归暂存到应用可读缓存目录（用于打包导出 Root 目录）。 */
@@ -894,11 +896,12 @@ internal class RootFsDaemon(
         private fun shQuote(value: String): String = "'" + value.replace("'", "'\"'\"'") + "'"
 
         /** Pin the current directory before using relative names in privileged guest operations. */
-        internal fun enterGuestDirectory(directory: File, root: File, create: Boolean = false): String {
+        internal fun enterGuestDirectory(directory: File, root: File, create: Boolean = false, reportMissing: Boolean = false): String {
             val parts = root.toPath().relativize(directory.toPath())
             var expected = root
             return buildString {
                 fun enter(path: String) {
+                    if (reportMissing) appendLine("[ -e " + shQuote(path) + " ] || { echo '源文件不存在'; exit 2; }")
                     appendLine("[ ! -L " + shQuote(path) + " ] || exit 23")
                     appendLine("cd -P -- " + shQuote(path) + " || exit 23")
                     appendLine("[ \"\$(readlink -n /proc/self/cwd && printf .)\" = " + shQuote(expected.path + ".") +
