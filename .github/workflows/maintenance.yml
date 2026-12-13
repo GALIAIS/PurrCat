@@ -48,6 +48,21 @@ jobs:
             args=(--base HEAD^)
           fi
           python3 tools/regressions.py check "${args[@]}"
+      - name: Read the Node.js version bundled with Android
+        id: bundled
+        run: |
+          version=$(node -p 'require("./runtime/components.json").buildComponents["arm64-v8a"]["libbin_node.so"].version')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: ${{ steps.bundled.outputs.version }}
+      - name: Verify worktree acceptance with the bundled Node.js version
+        env:
+          HOME: ${{ runner.temp }}/worktree-home
+        run: |
+          mkdir -p "$HOME"
+          node tools/test-super-agent-worktrees.mjs
       - name: Summarize checks and outstanding device coverage
         if: always()
         run: |

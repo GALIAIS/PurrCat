@@ -186,17 +186,32 @@ export async function testSuperAgentWorktrees() {
       "require('node:test')('clean env', () => require('node:assert')(!process.env.USER && !process.env.GIT_DIR));",
     ].join('\n'));
     await fs.writeFile(path.join(dir, 'empty.cjs'), 'void 0');
+    await fs.writeFile(path.join(dir, 'no tests.mjs'), 'export function unused() {}');
+    await fs.writeFile(path.join(dir, 'suite.cjs'), "require('node:test').describe('empty', () => {});");
     await fs.writeFile(path.join(dir, 'skipped.cjs'), "require('node:test').skip('not run', () => {});");
+    await fs.writeFile(path.join(dir, 'incomplete.cjs'), "require('node:test')('ok', () => {}); require('node:test').todo('later');");
+    await fs.writeFile(path.join(dir, 'broken.mjs'), "import {test} from 'node:test'; test('ok', () => {}); throw Error('load failed');");
+    await fs.writeFile(path.join(dir, 'real #1.mjs'), [
+      "import {describe, it} from 'node:test';",
+      "describe('suite', () => it(import.meta.filename, () => {}));",
+    ].join('\n'));
     await git(['add', '.']); await git(['commit', '-m', 'Baseline rules']);
     const lower = await prepare(), upper = await prepare();
     await fs.writeFile(path.join(lower.worktreePath, 'min'), '4');
     await fs.writeFile(path.join(upper.worktreePath, 'max'), '3');
     const probe = {...lower, previewId: (await diffWorktree(lower)).previewId};
-    for (const testFile of ['empty.cjs', 'skipped.cjs']) {
+    const emptyFiles = ['empty.cjs', 'no tests.mjs', 'suite.cjs'];
+    for (const testFile of [...emptyFiles, 'skipped.cjs', 'incomplete.cjs', 'broken.mjs']) {
       const noTests = await manager.verifyWorktree({...probe, testFile});
-      assert.equal(noTests.ok, false);
-      assert.ok(!noTests.verificationId);
+      assert.equal(noTests.ok, false, testFile);
+      assert.ok(!noTests.verificationId, testFile);
+      if (emptyFiles.includes(testFile)) assert.equal(noTests.tests, 0, testFile);
     }
+    const nested = await manager.verifyWorktree({...probe, testFile: 'real #1.mjs'});
+    assert.equal(nested.ok, true, JSON.stringify(nested));
+    assert.equal(nested.tests, 1);
+    assert.equal(nested.passed, 1);
+    assert.ok(nested.verificationId);
     await assert.rejects(manager.verifyWorktree({...probe, testFile: '../test.js'}), /测试文件/);
     const first = await verify(lower, {testFile: check, squash: false});
     const second = await verify(upper, {testFile: check});

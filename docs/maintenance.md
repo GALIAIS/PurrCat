@@ -72,6 +72,6 @@ python3 tools/regressions.py visual --frames "$FRAMES" --budget-ns "$BUDGET_NS" 
 
 ## 自动检查
 
-[维护工作流](../.github/workflows/maintenance.yml)在分支推送、拉取请求和手动触发时运行。每周一 UTC 03:25 还运行全量基础检查和上游巡检。仓库管理员可以将 `Project regression` 和 `Native desktop` 设为合并必需检查。只有托管平台启用分支保护后才能强制阻止合并。发布标签还需通过 [Release 报告及安装包校验](../.github/workflows/android.yml)。
+[维护工作流](../.github/workflows/maintenance.yml)在分支推送、拉取请求和手动触发时运行。基础检查使用 Node.js 24，工单验收还会按[组件清单](../runtime/components.json)中的内置 Node.js 版本复测。每周一 UTC 03:25 还运行全量基础检查和上游巡检。仓库管理员可以将 `Project regression` 和 `Native desktop` 设为合并必需检查。只有托管平台启用分支保护后才能强制阻止合并。发布标签还需通过 [Release 报告及安装包校验](../.github/workflows/android.yml)。
 
 执行 `node tools/cli-watch.mjs` 可单独查询上游。Codex、Claude 和 Antigravity 使用当前架构的运行时更新器，Claude 以可配套 SDK 的版本为准。Pi 按需安装，只列出 npm 版本。连接或校验失败显示 `unknown` 并返回非零。发现新版本时查阅发布说明，核实协议、配套文件和摘要，验证迁移、取消、恢复及冷启动后再按授权更新。每次复盘同时核实哪些测试能捕获同类问题，维护规则的变更也要经过测试与审查。

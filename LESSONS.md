@@ -90,6 +90,14 @@
 - 设备 `SuperAgentDeliveryTest.verifiedIntegrationAndStaleConfirmation`
 - Node `tools/test-super-agent-worktrees.mjs`
 
+## 空测试文件取得工单验收凭据
+
+2026-12-13 在 GitHub Actions 和本地 Node 24.22.3 复现。未注册用例的文件也收到一条带行号的通过事件。旧检查用源码位置识别真实用例，内置 Node 22.14.0 的占位事件没有行号，单版本验证漏掉了误判。
+
+在测试运行器初始化时加载指定模块，关闭自动文件发现。核对实际用例事件与汇总计数。空文件、空套件、跳过、待办和加载失败都不能取得验收凭据。另用真实嵌套用例检查通过计数。
+
+- Node `tools/test-super-agent-worktrees.mjs`
+
 ## 产物工作台超出 DEX 寄存器上限
 
 2026-12-12 独立 Debug 验收包在工作台布局方法使用 256 个寄存器，Release 经 R8 优化后没有暴露该问题。仅提取标题行仍超限。将顶栏、画布和底栏分别编译为独立 Compose 内容后，保留原来的 255 上限，继续检查未压缩的 Debug 包和优化后的 Release 包。

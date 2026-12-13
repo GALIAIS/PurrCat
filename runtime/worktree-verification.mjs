@@ -2,13 +2,14 @@ import fs from "node:fs/promises";
 import {spawn} from "node:child_process";
 import path from "node:path";
 
-// Only accept the runner's structured summary. Node emits a synthetic file-level
-// pass for files with no tests, so require an actual test with a source location.
+// Loading via setup registers the selected module's tests without asking Node to
+// create a file-level pass for an empty entry point. Node 24 even gives that
+// placeholder a source location. Count actual test events against the summary.
 const runner = [
   'const write = require("node:fs").writeSync;',
-  'const file = require("node:path").resolve(process.argv[1]);',
+  'const url = require("node:url").pathToFileURL(process.argv[1]).href;',
   'let executed = 0;',
-  'require("node:test").run({files:[file], isolation:"none"}).on("data", ({type, data}) => {',
+  'require("node:test").run({files:[], isolation:"none", setup:() => import(url)}).on("data", ({type, data}) => {',
   '  if (type === "test:pass" && data.file && data.line && !data.skip && !data.todo && data.details.type !== "suite") executed++;',
   '  if (type !== "test:summary" || data.file) return;',
   '  write(3, JSON.stringify({success:data.success, executed, ...data.counts}));',
@@ -43,7 +44,7 @@ async function runTests(cwd, testFile) {
     return {ok: false, exitCode, message: timedOut ? "测试超时，已停止" : "没有收到有效测试报告"};
   }
   const {tests, passed, failed, skipped, todo, cancelled, executed} = summary;
-  const ok = exitCode === 0 && summary.success === true && executed > 0 &&
+  const ok = exitCode === 0 && summary.success === true && executed > 0 && executed === passed &&
     tests === passed && failed + skipped + todo + cancelled === 0;
   return {
     ok, exitCode, tests: executed === 0 && !failed && !skipped && !todo ? 0 : tests,
