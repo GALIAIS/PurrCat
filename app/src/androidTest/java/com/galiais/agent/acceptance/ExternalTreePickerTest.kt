@@ -61,8 +61,14 @@ class ExternalTreePickerTest {
         val inst = InstrumentationRegistry.getInstrumentation()
         val app = inst.targetContext.applicationContext as GaliaisApplication
         check(app.packageName == "com.galiais.agent.acceptance")
+        val power = app.getSystemService(android.os.PowerManager::class.java)
+        val keyguard = app.getSystemService(android.app.KeyguardManager::class.java)
+        check(power.isInteractive && !keyguard.isKeyguardLocked) {
+            "System picker requires an awake, unlocked device"
+        }
         val automation = inst.uiAutomation
-        val flags = automation.serviceInfo.flags
+        val serviceInfo = checkNotNull(automation.serviceInfo) { "Android UI automation is unavailable" }
+        val flags = serviceInfo.flags
         val leaf = "pc-test-${System.nanoTime()}"
         val source = File(app.externalMediaDirs.first(), leaf)
         val docId = "primary:Android/media/${app.packageName}/$leaf"
@@ -85,7 +91,7 @@ class ExternalTreePickerTest {
             File(nested, "inside.txt").writeText("in")
             val sibling = File(source, "sibling").apply { check(mkdir()) }
             File(source, "$leaf.check").writeText("bound")
-            automation.serviceInfo = automation.serviceInfo.apply {
+            automation.serviceInfo = serviceInfo.apply {
                 this.flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
             }
             val activityHost = display.activity
@@ -306,15 +312,21 @@ class ExternalTreePickerTest {
             check(trusted.isEmpty()) { "Stale project trust=$trusted" }
             Unit
         } finally {
-            app.fileManager.mountedSafTrees.value.singleOrNull { it.uriString == expectedUri.toString() }?.let {
-                app.fileManager.unmountSafTree(it.id)
+            withContext(NonCancellable) {
+                try {
+                    app.fileManager.mountedSafTrees.value.singleOrNull { it.uriString == expectedUri.toString() }?.let {
+                        app.fileManager.unmountSafTree(it.id)
+                    }
+                    paths.forEach { settings.untrust(it); settings.removeProject(it) }
+                    settings.setDefaultCwd(original.defaultCwd)
+                    withContext(Dispatchers.Main) { if (runtime.snapshot.value.ready) runtime.stop() }
+                } finally {
+                    // Android can disconnect UiAutomation before the instrumentation timeout is reported.
+                    runCatching { automation.serviceInfo = serviceInfo.apply { this.flags = flags } }
+                        .onFailure { log.appendText("UI automation disconnected\n") }
+                    try { display.close() } finally { if (created) source.deleteRecursively() }
+                }
             }
-            withContext(Dispatchers.Main) { if (runtime.snapshot.value.ready) runtime.stop() }
-            automation.serviceInfo = automation.serviceInfo.apply { this.flags = flags }
-            paths.forEach { settings.untrust(it); settings.removeProject(it) }
-            settings.setDefaultCwd(original.defaultCwd)
-            display.close()
-            if (created) source.deleteRecursively()
         }
     }
 }
