@@ -391,8 +391,8 @@ fun GeneralSettingsScreen(
                 )
                 Hairline()
                 SettingsToggleRow(
-                    title = "顶/底栏渐进磨砂边缘",
-                    subtitle = "Android 13+ 启用 GPU 毛玻璃边缘溶出，低版本自动使用柔光渐变",
+                    title = "输入区背景模糊",
+                    subtitle = "Android 13 及以上支持，关闭或不支持时使用渐变",
                     checked = settings.progressiveGlassChrome,
                     onCheckedChange = app.settings::setProgressiveGlassChrome,
                 )

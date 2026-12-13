@@ -81,6 +81,7 @@ runner=com.galiais.agent.acceptance.test/com.galiais.agent.acceptance.DeviceAcce
 suite=com.galiais.agent.acceptance
 adb shell am instrument -w -e liveRuntime true -e class "$suite.OnDemandRuntimeTest" "$runner"
 adb shell am instrument -w -e class "$suite.MaintenanceStoreTest" "$runner"
+adb shell am instrument -w -e class "$suite.ChatTopEdgeTest" "$runner"
 adb shell am instrument -w -e liveRuntime true -e class "$suite.SuperAgentDeliveryTest" "$runner"
 adb shell am instrument -w -e liveRuntime true -e testChooser true -e class "$suite.AgentChooserTest" "$runner"
 adb shell am instrument -w -e class "$suite.DirectWorkspaceDeviceTest" "$runner"
@@ -89,6 +90,7 @@ adb shell am instrument -w -e class "$suite.ToolImagePreviewTest" "$runner"
 ```
 
 - The first test boots with zero Agents, writes and reads text and binary files, runs commands, searches a project and checks Git status. Add `-e expected claude,codex` to verify a specified set of existing installations. Add `-e disconnect true` with Claude installed to simulate a lost channel, verify the workspace remains usable and reload Claude.
+- `ChatTopEdgeTest` compares the top 10 dp of the chat with composer blur off and on, both at the latest message and after scrolling back. It uses a secondary display with light, dark and simulated streaming states. On Android 13 and higher it also checks the effect behind the composer for completed replies. The test saves crops and pixel counts in `device-acceptance/chat-top-*`.
 - `MaintenanceStoreTest` checks concurrent claims, revision conflicts, recovery and shared budgets in SQLite.
 - Add `-e systemSchedule true` to the delivery test on a charging device. The test temporarily fills the execution slots in the acceptance app. After the one-minute retry delay, it waits up to three minutes for a real JobScheduler callback, checks the recorded source and commit, and verifies that the next wakeup is scheduled and then cancelled. Do not force a job or simulate battery state. The test runner writes its result to the acceptance app's external files directory under `device-acceptance/result.json`.
 - `SuperAgentDeliveryTest` creates a local Git fixture, checks it through Node in PRoot, changes the files after verification, and attempts delivery through the actual dialog. It checks that the late edit is retained and only a freshly verified candidate reaches the target. No installed Agent or credentials are required.

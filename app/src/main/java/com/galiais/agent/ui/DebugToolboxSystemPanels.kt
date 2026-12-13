@@ -590,7 +590,7 @@ internal fun DebugInternalsPanel(
                     )
                     Hairline()
                     SettingsToggleRow(
-                        title = "GPU 边缘模糊 · Android 13 及以上",
+                        title = "输入区背景模糊",
                         subtitle = "排查渲染性能或耗电时可临时关闭对比",
                         checked = settings.progressiveGlassChrome,
                         onCheckedChange = app.settings::setProgressiveGlassChrome,

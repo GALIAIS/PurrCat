@@ -38,6 +38,12 @@
 - JVM `ToolImagesTest.imageToolsAndFileReads` `ToolImagesTest.fullScreenshotsKeepTheirResolutionWithinPixelBudget` `ActivityStatusTest.aFinishedTrailingItemAndOldFocusDoNotHideAnActiveCommand`
 - 设备 `ToolImagePreviewTest.expandAndPreviewOnDevice` `ActivityStatusAcceptanceTest.codexWireSummaryCommandAndExitStatus` `ActivityStatusAcceptanceTest.claudeWireTaskProgressAndFile`
 
+## 聊天顶部持续模糊
+
+2026-12-13 复查发现，长会话松手后仍有黑边。聊天列表只要能往回滚，就在实心顶栏下方绘制 10 dp 磨砂或渐变。白底列表的端点拖动测试没有经过聊天页，漏掉了这层遮罩。只在悬浮输入区后方绘制磨砂，贴底时停止录制列表。用长回复把文字滚到顶边，分别在浅色、深色大字号和生成中切换磨砂，比较同一位置的首行像素，并确认底部效果仍可用。
+
+- 设备 `ChatTopEdgeTest.lightChatKeepsFirstLineClear` `ChatTopEdgeTest.darkChatKeepsFirstLineClear` `ChatTopEdgeTest.streamingChatKeepsFirstLineClear`
+
 ## 标签切换和预测性返回
 
 单测只看最终页会漏掉动画硬切。普通模式需检查中间帧和快速反向。返回预览跟随实际边缘，取消不改目录历史，提交后只前进一次。减少动态效果单独验证。

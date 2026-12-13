@@ -88,7 +88,7 @@ data class SettingsState(
     val autoScroll: Boolean = true,
     /** Claude 式「提问置顶 + 动态底部留白」流式阅读：发消息后提问平滑置顶，回复向下生长零追字。 */
     val anchorTopStreaming: Boolean = true,
-    /** Android 13+ GPU 渐进磨砂边缘（顶栏与底部输入区边缘动态毛玻璃）。 */
+    /** Android 13 及以上的聊天输入区背景模糊与阴影。 */
     val progressiveGlassChrome: Boolean = true,
     /** Agent 审批 / 异步提问到达时播放极轻提示音（自动遵循系统静音/勿扰模式）。 */
     val approvalSoundEnabled: Boolean = true,

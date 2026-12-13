@@ -2654,16 +2654,13 @@ fun ChatScreen(
                         SmartRefreshRateController.notifyStreamingBurst(SmartRefreshRateController.CONTENT_ACTIVITY_COOLDOWN_MS)
                     }
                 }
-                val hasTopGlassOverlap by remember(list) { derivedStateOf { list.canScrollBackward } }
                 val hasBottomGlassOverlap by remember(list) { derivedStateOf { list.canScrollForward } }
                 val listScrolling by remember(list) { derivedStateOf { list.isScrollInProgress } }
                 val pullMotionActive by remember(timelineUi.pullOffsetState) { derivedStateOf { timelineUi.pullOffsetState.floatValue > 0.5f } }
                 KeepHighRefreshWhile(listScrolling || pullMotionActive)
-                // 仅在转场动画结束、首屏稳定且边缘确实有滚入内容时才录制离屏层与执行 AGSL 模糊；
-                // 260ms 推入转场期与流式静止期自动使用零开销静态渐变，杜绝入场帧现场编译着色器与离屏重录。
+                // 只有悬浮输入区需要采样消息。贴底时直接绘制列表，转场和流式静止时使用渐变。
                 val liveGlassBlurActive = timelineUi.initialPositioned && navTransitionSettled && progressiveGlassEnabled &&
-                    (hasTopGlassOverlap || hasBottomGlassOverlap) &&
-                    (!isTurnRunning || listScrolling)
+                    hasBottomGlassOverlap && (!isTurnRunning || listScrolling)
                 CompositionLocalProvider(
                     LocalChatReadingHorizontalPadding provides readingSidePad,
                     LocalFileLinkHandler provides openFileLink,
@@ -2741,21 +2738,6 @@ fun ChatScreen(
                         CompactActionButton("重新加载", onClick = { app.conversations.open(key) })
                     }
                 }
-                // 顶部轻柔过渡边缘：仅在用户开启磨砂边缘且列表可向上回滚时以极浅 10dp 柔和过渡，绝不在实心顶栏下方遮挡首行文字
-                ProgressiveGlassEdgeOverlay(
-                    captureLayer = timelineCaptureLayer,
-                    fromTop = true,
-                    enabled = liveGlassBlurActive && hasTopGlassOverlap,
-                    visible = settings.progressiveGlassChrome && hasTopGlassOverlap,
-                    tintColor = G.canvas,
-                    maxBlurRadius = 6.dp,
-                    tintStrength = if (G.dark) 0.42f else 0.48f,
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .fillMaxWidth()
-                        .height(10.dp),
-                )
-                // 顶部下拉加载胶囊与错误重试胶囊置于磨砂边缘之上，避免顶部模糊层遮雾覆盖
                 if (hasMoreHistory || isPreparingEarlier) {
                     HistoryPullIndicator(
                         pullOffsetProvider = pullOffsetProvider,
@@ -2785,20 +2767,16 @@ fun ChatScreen(
                         onClick = { loadEarlier(false) },
                     )
                 }
-                // 底部输入框后方渐进磨砂景深层：仅在下方存在待滚动内容时启用 AGSL 模糊，位于底端空白区时零开销渐变
-                ProgressiveGlassEdgeOverlay(
-                    captureLayer = timelineCaptureLayer,
-                    fromTop = false,
-                    enabled = liveGlassBlurActive && hasBottomGlassOverlap,
-                    visible = hasBottomGlassOverlap,
-                    tintColor = G.canvas,
-                    maxBlurRadius = 16.dp,
-                    tintStrength = if (G.dark) 0.74f else 0.80f,
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .height((composerBottomPadDp + 18.dp).coerceIn(72.dp, 190.dp)),
-                )
+                if (hasBottomGlassOverlap) {
+                    ChatComposerGlassOverlay(
+                        captureLayer = timelineCaptureLayer,
+                        enabled = liveGlassBlurActive,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .height((composerBottomPadDp + 18.dp).coerceIn(72.dp, 190.dp)),
+                    )
+                }
                 androidx.compose.animation.AnimatedVisibility(
                     visible = showScrollDown || timelineUi.showPositionRetry,
                     enter = GaliaisMotion.fabEnter,

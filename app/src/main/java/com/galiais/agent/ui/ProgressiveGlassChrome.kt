@@ -31,21 +31,13 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import kotlin.math.ceil
 
-/**
- * Android 13+ AGSL GPU 渐进磨砂边缘引擎（两遍可分离高斯模糊 + 微胶片噪点 + 柔和背景溶出）。
- *
- * 设计要点：
- * - 全部坐标与累加使用 `float` 精度，彻底规避部分高通/三星驱动上 `half` 溢出导致的边缘色带；
- * - 两遍可分离（水平 9-tap + 垂直 9-tap）串联为 `RenderEffect.createChainEffect`，120Hz 单帧开销 <0.4ms；
- * - Android 12 及以下或用户关闭开关时，无感降级为平滑多段渐变遮罩。
- */
+/** 输入区的两遍高斯模糊从上向下增强。用 float 累加采样，避免半精度溢出产生色带。 */
 internal object ProgressiveBlurShaders {
     // Pass 1：水平方向双线性成对高斯模糊（借鉴 Haze 2.0：相邻奇偶采样合并权重，纹理读取次数减半同时获得 17-tap 等效柔顺度）
     const val HORIZONTAL_AGSL = """
 uniform shader content;
 uniform float2 size;
 uniform float maxRadius;
-uniform float direction;
 
 float gaussian(float x, float sigma) {
     return exp(-(x * x) / (2.0 * sigma * sigma));
@@ -53,7 +45,7 @@ float gaussian(float x, float sigma) {
 
 half4 main(float2 coord) {
     float h = max(size.y, 1.0);
-    float t = direction < 0.5 ? clamp(1.0 - coord.y / h, 0.0, 1.0) : clamp(coord.y / h, 0.0, 1.0);
+    float t = clamp(coord.y / h, 0.0, 1.0);
     float ramp = t * t * (3.0 - 2.0 * t);
     float r = maxRadius * ramp;
     if (r < 0.35) {
@@ -83,7 +75,6 @@ half4 main(float2 coord) {
 uniform shader content;
 uniform float2 size;
 uniform float maxRadius;
-uniform float direction;
 uniform float4 tintColor;
 uniform float tintStrength;
 uniform float grainStrength;
@@ -94,7 +85,7 @@ float gaussian(float x, float sigma) {
 
 half4 main(float2 coord) {
     float h = max(size.y, 1.0);
-    float t = direction < 0.5 ? clamp(1.0 - coord.y / h, 0.0, 1.0) : clamp(coord.y / h, 0.0, 1.0);
+    float t = clamp(coord.y / h, 0.0, 1.0);
     float ramp = t * t * (3.0 - 2.0 * t);
     float r = maxRadius * ramp;
     float maxY = max(size.y - 1.0, 0.0);
@@ -133,23 +124,19 @@ half4 main(float2 coord) {
         widthPx: Float,
         heightPx: Float,
         maxRadiusPx: Float,
-        fromTop: Boolean,
         tint: Color,
         tintStrength: Float,
         grainStrength: Float,
     ): androidx.compose.ui.graphics.RenderEffect? {
         if (widthPx < 2f || heightPx < 2f) return null
         return runCatching {
-            val dir = if (fromTop) 0f else 1f
             val hShader = RuntimeShader(HORIZONTAL_AGSL).apply {
                 setFloatUniform("size", widthPx, heightPx)
                 setFloatUniform("maxRadius", maxRadiusPx)
-                setFloatUniform("direction", dir)
             }
             val vShader = RuntimeShader(VERTICAL_TINT_AGSL).apply {
                 setFloatUniform("size", widthPx, heightPx)
                 setFloatUniform("maxRadius", maxRadiusPx)
-                setFloatUniform("direction", dir)
                 setFloatUniform("tintColor", tint.red, tint.green, tint.blue, tint.alpha)
                 setFloatUniform("tintStrength", tintStrength)
                 setFloatUniform("grainStrength", grainStrength)
@@ -161,54 +148,34 @@ half4 main(float2 coord) {
     }
 }
 
-/**
- * 渐进式毛玻璃边缘遮罩：
- * 将 [captureLayer] 对应区域切片采样后送入两遍 AGSL 渐进模糊着色器，叠加柔和画布溶出色，
- * 让滚动消息进入顶栏或底部输入区时自然虚化融出，零硬裁切线且完全不拦截触摸事件。
- */
+/** 只在悬浮输入区后方绘制列表底部的内容。 */
 @Composable
-internal fun ProgressiveGlassEdgeOverlay(
+internal fun ChatComposerGlassOverlay(
     captureLayer: GraphicsLayer,
-    fromTop: Boolean,
     enabled: Boolean,
-    visible: Boolean = true,
-    tintColor: Color = G.canvas,
-    maxBlurRadius: Dp = 14.dp,
-    tintStrength: Float = if (G.dark) 0.78f else 0.84f,
-    grainStrength: Float = if (G.dark) 0.022f else 0.014f,
     modifier: Modifier = Modifier,
 ) {
-    if (!visible) return
-    val fallbackBrush = remember(fromTop, tintColor) {
-        val stops = if (fromTop) {
-            arrayOf(
-                0.0f to tintColor.copy(alpha = 0.56f),
-                0.55f to tintColor.copy(alpha = 0.22f),
-                1.0f to Color.Transparent,
-            )
-        } else {
-            arrayOf(
+    val tintColor = G.canvas
+    if (!enabled || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+        val fallbackBrush = remember(tintColor) {
+            Brush.verticalGradient(
                 0.0f to Color.Transparent,
                 0.45f to tintColor.copy(alpha = 0.62f),
                 1.0f to tintColor.copy(alpha = 0.94f),
             )
         }
-        Brush.verticalGradient(colorStops = stops)
-    }
-
-    if (!enabled || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
         Spacer(modifier.background(fallbackBrush))
         return
     }
 
-    val density = LocalDensity.current
-    val maxRadiusPx = with(density) { maxBlurRadius.toPx() }
+    val maxRadiusPx = with(LocalDensity.current) { 16.dp.toPx() }
+    val tintStrength = if (G.dark) 0.74f else 0.80f
+    val grainStrength = if (G.dark) 0.022f else 0.014f
     val effectCache = remember {
         object {
             var w = -1f
             var h = -1f
             var r = -1f
-            var top = false
             var tint = Color.Unspecified
             var ts = -1f
             var gs = -1f
@@ -222,7 +189,6 @@ internal fun ProgressiveGlassEdgeOverlay(
                 if (effectCache.w != size.width ||
                     effectCache.h != size.height ||
                     effectCache.r != maxRadiusPx ||
-                    effectCache.top != fromTop ||
                     effectCache.tint != tintColor ||
                     effectCache.ts != tintStrength ||
                     effectCache.gs != grainStrength
@@ -230,7 +196,6 @@ internal fun ProgressiveGlassEdgeOverlay(
                     effectCache.w = size.width
                     effectCache.h = size.height
                     effectCache.r = maxRadiusPx
-                    effectCache.top = fromTop
                     effectCache.tint = tintColor
                     effectCache.ts = tintStrength
                     effectCache.gs = grainStrength
@@ -238,7 +203,6 @@ internal fun ProgressiveGlassEdgeOverlay(
                         widthPx = size.width,
                         heightPx = size.height,
                         maxRadiusPx = maxRadiusPx,
-                        fromTop = fromTop,
                         tint = tintColor,
                         tintStrength = tintStrength,
                         grainStrength = grainStrength,
@@ -249,7 +213,7 @@ internal fun ProgressiveGlassEdgeOverlay(
             .drawWithContent {
                 val layerSize = captureLayer.size
                 if (layerSize.width > 0 && layerSize.height > 0) {
-                    val dy = if (fromTop) 0f else -(layerSize.height - size.height).coerceAtLeast(0f)
+                    val dy = -(layerSize.height - size.height).coerceAtLeast(0f)
                     translate(left = 0f, top = dy) {
                         drawLayer(captureLayer)
                     }
