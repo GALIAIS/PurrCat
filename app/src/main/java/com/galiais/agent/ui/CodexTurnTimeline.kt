@@ -1234,7 +1234,7 @@ private fun CompactToolRow(
         }
         AnimatedExpandable(expanded = open) {
             Column(Modifier.testTag("activity-details-${item.id}").padding(top = 3.dp, bottom = 1.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                ToolCallDetails(item)
+                ToolCallDetails(item, meta)
             }
         }
     }

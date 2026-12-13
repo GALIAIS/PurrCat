@@ -593,7 +593,7 @@ private fun SmartToolCallCard(
                 Hairline()
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(item.name, style = SolTextRole.CodeCaption.style(), color = G.inkMuted)
-                    ToolCallDetails(item)
+                    ToolCallDetails(item, parsed)
                 }
             }
         }
@@ -605,24 +605,47 @@ internal fun buildTruncationNotice(fullText: String, previewLimit: Int): String?
     else "仅显示前 $previewLimit 个字符 · 共 ${fullText.length} 个字符，${fullText.count { it == '\n' } + 1} 行"
 
 @Composable
-internal fun ToolCallDetails(item: TimelineItem.ToolCall) {
+internal fun ToolCallDetails(item: TimelineItem.ToolCall, meta: ToolCallMeta) {
+    val kind = meta.kind
+    val path = meta.imagePath
+    val images = if (path != null && (kind == ToolCallKind.READ_FILE || item.result.isNullOrEmpty()) &&
+        !path.startsWith("data:", true) && !path.startsWith("http:", true) && !path.startsWith("https:", true)) {
+        remember(kind, path) { listOfNotNull(toolLocalImage(path, requireExtension = kind == ToolCallKind.READ_FILE)) }
+    } else if (kind == ToolCallKind.IMAGE || kind == ToolCallKind.READ_FILE) {
+        rememberBackgroundValue<List<com.galiais.agent.engine.MessageImage>?>(null, kind, item.input, item.result) {
+            toolImages(kind, item.input, item.result)
+        }.value
+    } else emptyList()
+    var showRaw by rememberSaveable(item.id) { mutableStateOf(false) }
+    if (!images.isNullOrEmpty()) {
+        MessageImages(images, images.size, reserveSpace = true)
+        CompactActionButton(if (showRaw) "收起详情" else "查看参数与结果", onClick = { showRaw = !showRaw })
+        if (!showRaw) return
+    } else if (images == null) {
+        if (kind == ToolCallKind.IMAGE) {
+            Box(Modifier.fillMaxWidth().height(200.dp), contentAlignment = Alignment.Center) {
+                Text("正在加载图片…", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+            }
+        }
+        return
+    }
     val input = item.input.takeUnless { it.isBlank() || it.trim() in setOf("{}", "null") }
     val output = item.result?.takeIf { it.isNotBlank() }
     var viewingInput by rememberSaveable(item.id) { mutableStateOf<Boolean?>(null) }
     var inputTreeMode by rememberSaveable(item.id) { mutableStateOf(false) }
     var outputTreeMode by rememberSaveable(item.id) { mutableStateOf(false) }
     val inputIsJson = remember(input) {
-        val t = input?.trim().orEmpty()
+        val t = input?.takeIf { it.length <= 96_000 }?.trim().orEmpty()
         (t.startsWith("{") && t.endsWith("}")) || (t.startsWith("[") && t.endsWith("]"))
     }
     val outputIsJson = remember(output) {
-        val t = output?.trim().orEmpty()
+        val t = output?.takeIf { it.length <= 96_000 }?.trim().orEmpty()
         (t.startsWith("{") && t.endsWith("}")) || (t.startsWith("[") && t.endsWith("]"))
     }
-    val grepHits = remember(item.name, output) { if (output != null) parseGrepHits(item.name, output) else emptyList() }
-    val webCitations = remember(item.name, output) { if (output != null) parseWebCitations(item.name, output) else emptyList() }
-    val dirEntries = remember(item.name, output) { if (output != null) parseDirectoryTree(item.name, output) else emptyList() }
-    val testReport = remember(item.name, output) { if (output != null) parseTestBuildReport(item.name, output, null) else null }
+    val visuals = rememberBackgroundValue<ToolVisuals?>(null, item.name, output, kind) {
+        if (output == null || kind == ToolCallKind.IMAGE) null
+        else toolVisuals(item.name, output.take(96_000))
+    }.value
     val inputNotice by rememberRetainedBackgroundValue<String?>(null, item.id, input) {
         input?.let { buildTruncationNotice(it, 12_000) }
     }
@@ -630,10 +653,12 @@ internal fun ToolCallDetails(item: TimelineItem.ToolCall) {
         output?.let { buildTruncationNotice(it, 24_000) }
     }
     Column(Modifier.fillMaxWidth().testTag("tool-details-${item.id}"), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        if (testReport != null) TestBuildReportCard(testReport)
-        if (webCitations.isNotEmpty()) WebCitationVisualCard(webCitations)
-        if (grepHits.isNotEmpty()) GrepHitsVisualCard(grepHits)
-        if (dirEntries.isNotEmpty() && grepHits.isEmpty()) DirectoryTreeVisualCard(dirEntries)
+        visuals?.let { (report, citations, hits, entries) ->
+            if (report != null) TestBuildReportCard(report)
+            if (citations.isNotEmpty()) WebCitationVisualCard(citations)
+            if (hits.isNotEmpty()) GrepHitsVisualCard(hits)
+            if (entries.isNotEmpty() && hits.isEmpty()) DirectoryTreeVisualCard(entries)
+        }
         if (input != null) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text("参数", style = SolTheme.typography.labelSmall, color = G.inkMuted, modifier = Modifier.weight(1f))
@@ -769,6 +794,7 @@ internal data class ToolCallMeta(
     val summary: String,
     val accent: String,
     val kind: ToolCallKind = ToolCallKind.GENERIC,
+    val imagePath: String? = null,
 ) {
     fun icon(): ImageVector = toolKindIcon(kind)
 
@@ -867,11 +893,11 @@ internal fun describeToolCall(rawName: String, input: String, kindHint: String? 
     val cleanName = name.replace(TOOL_RUN_PREFIX_RE, "").trim().ifBlank { name }
     val lower = cleanName.lowercase()
     val kindLower = kindHint?.trim()?.lowercase().orEmpty()
-    val obj = runCatching { JSONObject(input) }.getOrNull()
+    val obj = toolJson(input) as? JSONObject
     fun str(vararg keys: String): String? = keys.firstNotNullOfOrNull { k ->
         obj?.optString(k)?.takeIf { it.isNotBlank() }
     }
-    val plainFallback = input.trim().takeIf { it.isNotEmpty() && !it.startsWith("{") && !it.startsWith("[") }?.lineSequence()?.firstOrNull()?.take(80)
+    val plainFallback = input.take(256).trim().takeIf { it.isNotEmpty() && !it.startsWith("{") && !it.startsWith("[") }?.lineSequence()?.firstOrNull()?.take(80)
     val strippedSubject = cleanName.replace(TOOL_ACTION_PREFIX_RE, "").trim().ifBlank { cleanName }
     fun pathSummary(): String {
         val fromInput = str("file_path", "path", "Path", "TargetFile", "file", "target_file", "notebook_path")
@@ -879,10 +905,11 @@ internal fun describeToolCall(rawName: String, input: String, kindHint: String? 
         if (strippedSubject != cleanName && strippedSubject.isNotBlank()) return strippedSubject.substringAfterLast('/')
         return plainFallback ?: cleanName
     }
+    fun imagePath() = str("path", "file_path", "imagePath", "image_path", "filePath", "Path", "TargetFile")
     // Solbraid 统一安全文件工具（即使通过 MCP 通道暴露，在时间线中也按原生文件工具呈现，绝不误标成生硬的「MCP」）
     when {
         lower.endsWith("solbraid_file_read") ->
-            return ToolCallMeta("读取文件", pathSummary(), "codex", ToolCallKind.READ_FILE)
+            return ToolCallMeta("读取文件", pathSummary(), "codex", ToolCallKind.READ_FILE, imagePath())
         lower.endsWith("solbraid_file_edit") ->
             return ToolCallMeta("编辑文件", pathSummary(), "codex", ToolCallKind.EDIT_FILE)
         lower.endsWith("solbraid_file_create") ->
@@ -927,6 +954,13 @@ internal fun describeToolCall(rawName: String, input: String, kindHint: String? 
         lower.endsWith("solbraid_mobile_host") ->
             return ToolCallMeta("宿主底层", str("command", "service", "operation") ?: "host", "warning", ToolCallKind.TERMINAL)
     }
+    val action = str("action")
+    if (lower.endsWith("solbraid_ctl") && action in listOf("mobileScreenshot", "pcScreenshot")) {
+        return ToolCallMeta(if (action == "mobileScreenshot") "手机截屏" else "电脑截屏", "查看截图", "claude", ToolCallKind.IMAGE)
+    }
+    if (kindLower == "image" || lower.endsWith("view_image") || lower.endsWith("screenshot")) {
+        return ToolCallMeta("查看图片", str("path", "file_path", "imagePath", "url")?.substringAfterLast('/') ?: plainFallback ?: cleanName, "claude", ToolCallKind.IMAGE, imagePath())
+    }
     val isTrueMcp = lower.startsWith("mcp__") ||
         lower.startsWith("mcp_") ||
         lower.startsWith("mcp/") ||
@@ -939,7 +973,7 @@ internal fun describeToolCall(rawName: String, input: String, kindHint: String? 
         return ToolCallMeta("MCP", str("tool", "name", "query", "path", "url", "command")?.let { "$clean · $it" } ?: clean, "claude", ToolCallKind.MCP)
     }
     when (kindLower) {
-        "read" -> return ToolCallMeta("读取文件", pathSummary(), "codex", ToolCallKind.READ_FILE)
+        "read" -> return ToolCallMeta("读取文件", pathSummary(), "codex", ToolCallKind.READ_FILE, imagePath())
         "edit", "write" -> return ToolCallMeta("编辑文件", pathSummary(), "codex", ToolCallKind.EDIT_FILE)
         "delete" -> return ToolCallMeta("删除文件", pathSummary(), "warning", ToolCallKind.DELETE_FILE)
         "search" -> return ToolCallMeta("搜索代码", str("pattern", "query", "Query", "regex") ?: strippedSubject, "accent", ToolCallKind.SEARCH_CODE)
@@ -948,7 +982,7 @@ internal fun describeToolCall(rawName: String, input: String, kindHint: String? 
     }
     return when {
         lower == "read" || lower == "cat" || lower.startsWith("file ") || lower.startsWith("read ") || lower.startsWith("view ") || lower.contains("read_file") || lower.contains("read_many") || lower.contains("view_file") || lower.contains("open_file") || lower.contains("get_file") || name.startsWith("读取") ->
-            ToolCallMeta("读取文件", pathSummary(), "codex", ToolCallKind.READ_FILE)
+            ToolCallMeta("读取文件", pathSummary(), "codex", ToolCallKind.READ_FILE, imagePath())
         lower == "ls" || lower == "tree" || lower.startsWith("list ") || lower.contains("list_dir") || lower.contains("list_files") || lower.contains("directory") || name.startsWith("列出") ->
             ToolCallMeta("浏览目录", str("path", "dir", "directory", "dir_path", "DirectoryPath") ?: strippedSubject, "codex", ToolCallKind.LIST_DIR)
         lower.contains("delete_file") || lower.contains("remove_file") || lower.startsWith("delete ") ->
@@ -1002,7 +1036,7 @@ internal fun describeToolCall(rawName: String, input: String, kindHint: String? 
         lower == "todowrite" || lower.contains("todo") || lower == "update_plan" || lower == "update_steps" || lower == "update_focus" || lower == "task_boundary" || lower == "plan" ->
             ToolCallMeta("任务清单", str("focus", "explanation", "title") ?: "更新执行计划", "accent", ToolCallKind.PLAN_TODO)
         lower.contains("image") || lower.contains("screenshot") ->
-            ToolCallMeta("查看图片", str("path", "file_path", "url")?.substringAfterLast('/') ?: plainFallback ?: cleanName, "claude", ToolCallKind.IMAGE)
+            ToolCallMeta("查看图片", str("path", "file_path", "url")?.substringAfterLast('/') ?: plainFallback ?: cleanName, "claude", ToolCallKind.IMAGE, imagePath())
         else -> ToolCallMeta("工具", str("file_path", "path", "command", "query", "pattern", "description") ?: plainFallback ?: cleanName, "accent", ToolCallKind.GENERIC)
     }
 }

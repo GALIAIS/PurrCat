@@ -154,13 +154,9 @@ internal fun parseWebCitations(toolName: String, result: String): List<WebCitati
     val seen = HashSet<String>()
     // Try JSON array/object first
     runCatching {
-        val trimmed = result.trim()
-        val arr = when {
-            trimmed.startsWith("[") -> JSONArray(trimmed)
-            trimmed.startsWith("{") -> {
-                val o = JSONObject(trimmed)
-                o.optJSONArray("results") ?: o.optJSONArray("items") ?: o.optJSONArray("citations")
-            }
+        val arr = when (val value = toolJson(result, 96_000)) {
+            is JSONArray -> value
+            is JSONObject -> value.optJSONArray("results") ?: value.optJSONArray("items") ?: value.optJSONArray("citations")
             else -> null
         }
         if (arr != null) {
@@ -390,16 +386,13 @@ internal fun InlineJsonTreeCard(
     rawJson: String,
     modifier: Modifier = Modifier,
 ) {
-    val parsed = remember(rawJson) {
-        val t = rawJson.trim()
-        runCatching {
-            when {
-                t.startsWith("{") -> JSONObject(t)
-                t.startsWith("[") -> JSONArray(t)
-                else -> null
-            }
-        }.getOrNull()
-    } ?: return
+    val parsed = rememberBackgroundValue<Any?>(null, rawJson) {
+        toolJson(rawJson, 96_000) ?: false
+    }.value ?: return
+    if (parsed == false) {
+        Text("内容过长或结构无效，请切换到源码查看", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+        return
+    }
     val collapsed = remember(rawJson) { mutableStateMapOf<String, Boolean>() }
     val rows = remember(parsed, collapsed.toMap()) { flattenJsonTree(parsed, collapsed, query = "", limit = 160) }
     val clipboard = LocalClipboard.current
@@ -451,3 +444,17 @@ internal fun InlineJsonTreeCard(
         }
     }
 }
+
+internal data class ToolVisuals(
+    val report: TestBuildReport?,
+    val citations: List<WebCitation>,
+    val hits: List<GrepHit>,
+    val entries: List<DirectoryTreeEntry>,
+)
+
+internal fun toolVisuals(name: String, text: String) = ToolVisuals(
+    parseTestBuildReport(name, text, null),
+    parseWebCitations(name, text),
+    parseGrepHits(name, text),
+    parseDirectoryTree(name, text),
+)
