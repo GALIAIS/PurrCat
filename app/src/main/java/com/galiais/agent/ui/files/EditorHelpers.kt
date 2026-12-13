@@ -156,20 +156,20 @@ internal fun formatDraftAge(updatedAtMs: Long, nowMs: Long = System.currentTimeM
 
 /** 常见不可见 Unicode 特殊字符映射（排查隐形零宽字符、不换行空格与方向控制符）。 */
 internal val INVISIBLE_UNICODE_LABELS: Map<Char, String> = mapOf(
-    '​' to "ZWSP",
-    '‌' to "ZWNJ",
-    '‍' to "ZWJ",
-    ' ' to "NBSP",
-    '‎' to "LRM",
-    '‏' to "RLM",
-    '﻿' to "BOM",
-    '­' to "SHY",
-    '‪' to "LRE",
-    '‫' to "RLE",
-    '‬' to "PDF",
-    '‭' to "LRO",
-    '‮' to "RLO",
-    '⁠' to "WJ",
+    '\u200B' to "ZWSP",
+    '\u200C' to "ZWNJ",
+    '\u200D' to "ZWJ",
+    '\u00A0' to "NBSP",
+    '\u200E' to "LRM",
+    '\u200F' to "RLM",
+    '\uFEFF' to "BOM",
+    '\u00AD' to "SHY",
+    '\u202A' to "LRE",
+    '\u202B' to "RLE",
+    '\u202C' to "PDF",
+    '\u202D' to "LRO",
+    '\u202E' to "RLO",
+    '\u2060' to "WJ",
 )
 
 internal fun detectInvisibleUnicodeCounts(text: String): Map<String, Int> {
@@ -186,7 +186,7 @@ internal fun stripInvisibleUnicodeChars(text: String): String {
     if (text.isEmpty()) return text
     val sb = StringBuilder(text.length)
     for (ch in text) {
-        if (ch == ' ') sb.append(' ')
+        if (ch == '\u00A0') sb.append(' ')
         else if (!INVISIBLE_UNICODE_LABELS.containsKey(ch)) sb.append(ch)
     }
     return sb.toString()

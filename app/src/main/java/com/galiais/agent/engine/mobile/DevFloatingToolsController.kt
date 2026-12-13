@@ -361,6 +361,7 @@ class DevFloatingToolsController(private val app: GaliaisApplication) {
         private var px = frame.width / 2
         private var py = frame.height / 2
         private val dest = RectF()
+        private val zoomDest = RectF()
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { isFilterBitmap = false }
         private val circle = Path()
         private val radius = 44f * resources.displayMetrics.density
@@ -397,7 +398,8 @@ class DevFloatingToolsController(private val app: GaliaisApplication) {
             val zoom = r / 7.5f
             val left = cx - (px + 0.5f) * zoom
             val top = cy - (py + 0.5f) * zoom
-            canvas.drawBitmap(frame, null, RectF(left, top, left + frame.width * zoom, top + frame.height * zoom), paint)
+            zoomDest.set(left, top, left + frame.width * zoom, top + frame.height * zoom)
+            canvas.drawBitmap(frame, null, zoomDest, paint)
             canvas.restore()
             paint.style = Paint.Style.STROKE
             paint.color = Color.BLACK
@@ -416,7 +418,8 @@ class DevFloatingToolsController(private val app: GaliaisApplication) {
         }
 
         override fun onTouchEvent(event: MotionEvent): Boolean {
-            if (event.actionMasked in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP) &&
+            val action = event.actionMasked
+            if ((action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_UP) &&
                 dest.contains(event.x, event.y)) {
                 px = ((event.x - dest.left) * frame.width / dest.width()).toInt().coerceIn(0, frame.width - 1)
                 py = ((event.y - dest.top) * frame.height / dest.height()).toInt().coerceIn(0, frame.height - 1)

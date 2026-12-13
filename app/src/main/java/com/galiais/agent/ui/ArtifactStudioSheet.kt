@@ -59,6 +59,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -264,6 +265,8 @@ fun ArtifactStudioSheet(
     val webViewHolder = remember { object { var view: WebView? = null; var seq = 0; var lastViewport = "auto" } }
     var pageLoaded by remember { mutableStateOf(false) }
     var contentRendered by remember { mutableStateOf(false) }
+    val snapshot = app.runtime.snapshot.collectAsState()
+    val runtimeReady by remember(snapshot) { derivedStateOf { snapshot.value.ready } }
     var latexStatus by remember { mutableStateOf<LatexEngineStatus?>(null) }
     var compilingNative by remember { mutableStateOf(false) }
     var compileLog by remember { mutableStateOf<String?>(null) }
@@ -290,10 +293,10 @@ fun ArtifactStudioSheet(
             .put("accent", cAccent.toCssHex())
     }
 
-    LaunchedEffect(current.kind) {
-        if (current.kind == ArtifactKind.LATEX && app.runtime.snapshot.value.ready) {
-            latexStatus = runCatching { app.conversations.hub.latexStatus() }.getOrNull()
-        }
+    LaunchedEffect(current.kind, runtimeReady) {
+        latexStatus = if (current.kind == ArtifactKind.LATEX && runtimeReady) {
+            runCatching { app.conversations.hub.latexStatus() }.getOrNull()
+        } else null
     }
 
     // Older single-panel callers supply the owner of their sole host-created artifact.
@@ -426,12 +429,7 @@ fun ArtifactStudioSheet(
             modifier = Modifier.fillMaxSize(),
             color = G.canvas,
         ) {
-            Column(
-                Modifier
-                    .fillMaxSize()
-                    .statusBarsPadding()
-                    .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars)),
-            ) {
+            ArtifactStudioLayout(header = {
                 // 顶栏
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
@@ -492,6 +490,7 @@ fun ArtifactStudioSheet(
                     Hairline()
                 }
 
+            }, canvas = {
                 // 主画布区：单实例 WebView 持久保活且尺寸恒定，源码层平滑覆盖不销毁不隐藏 WebView，彻底消除闪烁
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     Column(Modifier.fillMaxSize()) {
@@ -766,6 +765,7 @@ fun ArtifactStudioSheet(
                     )
                 }
 
+            }, footer = {
                 if (showConsole) {
                     Surface(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
@@ -815,7 +815,7 @@ fun ArtifactStudioSheet(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (app.runtime.snapshot.value.ready) {
+                    if (runtimeReady) {
                         if (savePath != null) {
                             CompactActionButton(
                                 text = "保存",
@@ -982,7 +982,7 @@ fun ArtifactStudioSheet(
                                         }.onFailure { app.conversations.notify("分享失败：${it.message}") }
                                     },
                                 )
-                                if (current.kind == ArtifactKind.LATEX && app.runtime.snapshot.value.ready) {
+                                if (current.kind == ArtifactKind.LATEX && runtimeReady) {
                                     GaliaisMenuRow(
                                         title = if (compilingNative) "TeX 编译中…" else "Linux 原生 TeX 编译",
                                         icon = GaliaisIcons.Terminal,
@@ -1012,7 +1012,7 @@ fun ArtifactStudioSheet(
                                         },
                                     )
                                 }
-                                if (savePath != null && canSaveOriginal && app.runtime.snapshot.value.ready) {
+                                if (savePath != null && canSaveOriginal && runtimeReady) {
                                     GaliaisMenuRow(
                                         title = "另存到 artifacts/ 目录",
                                         icon = GaliaisIcons.Folder,
@@ -1032,7 +1032,7 @@ fun ArtifactStudioSheet(
                                         },
                                     )
                                 }
-                                if (studioSlots.isNotEmpty() && app.runtime.snapshot.value.ready) {
+                                if (studioSlots.isNotEmpty() && runtimeReady) {
                                     MenuDivider()
                                     studioSlots.take(4).forEach { slot ->
                                         GaliaisMenuRow(
@@ -1062,7 +1062,7 @@ fun ArtifactStudioSheet(
                         }
                     }
                 }
-            }
+            })
         }
     }
     if (showOutline) {
@@ -1124,12 +1124,14 @@ fun VisualTemplatePickerSheet(
 ) {
     val categories = remember { listOf("全部") + visualArtifactTemplates.map { it.category }.distinct() }
     var selectedCategory by remember { mutableStateOf("全部") }
+    val snapshot = app.runtime.snapshot.collectAsState()
+    val runtimeReady by remember(snapshot) { derivedStateOf { snapshot.value.ready } }
     var latexStatus by remember { mutableStateOf<LatexEngineStatus?>(null) }
 
-    LaunchedEffect(Unit) {
-        if (app.runtime.snapshot.value.ready) {
-            latexStatus = runCatching { app.conversations.hub.latexStatus() }.getOrNull()
-        }
+    LaunchedEffect(runtimeReady) {
+        latexStatus = if (runtimeReady) {
+            runCatching { app.conversations.hub.latexStatus() }.getOrNull()
+        } else null
     }
 
     GaliaisSheet(onDismissRequest = onDismiss) {
@@ -1217,6 +1219,24 @@ fun VisualTemplatePickerSheet(
                 }
             }
         }
+    }
+}
+
+/** Keep the preview and toolbar in separate Compose methods within the DEX register limit. */
+@Composable
+private fun ArtifactStudioLayout(
+    header: @Composable () -> Unit,
+    canvas: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
+    footer: @Composable () -> Unit,
+) {
+    Column(
+        Modifier.fillMaxSize()
+            .statusBarsPadding()
+            .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars)),
+    ) {
+        header()
+        canvas()
+        footer()
     }
 }
 

@@ -49,6 +49,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
@@ -537,9 +538,8 @@ fun GaliaisSheetScaffold(
                 )
             }
             val scrollState = if (scrollable) rememberScrollState() else null
-            if (scrollState != null && scrollState.value > 0) {
-                Hairline()
-            }
+            val scrolled by remember(scrollState) { derivedStateOf { (scrollState?.value ?: 0) > 0 } }
+            if (scrolled) Hairline()
             Column(
                 modifier = Modifier
                     .fillMaxWidth()

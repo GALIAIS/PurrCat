@@ -18,6 +18,8 @@ import com.galiais.agent.engine.validateProviderBaseUrl
 import com.galiais.agent.ui.InlineMathFormatter
 import com.galiais.agent.ui.applyAutoPairEdit
 import com.galiais.agent.ui.diffStats
+import com.galiais.agent.ui.files.detectInvisibleUnicodeCounts
+import com.galiais.agent.ui.files.stripInvisibleUnicodeChars
 import com.galiais.agent.ui.hasRichRenderableContent
 import com.galiais.agent.ui.wrapComposerSelection
 import org.junit.Assert.assertEquals
@@ -28,6 +30,13 @@ import org.junit.Assert.fail
 import org.junit.Test
 
 class CoreAuditFixesTest {
+
+    @Test
+    fun invisibleFormatCharactersRemainDetectableInSourceText() {
+        val text = "a\uFEFFb\u00A0c\u200B\u202E"
+        assertEquals(mapOf("BOM" to 1, "NBSP" to 1, "ZWSP" to 1, "RLO" to 1), detectInvisibleUnicodeCounts(text))
+        assertEquals("ab c", stripInvisibleUnicodeChars(text))
+    }
 
     @Test
     fun conversationKeyRouteEncodesAndDecodesSpecialCharacters() {

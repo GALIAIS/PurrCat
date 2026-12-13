@@ -210,6 +210,7 @@ fun SessionInfoSheet(
     onPluginAction: (com.galiais.agent.engine.HostPluginUiSlot) -> Unit = {},
     onDismiss: () -> Unit,
 ) {
+    val settings by app.settings.state.collectAsState()
     var claudeMcp by remember(key) { mutableStateOf<List<McpServerSummary>>(emptyList()) }
     val sheetScope = rememberCoroutineScope()
     val clipboard = LocalClipboard.current
@@ -339,7 +340,7 @@ fun SessionInfoSheet(
                             MetaRow("插件异常", pluginErrors.take(3).joinToString("；"))
                         }
                     } else if (key.engine.isCodexFamily) {
-                        MetaRow("审批策略", codexPermissionModeLabel(state?.approvalPolicy ?: app.settings.state.value.approvalPolicy, state?.approvalsReviewer ?: app.settings.state.value.approvalsReviewer))
+                        MetaRow("审批策略", codexPermissionModeLabel(state?.approvalPolicy ?: settings.approvalPolicy, state?.approvalsReviewer ?: settings.approvalsReviewer))
                         state?.collaborationMode?.takeIf { it.isNotBlank() }?.let { MetaRow("协作模式", it) }
                     } else if (key.engine.isAntigravityFamily) {
                         MetaRow("执行模式", antigravityPermissionModeLabel(state?.permissionMode))
@@ -348,7 +349,7 @@ fun SessionInfoSheet(
                         MetaRow("附加目录", state.additionalDirectories.joinToString(", "))
                     }
                     if (key.engine.isCodexFamily || key.engine.isClaudeFamily) {
-                        val summary = state?.reasoningSummary ?: app.settings.state.value.defaultReasoningSummaryFor(key.engine)
+                        val summary = state?.reasoningSummary ?: settings.defaultReasoningSummaryFor(key.engine)
                         MetaRow("推理摘要", if (key.engine.isClaudeFamily) claudeSummaryLabels[summary] ?: "默认" else reasoningSummaryLabel(summary))
                     }
                     state?.summary?.cwd?.let { MetaRow("工作目录", it) }
