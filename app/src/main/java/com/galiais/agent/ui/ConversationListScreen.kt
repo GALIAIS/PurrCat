@@ -44,6 +44,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -90,6 +91,41 @@ import com.galiais.agent.engine.WorkspaceArchive
 import com.galiais.agent.engine.WorkspaceFiles
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+
+/** 复制任务跟随页面，菜单关闭、搜索结果更新或行滚出屏幕时仍能打开新会话。 */
+@Composable
+internal fun rememberConversationFork(
+    app: GaliaisApplication,
+    open: (ConversationKey) -> Unit,
+): (suspend () -> ConversationKey?) -> Unit {
+    val scope = rememberCoroutineScope()
+    val latestOpen by rememberUpdatedState(open)
+    var creating by remember { mutableStateOf(false) }
+    return remember(scope, app) {
+        { create ->
+            if (!creating) {
+                creating = true
+                scope.launch {
+                    val progress = launch {
+                        delay(500)
+                        app.conversations.notify("正在创建新会话")
+                    }
+                    try {
+                        val copy = create() ?: error("当前 Agent 不支持复制会话")
+                        latestOpen(copy)
+                    } catch (cancel: kotlinx.coroutines.CancellationException) {
+                        throw cancel
+                    } catch (error: Exception) {
+                        app.conversations.notify("创建新会话失败：${error.message ?: "请重试"}")
+                    } finally {
+                        progress.cancel()
+                        creating = false
+                    }
+                }
+            }
+        }
+    }
+}
 
 @Composable
 fun ConversationListScreen(
@@ -224,6 +260,18 @@ fun ConversationListScreen(
     }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val fork = rememberConversationFork(app, open)
+    suspend fun resolveHistoryHit(summary: ConversationSummary, hit: com.galiais.agent.engine.HistorySearchHit?): ConversationKey {
+        if (hit == null || hit.engine != "antigravity" || hit.localMatched) return summary.key
+        val search = query.trim()
+        app.conversations.hub.syncAgyNativeSessions(hit.cwd.ifBlank { settings.defaultCwd })
+        app.conversations.refresh()
+        val refreshed = app.remoteConnections.searchHistory(search, engines = listOf("antigravity"), limit = 30)
+        val resolved = refreshed.firstOrNull {
+            it.localMatched && (it.sessionId == hit.sessionId || it.remoteSessionId == (hit.remoteSessionId ?: hit.sessionId))
+        } ?: error("未找到对应的本地会话，请刷新后重试")
+        return ConversationKey(EngineKind.of("antigravity"), resolved.sessionId)
+    }
     val files = remember { WorkspaceFiles(app.runtime, app.envSsh) }
     val exportZipLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
         val src = exportingDir
@@ -608,28 +656,16 @@ fun ConversationListScreen(
                             onTag = { taggingTarget = hitSummary },
                             onDelete = { deletingTarget = hitSummary },
                             onCopyCrossEnv = { copyingTarget = hitSummary },
-                            open = { targetKey ->
-                                if (rawHit != null && rawHit.engine == "antigravity" && !rawHit.localMatched) {
-                                    scope.launch {
-                                        app.conversations.notify("正在同步该原生 Antigravity 会话…")
-                                        runCatching {
-                                            app.conversations.hub.syncAgyNativeSessions(rawHit.cwd.ifBlank { settings.defaultCwd })
-                                            app.conversations.refresh()
-                                            val refreshed = app.remoteConnections.searchHistory(query.trim(), engines = listOf("antigravity"), limit = 20)
-                                            val resolved = refreshed.firstOrNull {
-                                                it.localMatched && (it.remoteSessionId == rawHit.remoteSessionId || it.sessionId == rawHit.sessionId)
-                                            }
-                                            if (resolved != null) {
-                                                open(ConversationKey(EngineKind.of("antigravity"), resolved.sessionId))
-                                            } else {
-                                                app.conversations.notify("已同步原生列表，请在会话列表中查看该记录")
-                                            }
-                                        }.onFailure { err ->
-                                            app.conversations.notify("打开原生会话失败：${err.message}")
-                                        }
+                            onFork = { fork { app.conversations.fork(resolveHistoryHit(hitSummary, rawHit)) } },
+                            open = {
+                                scope.launch {
+                                    try {
+                                        open(resolveHistoryHit(hitSummary, rawHit))
+                                    } catch (cancel: kotlinx.coroutines.CancellationException) {
+                                        throw cancel
+                                    } catch (error: Exception) {
+                                        app.conversations.notify("打开会话失败：${error.message}")
                                     }
-                                } else {
-                                    open(targetKey)
                                 }
                             },
                             showCwd = true,
@@ -812,6 +848,7 @@ fun ConversationListScreen(
                                         hasPendingRequest = summary.key in pendingKeys,
                                         linuxEnvs = settings.linuxEnvs,
                                         open = open,
+                                        onFork = { fork { app.conversations.fork(summary.key) } },
                                         onRename = { renamingTarget = summary },
                                         onTag = { taggingTarget = summary },
                                         onDelete = { deletingTarget = summary },
@@ -1233,6 +1270,7 @@ private fun ConversationRow(
     hasPendingRequest: Boolean,
     linuxEnvs: List<com.galiais.agent.engine.LinuxEnvConfig>,
     open: (ConversationKey) -> Unit,
+    onFork: () -> Unit,
     onRename: () -> Unit,
     onTag: () -> Unit,
     onDelete: () -> Unit,
@@ -1331,8 +1369,7 @@ private fun ConversationRow(
                         when (summary.resolvedParentKind()) {
                             ConversationParentKind.DELEGATION -> TagPill("委派", fg = G.onAccentContainer, bg = G.accentContainer)
                             ConversationParentKind.SUBAGENT -> TagPill("子代理", fg = G.codex, bg = G.codexTint)
-                            ConversationParentKind.FORK -> TagPill("分支", fg = G.inkMuted, bg = G.surfaceSubtle)
-                            null -> Unit
+                            ConversationParentKind.FORK, null -> Unit
                         }
                         summary.tag?.takeIf { it.isNotBlank() }?.let { t ->
                             TagPill("#$t", fg = G.claude, bg = G.claudeTint)
@@ -1384,22 +1421,10 @@ private fun ConversationRow(
                 }
                 if (AgentCatalog.capabilitiesOf(summary.key.engine).fork) {
                     GaliaisMenuRow(
-                        title = "创建会话分支",
+                        title = "分支为新会话",
                         icon = GaliaisIcons.GitBranch,
-                        onClick = {
-                            menu = false
-                            scope.launch {
-                                try {
-                                    val forked = app.conversations.fork(summary.key)
-                                    if (forked != null) {
-                                        app.conversations.notify("已创建会话分支")
-                                        open(forked)
-                                    }
-                                } catch (e: Exception) {
-                                    app.conversations.notify("创建分支失败：${e.message}")
-                                }
-                            }
-                        },
+                        enabled = !summary.running,
+                        onClick = { menu = false; onFork() },
                     )
                 }
                 if (AgentCatalog.capabilitiesOf(summary.key.engine).archive) {

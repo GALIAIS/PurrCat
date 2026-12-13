@@ -1502,13 +1502,14 @@ export async function resolveAntigravitySubagentByHint({
 
 export async function readAntigravityNativeTranscript(home, targetId, opts = {}) {
   const rawId = String(targetId || "").trim();
-  if (!rawId) return null;
+  const copying = opts.forSessionCopy === true;
+  if (!rawId || (copying && !/^[a-zA-Z0-9_-]{1,128}$/.test(rawId))) return null;
   const agyRoot = path.join(home, ".gemini", "antigravity-cli");
   const brainRoot = path.join(agyRoot, "brain");
   let convId = rawId;
   let transcriptPath = path.join(brainRoot, rawId, ".system_generated", "logs", "transcript.jsonl");
   let exists = await fsp.stat(transcriptPath).then(s => s.isFile()).catch(() => false);
-  if (!exists && rawId.length >= 6) {
+  if (!copying && !exists && rawId.length >= 6) {
     const dirs = await fsp.readdir(brainRoot, {withFileTypes: true}).catch(() => []);
     const match = dirs.find(d => d.isDirectory() && d.name.toLowerCase().startsWith(rawId.toLowerCase()));
     if (match) {
@@ -1555,6 +1556,7 @@ export async function readAntigravityNativeTranscript(home, targetId, opts = {})
       const typ = String(obj.type || "").toUpperCase();
       const src = String(obj.source || "").toUpperCase();
       if (typ === "SYSTEM_MESSAGE") {
+        if (copying) continue;
         const promptTxt = extractSystemMessagePrompt(obj.content || obj.text || "");
         if (promptTxt) {
           if (!capturedPromptTitle) capturedPromptTitle = firstPromptLine(promptTxt);
@@ -1564,14 +1566,14 @@ export async function readAntigravityNativeTranscript(home, targetId, opts = {})
         const txt = String(obj.content || obj.text || obj.user_input || "").trim();
         if (txt) {
           if (!capturedPromptTitle) capturedPromptTitle = firstPromptLine(txt);
-          messages.push({role: "user", text: txt.slice(0, 4000), ts});
+          messages.push({role: "user", text: copying ? txt : txt.slice(0, 4000), ts});
         }
       } else if (typ === "PLANNER_RESPONSE") {
         if (opts.includeThoughts && typeof obj.thinking === "string" && obj.thinking.trim()) {
           messages.push({role: "thought", name: "推理摘要", text: obj.thinking.trim().slice(0, 3000), ts});
         }
         const txt = String(obj.response || obj.content || obj.text || "").trim();
-        if (txt) messages.push({role: "assistant", text: txt.slice(0, 4000), ts});
+        if (txt) messages.push({role: "assistant", text: copying ? txt : txt.slice(0, 4000), ts});
         if (opts.includeTools && Array.isArray(obj.tool_calls)) {
           for (const tc of obj.tool_calls) {
             const name = String(tc?.name || tc?.tool || "tool").trim();
@@ -1617,7 +1619,7 @@ export async function readAntigravityNativeTranscript(home, targetId, opts = {})
       const {DatabaseSync} = await import("node:sqlite");
       const db = new DatabaseSync(dbPath, {readOnly: true});
       try {
-        const rows = db.prepare("SELECT c10 AS title, c13 AS user_body, c14 AS agent_body, c4 AS ts FROM conversations_fts_content WHERE c0 = ? ORDER BY c1 ASC LIMIT 64").all(convId);
+        const rows = db.prepare("SELECT c10 AS title, c13 AS user_body, c14 AS agent_body, c4 AS ts FROM conversations_fts_content WHERE c0 = ? ORDER BY c1 ASC" + (copying ? "" : " LIMIT 64")).all(convId);
         for (const r of rows) {
           if (r.title && title === convId.slice(0, 12)) title = String(r.title);
           const ts = parseIsoOrNumMs(r.ts);

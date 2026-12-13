@@ -222,7 +222,6 @@ fun DelegationNavigationBar(
     summary: String,
     onOpenParent: (ConversationKey) -> Unit,
     onManage: () -> Unit,
-    parentKind: ConversationParentKind? = null,
 ) {
     val awaiting = parent == null && runs.any { it.awaitingApproval }
     val stripBg = if (awaiting) G.warningTint else G.surfaceSubtle
@@ -244,7 +243,6 @@ fun DelegationNavigationBar(
                 }
                 Text(
                     text = when {
-                        parent != null && parentKind == ConversationParentKind.FORK -> "← 返回原会话"
                         parent != null -> "← 返回父会话"
                         else -> "子代理${if (runs.isNotEmpty()) " · ${runs.size} 运行中" else ""}"
                     },

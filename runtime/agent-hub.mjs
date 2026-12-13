@@ -711,7 +711,9 @@ function sanitizeSessionTitle(raw) {
 }
 
 function sessionTitle(record) {
-  return sanitizeSessionTitle(record.title)
+  const saved = sanitizeSessionTitle(record.title);
+  const title = record.parentKind === "fork" ? saved.replace(/(?:（分支）| · 分支)$/, "").trimEnd() : saved;
+  return (record.parentKind === "fork" && title === "分支会话" ? "" : title)
     || sanitizeSessionTitle(record.nativeTitle)
     || sanitizeSessionTitle(record.firstPromptPreview)
     || "新会话";
@@ -7295,26 +7297,40 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       const source = await loadStoredSession(agentId, params.sessionId);
       if (!source) throw new Error("源会话不存在");
       const newId = randomUUID();
-      const rawMsgs = Array.isArray(source.messages) ? source.messages : [];
-      let clonedMsgs = rawMsgs.map(m => ({...m}));
-      const hasTruncation = params.upToMessageId != null;
-      if (hasTruncation) {
-        const idx = clonedMsgs.findIndex(m => m?.id === params.upToMessageId && typeof params.upToMessageId === "string" && params.upToMessageId.length > 0);
-        if (idx < 0) throw new Error("历史节点未找到或已过期，请刷新后重试");
-        clonedMsgs = clonedMsgs.slice(0, idx + 1);
-      }
-      const hasHistory = clonedMsgs.some(m => (m?.role === "user" || m?.role === "agent") && typeof m.text === "string" && m.text.trim());
-      const firstUser = clonedMsgs.find(message => message.role === "user");
-      const firstPromptPreview = firstUser?.text?.trim().split(/\r?\n/)[0].slice(0, 80) || (firstUser?.imageCount ? "[图片]" : "");
-      const forkSuffix = " · 分支";
-      const baseSourceTitle = sessionTitle(source).trim().replace(/(?:（分支）| · 分支)$/, "").trimEnd();
-      const defaultTitle = baseSourceTitle && baseSourceTitle !== "新会话" && baseSourceTitle !== "分支会话"
-        ? baseSourceTitle.slice(0, 120 - forkSuffix.length).trimEnd().replace(/[\uD800-\uDBFF]$/, "") + forkSuffix
-        : "分支会话";
-      let nativeForkRemoteId = null;
-      let nativeForkMeta = null;
       const manifest = manifests.get(agentId);
       const isAgyFork = isAgyEngine(manifest || agentId);
+      const hasTruncation = params.upToMessageId != null;
+      let rawMsgs = Array.isArray(source.messages) ? source.messages : [];
+      // sessions/syncAcp imports only an index. Recover visible messages from the exact native session.
+      if (!hasTruncation && !rawMsgs.length && isAgyFork && source.remoteSessionId) {
+        const native = await readAntigravityNativeTranscript(homeForAgent(agentId), source.remoteSessionId, {forSessionCopy:true});
+        if (native?.sessionId === source.remoteSessionId) {
+          rawMsgs = native.messages.map(m => ({id: randomUUID(), role: m.role === "assistant" ? "agent" : "user", text: m.text, ts: m.ts}));
+        }
+      }
+      let end = rawMsgs.length;
+      if (hasTruncation) {
+        const idx = rawMsgs.findIndex(m => m?.id === params.upToMessageId && typeof params.upToMessageId === "string" && params.upToMessageId.trim());
+        if (idx < 0 || (params.throughTurn === true && !isVisibleHubUserMessage(rawMsgs[idx])))
+          throw new Error("历史节点未找到或已过期，请刷新后重试");
+        end = idx + 1;
+        if (params.throughTurn === true) {
+          while (end < rawMsgs.length && !isVisibleHubUserMessage(rawMsgs[end])) end++;
+        }
+      }
+      if (end === rawMsgs.length && activeTurns.has(`${agentId}:${source.id}`))
+        throw new Error("请等待当前轮次结束");
+      const clonedMsgs = rawMsgs.slice(0, end).map(m => ({...m}));
+      const hasHistory = clonedMsgs.some(m => (m?.role === "user" || m?.role === "agent") && typeof m.text === "string" && m.text.trim());
+      const firstUser = clonedMsgs.find(isVisibleHubUserMessage);
+      const firstPromptPreview = firstUser?.text?.trim().split(/\r?\n/)[0].slice(0, 80) || (firstUser?.imageCount ? "[图片]" : "");
+      const lastText = clonedMsgs.findLast(m => (m?.role === "user" || m?.role === "agent") && typeof m.text === "string" && m.text.trim());
+      const baseSourceTitle = sessionTitle(source).trim().replace(/(?:（分支）| · 分支)$/, "").trimEnd();
+      const defaultTitle = baseSourceTitle && baseSourceTitle !== "新会话" && baseSourceTitle !== "分支会话"
+        ? baseSourceTitle.slice(0, 120).trimEnd().replace(/[\uD800-\uDBFF]$/, "")
+        : firstPromptPreview || "新会话";
+      let nativeForkRemoteId = null;
+      let nativeForkMeta = null;
       const sourceUsesStreamJson = isAgyFork && source.launchOpts?.transport === "stream-json";
       if (!hasTruncation && manifest?.protocol === "acp" && source.remoteSessionId && !source.providerId) {
         const forkKey = `${agentId}:${newId}`;
@@ -7329,7 +7345,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           const forked = typeof drv.forkSession === "function"
             ? await drv.forkSession(source.remoteSessionId, source.cwd || path.join(HOME, "workspace"), servers, extraDirs)
             : null;
-          if (forked?.sessionId) {
+          if (forked?.sessionId && forked.sessionId !== source.remoteSessionId) {
             nativeForkRemoteId = forked.sessionId;
             nativeForkMeta = forked;
             const loadedModels = Array.isArray(forked?.models?.availableModels) ? forked.models.availableModels.length : 0;
@@ -7356,7 +7372,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           const drv = await getDriver(manifest, source.cwd || path.join(HOME, "workspace"), source.providerId ? {id: source.providerId, model: source.model || null} : null, newId, null, source.launchOpts || null);
           await drv.switchSession(source.remoteSessionId);
           const cloned = await drv.cloneSession();
-          if (cloned?.sessionId && !cloned.cancelled) {
+          if (cloned?.sessionId && cloned.sessionId !== source.remoteSessionId && !cloned.cancelled) {
             nativeForkRemoteId = cloned.sessionId;
             nativeForkMeta = {
               models: {availableModels: drv.availableModels, currentModelId: drv.currentModelId()},
@@ -7369,6 +7385,8 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           stopSessionDriver(forkKey);
         }
       }
+      if (!nativeForkRemoteId && source.remoteSessionId && !clonedMsgs.length)
+        throw new Error("未能读取原会话内容，请同步历史后重试");
       const forkedAvailableModels = Array.isArray(nativeForkMeta?.models?.availableModels) && nativeForkMeta.models.availableModels.length > 0
         ? (isAgyFork ? groupAgyModelsList(nativeForkMeta.models.availableModels) : nativeForkMeta.models.availableModels)
         : source.availableModels;
@@ -7379,11 +7397,14 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         ? nativeForkMeta.configOptions
         : source.configOptions;
       const cloned = {
-        ...source,
-        id: newId,
+        agentId, id: newId, driverName: source.driverName,
+        cwd: source.cwd, providerId: source.providerId, model: source.model,
+        defaultModel: source.defaultModel, mode: source.mode, effort: source.effort,
+        launchOpts: source.launchOpts ? {...source.launchOpts} : null,
+        allowDelegation: source.allowDelegation,
+        accountKey: source.accountKey, accountRtHash: source.accountRtHash, accountCredHash: source.accountCredHash,
         remoteSessionId: nativeForkRemoteId,
-        parentSessionId: source.id,
-        parentKind: "fork",
+        preview: lastText?.text.trim().slice(0, 120) || firstPromptPreview,
         archived: false,
         title: (typeof params.title === "string" && params.title.trim())
           ? params.title.trim().slice(0, 120)
@@ -7398,8 +7419,12 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         availableModes: forkedAvailableModes,
         configOptions: forkedConfigOptions,
       };
-      sessions.set(`${agentId}:${newId}`, cloned);
-      await saveSession(cloned);
+      try {
+        await saveSession(cloned);
+      } catch (error) {
+        stopSessionDriver(`${agentId}:${newId}`);
+        throw error;
+      }
       const {messages: _omittedMessages, ...clonedMeta} = cloned;
       return {
         session: {

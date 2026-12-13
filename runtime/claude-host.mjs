@@ -11,7 +11,7 @@ import {applyClaudeProviderEnv, resolveCliInstallation, bundledCliInstallation} 
 import {readDownloadNetwork, downloadEnvironment} from "./download-network.mjs";
 import {captureFileCheckpoint, resolveSafeHomePath} from "./safe-file-io.mjs";
 import {historyWindow, historyResponse, readHistoryChunk} from "./session-history.mjs";
-import {interruptClaudeTurn} from "./claude-turn-lifecycle.mjs";
+import {claudeAttachmentMap, claudeAttachmentPrompts, claudeForkCheckpoint, interruptClaudeTurn} from "./claude-turn-lifecycle.mjs";
 import {ClaudeRemoteTransport, NativeRemoteControlDaemonManager, RemoteEndpointStore} from "./native-remote-bridges.mjs";
 import {stripLocalOnlyToolsForRemote} from "./security-policy.mjs";
 import {createDelegateMcpHandler} from "./delegate-mcp.mjs";
@@ -1351,12 +1351,23 @@ async function dispatch(method, params) {
         ...(params.upToMessageId === undefined || params.upToMessageId === null ? {} : {upToMessageId:string(params.upToMessageId,"message id",200)}),
         ...(params.title === undefined || params.title === null ? {} : {title:string(params.title,"session title",200)}),
       };
-      if (opts.upToMessageId) {
-        const history = await sdk.getSessionMessages(id, {dir: opts.dir, includeSystemMessages: true});
-        if (!filterRetractedClaudeMessages(history).some(message => message.uuid === opts.upToMessageId))
-          throw new Error("历史节点未找到或已过期，请刷新后重试");
+      const readMessages = async sessionId => filterRetractedClaudeMessages(
+        await sdk.getSessionMessages(sessionId, {dir: opts.dir, includeSystemMessages: true}));
+      let attachments = [];
+      if (opts.upToMessageId || params.includeAttachmentMap === true) {
+        const history = await readMessages(id);
+        if (opts.upToMessageId) {
+          opts.upToMessageId = claudeForkCheckpoint(history, opts.upToMessageId, params.throughTurn === true, isRealUserPrompt);
+        }
+        if (params.includeAttachmentMap === true) attachments = claudeAttachmentPrompts(history, isRealUserPrompt, opts.upToMessageId);
       }
       const forked = await sdk.forkSession(id, opts);
+      if (attachments.length) {
+        // The SDK assigns new message UUIDs. Return only the IDs, never media bytes.
+        const copied = await readMessages(forked.sessionId).catch(() => null);
+        const attachmentMap = copied && claudeAttachmentMap(attachments, claudeAttachmentPrompts(copied, isRealUserPrompt));
+        return {sessionId: forked.sessionId, attachmentMap, attachmentMappingFailed: !attachmentMap};
+      }
       return {sessionId: forked.sessionId};
     }
     case "session/revertBefore": {

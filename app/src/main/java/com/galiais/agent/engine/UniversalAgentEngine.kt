@@ -339,7 +339,7 @@ class AgentHubController(val repo: ConversationRepository) {
             val delegatedHint = s.has("allowDelegation") && !s.optBoolean("allowDelegation", true)
             val parentId = s.str("parentSessionId")?.takeIf { it.isNotBlank() && it != id }
             val explicitParentKind = ConversationParentKind.fromWire(s.str("parentKind"))
-            val resolvedParentKind = explicitParentKind ?: if (delegatedHint) ConversationParentKind.DELEGATION else null
+            val resolvedParentKind = explicitParentKind ?: if (parentId != null && delegatedHint) ConversationParentKind.DELEGATION else null
             ConversationSummary(
                 key = ConversationKey(engineKind, id),
                 title = s.str("title") ?: "新会话",
@@ -349,7 +349,7 @@ class AgentHubController(val repo: ConversationRepository) {
                 running = s.optBoolean("running"),
                 parent = parentId?.let { ConversationKey(engineKind, it) },
                 parentKind = resolvedParentKind,
-            )
+            ).asIndependentCopy()
         }
         return SessionList(sessions, res.optInt("unreadableCount"))
     }
@@ -2934,33 +2934,26 @@ class AgentHubController(val repo: ConversationRepository) {
     suspend fun forkSession(key: ConversationKey, upToMessageId: String? = null, title: String? = null): ConversationKey {
         val params = jsonOf("agentId" to key.engine.id, "sessionId" to key.id)
         if (upToMessageId != null) {
-            requireForkTarget(upToMessageId) { cursor ->
-                val page = runtime.historyRequest(key, null, cursor)
-                val messages = page.getJSONObject("session").arr("messages").objects()
-                messages.firstOrNull { it.str("id") == upToMessageId } to page.str("nextCursor")
-            }
-            params.put("upToMessageId", upToMessageId)
+            require(upToMessageId.isNotBlank()) { "历史节点未找到或已过期，请刷新后重试" }
+            params.put("upToMessageId", upToMessageId).put("throughTurn", true)
         }
         if (!title.isNullOrBlank()) params.put("title", title)
         val res = runtime.hubRequest("sessions/fork", params)
         val session = res.getJSONObject("session")
-        val newId = session.getString("id")
-        val newKey = ConversationKey(key.engine, newId)
+        val newKey = key.newCopyKey(session.cleanStr("id"))
         updateSessionMetadata(newKey, session)
         val current = repo.state(key)
         repo.update(newKey) {
             ConversationState(
                 summary = ConversationSummary(
                     key = newKey,
-                    title = session.str("title") ?: "分支会话",
+                    title = defaultForkTitle(session.str("title"), 120) ?: "新会话",
                     preview = session.optString("preview"),
                     cwd = session.str("cwd") ?: current?.summary?.cwd,
                     updatedAt = System.currentTimeMillis(),
-                    parent = key,
-                    parentKind = ConversationParentKind.FORK,
                 ),
                 loaded = false,
-                providerId = current?.providerId,
+                providerId = session.str("providerId") ?: current?.providerId,
                 model = session.str("model") ?: current?.model,
                 effort = session.str("effort") ?: current?.effort,
                 permissionMode = session.str("mode") ?: current?.permissionMode ?: "default",
@@ -3215,7 +3208,7 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
             val delegatedHint = s.has("allowDelegation") && !s.optBoolean("allowDelegation", true)
             val parentId = s.str("parentSessionId")?.takeIf { it.isNotBlank() && it != id }
             val explicitParentKind = ConversationParentKind.fromWire(s.str("parentKind"))
-            val resolvedParentKind = explicitParentKind ?: if (delegatedHint) ConversationParentKind.DELEGATION else null
+            val resolvedParentKind = explicitParentKind ?: if (parentId != null && delegatedHint) ConversationParentKind.DELEGATION else null
             ConversationSummary(
                 key = ConversationKey(kind, id),
                 title = s.str("title") ?: "新会话",
@@ -3225,7 +3218,7 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
                 running = s.optBoolean("running"),
                 parent = parentId?.let { ConversationKey(kind, it) },
                 parentKind = resolvedParentKind,
-            )
+            ).asIndependentCopy()
         }
     }
 

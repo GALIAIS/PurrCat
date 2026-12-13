@@ -1,7 +1,26 @@
 import assert from "node:assert/strict";
-import {interruptClaudeTurn} from "../runtime/claude-turn-lifecycle.mjs";
+import {claudeAttachmentMap, claudeAttachmentPrompts, claudeForkCheckpoint, interruptClaudeTurn} from "../runtime/claude-turn-lifecycle.mjs";
 
 export async function testClaudeTurnLifecycle() {
+  const history = [
+    {uuid: "a", type: "user"}, {uuid: "tool", type: "assistant"}, {uuid: "data", type: "user", tool: true},
+    {uuid: "reply", type: "assistant"}, {uuid: "metadata", type: "system"},
+    {uuid: "b", type: "user"}, {uuid: "last", type: "assistant"},
+  ];
+  const isPrompt = m => m.type === "user" && !m.tool;
+  assert.equal(claudeForkCheckpoint(history, "a", false, isPrompt), "a");
+  assert.equal(claudeForkCheckpoint(history, "a", true, isPrompt), "reply");
+  assert.equal(claudeForkCheckpoint(history, "b", true, isPrompt), "last");
+  assert.throws(() => claudeForkCheckpoint(history, "data", true, isPrompt), /历史节点未找到/);
+  assert.throws(() => claudeForkCheckpoint(history, "expired", true, isPrompt), /历史节点未找到/);
+  const doc = {type: "user", uuid: "original", timestamp: "time", message: {content: [{type: "document", title: "note"}]}};
+  const image = {...doc, uuid: "later", message: {content: [{type: "image"}]}};
+  const originals = claudeAttachmentPrompts([...history, doc, image], isPrompt, "original");
+  const copied = claudeAttachmentPrompts([...history, {...doc, uuid: "copy", timestamp: "later"}], isPrompt);
+  assert.deepEqual(claudeAttachmentMap(originals, copied), {original: "copy"});
+  assert.equal(claudeAttachmentMap(originals, claudeAttachmentPrompts([...history, image], isPrompt)), null);
+  assert.equal(claudeAttachmentMap(originals, claudeAttachmentPrompts([doc], isPrompt)), null);
+  assert.equal(claudeAttachmentMap(originals, []), null);
   const setup = () => {
     let complete;
     const session = {busy: true, closed: false, turnFinished: new Promise(resolve => { complete = resolve; }), query: {interrupt: async () => {}}};

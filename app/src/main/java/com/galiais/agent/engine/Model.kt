@@ -142,12 +142,20 @@ data class ConversationSummary(
 }
 
 internal fun defaultForkTitle(source: String?, limit: Int): String? {
-    val suffix = " · 分支"
-    val base = source.orEmpty().trim().removeSuffix("（分支）").removeSuffix(suffix).trimEnd()
-    if (base.isEmpty() || base == "新会话") return null
-    if (base == "分支会话") return base
-    val prefix = base.take(limit - suffix.length).trimEnd().dropLastWhile { it.isHighSurrogate() }
-    return prefix + suffix
+    val base = source.orEmpty().trim().removeSuffix("（分支）").removeSuffix(" · 分支").trimEnd()
+    if (base.isEmpty() || base == "新会话" || base == "分支会话") return null
+    return base.take(limit).trimEnd().dropLastWhile { it.isHighSurrogate() }.ifEmpty { null }
+}
+
+// 旧版在本地选项或引擎索引里保存了复制来源。只有委派和原生子代理需要父级导航。
+internal fun ConversationSummary.asIndependentCopy(): ConversationSummary {
+    if ((parentKind ?: resolvedParentKind()) != ConversationParentKind.FORK) return this
+    return copy(title = defaultForkTitle(title, title.length) ?: "新会话", parent = null, parentKind = null)
+}
+
+internal fun ConversationKey.newCopyKey(newId: String?): ConversationKey {
+    check(!newId.isNullOrBlank() && newId != id) { "未收到独立的新会话标识" }
+    return ConversationKey(engine, newId)
 }
 
 enum class ItemStatus { RUNNING, COMPLETED, FAILED, DECLINED }
@@ -1385,12 +1393,17 @@ internal data class ConversationOptions(
 ) {
     fun applyTo(state: ConversationState): ConversationState {
         // 旧版本未保存父子关系，不能因此抹掉引擎返回的原生关系；也不恢复自引用。
-        val resolvedParent = parent?.takeUnless { it == state.summary.key } ?: state.summary.parent
-        val resolvedParentKind = if (resolvedParent == null) null else parentKind ?: state.summary.parentKind
+        val nativeChild = state.summary.parent != null && state.summary.parentKind == ConversationParentKind.SUBAGENT
+        val resolvedParent = if (nativeChild) state.summary.parent else parent?.takeUnless { it == state.summary.key } ?: state.summary.parent
+        val resolvedParentKind = when {
+            resolvedParent == null -> null
+            nativeChild -> ConversationParentKind.SUBAGENT
+            else -> parentKind ?: state.summary.parentKind
+        }
         return state.copy(model = model, effort = effort, approvalPolicy = approvalPolicy,
             approvalsReviewer = approvalsReviewer, reasoningSummary = reasoningSummary, permissionMode = permissionMode,
             serviceTier = serviceTier, collaborationMode = collaborationMode, fastMode = fastMode, webSearch = webSearch,
-            summary = state.summary.copy(parent = resolvedParent, parentKind = resolvedParentKind))
+            summary = state.summary.copy(parent = resolvedParent, parentKind = resolvedParentKind).asIndependentCopy())
     }
 
     fun toJson() = jsonOf("version" to 2, "model" to model, "effort" to effort, "approvalPolicy" to approvalPolicy,

@@ -169,7 +169,6 @@ class ChatTimelineActions(
     val onRegenerate: ((TimelineItem.UserMessage) -> Unit)? = null,
     val onUndoTurn: ((TimelineItem.UserMessage) -> Unit)? = null,
     val onRewindFiles: ((TimelineItem.UserMessage) -> Unit)? = null,
-    val onFork: (() -> Unit)? = null,
     val onForkAt: ((TimelineItem.UserMessage) -> Unit)? = null,
     val onInspectDiffs: (List<FileDiff>) -> Unit,
     val onOpenArtifact: ((ChatArtifact) -> Unit)? = null,
@@ -444,8 +443,8 @@ fun LazyListScope.turnBlockItems(
             val revertCb: ((String) -> Unit)? = remember(canEdit, user, actions.onUndoTurn) {
                 if (canEdit && actions.onUndoTurn != null) ({ _: String -> actions.onUndoTurn.invoke(user) }) else null
             }
-            val forkAtCb: (() -> Unit)? = remember(canEdit, user, actions.onForkAt) {
-                if (canEdit && actions.onForkAt != null) ({ actions.onForkAt.invoke(user) }) else null
+            val forkAtCb: (() -> Unit)? = remember(canEdit, user, block.inProgress, actions.onForkAt) {
+                if (canEdit && !block.inProgress && !user.submissionUnknown && actions.onForkAt != null) ({ actions.onForkAt.invoke(user) }) else null
             }
             UserMessageBubble(
                 item = user,
@@ -638,9 +637,13 @@ fun LazyListScope.turnBlockItems(
             val regenCb = remember(regenUser, actions.onRegenerate) {
                 regenUser?.let { u -> actions.onRegenerate?.let { cb -> ({ cb(u) }) } }
             }
+            val forkCb = remember(editableUser, actions.onForkAt) {
+                editableUser?.takeUnless { it.submissionUnknown }?.let { u -> actions.onForkAt?.let { cb -> ({ cb(u) }) } }
+            }
             TurnFooterActionBar(
                 copyText = answerText,
                 onQuote = quoteCb,
+                onForkAt = forkCb,
                 onEditResend = editCb,
                 onRegenerate = regenCb,
                 emphasizeRetry = turnFailed,
@@ -664,7 +667,6 @@ fun TurnBlockView(
     onRegenerate: ((TimelineItem.UserMessage) -> Unit)? = null,
     onUndoTurn: ((TimelineItem.UserMessage) -> Unit)?,
     onRewindFiles: ((TimelineItem.UserMessage) -> Unit)? = null,
-    onFork: (() -> Unit)? = null,
     onInspectDiffs: (List<FileDiff>) -> Unit,
     onOpenArtifact: ((ChatArtifact) -> Unit)? = null,
     onApprovePlan: ((TimelineItem.Plan) -> Unit)? = null,
@@ -1420,6 +1422,7 @@ private fun TurnFooterActionBar(
     onQuote: (() -> Unit)?,
     onEditResend: (() -> Unit)?,
     onRegenerate: (() -> Unit)?,
+    onForkAt: (() -> Unit)? = null,
     emphasizeRetry: Boolean = false,
 ) {
     val clipboard = LocalClipboard.current
@@ -1481,6 +1484,17 @@ private fun TurnFooterActionBar(
                 onClick = {
                     haptics.clockTick()
                     onQuote()
+                },
+            )
+        }
+
+        if (onForkAt != null) {
+            TurnFooterIconButton(
+                icon = GaliaisIcons.GitBranch,
+                contentDescription = "从此轮新建会话",
+                onClick = {
+                    haptics.clockTick()
+                    onForkAt()
                 },
             )
         }

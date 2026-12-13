@@ -253,14 +253,43 @@ class DelegationConfigurationTest {
         assertTrue(results.all { it == "instance-1" })
     }
 
-    @Test fun forkTitlesPreserveOneSuffixWithinTheEngineLimit() {
+    @Test fun independentConversationTitlesRemoveOnlyGeneratedMarkersWithinTheEngineLimit() {
         for (title in listOf("项目", "项目（分支）", "项目 · 分支")) {
-            assertEquals("项目 · 分支", defaultForkTitle(title, 100))
+            assertEquals("项目", defaultForkTitle(title, 100))
         }
         assertNull(defaultForkTitle("新会话", 100))
-        assertEquals("分支会话", defaultForkTitle("分支会话", 120))
-        assertEquals("项目 · 分支", defaultForkTitle("项目🌱说明", 8))
-        assertEquals("甲".repeat(95) + " · 分支", defaultForkTitle("甲".repeat(110), 100))
+        assertNull(defaultForkTitle("分支会话", 120))
+        assertEquals("项目", defaultForkTitle("项目🌱说明", 3))
+        assertEquals("甲".repeat(100), defaultForkTitle("甲".repeat(110), 100))
+        assertEquals("Git 分支策略", defaultForkTitle("Git 分支策略", 100))
+    }
+
+    @Test fun savedForkOptionsRestoreAsIndependentWhileDelegationRemainsLinked() {
+        val source = ConversationKey(parent.summary.key.engine, "original")
+        val child = parent.copy(summary = parent.summary.copy(title = "笔记 · 分支", parent = source, parentKind = ConversationParentKind.FORK))
+        val options = ConversationOptions.fromJson(ConversationOptions.from(child).toJson())
+        val reloaded = options.applyTo(child.copy(summary = child.summary.copy(parent = null, parentKind = null)))
+        assertNull(reloaded.summary.parent)
+        assertNull(reloaded.summary.parentKind)
+        assertEquals("笔记", reloaded.summary.title)
+        val delegated = child.copy(summary = child.summary.copy(parentKind = ConversationParentKind.DELEGATION))
+        val reloadedChild = ConversationOptions.from(delegated).applyTo(parent)
+        assertEquals(source, reloadedChild.summary.parent)
+        assertEquals(ConversationParentKind.DELEGATION, reloadedChild.summary.parentKind)
+    }
+
+    @Test fun copyNeverUsesOriginalIdOrTurnsAnAgentIntoAnIndependentConversation() {
+        listOf(null, "", " ", key.id).forEach { id ->
+            assertThrows(IllegalStateException::class.java) { key.newCopyKey(id) }
+        }
+        assertEquals(ConversationKey(key.engine, "new"), key.newCopyKey("new"))
+        val subagent = parent.summary.copy(title = "Git 分支", parent = key.newCopyKey("owner"),
+            parentKind = ConversationParentKind.SUBAGENT)
+        assertSame(subagent, subagent.asIndependentCopy())
+        val ordinary = parent.summary.copy(title = "工作 · 分支")
+        assertSame(ordinary, ordinary.asIndependentCopy())
+        val legacy = subagent.copy(parentKind = null, title = "笔记（分支）")
+        assertEquals(parent.summary.copy(title = "笔记"), legacy.asIndependentCopy())
     }
 
     @Test fun parentKindDistinguishesDelegationFromForkAndRoundTrips() {

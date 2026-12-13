@@ -83,6 +83,7 @@ runner=com.galiais.agent.acceptance.test/com.galiais.agent.acceptance.DeviceAcce
 suite=com.galiais.agent.acceptance
 adb shell am instrument -w -e liveRuntime true -e class "$suite.OnDemandRuntimeTest" "$runner"
 adb shell am instrument -w -e class "$suite.MaintenanceStoreTest" "$runner"
+adb shell am instrument -w -e class "$suite.ConversationForkTest" "$runner"
 adb shell am instrument -w -e class "$suite.ChatTopEdgeTest" "$runner"
 adb shell am instrument -w -e class "$suite.BackdropImportAcceptanceTest" "$runner"
 adb shell am instrument -w -e liveRuntime true -e class "$suite.SuperAgentDeliveryTest" "$runner"
@@ -93,6 +94,7 @@ adb shell am instrument -w -e class "$suite.ToolImagePreviewTest" "$runner"
 ```
 
 - The first test boots with zero Agents, writes and reads text and binary files, runs commands, searches a project and checks Git status. Add `-e expected claude,codex` to verify a specified set of existing installations. Add `-e disconnect true` with Claude installed to simulate a lost channel, verify the workspace remains usable and reload Claude.
+- `ConversationForkTest` uses a secondary display and local protocol fixtures. It opens a saved copy from the list, copies a completed turn from the reply actions and checks attachment access after source removal.
 - `ChatTopEdgeTest` compares the top 10 dp of the chat with composer blur off and on, both at the latest message and after scrolling back. It uses a secondary display with light, dark and simulated streaming states. On Android 13 and higher it also checks the effect behind the composer for completed replies. The test saves crops and pixel counts in `device-acceptance/chat-top-*`.
 - `BackdropImportAcceptanceTest` checks image import, orientation, transparency and failed replacements. On a secondary display it compares the top edge of each tab with the same full-screen backdrop, using fixed insets for floating and docked navigation.
 - `MaintenanceStoreTest` checks concurrent claims, revision conflicts, recovery and shared budgets in SQLite.

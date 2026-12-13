@@ -291,6 +291,11 @@ internal fun UserMessageBubble(
                             copyMessage()
                             true
                         })
+                        if (onForkAt != null) add(CustomAccessibilityAction("从此轮新建会话") {
+                            showActions = false
+                            onForkAt()
+                            true
+                        })
                         if (onEditResend != null) add(CustomAccessibilityAction("编辑重发") {
                             showActions = false
                             onEditResend()
@@ -478,7 +483,7 @@ internal fun UserMessageBubble(
                         horizontalArrangement = Arrangement.spacedBy(3.dp),
                     ) {
                         SolIcon(GaliaisIcons.GitBranch, contentDescription = null, tint = G.accent, modifier = Modifier.size(12.dp))
-                        Text("从此轮分支", style = SolTheme.typography.labelSmall, color = G.accent)
+                        Text("从此轮新建会话", style = SolTheme.typography.labelSmall, color = G.accent)
                     }
                 }
                 if (onRevert != null) {

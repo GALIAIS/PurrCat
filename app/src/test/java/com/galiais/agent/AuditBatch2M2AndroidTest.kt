@@ -112,6 +112,21 @@ class AuditBatch2M2AndroidTest {
         assertThrows(IllegalStateException::class.java) { store.restoreDocuments(claude, message) }
     }
 
+    @Test fun forkedAttachmentsSurviveRemovingSourceWithoutCopyingLaterMessages() = temporary { root ->
+        val store = MessageImageStore(root)
+        val target = claude.newCopyKey("copy")
+        val message = TimelineItem.UserMessage("old", "原图", imageCount = 1, images = listOf(image.messageImage()))
+        store.retain(claude, message)
+        store.saveDocuments(claude, "old", listOf(doc))
+        store.saveDocuments(claude, "later", listOf(doc))
+        store.copyMappedConversationImages(claude, target, mapOf("old" to "new"))
+        store.deleteConversationImages(claude, listOf("old", "later"))
+        val copied = TimelineItem.UserMessage("new", "原图", imageCount = 1)
+        assertEquals(image.base64, store.loadAttachments(target, copied).attachments.single().base64)
+        assertEquals(listOf(doc), store.restoreDocuments(target, copied))
+        assertTrue(store.restoreDocuments(target, copied.copy(id = "later")).isEmpty())
+    }
+
     @Test fun diskPurgeKeepsSharedBlobUntilLastOwnerIsRemoved() = temporary { root ->
         val images = File(root, "images")
         val plans = File(root, "plans")

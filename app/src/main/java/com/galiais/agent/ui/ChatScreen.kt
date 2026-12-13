@@ -2015,23 +2015,11 @@ fun ChatScreen(
             }
         }
     }
+    val createCopy = rememberConversationFork(app, onOpenConversation)
     fun forkConversation(upToMessageId: String? = null) {
-        scope.launch {
-            try {
-                val forked = if (upToMessageId != null) {
-                    app.conversations.forkAtMessage(key, upToMessageId)
-                } else {
-                    app.conversations.fork(key)
-                }
-                if (forked != null) {
-                    app.conversations.notify(if (upToMessageId != null) "已从所选节点创建分支会话" else "已创建会话分支")
-                    onOpenConversation(forked)
-                } else {
-                    app.conversations.notify("当前 Agent 不支持会话分支")
-                }
-            } catch (e: Exception) {
-                app.conversations.notify("创建分支失败：${e.message}")
-            }
+        createCopy {
+            if (upToMessageId != null) app.conversations.forkAtMessage(key, upToMessageId)
+            else app.conversations.fork(key)
         }
     }
 
@@ -2376,7 +2364,6 @@ fun ChatScreen(
                         else app.conversations.notify("父会话已删除或尚未加载")
                     },
                     onManage = { agentsDrawerState.open() },
-                    parentKind = state?.summary?.resolvedParentKind(),
                 )
             }
             if (!runtime.ready) {
@@ -2517,7 +2504,7 @@ fun ChatScreen(
             // 回退/重发提交瞬态不卸载底部操作栏与气泡按钮，防止整屏列表在点击重试瞬间发生两次垂直跳动；点击回调内部门控互斥即可。
             val latestMutatingTurn by rememberUpdatedState(state?.reverting == true || sessionUi.editSubmitting)
             val allowUndo = state?.running != true
-            val allowFork = AgentCatalog.capabilitiesOf(key.engine).fork && state?.running != true
+            val allowFork = AgentCatalog.capabilitiesOf(key.engine).fork
             val inPlanMode = when {
                 key.engine.isCodexFamily -> effectiveCodexCollaborationMode(state?.collaborationMode, settings.codexCollaborationMode) == "plan"
                 else -> state?.permissionMode == "plan"
@@ -2599,7 +2586,6 @@ fun ChatScreen(
                             }
                         }
                     }) else null,
-                    onFork = if (allowFork) ({ if (!latestMutatingTurn) forkConversation() }) else null,
                     onForkAt = if (allowFork) ({ user -> if (!latestMutatingTurn) forkConversation(user.id) }) else null,
                     onInspectDiffs = { diffs -> ui.inspectedDiffs = diffs },
                     onOpenArtifact = { art -> sessionUi.studioEntry = StudioArtifactEntry(art) },

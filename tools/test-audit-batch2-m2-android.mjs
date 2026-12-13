@@ -49,15 +49,60 @@ try {
   const sessionId = randomUUID();
   await fs.mkdir(dir, {recursive: true});
   await fs.writeFile(path.join(dir, sessionId + ".json"), JSON.stringify({id: sessionId, agentId, cwd: home, updatedAt: 1,
-    messages: [{id: "first", role: "user", text: "one"}, {id: "second", role: "agent", text: "two"}]}));
+    title: "临时项目 · 分支", preview: "end", parentSessionId: "old", parentKind: "fork", running: true,
+    remoteSessionId: "other", telemetry: {totalTokens: 900}, plan: ["later"], messages: [{id: "first", role: "user", text: "one"}, {id: "second", role: "agent", text: "two"},
+      {id: "third", role: "user", text: "later"}, {id: "fourth", role: "agent", text: "end"}]}));
   const args = {agentId, sessionId};
   const before = await rpc("sessions/list", {});
+  assert.equal(before.sessions.find(s => s.id === sessionId).title, "临时项目");
+  assert.equal((await rpc("sessions/load", args)).session.title, "临时项目");
   await assert.rejects(rpc("sessions/fork", {...args, upToMessageId: "expired"}), /历史节点未找到/);
   assert.deepEqual(await rpc("sessions/list", {}), before);
+  await assert.rejects(rpc("sessions/fork", {...args, upToMessageId: "second", throughTurn: true}), /历史节点未找到/);
   const branch = await rpc("sessions/fork", {...args, upToMessageId: "first"});
   const stored = JSON.parse(await fs.readFile(path.join(dir, branch.session.id + ".json"), "utf8"));
   assert.deepEqual(stored.messages.map(message => message.id), ["first"]);
-  assert.ok((await rpc("sessions/fork", args)).session.id);
+  const turn = (await rpc("sessions/fork", {...args, upToMessageId: "first", throughTurn: true})).session;
+  const full = (await rpc("sessions/fork", args)).session;
+  assert.ok(full.id && turn.id && full.id !== turn.id && full.id !== sessionId && turn.id !== sessionId);
+  for (const [copy, ids] of [[turn, ["first", "second"]], [full, ["first", "second", "third", "fourth"]]]) {
+    const saved = JSON.parse(await fs.readFile(path.join(dir, copy.id + ".json"), "utf8"));
+    assert.deepEqual(saved.messages.map(message => message.id), ids);
+    assert.equal(saved.title, "临时项目");
+    assert.equal(saved.parentSessionId ?? null, null);
+    assert.equal(saved.parentKind ?? null, null);
+    assert.equal(saved.pendingContextBridge, true);
+    assert.equal(saved.preview, copy === turn ? "two" : "end");
+    assert.equal(saved.remoteSessionId, null);
+    assert.equal(saved.running, undefined);
+    assert.equal(saved.plan, undefined);
+    assert.equal(saved.telemetry, undefined);
+  }
+  assert.equal(JSON.parse(await fs.readFile(path.join(dir, sessionId + ".json"), "utf8")).messages.length, 4);
+  // Native search results may have only a local index row, with messages stored in the CLI transcript.
+  const imported = randomUUID(), nativeId = randomUUID();
+  const logs = path.join(home, ".gemini", "antigravity-cli", "brain", nativeId, ".system_generated", "logs");
+  await fs.mkdir(logs, {recursive:true});
+  const longReply = "完整内容".repeat(1100);
+  await fs.writeFile(path.join(logs, "transcript.jsonl"), [
+    {type:"USER_INPUT", content:"first question"},
+    {type:"PLANNER_RESPONSE", response:longReply},
+  ].map(m => JSON.stringify(m)).join("\n"));
+  const importedSession = {agentId, id: imported, remoteSessionId:nativeId, cwd:home, messages:[], title:"本地索引"};
+  await fs.writeFile(path.join(dir, imported + ".json"), JSON.stringify(importedSession));
+  const independent = (await rpc("sessions/fork", {agentId, sessionId:imported})).session;
+  const nativeCopy = JSON.parse(await fs.readFile(path.join(dir, independent.id + ".json"), "utf8"));
+  assert.equal(nativeCopy.messages.length, 2);
+  assert.deepEqual(nativeCopy.messages.map(m => m.role), ["user","agent"]);
+  assert.equal(nativeCopy.messages[1].text, longReply);
+  assert.equal(nativeCopy.pendingContextBridge, true);
+  assert.equal(nativeCopy.remoteSessionId, null);
+  assert.ok(nativeCopy.messages.every(m => m.id));
+  const missing = randomUUID();
+  await fs.writeFile(path.join(dir, missing + ".json"), JSON.stringify({...importedSession, id:missing, remoteSessionId:nativeId.slice(0,8)}));
+  await assert.rejects(rpc("sessions/fork", {agentId,sessionId:missing}), /未能读取/);
+  const listed = await rpc("sessions/list", {});
+  assert.equal(listed.sessions.filter(s => s.title === "本地索引").length, 3);
   const terminal = once(replies, "sessions/completed", {signal: AbortSignal.timeout(8000)});
   terminal.catch(() => {});
   const prompt = rpc("sessions/prompt", {...args, async: true, text: "cancel during setup"});

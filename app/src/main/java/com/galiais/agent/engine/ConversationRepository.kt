@@ -735,7 +735,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         val title = if (current.summary.title != previous?.summary?.title) current.summary.title else listed.title
         val resolvedParent = listed.parent ?: current.summary.parent
         val resolvedParentKind = if (resolvedParent == null) null else current.summary.parentKind ?: listed.parentKind
-        return current.copy(summary = listed.copy(title = title, parent = resolvedParent, parentKind = resolvedParentKind))
+        return current.copy(summary = listed.copy(title = title, parent = resolvedParent, parentKind = resolvedParentKind).asIndependentCopy())
     }
 
     /** 重新拉取内置与已安装外部 Agent 的会话列表；已打开会话的时间线保留。 */
@@ -945,7 +945,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     }
 
     private fun initialState(summary: ConversationSummary): ConversationState {
-        val state = ConversationState(summary)
+        val state = ConversationState(summary.asIndependentCopy())
         return settings.conversationOptions(summary.key)?.applyTo(state) ?: state
     }
 
@@ -958,6 +958,10 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         val current = conversationsFlow.value
         val existing = current[key] ?: initialState(ConversationSummary(key, "新会话", "", null, System.currentTimeMillis()))
         var next = block(existing)
+        if (next.summary !== existing.summary && next.summary.parent != null) {
+            val summary = next.summary.asIndependentCopy()
+            if (summary !== next.summary) next = next.copy(summary = summary)
+        }
         if (restoringHistory) {
             val missing = existing.items.filterIsInstance<TimelineItem.UserMessage>().filter { pending ->
                 pending.submissionUnknown && next.items.none { it.id == pending.id }
@@ -2219,14 +2223,23 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         else -> hub.diagnosticsReport(key)
     }
 
-    /** 指定消息节点分叉会话（Claude 原生支持 upToMessageId；Codex 原生支持 lastTurnId；Antigravity 支持原生分叉）。 */
-    suspend fun forkAtMessage(key: ConversationKey, upToMessageId: String? = null): ConversationKey? = when {
-        key.engine.isClaudeFamily -> claudeFor(key.engine).forkUpTo(key, upToMessageId)
-        key.engine.isCodexFamily -> {
-            val lastTurnId = upToMessageId?.let { codexFor(key.engine).forkTurnForMessage(key, it) }
-            codexFor(key.engine).fork(key, lastTurnId)
+    /** 只接收选中的用户消息。找不到该轮时，不能退化为复制全部历史。 */
+    suspend fun forkAtMessage(key: ConversationKey, upToMessageId: String): ConversationKey {
+        require(upToMessageId.isNotBlank()) { "历史节点未找到或已过期，请刷新后重试" }
+        val source = state(key)
+        check(source?.reverting != true) { "请等待会话回退完成" }
+        if (source?.running == true) {
+            val last = source.items.lastOrNull { it is TimelineItem.UserMessage }
+            check(last != null && last.id != upToMessageId) { "请等待当前轮次结束" }
         }
-        else -> hub.forkSession(key, upToMessageId)
+        return when {
+            key.engine.isClaudeFamily -> claudeFor(key.engine).forkUpTo(key, upToMessageId)
+            key.engine.isCodexFamily -> {
+                val engine = codexFor(key.engine)
+                engine.fork(key, engine.forkTurnForMessage(key, upToMessageId))
+            }
+            else -> hub.forkSession(key, upToMessageId)
+        }
     }
 
     /** 为会话动态附加工作区目录（`/add-dir`）。 */
@@ -2449,8 +2462,11 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         adapter(key.engine).compact(key)
         notify("已开始压缩上下文")
     }
-    suspend fun fork(key: ConversationKey): ConversationKey? = adapter(key.engine).fork(key)
-        ?.also(::persistOptions)
+    suspend fun fork(key: ConversationKey): ConversationKey? {
+        val source = state(key)
+        check(source?.running != true && source?.reverting != true) { "请等待当前轮次结束" }
+        return adapter(key.engine).fork(key)
+    }
     fun startReview(key: ConversationKey, instructions: String? = null) = launchOperation("发起代码审查失败") {
         adapter(key.engine).startReview(key, instructions)
     }

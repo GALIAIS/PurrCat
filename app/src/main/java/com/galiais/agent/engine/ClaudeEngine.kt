@@ -121,10 +121,17 @@ class ClaudeEngine(
 
     suspend fun listArchived(): List<ConversationSummary> = listSessions(includeArchived = true).filter { it.archived }
 
-    private fun sessionTitle(info: JSONObject): String? =
-        info.str("customTitle")?.takeIf(String::isNotBlank)
+    private fun sessionTitle(info: JSONObject): String? {
+        val title = info.str("customTitle")?.takeIf(String::isNotBlank)
             ?: info.str("summary")?.takeIf(String::isNotBlank)
             ?: info.str("firstPrompt")?.lineSequence()?.firstOrNull(String::isNotBlank)?.trim()?.take(80)
+            ?: return null
+        if (title == "分支会话" || title.endsWith(" · 分支") || title.endsWith("（分支）")) {
+            val saved = info.cleanStr("sessionId")?.let { settings.conversationOptions(key(it)) }
+            if (saved?.parentKind == ConversationParentKind.FORK) return defaultForkTitle(title, title.length) ?: "新会话"
+        }
+        return title
+    }
 
     private fun refreshTitle(key: ConversationKey) {
         val previous = repo.state(key)?.summary ?: return
@@ -1557,36 +1564,37 @@ class ClaudeEngine(
         )
     }
 
-    /** 支持指定任意历史消息节点分叉（`sdk.forkSession(..., {upToMessageId, title})`）。 */
+    /** 用户选择的是整轮，检查点由持有完整历史的 Claude 进程解析。 */
     suspend fun forkUpTo(key: ConversationKey, upToMessageId: String? = null, title: String? = null): ConversationKey {
         val current = repo.state(key)
-        val cwd = current?.summary?.cwd
+        val info = if (current == null) call("session/info", jsonOf("sessionId" to key.id)).obj("info") else null
+        val cwd = current?.summary?.cwd ?: info?.str("cwd")
+        val providerId = current?.providerId ?: settings.claudeSessionProvider(key.id)
         val resolvedTitle = title?.trim()?.takeIf { it.isNotEmpty() }
-            ?: defaultForkTitle(current?.summary?.title, 120) ?: "分支会话"
-        val params = jsonOf("sessionId" to key.id, "cwd" to cwd, "title" to resolvedTitle)
+            ?: defaultForkTitle(current?.summary?.title ?: info?.let(::sessionTitle), 120) ?: "新会话"
+        val mayHaveAttachments = current?.loaded != true || current.historyCursor != null || current.items.any {
+            it is TimelineItem.UserMessage && (it.imageCount > 0 || it.images.isNotEmpty() || it.documents.isNotEmpty())
+        }
+        val params = jsonOf("sessionId" to key.id, "cwd" to cwd, "title" to resolvedTitle,
+            "includeAttachmentMap" to mayHaveAttachments)
         if (upToMessageId != null) {
-            requireForkTarget(upToMessageId) { cursor ->
-                val page = readHistoryPage(key, cursor).page
-                page.items.firstOrNull { it.id == upToMessageId } to page.nextCursor
-            }
-            params.put("upToMessageId", upToMessageId)
+            require(upToMessageId.isNotBlank()) { "历史节点未找到或已过期，请刷新后重试" }
+            params.put("upToMessageId", upToMessageId).put("throughTurn", true)
         }
         val res = call("session/fork", params)
-        val newKey = key(res.getString("sessionId"))
-        settings.setClaudeSessionProvider(newKey.id, current?.providerId)
+        val newKey = key.newCopyKey(res.cleanStr("sessionId"))
+        settings.setClaudeSessionProvider(newKey.id, providerId)
         repo.update(newKey) { state ->
             state.copy(
                 summary = ConversationSummary(
                     key = newKey,
                     title = resolvedTitle,
-                    preview = current?.summary?.preview ?: "",
+                    preview = current?.summary?.preview ?: info?.str("firstPrompt").orEmpty(),
                     cwd = cwd,
                     updatedAt = System.currentTimeMillis(),
-                    parent = key,
-                    parentKind = ConversationParentKind.FORK,
                 ),
                 loaded = false,
-                providerId = current?.providerId,
+                providerId = providerId,
                 model = current?.model,
                 effort = current?.effort,
                 permissionMode = current?.permissionMode ?: settings.state.value.claudePermissionMode,
@@ -1597,6 +1605,21 @@ class ClaudeEngine(
             )
         }
         repo.persistOptions(newKey)
+        val remapped = res.obj("attachmentMap")
+        if (res.optBoolean("attachmentMappingFailed")) {
+            repo.notify("新会话已创建，部分附件无法关联")
+        } else if (remapped != null) {
+            val ids = remapped.keys().asSequence().mapNotNull { oldId ->
+                remapped.cleanStr(oldId)?.let { oldId to it }
+            }.toMap()
+            try {
+                repo.copyMappedConversationMetadata(key, newKey, ids)
+            } catch (cancel: kotlinx.coroutines.CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                repo.notify("新会话已创建，部分附件复制失败")
+            }
+        }
         return newKey
     }
 

@@ -105,16 +105,16 @@ class CodexEngine(
             listOfNotNull(nickname, role).joinToString(" · ")
         } else rawTitle
         val nativeSubagentParent = thread.str("parentThreadId")?.let(::key)
-        val nativeForkParent = thread.str("forkedFromId")?.let(::key)
-        val resolvedParent = nativeSubagentParent ?: nativeForkParent ?: parent
+        val resolvedParent = nativeSubagentParent ?: parent
         val resolvedParentKind = when {
             resolvedParent == null -> null
-            parentKind != null -> parentKind
             nativeSubagentParent != null -> ConversationParentKind.SUBAGENT
-            nativeForkParent != null -> ConversationParentKind.FORK
-            else -> null
+            else -> parentKind
         }
-        return ConversationSummary(key(thread.getString("id")), title, preview, thread.str("cwd"),
+        // forkedFromId 只记录来源。parentThreadId 才表示需要保留的原生子代理关系。
+        val displayTitle = if (resolvedParent == null && thread.str("forkedFromId") != null)
+            defaultForkTitle(title, title.length) ?: "新会话" else title
+        return ConversationSummary(key(thread.getString("id")), displayTitle, preview, thread.str("cwd"),
             normalizeTime(thread.optLong("updatedAt", thread.optLong("createdAt"))),
             running = thread.obj("status")?.optString("type") == "active",
             parent = resolvedParent,
@@ -1296,8 +1296,10 @@ class CodexEngine(
         }
     }
 
-    internal suspend fun forkTurnForMessage(key: ConversationKey, target: String): String =
-        requireForkTarget(target) { cursor ->
+    internal suspend fun forkTurnForMessage(key: ConversationKey, target: String): String {
+        val local = repo.state(key)?.items?.firstOrNull { it is TimelineItem.UserMessage && it.id == target }
+        (local as? TimelineItem.UserMessage)?.turnId?.takeIf { target.isNotBlank() && it.isNotBlank() }?.let { return it }
+        return requireForkTarget(target) { cursor ->
             val page = readHistoryPage(key, cursor)
             var turnId: String? = null
             val match = page.items.firstOrNull { item ->
@@ -1306,33 +1308,50 @@ class CodexEngine(
             }
             turnId?.takeIf { match != null && it.isNotBlank() } to page.nextCursor
         }
+    }
 
     override suspend fun fork(key: ConversationKey): ConversationKey = fork(key, null)
 
     suspend fun fork(key: ConversationKey, lastTurnId: String?): ConversationKey {
-        attach(key)
-        val current = repo.state(key) ?: error("会话不存在")
-        val provider = current.providerId?.let { settings.provider(it)?.takeIf { p -> p.enabled } ?: error("所选服务商不可用") }
+        // thread/fork 可以直接读取已保存的历史，恢复原线程会改变其状态并要求它能重新连接。
+        val cached = repo.state(key)
+        val metadata = if (key.id in attached && cached != null) null else readThread(key)
+        val current = cached ?: ConversationState(summary(checkNotNull(metadata))).let { state ->
+            repo.settings.conversationOptions(key)?.applyTo(state) ?: state
+        }
+        val wire = metadata?.str("modelProvider")
+        val sourceRoute = if (isGatewayWire(wire)) routeFor(key, metadata?.str("parentThreadId")) else null
+        val sourceProvider = when {
+            isGatewayWire(wire) -> sourceRoute?.providerId ?: CustomProvider.fromCodexProviderId(wire)
+                ?: error("此会话的服务商不可用，请选择其他服务商")
+            wire == null -> current.providerId
+            else -> null
+        }
+        val provider = sourceProvider?.let { settings.provider(it)?.takeIf { p -> p.enabled } ?: error("所选服务商不可用") }
+        val effort = current.effort ?: sourceRoute?.effort
+        val serviceTier = current.serviceTier ?: sourceRoute?.serviceTier
+        val sandbox = threadSandboxModes[key.id] ?: "danger-full-access"
         val binding = provider?.let {
             Route(
                 providerId = it.id,
-                model = current.model ?: it.models.firstOrNull() ?: error("请先选择模型"),
+                model = sourceRoute?.model ?: current.model ?: it.models.firstOrNull() ?: error("请先选择模型"),
                 scope = newId(),
-                serviceTier = current.serviceTier,
-                effort = current.effort,
+                serviceTier = serviceTier,
+                effort = effort,
             )
         }
         if (binding != null) ensureWire(gatewayWire)
-        val environment = repo.envSsh.effectiveEnvironment(current.summary.cwd)
+        val environment = repo.envSsh.effectiveEnvironment(metadata?.str("cwd") ?: current.summary.cwd)
         val params = jsonOf(
             "threadId" to key.id,
             "excludeTurns" to true,
-            "modelProvider" to (if (binding != null) gatewayWire else "openai"),
+            "attachToSource" to false,
+            "modelProvider" to (if (binding != null) gatewayWire else wire ?: "openai"),
             "model" to (binding?.model ?: current.model),
-            "sandbox" to "danger-full-access",
-            "approvalPolicy" to effectivePolicy(key), "approvalsReviewer" to effectiveReviewer(key),
-            "config" to jsonOf("model_reasoning_effort" to nativeRpcEffort(current.effort, binding != null),
-                "model_reasoning_summary" to effectiveSummary(key), "web_search" to current.webSearch)
+            "sandbox" to sandbox,
+            "approvalPolicy" to (current.approvalPolicy ?: settings.approvalPolicy), "approvalsReviewer" to (current.approvalsReviewer ?: settings.approvalsReviewer),
+            "config" to jsonOf("model_reasoning_effort" to nativeRpcEffort(effort, binding != null),
+                "model_reasoning_summary" to resolveCodexWireReasoningSummary(current.reasoningSummary ?: settings.reasoningSummary), "web_search" to current.webSearch)
                 .apply {
                     if (binding != null) useRoute(gatewayWire, binding)
                     if (environment.length() > 0) put("shell_environment_policy.set", environment)
@@ -1343,7 +1362,7 @@ class CodexEngine(
                         }
                     }
                 },
-        ).put("serviceTier", nativeRpcServiceTier(current.serviceTier, binding != null) ?: JSONObject.NULL)
+        ).put("serviceTier", nativeRpcServiceTier(serviceTier, binding != null) ?: JSONObject.NULL)
         if (lastTurnId != null) {
             require(lastTurnId.isNotBlank()) { "历史节点未找到或已过期，请刷新后重试" }
             params.put("lastTurnId", lastTurnId)
@@ -1352,28 +1371,32 @@ class CodexEngine(
         if (extraRoots.isNotEmpty()) params.put("runtimeWorkspaceRoots", JSONArray(extraRoots))
         val forked = call("thread/fork", params)
         val thread = forked.getJSONObject("thread")
-        val newKey = key(thread.getString("id"))
+        val newKey = key.newCopyKey(thread.cleanStr("id"))
         if (binding != null) bindNewThread(newKey, binding, empty = false)
+        if (sandbox != "danger-full-access") threadSandboxModes[newKey.id] = sandbox
         attached += newKey.id
-        val branchTitle = defaultForkTitle(current.summary.title, 100)
-        if (branchTitle != null) {
-            runCatching { call("thread/name/set", jsonOf("threadId" to newKey.id, "name" to branchTitle)) }
+        val newTitle = defaultForkTitle(current.summary.title, 100)
+        if (newTitle != null && newTitle != thread.str("name")) {
+            try { call("thread/name/set", jsonOf("threadId" to newKey.id, "name" to newTitle)) }
+            catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+            catch (error: Exception) { repo.notify("新会话已创建，标题保存失败") }
         }
         val providerId = binding?.providerId
-        val baseSummary = summary(thread, key, ConversationParentKind.FORK)
+        val baseSummary = summary(thread)
         repo.update(newKey) { state ->
             state.copy(
-                summary = if (branchTitle != null) baseSummary.copy(title = branchTitle) else baseSummary,
+                summary = if (newTitle != null) baseSummary.copy(title = newTitle) else baseSummary,
                 loaded = false,
                 providerId = providerId,
                 model = binding?.model ?: forked.str("model") ?: current.model,
-                effort = current.effort,
+                effort = effort,
                 approvalPolicy = current.approvalPolicy,
                 approvalsReviewer = current.approvalsReviewer,
                 reasoningSummary = current.reasoningSummary,
-                serviceTier = current.serviceTier,
+                serviceTier = serviceTier,
                 collaborationMode = current.collaborationMode,
                 webSearch = current.webSearch,
+                additionalDirectories = extraRoots,
             )
         }
         repo.persistOptions(newKey)

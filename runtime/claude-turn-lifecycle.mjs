@@ -1,3 +1,47 @@
+import {isDeepStrictEqual} from "node:util";
+
+// The SDK includes the selected UUID. Stop before the next human prompt, not a tool result.
+export function claudeForkCheckpoint(messages, target, throughTurn, isPrompt) {
+  const start = messages.findIndex(m => m?.uuid === target);
+  if (start < 0 || (throughTurn && !isPrompt(messages[start])))
+    throw new Error("历史节点未找到或已过期，请刷新后重试");
+  if (!throughTurn) return target;
+  let checkpoint = target;
+  for (let i = start + 1; i < messages.length && !isPrompt(messages[i]); i++) {
+    const item = messages[i];
+    if (item?.type === "assistant" && typeof item.uuid === "string" && item.uuid.trim()) checkpoint = item.uuid;
+  }
+  return checkpoint;
+}
+
+export function claudeAttachmentPrompts(messages, isPrompt, checkpoint) {
+  const result = [];
+  let turn = 0;
+  for (const m of messages) {
+    if (isPrompt(m)) {
+      turn++;
+      const content = m.message?.content;
+      if (m.uuid && Array.isArray(content) && content.some(b => b?.type === "image" || b?.type === "document")) {
+        result.push({turn, uuid: m.uuid, content});
+      }
+    }
+    if (checkpoint && m.uuid === checkpoint) break;
+  }
+  return result;
+}
+
+// The SDK may rewrite the final timestamp. Match both prompt position and complete content.
+export function claudeAttachmentMap(original, copied) {
+  if (original.length !== copied.length) return null;
+  const pairs = [];
+  for (let i = 0; i < copied.length; i++) {
+    const source = original[i], target = copied[i];
+    if (source.turn !== target.turn || !isDeepStrictEqual(source.content, target.content)) return null;
+    pairs.push([source.uuid, target.uuid]);
+  }
+  return Object.fromEntries(pairs);
+}
+
 // An interrupt acknowledgement does not guarantee a final SDK result. Keep the
 // wait bounded, and terminate only the query that was active when cancelled.
 export async function interruptClaudeTurn(session, {closeSession, onClosed, acknowledgementMs = 5000, graceMs = 2000}) {

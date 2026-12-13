@@ -410,7 +410,7 @@ fun SessionInfoSheet(
                 SheetActionRow(GaliaisIcons.Compress, "压缩上下文", "总结早期消息，减少上下文占用", enabled = !running, onClick = { onDismiss(); onCompact() })
                 if (onFork != null) {
                     Hairline(Modifier.padding(start = 48.dp))
-                    SheetActionRow(GaliaisIcons.GitBranch, "创建会话分支", "沿用当前上下文创建新会话", enabled = !running, onClick = { onDismiss(); onFork() })
+                    SheetActionRow(GaliaisIcons.GitBranch, "分支为新会话", "复制全部对话，原会话保持不变", enabled = !running, onClick = { onDismiss(); onFork() })
                 }
                 Hairline(Modifier.padding(start = 48.dp))
                 SheetActionRow(GaliaisIcons.ShieldCheck, "代码审查", "审查当前工作区的未提交代码改动", enabled = !running, onClick = { onDismiss(); onReview() })
@@ -1036,7 +1036,7 @@ fun builtInSlashCommands(engine: EngineKind): List<SlashCommand> = buildList {
     add(SlashCommand("context", "查看上下文窗口拆解与占比", localAction = "context"))
     add(SlashCommand("compact", "压缩上下文，释放窗口空间", localAction = "compact"))
     add(SlashCommand("queue", "管理消息队列与后续指令", localAction = "queue"))
-    if (caps.fork) add(SlashCommand("fork", "从当前上下文创建分支会话", localAction = "fork"))
+    if (caps.fork) add(SlashCommand("fork", "复制全部对话到新会话", localAction = "fork"))
     add(SlashCommand("rewind", "回退到指定用户消息之前", localAction = "rewind"))
     add(SlashCommand("clear", "清空并开启新对话", localAction = "clear"))
     add(SlashCommand("artifact", "查看当前会话产物文档", localAction = "artifact"))

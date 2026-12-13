@@ -453,8 +453,15 @@ internal class ProtocolFixture(private val app: GaliaisApplication, private val 
         val packet = JSONObject().put("id", request.get("id"))
         if (error == null) packet.put("result", result)
         else packet.put("error", JSONObject().put("code", -32000).put("message", error))
+        val method = request.optString("method")
+        val connection = when {
+            method.startsWith("providers/") -> connections.last()
+            method.startsWith("session/") -> connections[1]
+            method.startsWith("sessions/") -> connections[2]
+            else -> connections.first()
+        }
         CliRpcConnection::class.java.getDeclaredMethod("receive", JSONObject::class.java).apply { isAccessible = true }
-            .invoke(if (request.optString("method").startsWith("providers/")) connections.last() else connections.first(), packet)
+            .invoke(connection, packet)
     }
     override fun close() {
         connections.forEach { it.close() }
