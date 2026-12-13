@@ -1,5 +1,6 @@
 package com.galiais.agent.ui
 
+import com.galiais.agent.ui.ds.SolSpacing
 import com.galiais.agent.ui.ds.SolText
 import com.galiais.agent.ui.ds.SolTextRole
 import androidx.compose.runtime.CompositionLocalProvider
@@ -740,7 +741,11 @@ internal fun PluginSduiNode(
 private fun RenderSduiNode(node: JSONObject, formState: MutableMap<String, Any>, onAction: (JSONObject) -> Unit, modifier: Modifier) {
     val enabled = node.optBoolean("enabled", true) && !node.optBoolean("disabled")
     when (val type = node.optString("type").trim().lowercase()) {
-        "container" -> SolSurface(modifier.fillMaxWidth(), contentPadding = PaddingValues(12.dp)) {
+        "container" -> SolSurface(
+            modifier = modifier.fillMaxWidth(),
+            contentPadding = PaddingValues(12.dp),
+            verticalSpacing = SolSpacing.Sm,
+        ) {
             node.arr("children").objects().forEach { PluginSduiNode(it, formState, onAction) }
         }
         "field", "form_item" -> SolField(

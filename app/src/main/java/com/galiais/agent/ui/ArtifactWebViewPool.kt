@@ -1,5 +1,6 @@
 package com.galiais.agent.ui
 
+import com.galiais.agent.ui.ds.SolSpacing
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.MutableContextWrapper
@@ -9,6 +10,7 @@ import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateOf
@@ -65,7 +67,7 @@ internal class PreviewRecovery {
 
 @Composable
 internal fun PreviewRecoveryCard(recovery: PreviewRecovery) {
-    Column {
+    Column(verticalArrangement = Arrangement.spacedBy(D.space(SolSpacing.Sm))) {
         Text(if (recovery.sourceOnly) "预览进程连续退出，已切换到源码。" else "预览进程已退出。")
         if (!recovery.sourceOnly) CompactActionButton("重新加载", onClick = recovery::retry)
     }

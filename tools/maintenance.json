@@ -114,7 +114,7 @@
       "device": [
         "AdaptiveAppearanceAcceptanceTest", "AtomicComponentsAcceptanceTest", "BackdropImportAcceptanceTest",
         "DesignSystemAcceptanceTest", "DesignV3AcceptanceTest", "GalleryFramesAcceptanceTest",
-        "MotionAcceptanceTest", "YarnLauncherAcceptanceTest", "ChatTopEdgeTest"
+        "MotionAcceptanceTest", "SectionSpacingTest", "YarnLauncherAcceptanceTest", "ChatTopEdgeTest"
       ]
     },
     "环境与终端": {
@@ -208,7 +208,7 @@
         "CoreAuditFixesTest", "DebugToolboxTest", "AuditBatch3M6DebugTest", "AuditBatch4M1Test",
         "AuditBatch4M2Test", "AuditBatch4M3Test", "AuditBatch4M4Test", "AuditBatch4M5Test", "AuditBatch4M6Test"
       ],
-      "device": ["ChatTopEdgeTest", "ArchiveSignatureTest"]
+      "device": ["ChatTopEdgeTest", "ArchiveSignatureTest", "SectionSpacingTest"]
     }
   }
 }

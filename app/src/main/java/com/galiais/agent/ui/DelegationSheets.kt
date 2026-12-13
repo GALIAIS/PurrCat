@@ -21,6 +21,7 @@ import com.galiais.agent.ui.ds.SolButton
 import com.galiais.agent.ui.ds.SolButtonVariant
 import com.galiais.agent.ui.ds.SolSingleLineText
 import com.galiais.agent.ui.ds.SolSize
+import com.galiais.agent.ui.ds.SolSpacing
 import com.galiais.agent.ui.ds.SolTone
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -314,7 +315,7 @@ fun DelegationsSheet(
                 Text("当前会话自动委派的子代理，可进入查看进度或处理审批；如需用户主导拆解并隔离并行，请使用 Super-Agent 编排。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
             }
             if (parent?.summary?.parent == null) item(key = "route-config", contentType = "route-card") {
-                CrispCard {
+                CrispCard(verticalSpacing = SolSpacing.Xs) {
                     Text(if (overrides.containsKey(parentKey)) "本会话配置" else "跟随全局默认", style = SolTheme.typography.titleSmall, color = G.ink)
                     Text(formatDelegationRouteSummary(overrides[parentKey], settings, parentKey.engine, parent?.model), style = SolTheme.typography.bodySmall, color = G.inkMuted)
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -328,7 +329,7 @@ fun DelegationsSheet(
             if (!settings.delegationEnabled) item(key = "disabled-warn", contentType = "notice") { Text("委派已关闭，可在「工作区与会话」设置中启用。", color = G.warning, style = SolTheme.typography.bodySmall) }
             if (runs.isNotEmpty()) item(key = "sec-runs", contentType = "section") { SectionLabel("运行中 · ${runs.size}") }
             items(runs, key = { "run-${it.itemId}" }, contentType = { "run-card" }) { run ->
-                CrispCard {
+                CrispCard(verticalSpacing = SolSpacing.Xs) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,

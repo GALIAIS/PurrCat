@@ -1,5 +1,6 @@
 package com.galiais.agent.ui
 
+import com.galiais.agent.ui.ds.SolSpacing
 import com.galiais.agent.ui.ds.SolTextRole
 import android.content.ClipData
 import androidx.compose.foundation.background
@@ -79,7 +80,7 @@ fun SftpTransferPanel(app: GaliaisApplication, hostId: String, onCompleted: () -
         }
     }
     if (transfer != null) {
-        CrispCard(padding = PaddingValues(10.dp)) {
+        CrispCard(padding = PaddingValues(10.dp), verticalSpacing = SolSpacing.Xs) {
             val label = when (transfer.phase) {
                 "running" -> if (transfer.direction == "upload") "正在上传" else "正在下载"
                 "publishing" -> "正在保存文件"
@@ -314,8 +315,11 @@ fun SftpTextEditor(app: GaliaisApplication, host: SshHostConfig, path: String, o
                 )
             }
             format?.undecidedBytes?.let { bytes ->
-                Text("编码不确定，当前只读。请选择原文件编码", color = G.ink)
-                SolActionStrip(spacing = 6.dp) {
+                Text(
+                    "编码不确定，当前只读。请选择原文件编码", color = G.ink,
+                    modifier = Modifier.padding(horizontal = 14.dp),
+                )
+                SolActionStrip(modifier = Modifier.padding(horizontal = 14.dp, vertical = D.space(SolSpacing.Xs))) {
                     for (name in listOf("GB18030", "UTF-16LE", "UTF-16BE", "ISO-8859-1")) {
                         SolChip(
                             text = name,

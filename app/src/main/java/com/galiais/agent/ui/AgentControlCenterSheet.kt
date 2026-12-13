@@ -19,6 +19,7 @@ import com.galiais.agent.ui.ds.SolButton
 import com.galiais.agent.ui.ds.SolButtonVariant
 import com.galiais.agent.ui.ds.SolControlSpec
 import com.galiais.agent.ui.ds.SolSize
+import com.galiais.agent.ui.ds.SolSpacing
 import com.galiais.agent.ui.ds.SolTone
 import com.galiais.agent.ui.ds.resolveSolSegmentedTokens
 import kotlinx.coroutines.CancellationException
@@ -227,7 +228,7 @@ fun AgentControlCenterDialog(
                     ) {
                         if (tab == ControlCenterTab.Prompts) {
                             item(key = "capture-consent") {
-                                Column {
+                                Column(verticalArrangement = Arrangement.spacedBy(D.space(SolSpacing.Xs))) {
                                     SettingsToggleRow(
                                         title = "保存最近一次请求快照",
                                         subtitle = "包含系统提示词和工具名称，仅在启用覆写时记录到本机",

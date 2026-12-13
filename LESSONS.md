@@ -47,6 +47,14 @@
 - JVM `ToolImagesTest.imageToolsAndFileReads` `ToolImagesTest.fullScreenshotsKeepTheirResolutionWithinPixelBudget` `ActivityStatusTest.aFinishedTrailingItemAndOldFocusDoNotHideAnActiveCommand`
 - 设备 `ToolImagePreviewTest.expandAndPreviewOnDevice` `ActivityStatusAcceptanceTest.codexWireSummaryCommandAndExitStatus` `ActivityStatusAcceptanceTest.claudeWireTaskProgressAndFile`
 
+## 折叠区与换行按钮贴边
+
+2026-12-13 在 Android 16 真机的独立显示上复现。Super Agent 的外层抽屉有间距，折叠区内部的项目按钮与工作区卡片却相隔 0 dp。外部目录、批量重命名和聊天操作换行后也相隔 0 dp。插件容器内的按钮、预览失败提示与重试按钮同样贴边。288 dp 宽度下手动派发的最后一个模板被截断。
+
+让直接排列子项的容器设置间距。卡片按需启用内部行距，保留分组列表的分隔线。用实际边界验证单项目、多项目换行、动态隐藏、紧凑和舒展布局，同时点击末行按钮检查结果。
+
+- 设备 `SectionSpacingTest.projectChipsClearTheWorkspaceCardEvenWhenWrapped` `SectionSpacingTest.dispatchTemplatesStayReadableAndSelectable` `SectionSpacingTest.wrappedExternalDirectoryActionsHaveRowSpacing` `SectionSpacingTest.batchRenameOptionsClearTheNextLine` `SectionSpacingTest.narrowQueueDockSeparatesActions` `SectionSpacingTest.pluginContainerSeparatesButtons` `SectionSpacingTest.previewRetryClearsTheFailureMessage` `SectionSpacingTest.cardSpacingOnlySeparatesVisibleChildren`
+
 ## 状态栏下方重复显示背景图
 
 2026-12-13 在 Android 16 真机的独立显示上复现。主导航已铺满整屏，SSH、文件、设置和插件页又按扣除系统栏后的高度裁剪同一张图。状态栏下方重复显示图片顶部，切换标签时背景也会错位。之前只验收了图片导入和缩放。

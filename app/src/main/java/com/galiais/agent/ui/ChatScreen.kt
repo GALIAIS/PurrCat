@@ -1,6 +1,7 @@
 package com.galiais.agent.ui
 
 import com.galiais.agent.BuildConfig.APP_NAME
+import com.galiais.agent.ui.ds.SolSpacing
 import com.galiais.agent.ui.ds.SolTextRole
 import com.galiais.agent.ui.ds.SolActionFeedback
 import com.galiais.agent.ui.ds.SolActionState
@@ -2733,7 +2734,11 @@ fun ChatScreen(
                 }
 
                 if (state?.loaded == false && state.historyError != null) {
-                    Column(Modifier.align(Alignment.Center).padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Column(
+                        modifier = Modifier.align(Alignment.Center).padding(16.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(D.space(SolSpacing.Sm)),
+                    ) {
                         Text(state.historyError, color = G.danger)
                         CompactActionButton("重新加载", onClick = { app.conversations.open(key) })
                     }

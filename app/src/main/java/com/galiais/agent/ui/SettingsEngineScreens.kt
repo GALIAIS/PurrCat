@@ -1,6 +1,7 @@
 package com.galiais.agent.ui
 
 import com.galiais.agent.BuildConfig.APP_NAME
+import com.galiais.agent.ui.ds.SolSpacing
 import com.galiais.agent.ui.ds.SolTextRole
 import androidx.compose.foundation.shape.CircleShape
 
@@ -758,7 +759,7 @@ private fun RoutingGroupEditorDialog(
 @Composable
 private fun AgentInstallSettings(app: GaliaisApplication, id: String, title: String, snackbar: SnackbarHostState, onBack: () -> Unit) {
     SubPageScaffold(title = "$title 设置", onBack = onBack, snackbar = snackbar) {
-        CrispCard {
+        CrispCard(verticalSpacing = SolSpacing.Sm) {
             Text("安装并加载 $title 后可配置账号和模型。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
             CliUpdateControls(app, id)
         }

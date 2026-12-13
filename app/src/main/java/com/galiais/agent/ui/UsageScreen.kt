@@ -1,6 +1,7 @@
 package com.galiais.agent.ui
 
 import com.galiais.agent.BuildConfig.APP_NAME
+import com.galiais.agent.ui.ds.SolSpacing
 import com.galiais.agent.ui.ds.SolTextRole
 import androidx.compose.foundation.shape.CircleShape
 
@@ -796,7 +797,7 @@ fun UsageScreen(
             ) {
                 tabError?.let { reason ->
                     item(key = "usage-error-$tab") {
-                        CrispCard {
+                        CrispCard(verticalSpacing = SolSpacing.Sm) {
                             Text("用量读取失败 · $reason", style = SolTheme.typography.bodySmall, color = G.danger)
                             CompactActionButton("重试", onClick = { tick++ })
                         }
@@ -1204,14 +1205,13 @@ private fun LazyListScope.usageOverview(
     if (daily.isNotEmpty()) {
         item {
             var dailyVizMode by remember { mutableStateOf("line") }
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                SectionLabel("每日趋势 · 近 ${daily.size} 天")
-                Spacer(Modifier.weight(1f))
-                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                    SelectableChip("Token", selected = chartMetric == "tokens", onClick = { onChartMetricChange("tokens") })
-                    SelectableChip("费用", selected = chartMetric == "cost", onClick = { onChartMetricChange("cost") })
-                    SelectableChip("请求", selected = chartMetric == "requests", onClick = { onChartMetricChange("requests") })
-                }
+            SectionHeader(
+                title = "每日趋势 · 近 ${daily.size} 天",
+                modifier = Modifier.padding(bottom = D.space(SolSpacing.Xs)),
+            ) {
+                SelectableChip("Token", selected = chartMetric == "tokens", onClick = { onChartMetricChange("tokens") })
+                SelectableChip("费用", selected = chartMetric == "cost", onClick = { onChartMetricChange("cost") })
+                SelectableChip("请求", selected = chartMetric == "requests", onClick = { onChartMetricChange("requests") })
             }
             CrispCard {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -6,6 +6,7 @@ import com.galiais.agent.ui.Surface
 import com.galiais.agent.ui.Text
 import com.galiais.agent.ui.SolIcon
 import com.galiais.agent.ui.LocalReducedMotion
+import com.galiais.agent.ui.ds.SolActionStrip
 import com.galiais.agent.ui.ds.SolIconButton
 import com.galiais.agent.ui.ds.SolButtonVariant
 import com.galiais.agent.ui.ds.SolSize
@@ -553,7 +554,7 @@ internal fun SafActiveBridgeBar(
         Column(Modifier.padding(horizontal = 10.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             val detail = progress ?: directAction.detail.orEmpty()
             Text(detail, style = SolTheme.typography.labelSmall, color = G.inkMuted)
-            androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            SolActionStrip(wrap = true) {
                 directAction.label?.let { label ->
                     CompactActionButton(text = label, primary = true, enabled = directAction.enabled, onClick = directAction.onClick)
                 }

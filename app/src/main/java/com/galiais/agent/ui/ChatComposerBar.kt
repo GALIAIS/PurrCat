@@ -1,5 +1,6 @@
 package com.galiais.agent.ui
 
+import com.galiais.agent.ui.ds.SolSpacing
 import com.galiais.agent.ui.ds.SolTextRole
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -720,7 +721,7 @@ internal fun ChatQueueAndSteerDock(
                     FlowRow(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                        verticalArrangement = Arrangement.spacedBy(D.space(SolSpacing.Xs)),
                     ) {
                         Row(
                             modifier = Modifier.align(Alignment.CenterVertically).padding(end = 8.dp),
@@ -742,7 +743,8 @@ internal fun ChatQueueAndSteerDock(
                         // Keep the actions together whenever they fit on a line of their own.
                         FlowRow(
                             modifier = Modifier.align(Alignment.CenterVertically),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+                            horizontalArrangement = Arrangement.spacedBy(D.space(SolSpacing.Xs), Alignment.End),
+                            verticalArrangement = Arrangement.spacedBy(D.space(SolSpacing.Xs)),
                         ) {
                             if (canQueue) {
                                 SolButton(

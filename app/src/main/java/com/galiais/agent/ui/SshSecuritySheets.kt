@@ -1,5 +1,6 @@
 package com.galiais.agent.ui
 
+import com.galiais.agent.ui.ds.SolSpacing
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.horizontalScroll
@@ -110,7 +111,7 @@ fun KnownHostsSheet(app: GaliaisApplication, onDismiss: () -> Unit) {
             }
             LazyColumn(Modifier.fillMaxWidth().heightIn(max = 450.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(entries, key = { it.id }, contentType = { "known-host" }) { entry ->
-                    CrispCard(padding = PaddingValues(12.dp)) {
+                    CrispCard(padding = PaddingValues(12.dp), verticalSpacing = SolSpacing.Xs) {
                         Text(if (entry.hosts.startsWith("|1|")) "已加密的主机名" else entry.hosts, style = SolTheme.typography.titleSmall)
                         Text(entry.keyType + if (entry.marker.isBlank()) "" else " · " + entry.marker, color = G.inkMuted)
                         Text(entry.fingerprint, fontFamily = Mono, style = SolTheme.typography.bodySmall)
@@ -226,7 +227,10 @@ fun SshQuickExecSheet(
                         append(res.stderr)
                     }
                 }.ifBlank { "无输出" }
-                CrispCard(background = G.codeBg, borderColor = G.codeBorder, padding = PaddingValues(10.dp)) {
+                CrispCard(
+                    background = G.codeBg, borderColor = G.codeBorder,
+                    padding = PaddingValues(10.dp), verticalSpacing = SolSpacing.Xs,
+                ) {
                     androidx.compose.foundation.layout.Row(
                         Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,

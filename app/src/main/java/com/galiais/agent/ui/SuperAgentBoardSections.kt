@@ -1,5 +1,6 @@
 package com.galiais.agent.ui
 
+import com.galiais.agent.ui.ds.SolSpacing
 import com.galiais.agent.ui.ds.SolTextRole
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
@@ -70,19 +71,19 @@ internal fun WorkspaceDispatchControls(
         settings.roleRoutes[RoleRouteConfig.ROLE_REVIEWER]?.engineId ?: "codex",
         settings,
     )
-    if (settings.projects.size > 1) {
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            settings.projects.forEach { proj ->
-                SelectableChip(
-                    text = projectDisplayName(proj),
-                    selected = targetCwd == proj,
-                    onClick = { onSelectCwd(proj) },
-                )
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(D.space(SolSpacing.Md))) {
+        if (settings.projects.size > 1) {
+            SolActionStrip(wrap = true) {
+                settings.projects.forEach { proj ->
+                    SelectableChip(
+                        text = projectDisplayName(proj),
+                        selected = targetCwd == proj,
+                        onClick = { onSelectCwd(proj) },
+                    )
+                }
             }
         }
-    }
-    CrispCard(padding = PaddingValues(12.dp), background = G.surfaceSubtle) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        CrispCard(padding = PaddingValues(12.dp), background = G.surfaceSubtle, verticalSpacing = SolSpacing.Sm) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(projectDisplayName(targetCwd), style = SolTheme.typography.labelMedium, color = G.ink, fontWeight = FontWeight.SemiBold)

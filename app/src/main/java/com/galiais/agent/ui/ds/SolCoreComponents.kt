@@ -76,6 +76,7 @@ fun SolSurface(
     containerColor: Color = Color.Unspecified,
     onClick: (() -> Unit)? = null,
     onLongClick: (() -> Unit)? = null,
+    verticalSpacing: Dp = 0.dp,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val g = G
@@ -97,7 +98,11 @@ fun SolSurface(
             Modifier.combinedClickable(onClick = onClick ?: {}, onLongClick = onLongClick)
         } else Modifier
         CompositionLocalProvider(LocalFlatCardContext provides true) {
-            Column(input.padding(contentPadding), content = content)
+            Column(
+                modifier = input.padding(contentPadding),
+                verticalArrangement = if (verticalSpacing == 0.dp) Arrangement.Top else Arrangement.spacedBy(d.space(verticalSpacing)),
+                content = content,
+            )
         }
     }
 }

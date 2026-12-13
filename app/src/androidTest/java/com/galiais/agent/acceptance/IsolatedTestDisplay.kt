@@ -12,7 +12,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import java.io.Closeable
 
 /** Keeps the acceptance app visible without putting its activity on the user's screen. */
-internal class IsolatedTestDisplay(allowSystemPicker: Boolean = false) : Closeable {
+internal class IsolatedTestDisplay(allowSystemPicker: Boolean = false, densityDpi: Int = 480) : Closeable {
     private val inst = InstrumentationRegistry.getInstrumentation()
     private val app = inst.targetContext.also { check(it.packageName == "com.galiais.agent.acceptance") }
     private val reader = ImageReader.newInstance(1080, 2376, PixelFormat.RGBA_8888, 3)
@@ -34,7 +34,7 @@ internal class IsolatedTestDisplay(allowSystemPicker: Boolean = false) : Closeab
             automation.adoptShellPermissionIdentity("android.permission.ADD_TRUSTED_DISPLAY")
             display = try {
                 app.getSystemService(DisplayManager::class.java)
-                    .createVirtualDisplay("PurrCat tests", 1080, 2376, 480, reader.surface, flags)
+                    .createVirtualDisplay("PurrCat tests", 1080, 2376, densityDpi, reader.surface, flags)
             } finally { automation.dropShellPermissionIdentity() }
             val intent = Intent(app, ChatAcceptanceActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)

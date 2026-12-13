@@ -6,6 +6,7 @@ import com.galiais.agent.ui.Surface
 import com.galiais.agent.ui.Text
 import com.galiais.agent.BuildConfig.APP_NAME
 import com.galiais.agent.ui.SolIcon
+import com.galiais.agent.ui.ds.SolActionStrip
 import com.galiais.agent.ui.ds.SolTextRole
 import com.galiais.agent.ui.CompactActionButton
 
@@ -643,7 +644,7 @@ fun BatchRenameDialog(
                 }
                 GaliaisTextField(value = findText, onValueChange = { findText = it }, label = { Text("查找文本") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.fillMaxWidth())
                 GaliaisTextField(value = replaceText, onValueChange = { replaceText = it }, label = { Text("替换为") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.fillMaxWidth())
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                SolActionStrip(wrap = true) {
                     SelectableChip("正则", selected = useRegex, onClick = { useRegex = !useRegex })
                     SelectableChip("序号 _001", selected = addNumbering, onClick = { addNumbering = !addNumbering })
                     SelectableChip("{E} 拍摄时间", selected = "{E}" in prefix || "{E}" in suffix, onClick = {

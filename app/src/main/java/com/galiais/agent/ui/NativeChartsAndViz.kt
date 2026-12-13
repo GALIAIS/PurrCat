@@ -1,5 +1,6 @@
 package com.galiais.agent.ui
 
+import com.galiais.agent.ui.ds.SolSpacing
 import com.galiais.agent.ui.ds.SolTextRole
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -297,7 +298,11 @@ fun NativeBarChart(
         if (selectedIdx in 0 until count) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(labels.getOrNull(selectedIdx) ?: "#${selectedIdx + 1}", style = SolTextRole.CodeCaption.style(), color = G.inkMuted, fontWeight = FontWeight.SemiBold)
-                FlowRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(D.space(SolSpacing.Xxs)),
+                ) {
                     series.forEachIndexed { idx, s ->
                         val c = s.color ?: palette[idx % palette.size]
                         val v = s.values.getOrNull(selectedIdx) ?: 0.0

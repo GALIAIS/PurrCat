@@ -1,5 +1,6 @@
 package com.galiais.agent.ui
 
+import com.galiais.agent.ui.ds.SolActionStrip
 import com.galiais.agent.ui.ds.SolTextRole
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
@@ -411,12 +412,11 @@ fun SuperAgentBoardSheet(
                             },
                         )
                     } else if (activeTab == "dispatch") {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text("快捷模板", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+                        SolActionStrip(wrap = true) {
+                            Text(
+                                "快捷模板", style = SolTheme.typography.labelSmall, color = G.inkMuted,
+                                modifier = Modifier.align(Alignment.CenterVertically),
+                            )
                             SelectableChip(
                                 text = "双工匠并行",
                                 selected = false,

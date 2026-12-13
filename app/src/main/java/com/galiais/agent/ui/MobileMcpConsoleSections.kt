@@ -1,5 +1,7 @@
 package com.galiais.agent.ui
 
+import com.galiais.agent.ui.ds.SolActionStrip
+import com.galiais.agent.ui.ds.SolSpacing
 import com.galiais.agent.ui.ds.SolTextRole
 import android.content.ClipData
 import android.content.Intent
@@ -197,8 +199,11 @@ internal fun MobileMcpTabSection(
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("默认读写 Home：${cfg.homeDir}", style = SolTextRole.CodeCaption.style(), color = G.accent)
             Text("不能通过规则开放 shared_prefs、令牌文件或 /proc 等敏感路径。", style = SolTheme.typography.labelSmall, color = G.inkMuted)
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("未命中规则默认：", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+            SolActionStrip(wrap = true) {
+                Text(
+                    "未命中规则默认：", style = SolTheme.typography.labelSmall, color = G.inkMuted,
+                    modifier = Modifier.align(Alignment.CenterVertically),
+                )
                 PathAccessMode.entries.forEach { m ->
                     SelectableChip(m.label, selected = cfg.defaultAllowOtherPaths == m, onClick = {
                         store.saveConfig(cfg.copy(defaultAllowOtherPaths = m))
@@ -216,7 +221,7 @@ internal fun MobileMcpTabSection(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Text("#${idx + 1}", style = SolTextRole.CodeCaption.style(), color = G.inkMuted)
-                            Column(Modifier.weight(1f)) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(D.space(SolSpacing.Xxs))) {
                                 Text(rule.path, style = SolTextRole.CodeCaption.style(), color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 val (fg, bg) = when (rule.mode) {
                                     PathAccessMode.READ_WRITE -> G.success to G.successTint
@@ -425,7 +430,7 @@ private fun AddAclRuleDialog(onConfirm: (String, PathAccessMode) -> Unit, onDism
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 GaliaisTextField(value = path, onValueChange = { path = it }, label = { Text("绝对路径前缀") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.fillMaxWidth())
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                SolActionStrip(wrap = true) {
                     PathAccessMode.entries.forEach { m ->
                         SelectableChip(m.label, selected = mode == m, onClick = { mode = m })
                     }

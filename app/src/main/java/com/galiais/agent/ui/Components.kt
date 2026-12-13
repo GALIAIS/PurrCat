@@ -185,6 +185,7 @@ fun CrispCard(
     flat: Boolean = LocalFlatCardContext.current,
     onClick: (() -> Unit)? = null,
     onLongClick: (() -> Unit)? = null,
+    verticalSpacing: Dp = 0.dp,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val d = D
@@ -198,6 +199,7 @@ fun CrispCard(
         containerColor = background,
         onClick = onClick,
         onLongClick = onLongClick,
+        verticalSpacing = verticalSpacing,
         content = content,
     )
 }
