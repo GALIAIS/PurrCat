@@ -18,6 +18,7 @@ class SuperAgentCoordinatorTest {
         val saved = linkedMapOf<String, JSONObject>()
         val calls = mutableListOf<String>()
         val created = mutableListOf<Pair<ConversationKey, CreateOptions>>()
+        val efforts = mutableMapOf<ConversationKey, String>()
         val runs = linkedMapOf<ConversationKey, CompletableDeferred<String>>()
         var failedSave: CompletableDeferred<Unit>? = null
         var proofHead = "target"
@@ -127,7 +128,10 @@ class SuperAgentCoordinatorTest {
             return try { deferred.await() } finally { conversations.value += key to conversations.value.getValue(key).copy(running = false) }
         }
         override suspend fun interrupt(key: ConversationKey) { calls += "interrupt:${key.engine.id}"; runs[key]?.completeExceptionally(IllegalStateException("interrupted")) }
-        override suspend fun setEffort(key: ConversationKey, effort: String) { if (failEffort) error("unsupported effort") }
+        override suspend fun setEffort(key: ConversationKey, effort: String) {
+            if (failEffort) error("unsupported effort")
+            efforts[key] = effort
+        }
         override fun title(key: ConversationKey, title: String) { }
         override fun trust(cwd: String) { settingsState.value = settingsState.value.copy(trustedProjects = settingsState.value.trustedProjects + cwd) }
         override fun untrust(cwd: String) { settingsState.value = settingsState.value.copy(trustedProjects = settingsState.value.trustedProjects - cwd) }
@@ -156,6 +160,7 @@ class SuperAgentCoordinatorTest {
                 assertEquals(engineId, child.engine.id)
                 assertEquals("provider-$engineId", h.created.last().second.providerId)
                 assertEquals("model-$engineId", h.created.last().second.model)
+                assertEquals("high", h.efforts[child])
                 assertFalse(h.created.last().second.allowDelegation)
                 assertEquals(TicketStage.WORKING, c.ticket(t.id).stage)
                 h.runs.getValue(child).complete("$engineId completed")
@@ -407,15 +412,16 @@ class SuperAgentCoordinatorTest {
             h.settingsState.value = h.settingsState.value.copy(
                 maxParallelWorkers = 3,
                 roleRoutes = mapOf(
-                    RoleRouteConfig.ROLE_ORCHESTRATOR to RoleRouteConfig("codex"),
-                    RoleRouteConfig.ROLE_WORKER to RoleRouteConfig("claude"),
-                    RoleRouteConfig.ROLE_REVIEWER to RoleRouteConfig("antigravity"),
+                    RoleRouteConfig.ROLE_ORCHESTRATOR to RoleRouteConfig("codex", effort = "xhigh"),
+                    RoleRouteConfig.ROLE_WORKER to RoleRouteConfig("claude", effort = "high"),
+                    RoleRouteConfig.ROLE_REVIEWER to RoleRouteConfig("antigravity", effort = "medium"),
                 ),
             )
             c.planGoal("完成登录与单测", "/repo")
             assertTrue(c.planning.value.running)
             val plannerConv = h.created.last().first
             assertEquals("codex", plannerConv.engine.id)
+            assertEquals("xhigh", h.efforts[plannerConv])
             h.runs.getValue(plannerConv).complete(
                 """{"summary":"两步完成","tasks":[{"title":"实现","task":"写实现","role":"worker","dependsOn":null},{"title":"测试","task":"写单测","role":"worker","dependsOn":0}]}""",
             )
@@ -434,6 +440,7 @@ class SuperAgentCoordinatorTest {
 
             val firstWorker = c.ticket(firstId).childConversation!!
             assertEquals("claude", firstWorker.engine.id)
+            assertEquals("high", h.efforts[firstWorker])
             h.runs.getValue(firstWorker).complete("实现完毕")
 
             // 第一个工单进入待验收，自动触发 antigravity 只读审查；
@@ -444,6 +451,7 @@ class SuperAgentCoordinatorTest {
             val reviewerEntry = h.created.last()
             val reviewerConv = c.ticket(firstId).reviewerConversation!!
             assertEquals("antigravity", reviewerConv.engine.id)
+            assertEquals("medium", h.efforts[reviewerConv])
             assertEquals("plan", reviewerEntry.second.permissionMode)
 
             // 审查员要求返工

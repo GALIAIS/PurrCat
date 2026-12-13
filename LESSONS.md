@@ -55,6 +55,15 @@
 
 - 设备 `SectionSpacingTest.projectChipsClearTheWorkspaceCardEvenWhenWrapped` `SectionSpacingTest.dispatchTemplatesStayReadableAndSelectable` `SectionSpacingTest.wrappedExternalDirectoryActionsHaveRowSpacing` `SectionSpacingTest.batchRenameOptionsClearTheNextLine` `SectionSpacingTest.narrowQueueDockSeparatesActions` `SectionSpacingTest.pluginContainerSeparatesButtons` `SectionSpacingTest.previewRetryClearsTheFailureMessage` `SectionSpacingTest.cardSpacingOnlySeparatesVisibleChildren`
 
+## 应用角色模型后推理强度丢失
+
+2026-12-13 在 Android 16 真机复现。总控规划选择 Antigravity 的 Gemini 4 Neon，选中「极高」再点「应用」，重新读取设置时 `xhigh` 变成 `null`。手动应用和列表选择各自清空了强度。只验证选择后的高亮会漏掉第二次写入。
+
+两种入口共用模型更新逻辑。重复应用同一模型保留强度。新模型支持该档位或能力未知时也保留，明确不支持时回到自动并告知原因。官方服务商与跟随默认分开解析。检查落盘值、其他角色和各角色实际传给编排宿主的档位。
+
+- JVM `RoleRouteModelTest.reapplyingSameModelNeverResetsEffort` `RoleRouteModelTest.compatibleAliasesUnknownModelsAndDefaultPreserveExplicitEffort` `RoleRouteModelTest.onlyKnownIncompatibilityClearsEffortWhenChangingModels` `SuperAgentCoordinatorTest.allThreeEnginesCompleteUsingTheirOwnRoutingAndFreshResults` `SuperAgentCoordinatorTest.orchestratorPlanDependencyOrderAndAutoReviewReviseLoopWorkEndToEnd`
+- 设备 `RoleRouteAndDeletionTest.applyingTheOrchestratorModelPreservesExplicitEffort` `RoleRouteAndDeletionTest.explicitOfficialCatalogKeepsCompatibleEffortWhenDefaultIsThirdParty`
+
 ## 状态栏下方重复显示背景图
 
 2026-12-13 在 Android 16 真机的独立显示上复现。主导航已铺满整屏，SSH、文件、设置和插件页又按扣除系统栏后的高度裁剪同一张图。状态栏下方重复显示图片顶部，切换标签时背景也会错位。之前只验收了图片导入和缩放。

@@ -143,6 +143,14 @@ fun SuperAgentSettingsScreen(
     }
 }
 
+internal fun RoleRouteConfig.withRoleModel(rawId: String?, catalog: List<ModelOption>): RoleRouteConfig {
+    val id = rawId?.trim()?.takeIf { it.isNotEmpty() }
+    if (id == model) return this
+    // A custom ID or an unavailable catalog gives us no evidence that the effort is unsupported.
+    val supported = catalog.selectedModel(id)?.reasoningEfforts()
+    return copy(model = id, effort = effort?.takeIf { supported == null || it in supported })
+}
+
 @Composable
 private fun RoleRouteConfigCard(
     app: GaliaisApplication,
@@ -155,18 +163,10 @@ private fun RoleRouteConfigCard(
 ) {
     val route = settings.roleRoutes[roleId] ?: RoleRouteConfig(engineId = "codex")
     val engine = remember(route.engineId) { EngineKind.of(route.engineId) }
-    val resolvedProviderId = remember(route.providerId, route.engineId, settings) {
-        when (route.providerId) {
-            null -> when {
-                engine.isCodexFamily -> settings.codexProviderId
-                engine.isClaudeFamily -> settings.claudeProviderId
-                else -> settings.agentProviders[route.engineId]
-            }
-            "" -> null
-            else -> route.providerId
-        }
+    val resolvedProviderId = route.providerId ?: settings.defaultProviderIdFor(engine)
+    var modelDraft by remember(roleId, route.engineId, route.providerId, route.model) {
+        mutableStateOf(route.model.orEmpty())
     }
-    var modelDraft by remember(roleId, route.model) { mutableStateOf(route.model ?: "") }
     var refreshTick by remember { mutableIntStateOf(0) }
     var models by remember(route.engineId, resolvedProviderId, runtimeReady, refreshTick) { mutableStateOf<List<ModelOption>>(emptyList()) }
     var loadingModels by remember(route.engineId, resolvedProviderId, runtimeReady, refreshTick) { mutableStateOf(false) }
@@ -179,7 +179,7 @@ private fun RoleRouteConfigCard(
         }
         loadingModels = true
         try {
-            models = app.conversations.modelsForEngine(engine, resolvedProviderId)
+            models = app.conversations.modelsForEngine(engine, route.providerId)
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (_: Exception) {
@@ -200,6 +200,20 @@ private fun RoleRouteConfigCard(
     }
     val selectableProviders = remember(settings.providers, settings.routingGroups, route.engineId) {
         settings.allSelectableProviders().filter { it.enabled }
+    }
+
+    fun applyModel(id: String?) {
+        val current = app.settings.state.value.roleRoutes[roleId] ?: route
+        if (current.engineId != route.engineId || current.providerId != route.providerId) return
+        val next = current.withRoleModel(id, models)
+        modelDraft = next.model.orEmpty()
+        if (current == next) return
+        app.settings.setRoleRoute(roleId, next)
+        if (current.effort != null && next.effort == null) {
+            app.conversations.notify("所选模型不支持原推理强度，已切换为自动")
+        } else {
+            app.conversations.notify("已更新「${roleDisplayName(roleId)}」模型路由")
+        }
     }
 
     CrispCard(padding = PaddingValues(14.dp)) {
@@ -235,25 +249,21 @@ private fun RoleRouteConfigCard(
                     }
                 }
                 if (models.isNotEmpty()) {
-                    val applyModel: (String?) -> Unit = { id ->
-                        modelDraft = id.orEmpty()
-                        if (id != route.model) app.settings.setRoleRoute(roleId, route.copy(model = id, effort = null))
-                    }
                     val catalog = remember(models) { deduplicateModelOptions(models) }
                     val current = route.model?.takeIf(String::isNotBlank)
                     if (catalog.size > 5) {
-                        ModelPickerRow("", current, catalog, onSelect = applyModel)
+                        ModelPickerRow("", current, catalog, onSelect = ::applyModel)
                     } else {
                         SolChoiceGrid(
                             listOf(null to "引擎默认") + catalog.map { it.id to it.label },
-                            isSelected = { it == current }, onSelect = applyModel,
+                            isSelected = { it == current }, onSelect = ::applyModel,
                         )
                     }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     GaliaisTextField(
                         value = modelDraft,
-                        onValueChange = { modelDraft = it.trim() },
+                        onValueChange = { modelDraft = it },
                         label = { Text("自定义模型 ID") },
                         placeholder = { Text("留空跟随引擎默认") },
                         singleLine = true,
@@ -262,10 +272,7 @@ private fun RoleRouteConfigCard(
                         textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono),
                         modifier = Modifier.weight(1f),
                     )
-                    SecondaryPillButton("应用", onClick = {
-                        app.settings.setRoleRoute(roleId, route.copy(model = modelDraft.ifBlank { null }, effort = null))
-                        app.conversations.notify("已更新「${roleDisplayName(roleId)}」模型路由")
-                    })
+                    SecondaryPillButton("应用", onClick = { applyModel(modelDraft) })
                 }
             }
 
