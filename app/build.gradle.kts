@@ -145,8 +145,8 @@ android {
         resValue("string", "mobile_control_label", "$appName 手机操控")
         resValue("string", "notification_listener_label", "$appName 通知读取与回复")
         buildConfigField("boolean", "DESIGN_TOOLS", "false")
-        versionCode = 16
-        versionName = "1.0.6"
+        versionCode = 17
+        versionName = "1.0.7"
         testInstrumentationRunner = "com.galiais.agent.acceptance.DeviceAcceptanceRunner"
         val engines = componentConfig["engines"] as Map<*, *>
         for (id in listOf("codex", "claude", "antigravity")) {
