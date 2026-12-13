@@ -69,9 +69,7 @@ import com.galiais.agent.engine.EngineKind
 import com.galiais.agent.engine.SshHostConfig
 import com.galiais.agent.ui.ds.SolMotionTokens
 import com.galiais.agent.ui.ds.computeSlidingIndicatorBoundsPx
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.launch
 
 private data class Tab(val label: String, val icon: ImageVector)
 private val tabs: List<Tab>
@@ -105,18 +103,8 @@ fun GaliaisApp(app: GaliaisApplication) {
     val navigation = rememberNavController()
     val snackbar = remember { SnackbarHostState() }
     val tabStateHolder = rememberSaveableStateHolder()
-    LaunchedEffect(Unit) {
-        app.conversations.messages.collectLatest { text ->
-            snackbar.currentSnackbarData?.dismiss()
-            val showJob = launch { snackbar.showSnackbar(text, duration = SnackbarDuration.Indefinite) }
-            val holdMs = if (text.contains("失败") || text.contains("异常") || text.contains("错误") || text.length > 28) 3800L else 2400L
-            try {
-                delay(holdMs)
-            } finally {
-                snackbar.currentSnackbarData?.dismiss()
-                showJob.cancel()
-            }
-        }
+    LaunchedEffect(app.conversations, snackbar) {
+        app.conversations.messages.collectLatest { snackbar.showNotice(it) }
     }
     fun safeNavigate(route: String) {
         navigation.navigate(route) { launchSingleTop = true }

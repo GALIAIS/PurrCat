@@ -964,7 +964,7 @@
       "dependencies": [
         "sol-button",
         "sol-icon-button",
-        "sol-single-line-text"
+        "sol-text"
       ],
       "category": "feedback",
       "title": "通知栈",
@@ -1636,7 +1636,7 @@
       "layerLabel": "组合组件",
       "dependencies": [
         "sol-progress-arc",
-        "sol-single-line-text",
+        "sol-text",
         "sol-button"
       ],
       "category": "feedback",

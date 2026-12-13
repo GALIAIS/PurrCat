@@ -303,12 +303,6 @@ fun SolCallout(
 ) {
     val d = D
     val colors = rememberSolToneColors(tone = tone, variant = SolButtonVariant.Tonal)
-    val resolvedIcon = icon ?: when (tone) {
-        SolTone.Success -> GaliaisIcons.CheckCircle
-        SolTone.Warning -> GaliaisIcons.AlertTriangle
-        SolTone.Danger -> GaliaisIcons.XCircle
-        SolTone.Info, SolTone.Accent, SolTone.Neutral -> GaliaisIcons.Info
-    }
     val shape = d.shape(12.dp)
     Column(
         modifier = modifier
@@ -324,17 +318,12 @@ fun SolCallout(
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.Top,
+            verticalAlignment = if (body.isNullOrBlank()) Alignment.CenterVertically else Alignment.Top,
             horizontalArrangement = Arrangement.spacedBy(d.space(SolSpacing.Sm)),
         ) {
-            SolIcon(
-                imageVector = resolvedIcon,
-                contentDescription = null,
-                tint = colors.content,
-                modifier = Modifier.padding(top = 2.dp).size(16.dp),
-            )
+            SolFeedbackIcon(tone, icon, compact = true)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                SolText(title, SolTextRole.ActionLarge, color = colors.content, maxLines = 2)
+                SolText(title, SolTextRole.ActionLarge, color = colors.content)
                 if (!body.isNullOrBlank()) SolText(body, SolTextRole.Supporting, color = G.ink)
             }
         }

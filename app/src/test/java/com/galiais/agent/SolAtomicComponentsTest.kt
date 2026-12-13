@@ -124,6 +124,8 @@ class SolAtomicComponentsTest {
         val shared = mapOf(
             "SolLabeledButton" to listOf("sol-button"),
             "SolBadgeLabel" to listOf("sol-badge"),
+            "SolFloatingNotice" to listOf("sol-toast-stack"),
+            "SolFeedbackIcon" to listOf("sol-toast-stack", "sol-banner", "sol-callout"),
             "SolSettingsRow" to listOf("sol-settings-toggle", "sol-settings-link"),
         )
         val function = Regex("""(?m)^(?:(?:private|internal) )?fun (?:<[^>]+> )?(?:Modifier\.)?(\w+)\(([\s\S]*?)(?=^}|^(?:(?:private|internal) )?(?:fun |class |data class |object )|\z)""")

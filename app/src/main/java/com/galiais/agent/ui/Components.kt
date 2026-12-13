@@ -1392,65 +1392,6 @@ fun PrimaryFab(text: String, icon: ImageVector, onClick: () -> Unit, modifier: M
     }
 }
 
-@Composable
-fun GaliaisSnackbarHost(hostState: SnackbarHostState) {
-    SnackbarHost(hostState) { data ->
-        Surface(
-            modifier = Modifier
-                .padding(horizontal = 16.dp, vertical = 10.dp)
-                .fillMaxWidth(),
-            shape = D.shape(12.dp),
-            color = G.inverseSurface,
-            contentColor = G.inverseOnSurface,
-            border = BorderStroke(0.75.dp, G.borderStrong.copy(alpha = if (G.dark) 0.45f else 0.24f)),
-            shadowElevation = 0.dp,
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Text(
-                    text = data.visuals.message,
-                    style = SolTheme.typography.bodyMedium,
-                    color = G.inverseOnSurface,
-                    modifier = Modifier.weight(1f),
-                )
-                data.visuals.actionLabel?.let { actionLabel ->
-                    Text(
-                        text = actionLabel,
-                        style = SolTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        color = G.inverseOnSurface,
-                        modifier = Modifier
-                            .clip(D.shape(8.dp))
-                            .background(G.inverseOnSurface.copy(alpha = 0.14f))
-                            .clickable(role = Role.Button) { data.performAction() }
-                            .padding(horizontal = 10.dp, vertical = 5.dp),
-                    )
-                }
-                if (data.visuals.withDismissAction) {
-                    Box(
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .semantics { contentDescription = "关闭" }
-                            .clickable(role = Role.Button) { data.dismiss() },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        SolIcon(
-                            GaliaisIcons.Close,
-                            contentDescription = null,
-                            tint = G.inverseOnSurface.copy(alpha = 0.72f),
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
 /** 代码正文：可选行号栏（不随横向滚动），字号随代码字号令牌缩放。 */
 @Composable
 fun CodeContent(

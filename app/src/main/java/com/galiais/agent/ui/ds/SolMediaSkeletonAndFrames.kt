@@ -291,27 +291,12 @@ fun SolBanner(
         horizontalArrangement = Arrangement.spacedBy(SolSpacing.Sm),
     ) {
         if (loading) {
-            SolProgressArc(color = resolved.content, size = 14.dp, strokeWidth = 1.7.dp, decorative = true)
-        } else {
-            SolIcon(
-                imageVector = icon ?: when (tone) {
-                    SolTone.Success -> GaliaisIcons.CheckCircle
-                    SolTone.Warning -> GaliaisIcons.AlertTriangle
-                    SolTone.Danger -> GaliaisIcons.XCircle
-                    else -> GaliaisIcons.Info
-                },
-                contentDescription = null,
-                tint = resolved.content,
-                modifier = Modifier.size(15.dp),
-            )
-        }
-        SolSingleLineText(
-            text = text,
-            color = resolved.content,
-            style = SolTheme.typography.labelMedium,
-            fontWeight = FontWeight.Medium,
-            modifier = Modifier.weight(1f),
-        )
+            Box(Modifier.size(26.dp), contentAlignment = Alignment.Center) {
+                SolProgressArc(color = resolved.content, size = 16.dp, strokeWidth = 1.7.dp, decorative = true)
+            }
+        } else SolFeedbackIcon(tone, icon, compact = true)
+        SolText(text, SolTextRole.Action, modifier = Modifier.weight(1f), color = G.ink,
+            weight = FontWeight.Medium)
         if (!actionLabel.isNullOrBlank() && onAction != null) {
             SolButton(
                 text = actionLabel,
