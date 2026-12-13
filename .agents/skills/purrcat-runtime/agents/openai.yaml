@@ -1,0 +1,4 @@
+interface:
+  display_name: "PurrCat 运行时开发"
+  short_description: "核验组件来源、协议事件、工作区隔离和升级后的兼容行为"
+  default_prompt: "请使用 $purrcat-runtime 核对本次运行时变更的协议与兼容性。"

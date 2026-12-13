@@ -1,0 +1,4 @@
+interface:
+  display_name: "PurrCat Android 开发"
+  short_description: "检查文件授权、组件状态、导航动画和独立安装包的真机行为"
+  default_prompt: "请使用 $purrcat-android 检查本次界面改动并执行相关设备验收。"

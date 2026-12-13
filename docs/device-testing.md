@@ -57,6 +57,46 @@ adb install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 
 Use `x86_64` instead for a matching device or emulator. Other build requirements are described in [building.md](building.md).
 
+## Android archive parsing
+
+`ArchiveSignatureTest` asks the platform package manager to parse a signed APK and checks for one signer and JAR signature entries. The default input is the installed test target. To check the actual Release archive without installing it, copy it into the debuggable acceptance package and supply the expected release certificate fingerprint. Run SDK `apksigner` separately to validate all three schemes.
+
+```sh
+target=com.galiais.agent.acceptance
+runner=$target.test/com.galiais.agent.acceptance.DeviceAcceptanceRunner
+apk=app/build/outputs/apk/release/app-arm64-v8a-release.apk
+adb shell -T "run-as $target sh -c 'cat > files/candidate.apk'" < "$apk"
+adb shell am instrument -w -e checkRelease true \
+  -e expectedSignerSha256 d3a8007725d49e156ed0e47904aa6c1568bdb847c94dd4a8a6deb9f4edf4f844 \
+  -e class "$target.ArchiveSignatureTest" "$runner"
+adb shell run-as "$target" rm files/candidate.apk
+```
+
+## Optional Agents, external workspaces and tool images
+
+Use a fresh ARM64 acceptance install for the first run. The following checks target only the isolated test app. They use PRoot without model credentials. Do not run the recovery test against a fresh install. Its real model turn requires an installed, authenticated Codex.
+
+```sh
+runner=com.galiais.agent.acceptance.test/com.galiais.agent.acceptance.DeviceAcceptanceRunner
+suite=com.galiais.agent.acceptance
+adb shell am instrument -w -e liveRuntime true -e class "$suite.OnDemandRuntimeTest" "$runner"
+adb shell am instrument -w -e class "$suite.MaintenanceStoreTest" "$runner"
+adb shell am instrument -w -e liveRuntime true -e class "$suite.SuperAgentDeliveryTest" "$runner"
+adb shell am instrument -w -e liveRuntime true -e testChooser true -e class "$suite.AgentChooserTest" "$runner"
+adb shell am instrument -w -e class "$suite.DirectWorkspaceDeviceTest" "$runner"
+adb shell am instrument -w -e liveRuntime true -e testPicker true -e class "$suite.ExternalTreePickerTest" "$runner"
+adb shell am instrument -w -e class "$suite.ToolImagePreviewTest" "$runner"
+```
+
+- The first test boots with zero Agents, writes and reads text and binary files, runs commands, searches a project and checks Git status. Add `-e expected claude,codex` to verify a specified set of existing installations. Add `-e disconnect true` with Claude installed to simulate a lost channel, verify the workspace remains usable and reload Claude.
+- `MaintenanceStoreTest` checks concurrent claims, revision conflicts, recovery and shared budgets in SQLite.
+- Add `-e systemSchedule true` to the delivery test on a charging device. The test temporarily fills the execution slots in the acceptance app. After the one-minute retry delay, it waits up to three minutes for a real JobScheduler callback, checks the recorded source and commit, and verifies that the next wakeup is scheduled and then cancelled. Do not force a job or simulate battery state. The test runner writes its result to the acceptance app's external files directory under `device-acceptance/result.json`.
+- `SuperAgentDeliveryTest` creates a local Git fixture, checks it through Node in PRoot, changes the files after verification, and attempts delivery through the actual dialog. It checks that the late edit is retained and only a freshly verified candidate reaches the target. No installed Agent or credentials are required.
+- `AgentChooserTest` uses a secondary display on Android 12 or later to open the chooser from the home screen, check all four install buttons and cancel each confirmation. Run this on a fresh environment without download caches.
+- `DirectWorkspaceDeviceTest` checks the bind and file operations independently of the picker. It requires the provisioned PRoot from the first test. The separate picker test requires Android 12 or later and AOSP DocumentsUI. It uses a secondary display and selects only a temporary subdirectory of the acceptance app’s media directory. It verifies persistent permission, a runtime restart, edits to the original, detachment and grant release. Test other document providers and removable storage separately.
+- The image test uses a virtual display and a 250-row activity trace. It checks lazy composition, thumbnail expansion, the full-screen image, zoom, a missing file, retry and temporary file cleanup. Frame metrics in `files/preview-test.json` are diagnostic measurements of the instrumented build.
+- Optional `-e installOfficial codex`, `claude`, `antigravity` or `pi` downloads **one** Agent into the test installation. Set `expected` to the previously installed IDs. These cases require unmetered networking and can download several hundred megabytes. For a prefilled, verified native cache use `-e installCached claude` instead. Test the next boot with the new ID included in `expected`.
+
 ## Run
 
 Keep the device unlocked and let the tests control its foreground application. To collect screenshots and a JSON result on the build machine, start the receiver in a separate terminal:

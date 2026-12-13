@@ -1,0 +1,4 @@
+interface:
+  display_name: "PurrCat 回归验证"
+  short_description: "定位实际操作入口，复现历史故障并核对修复前后的验证证据"
+  default_prompt: "请使用 $purrcat-regression 复现当前问题并补上能捕获回归的测试。"

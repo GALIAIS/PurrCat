@@ -111,3 +111,40 @@ Device interaction status: reading the current app tree succeeded, but the
 subsequent diff-drawer click and tree requests returned a cancelled control
 request. The interactive checklist above has not been certified in this run.
 No screenshot or shell input workaround was used.
+
+## Optional Agents, project mounts and image previews
+
+These checks used the [isolated acceptance APK](device-testing.md#optional-agents-external-workspaces-and-tool-images)
+on an ARM64 Android 16 phone with PRoot. They cover the paths below. The earlier
+diff drawer and terminal checklist remains separate.
+
+| Priority | Risk | Verification |
+| --- | --- | --- |
+| P0 | A missing Agent or a disconnected channel takes down the workspace | A fresh install reported zero Agents. File, command, search and Git checks passed. Simulating a Claude disconnect left Codex and workspace commands available. Claude reconnected independently. |
+| P0 | Project access extends outside the selected directory or survives removal | A test directory and its sibling were isolated. DocumentsUI granted access to the test folder. An edit changed the original. Detaching removed the grant and guest access, and preserved the file. |
+| P1 | An install starts without consent or adds another Agent | Opening and cancelling all four confirmations left the installation empty. Separate downloads installed Codex 0.177.3, Antigravity 1.5.29, Pi 0.74.2 and Claude Code 2.1.346 in sequence. After each step the installer test checked the complete installed set. After restarting it matched all four command versions to the app records. |
+| P1 | A stale path shows the wrong image or exposes an internal file path | The test opened a full preview, zoomed, deleted the original, checked the missing-file message and retried after restoring it. Replacing the PNG at the same path and restoring its timestamp invalidated the thumbnail. |
+| P2 | Expanding a tool record repeatedly decodes the same image or lays out the entire list | The 250-record trace composed 21 rows at the sampling point. Repeated reads of the same small PNG reused the decoded bitmap. The three timing samples below still include slow frames. |
+
+The instrumented Debug target used ART speed compilation, a secondary display
+and a generated 1080 × 2376 PNG. The test paced the Compose clock during six
+collapse and expand cycles per run. FrameMetrics reports the window's total
+frame duration. The first thumbnail and reopen measurements include time in
+the instrumentation harness.
+
+| Run | First thumbnail | Median reopen | Frames | Median frame | P95 frame | Over 50 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 168 ms | 117 ms | 368 | 6.54 ms | 14.92 ms | 0 |
+| 2 | 165 ms | 134 ms | 372 | 7.22 ms | 21.34 ms | 4 |
+| 3 | 165 ms | 148 ms | 372 | 7.23 ms | 23.68 ms | 0 |
+
+Two decodes may run concurrently. Local thumbnails for files up to 2 MiB
+share a 24 MiB bitmap cache with immutable message images. Each lookup opens
+the file and hashes its contents on a worker. Larger files use sampled decoding
+from a file descriptor. Full previews reopen the local source and sample images
+above 4096 pixels per side or 8 megapixels. The local file limit is 48 MiB.
+
+Two samples exceeded the 16.67 ms frame budget at P95. Check scrolling on a
+physical display with a production build before drawing frame rate conclusions.
+Root mode, removable media, cloud providers and authenticated model turns
+remain outside this device run.

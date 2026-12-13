@@ -1,0 +1,4 @@
+interface:
+  display_name: "PurrCat 审查与发布"
+  short_description: "复盘返修原因，核对变更范围、测试结果和正式安装包的证据"
+  default_prompt: "请使用 $purrcat-review 审查最近的变更和遗漏的回归路径。"

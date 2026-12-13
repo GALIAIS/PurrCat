@@ -1,0 +1,23 @@
+# 维护 PurrCat
+
+本仓库的 Android、运行时、桌面端和发布脚本共用这份规则。Codex 和 Pi 读取本文件，Claude Code 和 Antigravity 通过各自的项目入口引用它。开发技能仅存放在仓库的 `.agents/skills`。
+
+## 改动前
+
+1. 从仓库根目录执行 `git status --short` 和 `python3 tools/regressions.py plan`。已有修改单独辨认，不覆盖、不代为提交。尚未开始改动时可在 `plan` 后写计划修改的相对路径。
+2. 读 [历史缺陷](LESSONS.md)、[开发规范](docs/code-standards.md) 和 [子系统索引](docs/subsystems.md) 中对应的路径。核实源码、上游调用、持久化、失败分支和同类入口。文档过期时按实际行为修正。
+3. 按任务打开下面的技能。未自动发现技能的客户端直接读取链接。跨模块改动同时遵守涉及模块的要求。
+
+| 任务 | 技能 |
+| --- | --- |
+| 新功能、修复、重构、回归排查 | [回归验证](.agents/skills/purrcat-regression/SKILL.md) |
+| Compose、文件、主题、交互和设备验收 | [Android 开发](.agents/skills/purrcat-android/SKILL.md) |
+| Agent、协议、安装、环境、插件和桌面桥接 | [运行时开发](.agents/skills/purrcat-runtime/SKILL.md) |
+| 代码审查、每日复盘、构建、发布 | [审查与发布](.agents/skills/purrcat-review/SKILL.md) |
+
+## 完成前
+
+- 缺陷先在原实现上观察失败，再用相同输入验证修复。回归问题在同一变更中补上行为测试和历史记录。禁止通过跳过、删断言、改预算或换测试入口让检查通过。
+- 执行 `python3 tools/regressions.py check`。它检查项目规则、运行 Node 回归和全部 Debug 单测，编译设备测试并核对报告。设备测试按 [真机指南](docs/device-testing.md) 单独执行。只改文档可用 `python3 tools/regressions.py verify` 检查引用。
+- 检查最终差异和 `git diff --check HEAD`。说明改前改后、实际命令、失败与未测项。变更后重新运行受影响的检查。提交、推送、打标签和发布按用户授权分别执行。
+- 禁止用正在承载开发会话的正式安装做验收。不要读取真实账号、重启宿主、替换正式包或清空用户数据。只清理本次创建的测试资源。
