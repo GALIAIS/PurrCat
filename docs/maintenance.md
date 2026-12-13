@@ -4,7 +4,7 @@
 
 ## 从改动确定验证范围
 
-在仓库根目录使用 Python 3.10 及以上、Node.js 24、JDK 17 和 Android SDK 36。打包还需要[离线组件](building.md)。
+在仓库根目录使用 Python 3.10 及以上、Node.js 24、JDK 17 和 Android SDK 36。工作区与归档测试还会调用 Git、ripgrep、zip 和 unzip。打包还需要[离线组件](building.md)。
 
 ```sh
 python3 tools/regressions.py plan
