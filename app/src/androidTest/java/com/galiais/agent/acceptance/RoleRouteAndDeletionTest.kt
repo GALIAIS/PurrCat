@@ -152,4 +152,283 @@ class RoleRouteAndDeletionTest {
             }
         }
     }
+
+    @Test fun confirmingDeletionFadesTheScrimInsteadOfFlashingThePage() {
+        val visible = mutableStateOf(true)
+        var deletes = 0
+        var cancels = 0
+        show({
+            GaliaisTheme(dark = true, reducedMotion = false) {
+                InWindowPopoverHost(Modifier.fillMaxSize()) {
+                    if (visible.value) GaliaisConfirmDialog(
+                        title = "删除会话？", message = "删除这条记录", confirmText = "删除", danger = true,
+                        onConfirm = { deletes++; visible.value = false },
+                        onDismiss = { cancels++; visible.value = false },
+                    )
+                }
+            }
+        }) {
+            compose.onNodeWithText("删除").assertIsDisplayed()
+            val (dim, card) = brightness()
+            check(dim < 180) { "Expected a dimmed page, got $dim" }
+            compose.mainClock.autoAdvance = false
+            try {
+                tap("删除")
+                compose.mainClock.advanceTimeBy(64)
+                val (middle, fadingCard) = brightness()
+                compose.onNodeWithText("删除").assertDoesNotExist()
+                compose.onNodeWithTag("screen").performTouchInput { click(center) }
+                compose.mainClock.advanceTimeBy(48)
+                val (late, lateCard) = brightness()
+                compose.mainClock.advanceTimeBy(132)
+                val (end, _) = brightness()
+                check(fadingCard in (card + 1) until (middle - 8)) { "Card $card -> $fadingCard, scrim $middle" }
+                check(late in (middle + 1) until end && lateCard in (fadingCard + 1) until late)
+                val frames = "scrim $dim -> $middle -> $late -> $end, card $card -> $fadingCard -> $lateCard"
+                DeviceEvidence.write("delete-frames.txt", frames.toByteArray(), "text/plain")
+                check(middle in (dim + 1) until end && end >= 250) { "Delete brightness $dim -> $middle -> $end" }
+                compose.onNodeWithText("删除").assertDoesNotExist()
+                check(deletes == 1 && cancels == 0)
+            } finally {
+                compose.mainClock.autoAdvance = true
+            }
+        }
+    }
+
+    // Sample the backdrop and the card separately. A scrim-only fade must not mask a missing card.
+    private fun brightness(): Pair<Int, Int> {
+        val bitmap = compose.onNodeWithTag("screen").captureToImage().asAndroidBitmap()
+        return try {
+            fun red(y: Int) = Pixel.red(bitmap.getPixel(bitmap.width / 2, y))
+            red(bitmap.height / 5) to red(bitmap.height / 2)
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    @Test fun dismissalOnlyFollowsActualRemovalAndAllowsRetry() {
+        val visible = mutableStateOf(true)
+        val busy = mutableStateOf(false)
+        val failed = mutableStateOf(false)
+        var submissions = 0
+        var cancels = 0
+        show({
+            GaliaisTheme(dark = true, reducedMotion = false) {
+                InWindowPopoverHost(Modifier.fillMaxSize()) {
+                    if (visible.value) GaliaisConfirmDialog(
+                        title = "删除文件？", message = if (failed.value) "操作失败" else "删除后无法恢复",
+                        confirmText = "删除", danger = true, confirmEnabled = !busy.value,
+                        onConfirm = { submissions++; busy.value = true },
+                        onDismiss = { if (!busy.value) { cancels++; visible.value = false } },
+                    )
+                }
+            }
+        }) {
+            val (dim, _) = brightness()
+            tap("删除")
+            compose.onNodeWithText("删除").assertIsNotEnabled()
+            tap("取消")
+            compose.mainClock.advanceTimeBy(250)
+            check(brightness().first == dim)
+            compose.runOnIdle { busy.value = false; failed.value = true }
+            compose.onNodeWithText("操作失败").assertIsDisplayed()
+            tap("删除")
+            check(submissions == 2 && cancels == 0)
+            compose.runOnIdle { visible.value = false }
+            compose.onNodeWithText("删除").assertDoesNotExist()
+            check(brightness().first >= 250)
+            compose.runOnIdle { busy.value = false; visible.value = true }
+            tap("取消")
+            check(brightness().first >= 250 && cancels == 1 && submissions == 2)
+        }
+    }
+
+    @Test fun repeatedActivationBeforeTheNextFrameDeletesOnlyOnce() {
+        var count = 0
+        val visible = mutableStateOf(true)
+        show({
+            GaliaisTheme(dark = false) {
+                InWindowPopoverHost(Modifier.fillMaxSize()) {
+                    if (visible.value) GaliaisConfirmDialog(
+                        "确认删除？", "删除后无法恢复", "删除", danger = true,
+                        onConfirm = { count++; visible.value = false }, onDismiss = { error("Unexpected cancellation") },
+                    )
+                }
+            }
+        }) {
+            compose.onNodeWithText("删除").performSemanticsAction(SemanticsActions.OnClick) { click ->
+                click()
+                click()
+            }
+            compose.onNodeWithText("删除").assertDoesNotExist()
+            check(count == 1) { "One item submitted $count times" }
+        }
+    }
+
+    @Test fun sheetBackDismissesOnlyTheTopConfirmation() {
+        val visible = mutableStateOf(true)
+        lateinit var back: OnBackPressedDispatcher
+        var cancels = 0
+        var deletes = 0
+        show({
+            GaliaisTheme(dark = false) {
+                InWindowPopoverHost(Modifier.fillMaxSize()) {
+                    GaliaisSheet(onDismissRequest = { error("Unexpected sheet dismissal") }) {
+                        back = checkNotNull(LocalOnBackPressedDispatcherOwner.current).onBackPressedDispatcher
+                        CompactActionButton("移除配置", onClick = { visible.value = true })
+                        if (visible.value) GaliaisConfirmDialog(
+                            "删除配置？", "删除后无法恢复", "删除", danger = true,
+                            onConfirm = { deletes++; visible.value = false },
+                            onDismiss = { cancels++; visible.value = false },
+                        )
+                    }
+                }
+            }
+        }) {
+            compose.onNodeWithText("删除").assertIsDisplayed()
+            compose.runOnIdle { back.onBackPressed() }
+            compose.onNodeWithText("删除").assertDoesNotExist()
+            check(cancels == 1 && deletes == 0)
+            tap("移除配置")
+            tap("删除")
+            compose.onNodeWithText("删除").assertDoesNotExist()
+            compose.onNodeWithText("移除配置").assertIsDisplayed()
+            check(cancels == 1 && deletes == 1)
+        }
+    }
+
+    @Test fun reducedMotionClosesWithoutLeavingAScrim() {
+        val visible = mutableStateOf(true)
+        show({
+            GaliaisTheme(dark = false, reducedMotion = true) {
+                InWindowPopoverHost(Modifier.fillMaxSize()) {
+                    if (visible.value) GaliaisConfirmDialog(
+                        "删除配置？", "删除后无法恢复", "删除", danger = true,
+                        onConfirm = { visible.value = false }, onDismiss = { error("Unexpected cancellation") },
+                    )
+                }
+            }
+        }) {
+            check(brightness().first < 200)
+            compose.mainClock.autoAdvance = false
+            try {
+                tap("删除")
+                compose.mainClock.advanceTimeBy(32)
+                check(brightness().first >= 250)
+                compose.onNodeWithText("删除").assertDoesNotExist()
+            } finally {
+                compose.mainClock.autoAdvance = true
+            }
+        }
+    }
+
+    @Test fun deletingAProviderLeavesOtherSettingsIntact() {
+        val settings = app.settings
+        val original = settings.state.value.providers
+        val provider = CustomProvider("test-${System.nanoTime()}", "临时服务商", ProviderProtocol.OPENAI_RESPONSES,
+            "https://example.invalid/v1", ProviderAuthMode.NONE, listOf("sample"))
+        try {
+            inst.runOnMainSync { settings.saveProvider(provider) }
+            show({
+                GaliaisTheme(dark = false) {
+                    InWindowPopoverHost(Modifier.fillMaxSize()) {
+                        ProvidersSettingsScreen(app, remember { SnackbarHostState() }, onBack = {})
+                    }
+                }
+            }) {
+                val index = settings.state.value.providers.indexOfFirst { it.id == provider.id }
+                compose.onAllNodesWithContentDescription("更多操作")[index].performScrollTo()
+                    .performSemanticsAction(SemanticsActions.OnClick)
+                tap("删除服务商")
+                compose.onNodeWithText("将删除「临时服务商」", substring = true).assertIsDisplayed()
+                tap("删除")
+                compose.onNodeWithText("删除服务商？").assertDoesNotExist()
+                compose.onNodeWithText(provider.name).assertDoesNotExist()
+                check(AppSettings(app).state.value.providers == original)
+            }
+        } finally {
+            inst.runOnMainSync { if (settings.state.value.providers.any { it.id == provider.id }) settings.deleteProvider(provider.id) }
+        }
+    }
+
+    @Test fun deletingAFileKeepsItsSiblingAndCurrentDirectory() {
+        val files = app.fileManager
+        val original = files.activeTab
+        val directory = File(checkNotNull(app.getExternalFilesDir(null)), "delete-${System.nanoTime()}")
+        check(directory.mkdir())
+        val target = File(directory, "remove.txt").apply { writeText("delete") }
+        val sibling = File(directory, "keep.txt").apply { writeText("keep") }
+        var opened: String? = null
+        try {
+            inst.runOnMainSync {
+                files.openTab(FileScope.ANDROID_STORAGE, directory.absolutePath)
+                opened = files.activeTab.id
+            }
+            show({
+                GaliaisTheme(dark = true) {
+                    InWindowPopoverHost(Modifier.fillMaxSize()) {
+                        FilesScreen(app, Modifier, onUseDirectory = {}, onReferenceFile = { _, _ -> })
+                    }
+                }
+            }) {
+                waitFor(target.name)
+                compose.onNodeWithText(target.name).performSemanticsAction(SemanticsActions.OnLongClick)
+                tap("删除")
+                compose.onNodeWithText("即将删除「remove.txt」。").assertIsDisplayed()
+                tap("移入回收站，可在书签中恢复")
+                tap("永久删除")
+                compose.waitUntil(5_000) {
+                    compose.onNodeWithText(sibling.name).assertExists()
+                    !target.exists() && compose.onAllNodesWithText(target.name).fetchSemanticsNodes().isEmpty()
+                }
+                check(sibling.readText() == "keep" && files.activeTab.path == directory.absolutePath)
+            }
+        } finally {
+            inst.runOnMainSync { opened?.let(files::closeTab); files.selectTab(original.id) }
+            directory.deleteRecursively()
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    @Test fun conversationDeletionSendsOnceAndRestoresOnFailure() {
+        val repo = app.conversations
+        val snapshot = getField(app.runtime, "snapshotFlow") as MutableStateFlow<RuntimeSnapshot>
+        val before = snapshot.value
+        val key = ConversationKey(EngineKind.CODEX, "delete-${System.nanoTime()}")
+        val title = "待删除的临时会话"
+        lateinit var rpc: ProtocolFixture
+        try {
+            inst.runOnMainSync {
+                rpc = ProtocolFixture(app, ready = true)
+                repo.update(key) { it.copy(summary = it.summary.copy(title = title, cwd = app.settings.state.value.defaultCwd)) }
+            }
+            show({
+                GaliaisTheme(dark = false) {
+                    InWindowPopoverHost(Modifier.fillMaxSize()) {
+                        ConversationListScreen(app, Modifier, open = {})
+                    }
+                }
+            }) {
+                fun requestDelete(count: Int) {
+                    waitFor(title)
+                    compose.onNodeWithContentDescription("「$title」的会话操作").performSemanticsAction(SemanticsActions.OnClick)
+                    tap("删除")
+                    compose.onNodeWithText("删除会话？").assertIsDisplayed()
+                    tap("删除")
+                    compose.waitUntil(5_000) { rpc.sent("thread/delete").size >= count }
+                    compose.onNodeWithText(title).assertDoesNotExist()
+                    check(rpc.sent("thread/delete").size == count)
+                    check(rpc.sent("thread/delete").last().getJSONObject("params").getString("threadId") == key.id)
+                }
+                requestDelete(1)
+                rpc.complete(rpc.sent("thread/delete").single(), error = "disk full")
+                requestDelete(2)
+                rpc.complete(rpc.sent("thread/delete").last())
+                compose.waitForIdle()
+                check(repo.state(key) == null)
+            }
+        } finally {
+            inst.runOnMainSync { repo.remove(key); rpc.close(); snapshot.value = before }
+        }
+    }
 }

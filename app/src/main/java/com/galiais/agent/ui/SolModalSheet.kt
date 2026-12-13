@@ -156,7 +156,7 @@ fun GaliaisSheet(
     ) {
         SyncTransparentModalDialogWindow()
         val scrimMaxAlpha = if (G.dark) 0.56f else 0.34f
-        Box(modifier = Modifier.fillMaxSize()) {
+        InWindowModalHost {
             Box(
                 modifier = Modifier
                     .fillMaxSize()

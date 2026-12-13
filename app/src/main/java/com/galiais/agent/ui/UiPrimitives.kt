@@ -7,7 +7,6 @@ import com.galiais.agent.ui.ds.SolActionFeedback
 import android.graphics.drawable.ColorDrawable
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -16,6 +15,7 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -56,12 +56,17 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
@@ -126,7 +131,7 @@ internal class InWindowModalEntry(
 ) {
     var onDismissRequest by mutableStateOf(onDismissRequest)
     var content by mutableStateOf(content)
-    var dismissTrigger: (() -> Unit)? = null
+    var exiting by mutableStateOf(false)
 }
 
 @Stable
@@ -138,26 +143,40 @@ internal class InWindowModalHostState(val windowView: android.view.View) {
     }
 
     fun remove(entry: InWindowModalEntry) {
-        entries.remove(entry)
+        // The caller has already removed its state. Only the last frame may remain during the exit.
+        entry.exiting = true
     }
 }
 
 internal val LocalInWindowModalHost = compositionLocalOf<InWindowModalHostState?> { null }
 
-/** 同窗口零卡顿模态框渲染层：挂载于 Activity 顶层，避免原生 DialogWindow 创建与 SurfaceFlinger dim 掉帧。 */
+/** Give sheets and full-screen editors their own modal layer without changing anchored menu focus. */
+@Composable
+internal fun InWindowModalHost(content: @Composable BoxScope.() -> Unit) {
+    val view = LocalView.current
+    val host = remember(view) { InWindowModalHostState(view) }
+    CompositionLocalProvider(LocalInWindowModalHost provides host) {
+        Box(Modifier.fillMaxSize()) {
+            content()
+            InWindowModalOverlay(host)
+        }
+    }
+}
+
 @Composable
 internal fun InWindowModalOverlay(host: InWindowModalHostState) {
     if (host.entries.isEmpty()) return
     val topEntry = host.entries.last()
     BackHandler(enabled = true) {
-        topEntry.dismissTrigger?.invoke() ?: topEntry.onDismissRequest()
+        if (!topEntry.exiting) topEntry.onDismissRequest()
     }
     Box(modifier = Modifier.fillMaxSize().zIndex(100f)) {
         host.entries.forEach { entry ->
             key(entry.id) {
                 GaliaisModalLayer(
-                    onDismissRequest = { entry.onDismissRequest() },
-                    onRegisterDismissTrigger = { entry.dismissTrigger = it },
+                    onDismissRequest = { if (!entry.exiting) entry.onDismissRequest() },
+                    exiting = entry.exiting,
+                    onExited = { host.entries.remove(entry) },
                     content = { requestDismiss -> entry.content(requestDismiss) },
                 )
             }
@@ -168,7 +187,8 @@ internal fun InWindowModalOverlay(host: InWindowModalHostState) {
 @Composable
 private fun GaliaisModalLayer(
     onDismissRequest: () -> Unit,
-    onRegisterDismissTrigger: ((() -> Unit)?) -> Unit = {},
+    exiting: Boolean = false,
+    onExited: (() -> Unit)? = null,
     content: @Composable (requestDismiss: () -> Unit) -> Unit,
 ) {
     val reducedMotion = LocalReducedMotion.current
@@ -177,43 +197,39 @@ private fun GaliaisModalLayer(
     var dismissing by remember { mutableStateOf(false) }
     val scrimColor = Color.Black.copy(alpha = if (G.dark) 0.58f else 0.38f)
 
+    val latestDismiss by rememberUpdatedState(onDismissRequest)
+    val exitSpec = remember { tween<Float>(SolMotionTokens.MICRO_MS, easing = SolMotionTokens.Linear) }
     KeepHighRefreshWhile(progress.isRunning)
 
-    LaunchedEffect(reducedMotion) {
-        if (reducedMotion) {
-            progress.snapTo(1f)
-        } else if (!dismissing) {
-            progress.animateTo(
-                targetValue = 1f,
-                animationSpec = tween(durationMillis = 155, easing = SolMotionTokens.EaseOut),
-            )
+    LaunchedEffect(reducedMotion, exiting) {
+        when {
+            exiting -> {
+                if (!reducedMotion && progress.value > 0f) progress.animateTo(0f, exitSpec)
+                onExited?.invoke()
+            }
+            reducedMotion -> progress.snapTo(1f)
+            !dismissing -> progress.animateTo(1f, tween(SolMotionTokens.MICRO_MS, easing = SolMotionTokens.EaseOut))
         }
     }
 
     val requestAnimatedDismiss: () -> Unit = {
-        if (!dismissing) {
-            dismissing = true
-            if (reducedMotion) {
-                onDismissRequest()
+        if (!exiting && !dismissing) {
+            if (onExited != null || reducedMotion) {
+                // An in-window host observes actual removal, including custom buttons and async completion.
+                latestDismiss()
             } else {
+                dismissing = true
                 scope.launch {
-                    try {
-                        progress.animateTo(
-                            targetValue = 0f,
-                            animationSpec = tween(durationMillis = 105, easing = FastOutLinearInEasing),
-                        )
-                    } finally {
-                        onDismissRequest()
-                    }
+                    progress.animateTo(0f, exitSpec)
+                    latestDismiss()
                 }
             }
         }
     }
 
-    DisposableEffect(Unit) {
-        onRegisterDismissTrigger(requestAnimatedDismiss)
-        onDispose { onRegisterDismissTrigger(null) }
-    }
+    // Keep a display list of the card only. Do not run deleted rows, effects or actions during exit.
+    val card = if (onExited != null && !reducedMotion) rememberGraphicsLayer() else null
+    if (exiting && card == null) return
 
     Box(
         modifier = Modifier
@@ -226,7 +242,7 @@ private fun GaliaisModalLayer(
                 .fillMaxSize()
                 .graphicsLayer { alpha = progress.value }
                 .background(scrimColor)
-                .pointerInput(Unit) {
+                .pointerInput(exiting, reducedMotion) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         down.consume()
@@ -251,6 +267,14 @@ private fun GaliaisModalLayer(
                         scaleX = s
                         scaleY = s
                     }
+                    .drawWithContent {
+                        if (card == null) {
+                            drawContent()
+                        } else {
+                            if (!exiting) card.record { this@drawWithContent.drawContent() }
+                            drawLayer(card)
+                        }
+                    }
                     .pointerInput(Unit) {
                         // 拦截卡片区域内空白处触控，防止误透传至背板触发关闭
                         awaitEachGesture {
@@ -258,7 +282,11 @@ private fun GaliaisModalLayer(
                         }
                     },
             ) {
-                content(requestAnimatedDismiss)
+                if (exiting && card != null) {
+                    Layout(content = {}) { _, _ -> layout(card.size.width, card.size.height) {} }
+                } else {
+                    content(requestAnimatedDismiss)
+                }
             }
         }
     }
@@ -332,7 +360,7 @@ internal fun GaliaisModalHostDispatch(
     val currentView = LocalView.current
     val useInWindow = host != null && host.windowView === currentView
     if (useInWindow) {
-        val entry = remember {
+        val entry = remember(host) {
             InWindowModalEntry(
                 id = Any(),
                 onDismissRequest = onDismissRequest,
@@ -457,9 +485,23 @@ fun CompactActionButton(
         else -> SolButtonVariant.Tonal
     }
     SolLabeledButton(
-        text, onClick, modifier, variant, tone, enabled, icon, SolButtonLayout.Compact,
+        text, if (danger) guardDangerAction(onClick) else onClick, modifier, variant, tone, enabled, icon, SolButtonLayout.Compact,
         feedback = if (danger) SolActionFeedback.Reject else SolActionFeedback.Tick,
     )
+}
+
+// A second tap or accessibility action can arrive before Compose removes the first action.
+@Composable
+private fun guardDangerAction(onClick: () -> Unit): () -> Unit {
+    val scope = rememberCoroutineScope()
+    var submitted by remember { mutableStateOf(false) }
+    return {
+        if (!submitted) {
+            submitted = true
+            scope.launch { withFrameNanos { submitted = false } }
+            onClick()
+        }
+    }
 }
 
 /** Keep short headings and actions inline. Wrap actions below a long heading without measuring it twice. */

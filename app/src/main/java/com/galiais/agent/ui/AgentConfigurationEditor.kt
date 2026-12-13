@@ -233,11 +233,15 @@ fun AgentConfigurationEntry(app: GaliaisApplication, agentId: String) {
     }
     if (openControl) Dialog(onDismissRequest = {}, properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = false)) {
         SyncFullscreenDialogWindow(G.canvas)
-        AgentControlCenterDialog(app, agentId) { openControl = false }
+        InWindowModalHost {
+            AgentControlCenterDialog(app, agentId) { openControl = false }
+        }
     }
     if (openConfig) Dialog(onDismissRequest = {}, properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = false)) {
         SyncFullscreenDialogWindow(G.canvas)
-        AgentConfigurationEditor(app, agentId) { openConfig = false }
+        InWindowModalHost {
+            AgentConfigurationEditor(app, agentId) { openConfig = false }
+        }
     }
 }
 
