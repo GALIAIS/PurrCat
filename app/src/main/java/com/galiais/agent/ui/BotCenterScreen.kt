@@ -176,7 +176,7 @@ private fun BotProfiles(
         if (matches.isEmpty()) item { BotWelcome("未找到 Bot", "试试其他名称或职责", GaliaisIcons.Search) }
         items(matches, key = { it.id }) { p ->
             BotProfileCard(p, settings, edit = { edit(p) },
-                copy = { edit(p.copy(id = com.galiais.agent.newId(), name = "", privateMemory = "")) },
+                copy = { edit(BotProfile(name = "", route = p.route, instructions = p.instructions)) },
                 chat = { chat(p) })
         }
     }
@@ -186,7 +186,7 @@ private fun BotProfiles(
 private fun BotProfileCard(p: BotProfile, settings: SettingsState, edit: () -> Unit, copy: () -> Unit, chat: () -> Unit) {
     CrispCard(verticalSpacing = 8.dp) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            BotPortrait(p.id, p.route, 44.dp)
+            BotPortrait(p.avatar, 44.dp)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 Text(p.name, style = SolTheme.typography.titleMedium, color = G.ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 BotCaption(resolveSuperAgentEngineLabel(p.route.engineId, settings))

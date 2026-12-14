@@ -2,13 +2,17 @@ package com.galiais.agent.acceptance
 
 import android.graphics.Bitmap
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
+import androidx.compose.ui.unit.dp
 import androidx.test.platform.app.InstrumentationRegistry
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.*
@@ -29,6 +33,196 @@ class BotRoomAcceptanceTest {
         check(InstrumentationRegistry.getArguments().getString("liveRuntime") != "true")
     }
 
+    @Test fun portraitsDistinguishTwentyMembersOnOneEngine() {
+        val ids = listOf("Aa", "BB") + (3..20).map { "avatar-$it" }
+        val space = ids.fold(BotSpace("fixture")) { data, id ->
+            data.withProfile(BotProfile(id, id, RoleRouteConfig("codex")))
+        }
+        var classic by mutableStateOf(false)
+        IsolatedTestDisplay(densityDpi = 420).use { display ->
+            inst.runOnMainSync {
+                display.activity.setContent {
+                    GaliaisTheme(if (classic) ThemeConfig() else ThemeConfig.DEFAULT, dark = classic) {
+                        Column(Modifier.testTag("portraits").background(G.surface)) {
+                            ids.chunked(4).forEach { row ->
+                                Row {
+                                    row.forEach { id ->
+                                        Box(Modifier.size(96.dp), contentAlignment = Alignment.Center) {
+                                            BotPortraits(space, listOf(id), if (classic) 26.dp else 80.dp)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            compose.waitUntil(6_000) {
+                compose.onAllNodesWithTag("portraits").fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+            }
+            val grid = compose.onNodeWithTag("portraits")
+            for (small in listOf(false, true)) {
+                compose.runOnIdle { classic = small }
+                capture(if (small) "avatars-small" else "avatars", grid)
+                checkDistinctCells(grid, 4, ids)
+            }
+        }
+    }
+
+    @Test fun everyPortraitLayerChangesTheRoomThumbnail() {
+        val samples = buildList {
+            add(0)
+            var stride = 1
+            for (count in listOf(BotAvatar.BACKGROUNDS, BotAvatar.COATS, BotAvatar.MARKINGS, BotAvatar.ACCESSORIES,
+                BotAvatar.EXPRESSIONS, BotAvatar.OUTLINES, BotAvatar.COLLARS)) {
+                for (value in 1 until count) add(stride * value)
+                stride *= count
+            }
+        }
+        IsolatedTestDisplay(densityDpi = 420).use { display ->
+            inst.runOnMainSync {
+                display.activity.setContent {
+                    GaliaisTheme(dark = true) {
+                        Column(Modifier.testTag("variants").background(G.surface)) {
+                            for (row in samples.chunked(5)) Row {
+                                for (code in row) Box(Modifier.size(56.dp), contentAlignment = Alignment.Center) {
+                                    BotPortrait(BotAvatar(code), 26.dp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            compose.waitUntil(6_000) {
+                compose.onAllNodesWithTag("variants").fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+            }
+            val grid = compose.onNodeWithTag("variants")
+            capture("variants", grid)
+            checkDistinctCells(grid, 5, samples.map(Int::toString))
+        }
+    }
+
+    private fun checkDistinctCells(grid: SemanticsNodeInteraction, columns: Int, labels: List<String>) {
+        val sheet = grid.captureToImage().asAndroidBitmap()
+        val side = sheet.width / columns
+        val cells = labels.indices.map { Bitmap.createBitmap(sheet, it % columns * side, it / columns * side, side, side) }
+        for (i in cells.indices) for (j in 0 until i) {
+            check(!cells[j].sameAs(cells[i])) { "Duplicate portrait for ${labels[i]} and ${labels[j]}" }
+        }
+    }
+
+    @Test fun legacyProfilesGetUniqueAvatarsOnFirstOpenAndKeepThemOnDisk() = runBlocking {
+        val env = "legacy-" + UUID.randomUUID()
+        val host = object : SuperAgentHost by RepositorySuperAgentHost(app.conversations, app.runtime, app.settings) {
+            override val environment = env
+        }
+        val profiles = listOf("规划师", "开发者", "评审员", "验收员").mapIndexed { index, name ->
+            BotProfile(name = name, route = RoleRouteConfig(if (index < 2) "codex" else "claude", "", "Qwen3.8-Flash-Next"),
+                instructions = "示例职责-$index", privateMemory = "示例记忆-$index")
+        }
+        val empty = BotSpace(env)
+        try {
+            val migrated = BotDatabase(app).use { database ->
+                for (profile in profiles) {
+                    val legacy = JSONObject(BotCodec.encode(profile)).apply { remove("avatar") }
+                    database.writableDatabase.execSQL("INSERT INTO records(env,kind,id,body) VALUES(?,'bot',?,?)",
+                        arrayOf(env, profile.id, legacy.toString()))
+                }
+                check(database.load(env).profiles == profiles)
+                val manager = BotCoordinator(host, database, this)
+                manager.connect(ready = false)
+                checkNotNull(manager.state.value.space)
+            }
+            val avatars = migrated.profiles.map { it.avatar }
+            check(avatars.all { it.valid } && avatars.distinct().size == profiles.size)
+            check(avatars.map { it.coat }.distinct().size == profiles.size)
+            check(avatars.map { it.accessory }.distinct().size == profiles.size)
+            check(migrated.profiles.map { it.copy(avatar = BotAvatar(-1)) } == profiles)
+            BotDatabase(app).use { database ->
+                check(database.load(env) == migrated)
+                val manager = BotCoordinator(host, database, this)
+                manager.connect(ready = false)
+                check(manager.state.value.space == migrated)
+            }
+        } finally {
+            BotDatabase(app).use { it.save(it.load(env), empty) }
+        }
+    }
+
+    @Test fun avatarPreviewCancelsSavesAndGivesCopiesANewFace() {
+        val owner = app
+        val bots = owner.conversations.bots
+        compose.waitUntil(8_000) { bots.state.value.space != null }
+        val env = checkNotNull(bots.state.value.space).env
+        val member = BotProfile(name = "规划师", route = RoleRouteConfig("codex", "", "Qwen3.8-Flash-Next"),
+            instructions = "梳理需求，拆解任务", privateMemory = "私聊草稿")
+        val copyName = "副本" + UUID.randomUUID().toString().take(8)
+        fun update(block: suspend () -> Unit) = runBlocking { withContext(Dispatchers.Main) { block() } }
+        fun stored() = runBlocking { BotDatabase(owner).use { it.load(env) } }
+        fun face(): Bitmap {
+            val image = compose.onNodeWithTag("bot-avatar").captureToImage().asAndroidBitmap()
+            val side = image.width * 2 / 3
+            return Bitmap.createBitmap(image, (image.width - side) / 2, (image.height - side) / 2, side, side)
+        }
+        fun edit() = compose.onNodeWithContentDescription("编辑${member.name}").performClick()
+        fun tap(label: String) = compose.onNodeWithText(label).performTouchInput { click() }
+        try {
+            update { bots.saveProfile(env, member) }
+            val original = stored().profile(member.id)
+            check(original.avatar.valid)
+            IsolatedTestDisplay(densityDpi = 420).use { display ->
+                inst.runOnMainSync {
+                    display.activity.setContent {
+                        GaliaisTheme(dark = false, reducedMotion = true) {
+                            InWindowPopoverHost(Modifier.fillMaxSize()) {
+                                BotCenterScreen(owner, remember { SnackbarHostState() }, {}, {})
+                            }
+                        }
+                    }
+                }
+                compose.waitUntil(6_000) {
+                    compose.onAllNodesWithText("Bot").fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+                }
+                tap("Bot")
+                edit()
+                val seen = mutableListOf(face())
+                repeat(6) {
+                    tap("换头像")
+                    val next = face()
+                    check(seen.none { it.sameAs(next) }) { "Preview repeated" }
+                    seen += next
+                }
+                tap("取消")
+                check(original == stored().profile(member.id))
+                edit()
+                check(face().sameAs(seen.first())) { "Canceled preview persisted" }
+                tap("换头像")
+                val preview = face()
+                capture("avatar-editor")
+                tap("保存")
+                compose.waitUntil(5_000) { bots.state.value.space?.profile(member.id)?.avatar != original.avatar }
+                val saved = stored().profile(member.id)
+                check(saved.avatar != original.avatar && saved.copy(avatar = original.avatar) == original)
+                edit()
+                check(face().sameAs(preview)) { "Reopened portrait differs from saved preview" }
+                tap("取消")
+                compose.onNodeWithContentDescription("复制${member.name}").performClick()
+                check(!face().sameAs(preview))
+                compose.onNodeWithTag("bot-name").performTextReplacement(copyName)
+                tap("保存")
+                compose.waitUntil(5_000) { bots.state.value.space?.profiles?.any { it.name == copyName } == true }
+                val copy = stored().profiles.single { it.name == copyName }
+                check(copy.avatar.valid && copy.avatar != saved.avatar && copy.id != saved.id)
+                check(copy.route == saved.route && copy.instructions == saved.instructions && copy.privateMemory.isEmpty())
+            }
+        } finally {
+            update {
+                val created = bots.state.value.space?.profiles.orEmpty().filter { it.id == member.id || it.name == copyName }
+                for (bot in created) bots.deleteProfile(env, bot.id)
+            }
+        }
+    }
+
     @Suppress("UNCHECKED_CAST")
     @Test fun modelMenuReceivesTouchesAndBackBeforeBotEditor() {
         val owner = app
@@ -40,7 +234,7 @@ class BotRoomAcceptanceTest {
         val oldModels = catalog[engine]
         val oldStatuses = statuses.value
         val oldRuntime = runtime.value
-        val draft = BotProfile(name = "复核", route = RoleRouteConfig(engine, "", "sample-1"))
+        val draft = BotProfile(name = "复核", route = RoleRouteConfig(engine, "", "sample-1"), avatar = BotAvatar(0))
         val space = BotSpace("fixture", profiles = listOf(draft))
         var visible by mutableStateOf(true)
         try {
@@ -110,7 +304,7 @@ class BotRoomAcceptanceTest {
         val member = BotProfile(name = "审阅员", route = RoleRouteConfig("codex"))
         val room = BotRoom(title = "计划讨论", cwd = "/workspace", members = listOf(member.id))
         val profiles = listOf(member) + (1..18).map { BotProfile(name = "审阅$it", route = member.route) }
-        val space = BotSpace(checkNotNull(previous.space).env, profiles, listOf(room))
+        val space = BotSpace(checkNotNull(previous.space).env, profiles, listOf(room)).repairAvatars()
         try {
             inst.runOnMainSync { flow.value = BotState(space) }
             IsolatedTestDisplay(densityDpi = 420).use { display ->
@@ -303,7 +497,7 @@ class BotRoomAcceptanceTest {
         } finally {
             update {
                 if (bots.state.value.space?.rooms?.contains(group) == true) bots.deleteRoom(env, group.id)
-                for (p in members) if (bots.state.value.space?.profiles?.contains(p) == true) bots.deleteProfile(env, p.id)
+                for (p in members) if (bots.state.value.space?.profiles?.any { it.id == p.id } == true) bots.deleteProfile(env, p.id)
             }
         }
     }
@@ -374,7 +568,7 @@ class BotRoomAcceptanceTest {
         val other = room.copy(id = "second", title = "版本复核", members = room.members.drop(1), mode = BotMode.RELAY)
         val plan = BotRoutine(room = other.id, prompt = "核对今天的构建记录", mode = other.mode,
             targets = other.members, minutes = 60, repeat = true, due = task.created + 3600000L, binding = "fixture")
-        val sample = BotSpace(checkNotNull(previous.space).env, profiles, listOf(room, other), listOf(task), listOf(plan))
+        val sample = BotSpace(checkNotNull(previous.space).env, profiles, listOf(room, other), listOf(task), listOf(plan)).repairAvatars()
         val opened = mutableListOf<ConversationKey>()
         try {
             inst.runOnMainSync { flow.value = BotState(sample) }
@@ -471,7 +665,7 @@ class BotRoomAcceptanceTest {
         val step = BotStep(person.id, person.name, person.route, BotPhase.RUNNING, UUID.randomUUID().toString())
         val task = BotRound(room = room.id, prompt = "窄屏也能正常阅读吗？", mode = BotMode.PARALLEL,
             steps = listOf(step), created = System.currentTimeMillis())
-        val sample = BotSpace(checkNotNull(previous.space).env, listOf(person), listOf(room), listOf(task))
+        val sample = BotSpace(checkNotNull(previous.space).env, listOf(person), listOf(room), listOf(task)).repairAvatars()
         val key = checkNotNull(step.key)
         val chat = ConversationState(ConversationSummary(key, room.title, "", room.cwd, task.created), running = true)
         fun emit(item: TimelineItem) {

@@ -44,7 +44,7 @@ private fun Modifier.messageActions(show: () -> Unit): Modifier {
 @Composable
 private fun MessageOptions(
     panel: MessagePanel?, change: (MessagePanel?) -> Unit, action: BotAction, text: String,
-    step: BotStep? = null, quote: (() -> Unit)? = null, pin: (() -> Unit)? = null,
+    step: BotStep? = null, avatar: BotAvatar? = null, quote: (() -> Unit)? = null, pin: (() -> Unit)? = null,
     sessionTag: String = "", open: (() -> Unit)? = null,
 ) {
     if (panel == null) return
@@ -63,7 +63,7 @@ private fun MessageOptions(
             .padding(horizontal = 16.dp).padding(top = 6.dp, bottom = 18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (step != null) BotPortrait(step.bot, step.route, 38.dp)
+                if (avatar != null) BotPortrait(avatar, 38.dp)
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Text(title, style = SolTheme.typography.titleSmall, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (step != null) BotRouteLabel(step.route.engineId, step.route.model)
@@ -159,7 +159,7 @@ private fun liveAnswer(app: GaliaisApplication, key: ConversationKey): LiveAnswe
 
 @Composable
 internal fun BotAnswer(
-    app: GaliaisApplication, task: BotRound, position: Int, pending: Boolean, modifier: Modifier, action: BotAction,
+    app: GaliaisApplication, task: BotRound, position: Int, avatar: BotAvatar, pending: Boolean, modifier: Modifier, action: BotAction,
     open: (ConversationKey) -> Unit, quote: () -> Unit, pin: (() -> Unit)?,
 ) {
     val step = task.steps[position]
@@ -184,7 +184,7 @@ internal fun BotAnswer(
     val memberId = "${task.id}-${step.bot}"
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            BotPortrait(step.bot, step.route, 34.dp)
+            BotPortrait(avatar, 34.dp)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(step.name, Modifier.weight(1f, fill = false), style = SolTheme.typography.titleSmall,
@@ -227,7 +227,7 @@ internal fun BotAnswer(
             }
         }
     }
-    MessageOptions(panel, { panel = it }, action, if (done) text else "", step,
+    MessageOptions(panel, { panel = it }, action, if (done) text else "", step, avatar,
         quote = if (done) quote else null, pin = if (done) pin else null, sessionTag = "bot-session-$memberId",
         open = if (session == null) null else ({ open(session) }))
 }

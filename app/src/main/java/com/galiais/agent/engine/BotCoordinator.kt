@@ -64,9 +64,10 @@ internal class BotCoordinator(
             if (env != previous?.env) mutable.value = BotState()
             try {
                 val saved = if (previous?.env == env) previous else disk.load(env)
-                val next = if (saved.rounds.any { it.active }) {
-                    saved.copy(rounds = saved.rounds.map { if (it.active) it.stopped(true) else it })
-                } else saved
+                val restored = if (saved === previous) saved else saved.repairAvatars()
+                val next = if (restored.rounds.any { it.active }) {
+                    restored.copy(rounds = restored.rounds.map { if (it.active) it.stopped(true) else it })
+                } else restored
                 if (saved !== next) disk.save(saved, next)
                 if (host.environment != env) return
                 mutable.value = BotState(next)

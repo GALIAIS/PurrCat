@@ -52,18 +52,34 @@ internal fun BotEditor(app: GaliaisApplication, data: BotSpace, draft: BotProfil
         }
     }
     val original = remember(draft) { data.profiles.find { it.id == draft.id } }
-    var bot by remember(draft) { mutableStateOf(draft) }
+    val avatars = remember(draft) { BotAvatarPool(data.profiles) }
+    val initial = remember(draft) {
+        when {
+            draft.avatar.valid -> draft
+            avatars.available -> draft.copy(avatar = avatars.draw())
+            else -> null
+        }
+    }
+    if (initial == null) {
+        GaliaisAlertDialog("没有可用的头像", onClose, "关闭", onConfirm = onClose, dismissText = null) {
+            BotHint("请先移除不再使用的 Bot")
+        }
+        return
+    }
+    var bot by remember(draft) { mutableStateOf(initial) }
     var remove by remember { mutableStateOf(false) }
     BotForm(if (original == null) "新建 Bot" else "编辑 Bot", "保存", onClose, {
         manager.saveProfile(data.env, bot.copy(name = bot.name.trim()), original)
         onSaved()
     }) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            BotPortrait(bot.id, bot.route, 40.dp)
+            BotPortrait(bot.avatar, 50.dp, Modifier.testTag("bot-avatar"))
             Column(Modifier.weight(1f)) {
                 Text(bot.name.ifBlank { "未命名 Bot" }, style = SolTheme.typography.titleSmall, color = G.ink)
                 BotRouteLabel(bot.route.engineId, bot.route.model)
             }
+            CompactActionButton("换头像", { bot = bot.copy(avatar = avatars.draw()) },
+                icon = GaliaisIcons.Refresh, ghost = true, enabled = avatars.available)
         }
         GaliaisTextField(bot.name, { bot = bot.copy(name = it) }, Modifier.fillMaxWidth().testTag("bot-name"),
             singleLine = true, label = { Text("名称") }, placeholder = { Text("如 研究员") })

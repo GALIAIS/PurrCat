@@ -22,7 +22,7 @@ class BotCoordinatorTest {
         override fun isInstalled(engineId: String) = installed
         val bots = listOf("甲", "乙", "丙").mapIndexed { i, name ->
             BotProfile(name = name, route = RoleRouteConfig(if (i == 1) "claude" else "codex", "", "model-$i", "high"),
-                instructions = "职责-$name", privateMemory = "私密-$name")
+                instructions = "职责-$name", privateMemory = "私密-$name", avatar = BotAvatar(i))
         }
         val group = BotRoom(title = "讨论", members = bots.map { it.id }, cwd = "/repo", notes = "共享资料")
         val direct = BotRoom(title = "专属", members = listOf(bots.first().id), cwd = "/repo")
@@ -83,6 +83,90 @@ class BotCoordinatorTest {
             f.manager.connect()
             f.block()
         } finally { f.scope.coroutineContext.job.cancelAndJoin() }
+    }
+
+    @Test fun avatarPoolBalancesSmallGroupsAndUsesEveryCombinationOnce() {
+        val pool = BotAvatarPool(random = kotlin.random.Random(12345))
+        val first = List(6) { pool.draw() }
+        for (trait in listOf(BotAvatar::background, BotAvatar::coat, BotAvatar::markings,
+            BotAvatar::accessory, BotAvatar::expression)) assertEquals(6, first.map(trait).distinct().size)
+        val seen = BooleanArray(BotAvatar.COUNT)
+        fun record(avatar: BotAvatar) {
+            val index = avatar.background + BotAvatar.BACKGROUNDS * (avatar.coat + BotAvatar.COATS *
+                (avatar.markings + BotAvatar.MARKINGS * (avatar.accessory + BotAvatar.ACCESSORIES *
+                    (avatar.expression + BotAvatar.EXPRESSIONS * (avatar.outline + BotAvatar.OUTLINES * avatar.collar)))))
+            check(index == avatar.code && !seen[index])
+            seen[index] = true
+        }
+        first.forEach(::record)
+        repeat(BotAvatar.COUNT - first.size) { record(pool.draw()) }
+        assertTrue(seen.all { it })
+        assertFalse(pool.available)
+        assertThrows(IllegalStateException::class.java) { pool.draw() }
+    }
+
+    @Test fun missingAndDuplicateAvatarsAreRepairedOnceWithoutChangingProfiles() = runScenario {
+        val old = JSONObject(BotCodec.encode(bots.first())).apply { remove("avatar") }
+        val legacy = BotCodec.profile(old)
+        assertFalse(legacy.avatar.valid)
+        val migrated = listOf(legacy, bots[1], bots[2].copy(avatar = bots[1].avatar),
+            legacy.copy(id = "bad", name = "丁", avatar = BotAvatar(BotAvatar.COUNT)))
+        environment = "legacy"
+        val prior = BotSpace(environment, migrated, listOf(group))
+        disk[environment] = prior
+        manager.connect()
+        assertEquals(1, writes)
+        assertEquals(bots[1], data.profiles[1])
+        assertEquals(prior.rooms, data.rooms)
+        val repaired = data.profiles
+        assertEquals(migrated.size, repaired.map { it.avatar }.distinct().size)
+        for ((before, after) in migrated.zip(repaired)) {
+            assertTrue(after.avatar.valid)
+            assertEquals(before, after.copy(avatar = before.avatar))
+            assertEquals(after, BotCodec.profile(JSONObject(BotCodec.encode(after))))
+        }
+        environment = "linux/main"
+        manager.connect()
+        environment = "legacy"
+        manager.connect()
+        assertEquals(1, writes)
+        assertEquals(repaired, data.profiles)
+        assertEquals(data, disk[environment])
+    }
+
+    @Test fun competingAvatarDraftsKeepDistinctFacesAfterRenameAndRemoval() = runScenario {
+        val template = bots.first().copy(avatar = BotAvatar(4567))
+        val drafts = listOf("Aa", "BB").map { template.copy(id = it, name = it) }
+        coroutineScope { drafts.forEach { launch { manager.saveProfile(environment, it) } } }
+        val first = data.profile("Aa")
+        val second = data.profile("BB")
+        assertNotEquals(first.avatar, second.avatar)
+        assertEquals(data.profiles.size, data.profiles.map { it.avatar }.distinct().size)
+        manager.deleteProfile(environment, first.id)
+        val renamed = second.copy(name = "丁", route = bots[1].route)
+        manager.saveProfile(environment, renamed, second)
+        assertEquals(renamed, data.profile(second.id))
+        assertEquals(renamed, disk.getValue(environment).profile(second.id))
+        assertEquals(bots, data.profiles.take(3))
+    }
+
+    @Test fun changingOnlyTheAvatarKeepsSchedulesAndRunningTurnsIntact() = runScenario {
+        manager.schedule(environment, direct.id, "提醒", BotMode.PARALLEL, emptyList(), 15, true)
+        val plans = data.routines
+        send(room = direct)
+        waitCalls(1)
+        val previous = bots.first()
+        val changed = previous.copy(avatar = BotAvatar(42))
+        val rounds = data.rounds
+        manager.saveProfile(environment, changed, previous)
+        assertEquals(changed, data.profiles.first())
+        assertEquals(plans, data.routines)
+        assertEquals(rounds, data.rounds)
+        assertTrue(runCatching { manager.saveProfile(environment, changed.copy(instructions = "不同职责"), changed) }.isFailure)
+        active.single().complete("收到")
+        idle()
+        assertTrue(data.rounds.single().completed)
+        assertTrue(runCatching { manager.saveProfile(environment, changed.copy(name = "新名"), changed) }.isFailure)
     }
 
     @Test fun mentionsKeepOrderRejectUnresolvedAndIgnoreEmail() = runScenario {

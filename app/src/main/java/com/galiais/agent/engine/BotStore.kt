@@ -26,7 +26,7 @@ private fun JSONObject.ids(key: String): List<String> {
 internal object BotCodec {
     fun encode(value: Any): String = when (value) {
         is BotProfile -> jsonOf("id" to value.id, "name" to value.name, "route" to value.route.toJson(),
-            "instructions" to value.instructions, "private" to value.privateMemory)
+            "instructions" to value.instructions, "private" to value.privateMemory, "avatar" to value.avatar.code)
         is BotRoom -> jsonOf("id" to value.id, "title" to value.title, "cwd" to value.cwd, "members" to JSONArray(value.members),
             "notes" to value.notes, "mode" to value.mode.name, "edit" to value.allowEdits)
         is BotRoutine -> jsonOf("id" to value.id, "room" to value.room, "prompt" to value.prompt,
@@ -42,7 +42,7 @@ internal object BotCodec {
     }.toString()
 
     fun profile(o: JSONObject) = BotProfile(o.getString("id"), o.getString("name"), o.route(),
-        o.getString("instructions"), o.getString("private"))
+        o.getString("instructions"), o.getString("private"), BotAvatar(o.opt("avatar") as? Int ?: -1))
     fun room(o: JSONObject) = BotRoom(o.getString("id"), o.getString("title"), o.getString("cwd"),
         o.ids("members"), o.getString("notes"), BotMode.valueOf(o.getString("mode")), o.getBoolean("edit"))
     fun routine(o: JSONObject) = BotRoutine(o.getString("id"), o.getString("room"), o.getString("prompt"),

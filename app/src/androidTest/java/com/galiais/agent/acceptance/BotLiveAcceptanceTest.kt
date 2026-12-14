@@ -227,7 +227,7 @@ class BotLiveAcceptanceTest {
                     bots.deleteRoom(env, room.id)
                     tasks.flatMap { it.steps }.mapNotNull { it.key }.distinct().forEach { repo.delete(it).join() }
                 }
-                for (p in profiles) if (p in space().profiles) bots.deleteProfile(env, p.id)
+                for (p in profiles) if (space().profiles.any { it.id == p.id }) bots.deleteProfile(env, p.id)
             } finally {
                 app.settings.untrust(room.cwd)
                 app.settings.removeProject(room.cwd)

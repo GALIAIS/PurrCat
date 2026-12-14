@@ -82,7 +82,7 @@ internal fun BotRoomScreen(
                             contentType = { "answer" }) { i ->
                             val position = task.steps.lastIndex - i
                             val step = task.steps[position]
-                            BotAnswer(app, task, position, step.key in pending, arrival(), action, open, quote = {
+                            BotAnswer(app, task, position, data.profile(step.bot).avatar, step.key in pending, arrival(), action, open, quote = {
                                 if (reply.isBlank()) beforeQuote = selected
                                 reply = "${step.name} · ${step.text}".take(8000)
                                 selected = listOf(step.bot)

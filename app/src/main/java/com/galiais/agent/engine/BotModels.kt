@@ -20,6 +20,7 @@ internal data class BotProfile(
     val route: RoleRouteConfig,
     val instructions: String = "",
     val privateMemory: String = "",
+    val avatar: BotAvatar = BotAvatar(-1),
 )
 
 internal data class BotRoom(
@@ -123,10 +124,14 @@ internal data class BotSpace(
         require(profiles.none { it.id != p.id && it.name.equals(p.name, true) }) { "Bot 名称已使用" }
         require(p.instructions.length <= 8000 && p.privateMemory.length <= 8000) { "职责和私聊记忆各限 8000 字" }
         require(p.route.engineId.isNotBlank()) { "请选择 Agent" }
-        check(rounds.none { r -> r.active && r.steps.any { it.bot == p.id } }) { "请先结束该 Bot 的任务" }
-        val affected = routines.filter { p.id in it.targets }
-        check(affected.none { it.due != null }) { "请先暂停该 Bot 的定时任务" }
-        return copy(profiles = profiles.filterNot { it.id == p.id } + p)
+        val original = profiles.find { it.id == p.id }
+        if (original?.copy(avatar = p.avatar) != p) {
+            check(rounds.none { r -> r.active && r.steps.any { it.bot == p.id } }) { "请先结束该 Bot 的任务" }
+            check(routines.none { p.id in it.targets && it.due != null }) { "请先暂停该 Bot 的定时任务" }
+        }
+        val member = if (p.avatar.valid && profiles.none { it.id != p.id && it.avatar == p.avatar }) p
+            else p.copy(avatar = BotAvatarPool(profiles).draw())
+        return copy(profiles = if (original == null) profiles + member else profiles.map { if (it.id == p.id) member else it })
     }
 
     fun withoutProfile(id: String): BotSpace {

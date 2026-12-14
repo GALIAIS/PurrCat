@@ -4,6 +4,15 @@
 
 每节的 JVM 和设备行列出相对 `com.galiais.agent` 和 `com.galiais.agent.acceptance` 的测试方法。Node 行列出脚本路径，Python 行列出维护工具测试类和方法。设备行只代表必须验收的入口。
 
+## 不同 Bot 显示相同头像
+
+2026-12-14 在 Android 16 独立验收包中排列 20 位同引擎成员。编号 `Aa` 与 `BB` 的头像逐像素相同。线团猫主题只按编号哈希选取五种颜色和三种花纹，其他主题直接复用引擎图标。原有测试检查了消息和名称，未比较头像。
+
+按运行环境为现有成员保留独立编号，缺失或冲突时补齐。新建、复制、连续预览和保存都要检查占用情况。验收时区分编号去重和实际绘制，逐层检查最小缩略图，核对编辑取消和旧版数据库重开。
+
+- JVM `BotCoordinatorTest.avatarPoolBalancesSmallGroupsAndUsesEveryCombinationOnce` `BotCoordinatorTest.missingAndDuplicateAvatarsAreRepairedOnceWithoutChangingProfiles` `BotCoordinatorTest.competingAvatarDraftsKeepDistinctFacesAfterRenameAndRemoval` `BotCoordinatorTest.changingOnlyTheAvatarKeepsSchedulesAndRunningTurnsIntact`
+- 设备 `BotRoomAcceptanceTest.portraitsDistinguishTwentyMembersOnOneEngine` `BotRoomAcceptanceTest.everyPortraitLayerChangesTheRoomThumbnail` `BotRoomAcceptanceTest.avatarPreviewCancelsSavesAndGivesCopiesANewFace` `BotRoomAcceptanceTest.legacyProfilesGetUniqueAvatarsOnFirstOpenAndKeepThemOnDisk`
+
 ## Bot 编辑器的模型菜单被表单挡住
 
 2026-12-14 在 Android 16 独立验收包中用九个模型复现。菜单注册到了根窗口，绘制顺序早于弹窗遮罩。测试树里能找到选项，实际点第二项后仍是第一项。每层对话框应在卡片外持有自己的全窗菜单，点按、返回和外部关闭先交给最上层。验收需要在应用同款窗口中实际触摸选项，检查字段变化及取消后重新打开的值。

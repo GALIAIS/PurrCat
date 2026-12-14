@@ -51,11 +51,17 @@
 
 ## 识别成员和任务
 
-线团猫主题为每位 Bot 分配独立头像，改名或切换模型后保留。房间列表显示最近回复和成员，点进房间可按头像和名称辨认发言者。接力按编号排列，主持人的回答带「主持」标记。任务页优先列出进行中的任务，再列定时任务和历史记录。进度条表示已完成的成员数。
+新建或复制 Bot 时，应用会在本地随机生成一只猫。同一运行环境中，每位 Bot 的头像都不同。旧版成员首次加载时会自动补齐头像。改名、换模型、切换主题或重启应用都会保留头像。
+
+在 Bot 页点编辑，再点「换头像」可连续预览。点「保存」后，成员列表、房间和历史消息会一起更新。点「取消」保留原头像。单独换头像无需暂停定时任务或结束对话。
+
+房间列表显示最近回复和成员，点进房间可按头像和名称辨认发言者。接力按编号排列，主持人的回答带「主持」标记。任务页优先列出进行中的任务，再列定时任务和历史记录。进度条表示已完成的成员数。
 
 ## 代码与验证
 
 [专属组件](../app/src/main/java/com/galiais/agent/ui/BotComponents.kt)用于[Bot 中心](../app/src/main/java/com/galiais/agent/ui/BotCenterScreen.kt)、[房间](../app/src/main/java/com/galiais/agent/ui/BotRoomScreen.kt)和[编辑表单](../app/src/main/java/com/galiais/agent/ui/BotEditors.kt)。
+
+[头像分配](../app/src/main/java/com/galiais/agent/engine/BotAvatar.kt)先保留有效编号，再补齐缺失或冲突的编号。成员记录只保存编号。[头像绘制](../app/src/main/java/com/galiais/agent/ui/BotPortrait.kt)按编号选取背景、毛色、花纹、头饰、表情、轮廓和领饰。修改图层时保留既有编号与造型的对应关系。
 
 [发言顺序和上下文](../app/src/main/java/com/galiais/agent/engine/BotModels.kt)、[执行调度](../app/src/main/java/com/galiais/agent/engine/BotCoordinator.kt)与[本地存储](../app/src/main/java/com/galiais/agent/engine/BotStore.kt)分开维护。派发前先保存意图，拿到会话编号后再次保存。调度复用公共并发登记、项目预算、执行日志和引擎适配器。下一次到期时间和本轮任务在同一数据库事务中提交。
 
