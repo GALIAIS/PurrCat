@@ -585,6 +585,72 @@ function buildCustomToolDescription(t) {
   return desc;
 }
 
+// Responses Lite sends an initial catalog and later deltas, not a snapshot per turn.
+// Rebuild only from this request. A fork or a provider switch may replay a different history.
+export function materializeResponsesTools(body) {
+  if (!Array.isArray(body.input) || !body.input.some(item => item?.type === "additional_tools")) return body;
+  if (body.tools != null && !Array.isArray(body.tools)) return body;
+  const catalog = new Map();
+  const members = new Map();
+  function declare(tools) {
+    for (const tool of tools) {
+      const key = tool?.name || tool?.type;
+      if (!key || typeof tool.type !== "string") return false;
+      if (tool.type === "namespace") {
+        if (!tool.name || !Array.isArray(tool.tools)) return false;
+        const group = members.get(key) || new Map();
+        for (const child of tool.tools) {
+          if (!child?.name || !child.type) return false;
+          group.set(child.name, child);
+        }
+        members.set(key, group);
+      } else {
+        members.delete(key);
+      }
+      catalog.set(key, tool);
+    }
+    return true;
+  }
+  // Codex sends withdrawals as developer notices. Never interpret user text or tool output.
+  function withdraw(text) {
+    for (const section of text.split("\n\n")) {
+      const [header, ...lines] = section.split("\n");
+      if (header !== "The following tools are no longer available. Do not call them:" &&
+          header !== "The following namespaces are no longer available. Do not call tools in them unless those tools are declared in a later update:") continue;
+      for (const line of lines) {
+        if (!line.startsWith("- ")) continue;
+        const [name, child] = line.slice(2).split(".");
+        if (child) members.get(name)?.delete(child);
+        else {
+          members.delete(name);
+          catalog.delete(name);
+        }
+      }
+    }
+  }
+  if (!declare(body.tools ?? [])) return body;
+  const input = [];
+  for (const item of body.input) {
+    if (item?.type === "additional_tools") {
+      if ((item.role != null && item.role !== "developer") || !Array.isArray(item.tools) || !declare(item.tools)) return body;
+      continue;
+    }
+    if (item?.type === "message" && item.role === "developer" && Array.isArray(item.content)) {
+      for (const part of item.content) {
+        if (part?.type === "input_text" && typeof part.text === "string" && part.text.includes("are no longer available")) withdraw(part.text);
+      }
+    }
+    input.push(item);
+  }
+  const tools = [];
+  for (const [key, tool] of catalog) {
+    const group = members.get(key);
+    if (!group) tools.push(tool);
+    else if (group.size) tools.push({...tool, tools: [...group.values()]});
+  }
+  return {...body, input, tools};
+}
+
 // 规范化 Responses 请求里的工具列表（展开 namespace、包装 custom 工具、忽略 OpenAI 内置非函数工具）
 export function extractResponsesTools(rawTools) {
   const tools = [];
@@ -1152,7 +1218,40 @@ function registerWireAliases(tools, nameTable, namespaceMap, customSet) {
   }
 }
 
+export function downgradeResponsesCustomTools(body) {
+  const {tools, namespaceMap, customSet} = extractResponsesTools(body.tools);
+  if (customSet.size === 0 && namespaceMap.size === 0) return null;
+  const names = createToolNameTable(tools);
+  registerWireAliases(tools, names, namespaceMap, customSet);
+  const wireName = item => names.encode(encodeToolName(item.namespace, item.name));
+  const flatTools = tools.map(t => ({type: "function", ...t, name: names.encode(t.name)}));
+  const input = Array.isArray(body.input) ? body.input.map(item => {
+    if (!item || typeof item !== "object") return item;
+    if (item.type === "custom_tool_call") {
+      return {
+        type: "function_call",
+        call_id: item.call_id,
+        name: wireName(item),
+        arguments: JSON.stringify({input: item.input ?? ""}),
+      };
+    }
+    if (item.type === "custom_tool_call_output") {
+      return {type: "function_call_output", call_id: item.call_id, output: item.output};
+    }
+    if (item.type === "function_call" && item.name) {
+      return {...item, namespace: undefined, name: wireName(item)};
+    }
+    return item;
+  }) : body.input;
+  const req = {...body, tools: flatTools, input};
+  if (body.tool_choice?.name && ["function", "custom"].includes(body.tool_choice.type)) {
+    req.tool_choice = {type: "function", name: wireName(body.tool_choice)};
+  }
+  return {req, namespaceMap, customSet};
+}
+
 export function responsesToChatRequest(body, opts = {}) {
+  body = materializeResponsesTools(body);
   const {tools, namespaceMap, customSet} = extractResponsesTools(body.tools);
   const nameTable = createToolNameTable(tools, {maxLen: 64, allowDot: false});
   registerWireAliases(tools, nameTable, namespaceMap, customSet);
@@ -1266,6 +1365,7 @@ export function responsesToChatRequest(body, opts = {}) {
 }
 
 export function responsesToAnthropicRequest(body, opts = {}) {
+  body = materializeResponsesTools(body);
   const {tools, namespaceMap, customSet} = extractResponsesTools(body.tools);
   const nameTable = createToolNameTable(tools, {maxLen: 128, allowDot: false});
   registerWireAliases(tools, nameTable, namespaceMap, customSet);
@@ -1424,6 +1524,7 @@ export function responsesToAnthropicRequest(body, opts = {}) {
 }
 
 export function responsesToGeminiRequest(body, opts = {}) {
+  body = materializeResponsesTools(body);
   const {tools, namespaceMap, customSet} = extractResponsesTools(body.tools);
   const nameTable = createToolNameTable(tools, {maxLen: 64, allowDot: true});
   registerWireAliases(tools, nameTable, namespaceMap, customSet);
