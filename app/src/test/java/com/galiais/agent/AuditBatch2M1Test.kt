@@ -58,8 +58,8 @@ class AuditBatch2M1Test {
         assertFalse(status.contains("prune"))
         assertFalse(status.contains("stagedLeases"))
         val leases = StagedApkLeases()
-        val apk = File(temp.root, "solbraid-test.apk")
-        val dm = File(temp.root, "solbraid-test.dm")
+        val apk = File(temp.root, "galiais-test.apk")
+        val dm = File(temp.root, "galiais-test.dm")
         leases.acquire(apk)
         for (file in listOf(apk, dm)) {
             file.writeText("data")

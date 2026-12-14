@@ -117,7 +117,7 @@ class MobileServerAndMcpTest {
         } finally { http.disconnect() }
     }
     private inner class McpFixture(val acl: McpAclStore) : AutoCloseable {
-        val server = SolbraidMcpServer(acl, object : McpHostBridge {
+        val server = GaliaisMcpServer(acl, object : McpHostBridge {
             override fun hostTool(name: String, arguments: JSONObject) = json("name" to name)
         })
         val base = "http://127.0.0.1:${server.start()}"
@@ -140,7 +140,7 @@ class MobileServerAndMcpTest {
             assertEquals(401, m.rpc("initialize", headers = emptyMap()).code)
             assertFalse(request("${m.base}/health").text.contains(m.token))
             val serverInfo = m.rpc("initialize").json().getJSONObject("result").getJSONObject("serverInfo")
-            assertEquals("Solbraid", serverInfo.getString("name"))
+            assertEquals("Galiais", serverInfo.getString("name"))
             assertEquals("PurrCat", serverInfo.getString("title"))
             assertEquals(202, request("${m.base}/mcp", "POST", m.auth,
                 json("jsonrpc" to "2.0", "method" to "notifications/initialized").toString().toByteArray()).code)
@@ -198,7 +198,7 @@ class MobileServerAndMcpTest {
         fun pair(code: String): Response = request("$base/api/auth/pair", "POST", body =
             json("code" to code, "deviceName" to "Browser").toString().toByteArray())
         val device = pair(server.pairingCode).json()
-        val auth = mapOf("X-Solbraid-Token" to device.getString("token"))
+        val auth = mapOf("X-Galiais-Token" to device.getString("token"))
         fun get(path: String): Response = request(base + path, headers = auth)
         fun post(path: String, vararg fields: Pair<String, Any>, method: String = "POST"): Response =
             request(base + path, method, auth, json(*fields).toString().toByteArray())
@@ -310,7 +310,7 @@ class MobileServerAndMcpTest {
             val share = w.server.createQuickShareFile("workspace", "/file")
             val dest = File(temp.root, "dest")
             assertEquals(share.sha256, request(share.url).json().getString("sha256"))
-            assertEquals(share.sha256, request(share.url + "?download=1").headers["x-solbraid-sha256"])
+            assertEquals(share.sha256, request(share.url + "?download=1").headers["x-galiais-sha256"])
             val result = w.server.receiveQuickTransferFromUrl(share.url, dest)
             assertEquals(4L, result.size)
             assertEquals("data", dest.readText())

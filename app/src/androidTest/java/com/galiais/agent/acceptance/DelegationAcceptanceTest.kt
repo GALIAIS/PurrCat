@@ -36,7 +36,7 @@ class DelegationAcceptanceTest {
                 }
             }
         }
-        compose.onNodeWithText("← 返回父会话").assertIsDisplayed().performClick()
+        compose.onNodeWithText("返回父会话").assertIsDisplayed().assertHasClickAction().performClick()
         compose.runOnIdle { assertEquals(parent, opened) }
     }
 
@@ -49,7 +49,7 @@ class DelegationAcceptanceTest {
                 DelegationNavigationBar(null, listOf(run), "继承父会话", {}, { managed = true })
             }
         }
-        compose.onNodeWithText("有子代理等待确认 →").assertIsDisplayed().performClick()
+        compose.onNodeWithText("子代理 · 1 个").assertIsDisplayed().assertHasClickAction().assertTextContains("1 个待确认").performClick()
         compose.runOnIdle { assertTrue(managed) }
     }
 

@@ -14,7 +14,7 @@ import com.galiais.agent.engine.RuntimeClient
 import com.galiais.agent.engine.SshHostConfig
 import com.galiais.agent.engine.jsonOf
 import com.galiais.agent.engine.terminal.SecretRedactionMode
-import com.galiais.agent.engine.terminal.SolbraidTerminalEngine
+import com.galiais.agent.engine.terminal.GaliaisTerminalEngine
 import com.galiais.agent.engine.terminal.TerminalAnsiUtils
 import com.galiais.agent.engine.terminal.TerminalColorScheme
 import com.galiais.agent.engine.terminal.TerminalCursorStyle
@@ -149,7 +149,7 @@ data class TerminalFontPack(
 }
 
 /**
- * 应用级常驻原生终端会话（基于 100% 纯 Kotlin `SolbraidTerminalEngine`）：
+ * 应用级常驻原生终端会话（基于 100% 纯 Kotlin `GaliaisTerminalEngine`）：
  * - 不随 Compose 页面退出销毁，离开后切回 0ms 瞬时恢复；
  * - 独立维护 SSH `ChannelShell` 或本地 PTY 二进制 TCP 流，零 WebView、零 JNI、零 RPC 阻塞；
  * - 支持输入追踪，自动联动 PSReadLine 命令历史与语义命令块标记。
@@ -226,7 +226,7 @@ class LiveTerminalSession(
     @Volatile private var readerJob: Job? = null
     @Volatile private var writerJob: Job? = null
 
-    val engine: SolbraidTerminalEngine = SolbraidTerminalEngine(
+    val engine: GaliaisTerminalEngine = GaliaisTerminalEngine(
         initialCols = initialCols.coerceIn(10, 500),
         initialRows = initialRows.coerceIn(2, 300),
         submitInput = { bytes -> sendBytesAsync(bytes).also { if (it) trackUserInputBytes(bytes) } },

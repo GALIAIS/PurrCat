@@ -100,7 +100,7 @@ function startEchoWebSocketServer() {
 }
 
 export async function testDesktopParity() {
-  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "solbraid-desktop-parity-"));
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "galiais-desktop-parity-"));
   try {
     // 1. Security Policy: appTiers + HMAC tamper detection + localOnly + socket validation
     assert.equal(evaluateAppTier({appName: "1Password", platform: "desktop"}).tier, "hard_deny");
@@ -109,9 +109,9 @@ export async function testDesktopParity() {
     assert.equal(evaluateAppTier({appName: "VS Code", platform: "desktop"}).tier, "allow");
     assert.equal(evaluateAppTier({packageName: "com.x8bit.bitwarden", platform: "mobile"}).allowed, false);
     assert.throws(() => assertNoSecretInArgv(["--token=secret123"]));
-    assert.equal(isLocalOnlyToolName("solbraid_pc_shell"), true);
+    assert.equal(isLocalOnlyToolName("galiais_pc_shell"), true);
     assert.equal(isLocalOnlyToolName("read_file"), false);
-    const filteredMcp = stripLocalOnlyToolsForRemote({solbraid_plugin_ctl: {cmd: "x"}, github: {cmd: "y"}});
+    const filteredMcp = stripLocalOnlyToolsForRemote({galiais_plugin_ctl: {cmd: "x"}, github: {cmd: "y"}});
     assert.deepEqual(Object.keys(filteredMcp), ["github"]);
 
     const hmacFile = path.join(tmp, "policy.json");
@@ -211,7 +211,7 @@ export async function testDesktopParity() {
     const agySpec = buildAntigravityRemoteSpawnSpec({sshHost: "devbox.local", remoteCwd: "/srv/app", localOnlyGuard: true});
     assert.equal(agySpec.command, "ssh");
     assert.equal(agySpec.localOnlyGuard, true);
-    assert.deepEqual(Object.keys(agySpec.filterMcpServers({solbraid_plugin_ctl: {}, docs: {}})), ["docs"]);
+    assert.deepEqual(Object.keys(agySpec.filterMcpServers({galiais_plugin_ctl: {}, docs: {}})), ["docs"]);
 
     const {server: wsServer, port: wsPort, getLastAuthHeader} = await startEchoWebSocketServer();
     try {

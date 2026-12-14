@@ -1197,7 +1197,7 @@ class AgentHubController(val repo: ConversationRepository) {
                 runtime.hubRequest("usage/record", payload, 8_000)
                 usageLedgerVersionFlow.value += 1L
             }.onFailure { err ->
-                android.util.Log.w("SolbraidUsage", "recordDirectUsage($agent) failed: ${err.message}")
+                android.util.Log.w("GaliaisUsage", "recordDirectUsage($agent) failed: ${err.message}")
             }
         }
     }
@@ -1602,7 +1602,7 @@ class AgentHubController(val repo: ConversationRepository) {
         if (!runtime.hubAvailable) return LatexEngineStatus()
         val res = runtime.hubRequest("latex/status", JSONObject(), 10_000)
         return LatexEngineStatus(
-            offlineEngine = res.optString("offlineEngine", "solbraid-latex-v1"),
+            offlineEngine = res.optString("offlineEngine", "galiais-latex-v1"),
             nativeAvailable = res.optBoolean("nativeAvailable", false),
             nativeEngine = res.str("nativeEngine"),
             nativePath = res.str("nativePath"),
@@ -1615,7 +1615,7 @@ class AgentHubController(val repo: ConversationRepository) {
         return LatexCompileResult(
             ok = res.optBoolean("ok", false),
             nativeAvailable = res.optBoolean("nativeAvailable", false),
-            engine = res.optString("engine", "solbraid-latex-v1"),
+            engine = res.optString("engine", "galiais-latex-v1"),
             pdfPath = res.str("pdfPath"),
             pdfSize = res.optLong("pdfSize", 0L),
             log = res.optString("log"),
@@ -1859,7 +1859,7 @@ class AgentHubController(val repo: ConversationRepository) {
                     }
                     val res = aptMutex.withLock {
                         val started = System.currentTimeMillis()
-                        val pgidMarker = "__SOLBRAID_APT_PGID__:"
+                        val pgidMarker = "__GALIAIS_APT_PGID__:"
                         val body = "printf '%s%s\\n' '$pgidMarker' \"\$\$\"; exec chroot $qRoot /usr/bin/env DEBIAN_FRONTEND=noninteractive PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin $aptCmd"
                         val proc = com.galiais.agent.RootShell.process(com.galiais.agent.RootShell.cleanCommand(body, ownGroup = true))
                             .redirectErrorStream(true)
@@ -1914,7 +1914,7 @@ class AgentHubController(val repo: ConversationRepository) {
                                         }
                                     }
                                 }
-                            }, "solbraid-apt-reader").apply { isDaemon = true; start() }
+                            }, "galiais-apt-reader").apply { isDaemon = true; start() }
                             val finished = proc.waitFor(300L, java.util.concurrent.TimeUnit.SECONDS)
                             if (!finished) {
                                 killAptProcessGroup(activeAptPgid.getAndSet(0L), proc)
@@ -2630,7 +2630,7 @@ class AgentHubController(val repo: ConversationRepository) {
                     val artType = update.str("artifactType") ?: inferPlanArtifactType(planPath)
                     if (artType == "task" && update.optJSONArray("entries") == null && !update.optBoolean("clear")) {
                         val checklist = parsePlanChecklist(planMd)
-                        repo.update(key) { it.copy(plan = checklist, planExplanation = if (checklist.isEmpty()) null else "执行步骤") }
+                        repo.update(key) { it.copy(plan = checklist, planExplanation = null) }
                     }
                     repo.upsertItem(key, TimelineItem.Plan(
                         id = planId,
@@ -2782,7 +2782,7 @@ class AgentHubController(val repo: ConversationRepository) {
         }
         if (stepArray != null) {
             val steps = parsePlanSteps(stepArray)
-            val explanation = rawInput.str("explanation") ?: rawInput.str("summary") ?: "${key.engine.label} 执行步骤"
+            val explanation = rawInput.str("explanation") ?: rawInput.str("summary")
             repo.update(key) { it.copy(plan = steps, planExplanation = if (steps.isEmpty()) null else explanation) }
             return true
         }
@@ -2972,7 +2972,7 @@ class AgentHubController(val repo: ConversationRepository) {
         repo.notify("已添加工作目录 $dir，下次发送时生效")
     }
 
-    /** 同步原生 `agy` TUI 创建的持久化会话到 Solbraid 列表。 */
+    /** 同步原生 `agy` TUI 创建的持久化会话到 Galiais 列表。 */
     suspend fun syncAgyNativeSessions(cwd: String? = null, agentId: String = "antigravity"): Int {
         val res = runtime.hubRequest("sessions/syncAcp", jsonOf("agentId" to agentId, "cwd" to cwd), timeoutMs = 30_000)
         return res.optInt("imported", 0)

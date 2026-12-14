@@ -287,7 +287,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     /** 从灵动岛或系统通知深链点击打开指定会话时触发的一次性导航请求。 */
     val pendingOpenConversation: StateFlow<ConversationKey?> = pendingOpenConversationFlow.asStateFlow()
     private val pendingProviderImportFlow = MutableStateFlow<ParsedProviderDraft?>(null)
-    /** 从 solbraid://provider/import 深链触发的一次性导入确认请求（绝不静默保存）。 */
+    /** 从 galiais://provider/import 深链触发的一次性导入确认请求（绝不静默保存）。 */
     val pendingProviderImport: StateFlow<ParsedProviderDraft?> = pendingProviderImportFlow.asStateFlow()
 
     fun requestImportProviderDraft(draft: ParsedProviderDraft) {
@@ -698,7 +698,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
 
         if (android.os.Build.VERSION.SDK_INT >= 31 && first.conversation != null && first !is PendingRequest.UserInput && first !is PendingRequest.Elicitation) {
             val reqKey = first.requestId.toString()
-            val approvalUri = android.net.Uri.Builder().scheme("solbraid").authority("approval")
+            val approvalUri = android.net.Uri.Builder().scheme("galiais").authority("approval")
                 .appendPath(first.engine.id).appendPath(first.conversation?.id).appendPath(reqKey).build()
             val approvePi = PendingIntent.getBroadcast(
                 ctx, 31,
@@ -738,6 +738,30 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         return current.copy(summary = listed.copy(title = title, parent = resolvedParent, parentKind = resolvedParentKind).asIndependentCopy())
     }
 
+    internal suspend fun refreshNativeList(engine: EngineAdapter) {
+        val previous = conversationsFlow.value
+        val listed = try {
+            engine.list()
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (error: Exception) {
+            // 运行环境正在停止、重启或切换模式时，静默放弃在途刷新，避免弹出过期的“引擎尚未连接”提示
+            if (!runtime.snapshot.value.ready || !runtime.isServiceReady) return
+            notify("${engine.kind.label} 会话列表读取失败：${error.message}")
+            return
+        }
+        val current = conversationsFlow.value
+        val listedKeys = listed.mapTo(HashSet()) { it.key }
+        val merged = current.filterKeys { it.engine != engine.kind || it !in previous || it in listedKeys }.toMutableMap()
+        for (summary in listed) {
+            if (summary.key in deletingConversations) continue
+            if (summary.key in previous && summary.key !in current) continue
+            val existing = merged[summary.key]
+            merged[summary.key] = mergeListedSummary(summary, previous[summary.key], existing)
+        }
+        publishConversations(merged)
+    }
+
     /** 重新拉取内置与已安装外部 Agent 的会话列表；已打开会话的时间线保留。 */
     fun refresh(): Job {
         refreshJob?.cancel()
@@ -753,27 +777,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                 for (engine in nativeEngines) {
                     if (!hub.isInstalled(engine.kind.id)) continue
                     if (!runtime.snapshot.value.ready || !runtime.isServiceReady) return@launch
-                    val previous = conversationsFlow.value
-                    val listed = try {
-                        engine.list()
-                    } catch (cancel: CancellationException) {
-                        throw cancel
-                    } catch (error: Exception) {
-                        // 运行环境正在停止、重启或切换模式时，静默放弃在途刷新，避免弹出过期的“引擎尚未连接”提示
-                        if (!runtime.snapshot.value.ready || !runtime.isServiceReady) return@launch
-                        notify("${engine.kind.label} 会话列表读取失败：${error.message}")
-                        continue
-                    }
-                    val current = conversationsFlow.value
-                    val listedKeys = listed.mapTo(HashSet()) { it.key }
-                    val merged = current.filterKeys { it.engine != engine.kind || it !in previous || it in listedKeys }.toMutableMap()
-                    for (summary in listed) {
-                        if (summary.key in deletingConversations) continue
-                        if (summary.key in previous && summary.key !in current) continue
-                        val existing = merged[summary.key]
-                        merged[summary.key] = mergeListedSummary(summary, previous[summary.key], existing)
-                    }
-                    publishConversations(merged)
+                    refreshNativeList(engine)
                 }
                 if (runtime.snapshot.value.ready && runtime.isServiceReady && runtime.hubAvailable) {
                     val previous = conversationsFlow.value
@@ -1234,8 +1238,14 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     }
 
     suspend fun create(engine: EngineKind, cwd: String, options: CreateOptions = CreateOptions()): ConversationKey =
-        adapter(engine).create(cwd, options.copy(allowDelegation = options.allowDelegation && settings.state.value.delegationEnabled))
-            .also(::persistOptions)
+        withEngineOperation(engine.id) {
+            val current = settings.state.value
+            val profile = current.agentProfile(engine.id)
+            check(profile != null || !AgentCatalog.isClonedProfile(engine.id)) { "分身已删除或不存在" }
+            val effective = options.withProfileDefaults(profile)
+            adapter(engine).create(cwd, effective.copy(allowDelegation = options.allowDelegation && current.delegationEnabled))
+                .also(::persistOptions)
+        }
 
     /** 多 Agent 并行对比（Arena）：在同一工作目录为多个已安装 Agent 同时创建兄弟会话并并发下发同一任务。 */
     suspend fun createArena(engines: List<EngineKind>, cwd: String, prompt: String): List<ConversationKey> {
@@ -1429,13 +1439,16 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     private fun ensureUserCanModify(key: ConversationKey) {
         check(!isConversationBusy(key) && !delegation.owns(key)) { "会话正在委派、停止或切换配置，请等待操作完成" }
     }
-    private val engineOperationLocks = listOf(EngineKind.CODEX, EngineKind.CLAUDE)
-        .associate { it.id to kotlinx.coroutines.sync.Mutex() }
+    private val engineOperationLocks = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.sync.Mutex>()
 
-    internal suspend fun <T> withEngineOperation(id: String, block: suspend () -> T): T {
-        val lock = engineOperationLocks[id] ?: return block()
-        return lock.withLock { block() }
-    }
+    internal suspend fun <T> withEngineOperation(id: String, block: suspend () -> T): T =
+        engineOperationLocks.getOrPut(id) { kotlinx.coroutines.sync.Mutex() }.withLock { block() }
+
+    internal fun agentBusy(id: String): Boolean =
+        requests.value.any { it.engine.id == id } || sending.keys.any { it.engine.id == id } ||
+            conversations.value.any { (key, state) ->
+                key.engine.id == id && (state.blocksAgentReload() || isConversationBusy(key) || key in deletingConversations)
+            }
 
     private suspend fun withSend(key: ConversationKey, waitForPrevious: Boolean, block: suspend () -> Unit) {
         ensureUserCanModify(key)
@@ -1648,7 +1661,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             if (question.questionAnswers != null || question.questionSubmitting) return@launchOperation
             check(question.questions.isNotEmpty()) { "当前提问不支持提交回答" }
             val text = if (answers.isEmpty()) null else formatAsyncQuestionAnswer(question.questions, answers)
-            mutateItem(key, itemId, { null }) { if (it is TimelineItem.AgentMessage) it.copy(questionSubmitting = true) else it }
+            mutateItem(key, itemId, { null }) { if (it is TimelineItem.AgentMessage) it.copy(pendingQuestionReply = text.orEmpty()) else it }
             try {
                 if (text != null) withSend(key, waitForPrevious = true) {
                     // Read the current turn after queued sends settle; never reply to an obsolete RPC.
@@ -1656,15 +1669,15 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                     val eng = adapter(key.engine)
                     if (current.running) {
                         val turnId = current.activeTurnId ?: if (key.engine.isCodexFamily) error("当前轮次尚未就绪，请重试") else "active"
-                        eng.steer(key, turnId, text, emptyList())
-                    } else eng.send(key, text, emptyList())
+                        eng.steer(key, turnId, text, emptyList(), clientId = "steer-answer-" + com.galiais.agent.newId())
+                    } else eng.sendPreInserted(key, "local-answer-" + com.galiais.agent.newId(), text)
                 }
                 settings.saveAsyncQuestionAnswers(key, itemId, answers)
                 mutateItem(key, itemId, { null }) {
-                    if (it is TimelineItem.AgentMessage) it.copy(questionAnswers = answers, questionSubmitting = false) else it
+                    if (it is TimelineItem.AgentMessage) it.copy(questionAnswers = answers, pendingQuestionReply = null) else it
                 }
             } finally {
-                mutateItem(key, itemId, { null }) { if (it is TimelineItem.AgentMessage) it.copy(questionSubmitting = false) else it }
+                mutateItem(key, itemId, { null }) { if (it is TimelineItem.AgentMessage && it.questionSubmitting) it.copy(pendingQuestionReply = null) else it }
             }
         }
 
@@ -2470,6 +2483,23 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     fun startReview(key: ConversationKey, instructions: String? = null) = launchOperation("发起代码审查失败") {
         adapter(key.engine).startReview(key, instructions)
     }
+    private suspend fun interruptTask(key: ConversationKey) {
+        if (delegation.cancelConversation(key)) return
+        // The native interrupt stops one turn only. Pause scheduling before that turn can finish.
+        if (state(key)?.codexGoal?.goal?.status == CodexGoalStatus.ACTIVE) {
+            try {
+                codexFor(key.engine).setGoal(key, CodexGoalStatus.PAUSED)
+                check(state(key)?.codexGoal?.goal?.status != CodexGoalStatus.ACTIVE) { "目标仍在推进" }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                notify("持续模式未确认暂停，请检查目标状态：${error.message}")
+            }
+        }
+        adapter(key.engine).interrupt(key)
+        delegation.confirmInterrupted(key)
+    }
+
     fun interrupt(key: ConversationKey) = launchOperation("中断失败") {
         if (!stoppingConversations.add(key)) return@launchOperation
         autoDrainSuppressed += key
@@ -2484,10 +2514,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             adapter(key.engine).cancelPreparation(key)
             (runtime.app as? com.galiais.agent.GaliaisApplication)?.mobileUse
                 ?.cancelPendingSelfBuildInstall("已中断当前任务，已取消待执行的自动安装")
-            if (!delegation.cancelConversation(key)) {
-                adapter(key.engine).interrupt(key)
-                delegation.confirmInterrupted(key)
-            }
+            interruptTask(key)
         } finally { stoppingConversations.remove(key) }
     }
 
@@ -2497,16 +2524,16 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         autoDrainSuppressed += key
         autoDrainJobs.remove(key)?.cancel()
         val pausedAt = System.currentTimeMillis()
+        val nativeGoal = state(key)?.codexGoal?.goal?.status == CodexGoalStatus.ACTIVE
         try {
             update(key) { it.copy(paused = true, pausedAtMs = pausedAt, focusText = "正在暂停任务…") }
             composerOperations.values.filter { it.key == key }.forEach { it.submission.requestCancel() }
             adapter(key.engine).cancelPreparation(key)
             (runtime.app as? com.galiais.agent.GaliaisApplication)?.mobileUse
                 ?.cancelPendingSelfBuildInstall("任务已暂停，已取消待执行的自动安装")
-            if (!delegation.cancelConversation(key)) {
-                adapter(key.engine).interrupt(key)
-                delegation.confirmInterrupted(key)
-            }
+            interruptTask(key)
+            // Native goals resume via thread/goal/set. Never synthesize a user turn for them.
+            if (nativeGoal) return@launchOperation
             update(key) { st ->
                 val trimmed = st.items.filterNot { item ->
                     item.id == "paused-${key.id}" || (item is TimelineItem.Notice && !item.error && item.text.trim() == "已中断")
@@ -2521,7 +2548,12 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                     items = trimmed + TimelineItem.Notice("paused-${key.id}", "任务已暂停，点击「继续」可从断点恢复执行"),
                 )
             }
-        } finally { stoppingConversations.remove(key) }
+        } finally {
+            if (nativeGoal && state(key)?.pausedAtMs == pausedAt) {
+                update(key) { it.copy(paused = false, pausedAtMs = null, focusText = null) }
+            }
+            stoppingConversations.remove(key)
+        }
     }
 
     /** 从暂停断点无缝恢复执行（可附带补充指令，全 Agent 通用）。 */
@@ -2609,7 +2641,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         syncedProvidersFingerprint = fp
     }
 
-    internal suspend fun syncProviderConfigurations(force: Boolean = false) {
+    internal suspend fun syncProviderConfigurations(force: Boolean = false, only: CodexEngine? = null) {
         if (!runtime.snapshot.value.ready) return
         syncProvidersNow(force)
         if (runtime.snapshot.value.engineInfo?.has("codex") != true) return
@@ -2617,7 +2649,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         val groups = st.routingGroups.filter { it.targets.isNotEmpty() }.mapNotNull { st.provider(it.virtualProviderId) }
         val allProviders = st.providers + groups
         val failures = mutableListOf<String>()
-        val targets = listOf(codex) + clonedNativeAdapters.values.filterIsInstance<CodexEngine>()
+        val targets = if (only != null) listOf(only) else listOf(codex) + clonedNativeAdapters.values.filterIsInstance<CodexEngine>()
         for (adapter in targets) {
             try {
                 adapter.syncProviders(allProviders)
@@ -2817,6 +2849,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         providerId: String?,
         model: String?,
         onMigrated: (ConversationKey) -> Unit = {},
+        onFailure: (String) -> Unit = ::notify,
         onFinished: () -> Unit = {},
     ) = scope.launch {
         var acquired = false
@@ -2848,7 +2881,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             throw cancel
         } catch (error: Exception) {
             Log.w("GALIAIS", "切换服务商失败", error)
-            notify("切换服务商失败：${error.message ?: error.javaClass.simpleName}")
+            onFailure("切换服务商失败 · ${error.message ?: error.javaClass.simpleName}")
         } finally {
             if (acquired) switchingProviders.remove(key)
             onFinished()
@@ -2858,12 +2891,17 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         ensureUserCanModify(key)
         withEngineOperation(key.engine.id) {
             ensureUserCanModify(key)
-            check(state(key) != null && state(key)?.running != true && key !in switchingProviders) { "请等待当前操作完成" }
+            val current = checkNotNull(state(key)) { "会话已关闭" }
+            check(!current.running || key.engine.isCodexFamily && current.activeTurnId != null) { "请等待当前操作完成" }
             adapter(key.engine).setModel(key, model)
             persistOptions(key)
         }
     }
     fun setEffort(key: ConversationKey, effort: String?) = launchOperation("切换推理强度失败") {
+        changeEffort(key, effort)
+    }
+
+    internal suspend fun changeEffort(key: ConversationKey, effort: String?) {
         ensureUserCanModify(key)
         withEngineOperation(key.engine.id) {
             ensureUserCanModify(key)

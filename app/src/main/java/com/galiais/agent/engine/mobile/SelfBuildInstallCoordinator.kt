@@ -40,7 +40,7 @@ data class PendingSelfBuildInstall(
 
 /**
  * 延迟自更新安装协调器：
- * 当 Agent 在运行回合中调用 `solbraid_self_build(action="build_and_apply")` 时，
+ * 当 Agent 在运行回合中调用 `galiais_self_build(action="build_and_apply")` 时，
  * 先同步完成编译与签名校验，并将已校验的暂存 APK 交由本协调器托管；
  * 等全部 Agent 回合自然结束且连续空闲 [settleDelayMs] 毫秒（确保会话与步骤清单完整落盘）后，
  * 再自动触发看门狗安装重启（或在弹窗模式下弹出确认窗口），根治重装中断导致「Agent 已停止」的问题。
@@ -228,7 +228,7 @@ internal class StagedApkLeases {
         handedOff.entries.removeAll { it.value <= cutoff }
         directory.listFiles()?.forEach { file ->
             val artifact = File(directory, file.name.removeSuffix(".tmp"))
-            if (!artifact.name.startsWith("solbraid-") || artifact.extension !in setOf("apk", "dm")) return@forEach
+            if (!artifact.name.startsWith("galiais-") || artifact.extension !in setOf("apk", "dm")) return@forEach
             val apk = File(directory, artifact.nameWithoutExtension + ".apk")
             if (apk !in active && apk !in handedOff && file.lastModified() <= cutoff) file.delete()
         }

@@ -78,7 +78,7 @@ private val NON_EXEC_SUBAGENT_TOOLS = setOf(
     "remove_subagent",
 )
 
-private val SOLBRAID_DELEGATE_TOOLS = setOf(
+private val GALIAIS_DELEGATE_TOOLS = setOf(
     "delegate_to_agent",
     "delegate_to_codex",
     "delegate_to_claude",
@@ -90,7 +90,7 @@ internal fun isInspectableSubagentToolCall(item: TimelineItem.ToolCall): Boolean
     val clean = item.name.trim().removePrefix("Run ").trim()
     val lower = clean.lowercase()
     if (lower.isEmpty()) return false
-    if (lower in SOLBRAID_DELEGATE_TOOLS || lower.contains("delegate_to_")) return false
+    if (lower in GALIAIS_DELEGATE_TOOLS || lower.contains("delegate_to_")) return false
     if (lower in NON_EXEC_SUBAGENT_TOOLS) return false
     if (lower == "send_message") return extractSubagentHintId(item) != null
     return isNativeSubagentToolCall(item) || lower == "subagenthandback" || lower == "subagent_handback"
@@ -265,7 +265,7 @@ internal fun isNativeSubagentToolCall(item: TimelineItem.ToolCall): Boolean {
     val clean = item.name.trim().removePrefix("Run ").trim()
     val lower = clean.lowercase()
     if (lower.isEmpty()) return false
-    if (lower in SOLBRAID_DELEGATE_TOOLS || lower.contains("delegate_to_")) return false
+    if (lower in GALIAIS_DELEGATE_TOOLS || lower.contains("delegate_to_")) return false
     if (lower in NON_EXEC_SUBAGENT_TOOLS) return false
     if (lower == "swarm") {
         val action = parseToolCallJsonObject(item.input)?.optString("action")?.trim()?.lowercase().orEmpty()

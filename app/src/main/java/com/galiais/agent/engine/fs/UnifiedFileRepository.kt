@@ -1,5 +1,6 @@
 package com.galiais.agent.engine.fs
 
+import com.galiais.agent.engine.galiaisPreferences
 import android.app.Application
 import android.content.Context
 import android.content.Intent
@@ -57,7 +58,7 @@ internal object TargetWrites {
 }
 
 /**
- * Solbraid 统一多域虚拟文件系统仓库：
+ * Galiais 统一多域虚拟文件系统仓库：
  * - 管理四域存储（Linux 工作区 / Linux Root / 手机宿主 Root / 手机外部存储与 SAF 目录）；
  * - 容器内遇到权限受限目录时（Root 模式下）自动透明提权至常驻 `RootFsDaemon`，杜绝无权限报错；
  * - 提供多标签页、跨存储域剪贴板、后台流式传输队列、书签、回收站、编码读写、归档、全文搜索与磁盘分析。
@@ -71,7 +72,7 @@ class UnifiedFileRepository(
     val rootWriteUnlocked: StateFlow<Boolean> = rootWriteUnlockedFlow.asStateFlow()
 
     internal val rootDaemon = RootFsDaemon(app) { rootWriteUnlockedFlow.value }
-    private val prefs = app.getSharedPreferences("solbraid-files-v2", Context.MODE_PRIVATE)
+    private val prefs = app.galiaisPreferences("galiais-files-v2")
     private val cancelFlags = ConcurrentHashMap<String, AtomicBoolean>()
 
     private val tabsFlow = MutableStateFlow(
@@ -953,7 +954,7 @@ class UnifiedFileRepository(
             LocalFsHelper.withGuestParent(root, phys, createParents = true) { pinned ->
                 val (targetFile, origMode) = LocalFsHelper.resolveWritableTargetPreservingSymlink(pinned, root)
                 targetFile.parentFile?.mkdirs()
-                val tmp = File(targetFile.parentFile, ".solbraid-edit-${UUID.randomUUID()}.tmp")
+                val tmp = File(targetFile.parentFile, ".galiais-edit-${UUID.randomUUID()}.tmp")
                 val modeToApply = origMode ?: createModeOctal?.trim()?.toIntOrNull(8)
                 val fd = android.system.Os.open(tmp.path, android.system.OsConstants.O_CREAT or
                     android.system.OsConstants.O_EXCL or android.system.OsConstants.O_WRONLY, 0x1A4)

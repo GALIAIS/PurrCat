@@ -508,12 +508,12 @@ fun ProvidersSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                         editingProvider = null
                         addingProvider = true
                     } else {
-                        importError = "未能识别有效配置：支持 JSON 导出包、cURL、.env、Claude settings、OpenCode、solbraid:// 链接或“地址+Key”"
+                        importError = "未能识别有效配置：支持 JSON 导出包、cURL、.env、Claude settings、OpenCode、galiais:// 链接或“地址+Key”"
                     }
                 }
             },
         ) {
-            Text("可粘贴导出的 JSON、cURL、.env、export、Claude settings.json、opencode.json、solbraid:// 链接或地址和 API Key。导入单条配置时可先编辑再确认。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+            Text("可粘贴导出的 JSON、cURL、.env、export、Claude settings.json、opencode.json、galiais:// 链接或地址和 API Key。导入单条配置时可先编辑再确认。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
             GaliaisTextField(
                 value = importJsonText,
                 onValueChange = { importJsonText = it; importError = null },
@@ -799,7 +799,10 @@ fun CodexSettingsScreen(
     var pluginActionBusy by remember { mutableStateOf<String?>(null) }
     var rateLimits by remember { mutableStateOf<List<RateLimitSummary>>(emptyList()) }
     var expFeatures by remember { mutableStateOf<List<ExperimentalFeatureItem>>(emptyList()) }
-    var reloadingMcp by remember { mutableStateOf(false) }
+    val reloads by app.conversations.cliUpdates.reloads.collectAsState()
+    val reload = reloads["codex"]
+    val reloadingMcp = reload?.pending == true
+    val waitingForReload = reload?.phase == com.galiais.agent.engine.ReloadPhase.Waiting
     var codexKey by remember { mutableStateOf("") }
 
     fun report(action: String, block: suspend () -> Unit) = scope.launch {
@@ -810,7 +813,8 @@ fun CodexSettingsScreen(
 
     val navSettled = rememberNavTransitionSettled(key = "codex-settings")
 
-    LaunchedEffect(runtime.ready, accountVersion, navSettled) {
+    LaunchedEffect(runtime.ready, accountVersion, navSettled, reload?.phase) {
+        if (reloadingMcp) return@LaunchedEffect
         if (!runtime.ready) {
             account = null; accountSessions = emptyList(); mcpServers = emptyList(); skills = emptyList()
             nativeHooks = emptyList(); nativePlugins = emptyList(); codexApps = emptyList(); rateLimits = emptyList(); expFeatures = emptyList()
@@ -1269,25 +1273,18 @@ fun CodexSettingsScreen(
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("MCP 服务器 · ${mcpServers.size}", style = SolTheme.typography.titleSmall, color = G.ink, modifier = Modifier.weight(1f))
                         TagPill(
-                            text = if (reloadingMcp) "重新加载中…" else "重新加载 MCP",
-                            fg = if (!reloadingMcp) G.accent else G.inkSubtle,
-                            bg = if (!reloadingMcp) G.accentContainer else G.surfaceSubtle,
-                            onClick = if (!reloadingMcp) {
-                                {
-                                    reloadingMcp = true
-                                    scope.launch {
-                                        try {
-                                            app.conversations.codex.reloadMcpServers()
-                                            mcpServers = app.conversations.codex.mcpServers()
-                                            app.conversations.notify("Codex MCP 配置已重新加载")
-                                        } catch (e: Exception) {
-                                            app.conversations.notify("重新加载 MCP 失败：${e.message}")
-                                        } finally {
-                                            reloadingMcp = false
-                                        }
-                                    }
-                                }
-                            } else null,
+                            text = if (waitingForReload) "取消排队" else if (reloadingMcp) "正在重载" else "重载 MCP 与技能",
+                            fg = G.accent,
+                            bg = G.accentContainer,
+                            onClick = when {
+                                waitingForReload -> { { app.conversations.cliUpdates.cancelReload("codex") } }
+                                reloadingMcp -> null
+                                else -> { {
+                                    app.conversations.cliUpdates.schedule(com.galiais.agent.engine.ReloadRequest(
+                                        "codex", com.galiais.agent.engine.ReloadAction.Tools, cwd = settings.defaultCwd,
+                                    ))
+                                } }
+                            },
                         )
                     }
                     if (mcpServers.isEmpty()) {
@@ -1597,7 +1594,10 @@ fun ClaudeSettingsScreen(
     val navSettled = rememberNavTransitionSettled(key = "claude-settings")
 
     var claudeLoading by remember { mutableStateOf(false) }
-    LaunchedEffect(runtime.ready, refreshTick, authCompletedVersion, settings.claudeProviderId, settings.provider(settings.claudeProviderId), claudeAuthState?.done, settings.hasClaudeKey, settings.hasClaudeOauthToken, navSettled) {
+    val reloads by app.conversations.cliUpdates.reloads.collectAsState()
+    val reload = reloads["claude"]
+    LaunchedEffect(runtime.ready, refreshTick, authCompletedVersion, settings.claudeProviderId, settings.provider(settings.claudeProviderId), claudeAuthState?.done, settings.hasClaudeKey, settings.hasClaudeOauthToken, navSettled, reload?.phase) {
+        if (reload?.pending == true) return@LaunchedEffect
         if (!runtime.ready) {
             claudeAuthStatus = null
             claudeModels = emptyList()
@@ -1713,111 +1713,118 @@ fun ClaudeSettingsScreen(
                         selected = claudeAuthTab,
                         onSelect = { claudeAuthTab = it },
                     )
-                    when (claudeAuthTab) {
-                        "oauth" -> {
-                            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                PrimaryPillButton(
-                                    text = if (claudeAuthState?.running == true) "等待授权完成…" else "Claude.ai OAuth 登录",
-                                    solid = true,
-                                    enabled = runtime.ready && claudeAuthState?.running != true,
-                                    onClick = { report("启动 Claude OAuth 失败") { app.conversations.hub.startCliAuth("claude", "oauth") } },
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    SecondaryPillButton(
-                                        text = "setup-token 登录",
-                                        enabled = runtime.ready && claudeAuthState?.running != true,
-                                        onClick = { report("启动 setup-token 失败") { app.conversations.hub.startCliAuth("claude", "setup-token") } },
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    if (runtime.ready && claudeAuthStatus?.loggedIn == true) {
-                                        SecondaryPillButton(
-                                            text = "退出登录",
-                                            danger = true,
-                                            onClick = {
-                                                report("退出登录失败") {
-                                                    app.conversations.hub.logoutAuth("claude")
-                                                    refreshTick++
-                                                    app.conversations.notify("已退出 Claude 账号")
-                                                }
-                                            },
-                                            modifier = Modifier.weight(0.8f),
+                    AnimatedTabContent(
+                        claudeAuthTab, Modifier.fillMaxWidth(),
+                        tabOrder = listOf("oauth", "token", "apikey"), label = "claudeAuth",
+                    ) { method ->
+                        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            when (method) {
+                                "oauth" -> {
+                                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        PrimaryPillButton(
+                                            text = if (claudeAuthState?.running == true) "等待授权完成…" else "Claude.ai OAuth 登录",
+                                            solid = true,
+                                            enabled = runtime.ready && claudeAuthState?.running != true,
+                                            onClick = { report("启动 Claude OAuth 失败") { app.conversations.hub.startCliAuth("claude", "oauth") } },
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            SecondaryPillButton(
+                                                text = "setup-token 登录",
+                                                enabled = runtime.ready && claudeAuthState?.running != true,
+                                                onClick = { report("启动 setup-token 失败") { app.conversations.hub.startCliAuth("claude", "setup-token") } },
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            if (runtime.ready && claudeAuthStatus?.loggedIn == true) {
+                                                SecondaryPillButton(
+                                                    text = "退出登录",
+                                                    danger = true,
+                                                    onClick = {
+                                                        report("退出登录失败") {
+                                                            app.conversations.hub.logoutAuth("claude")
+                                                            refreshTick++
+                                                            app.conversations.notify("已退出 Claude 账号")
+                                                        }
+                                                    },
+                                                    modifier = Modifier.weight(0.8f),
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (claudeAuthState?.shouldShowPanel == true) {
+                                        CliInteractiveAuthCard(
+                                            app = app,
+                                            agentId = "claude",
+                                            authState = claudeAuthState,
+                                            onCancel = { report("取消登录失败") { app.conversations.hub.cancelAuth("claude") } },
+                                            onDismiss = { app.conversations.hub.dismissAuthState("claude") },
                                         )
                                     }
                                 }
-                            }
-                            if (claudeAuthState?.shouldShowPanel == true) {
-                                CliInteractiveAuthCard(
-                                    app = app,
-                                    agentId = "claude",
-                                    authState = claudeAuthState,
-                                    onCancel = { report("取消登录失败") { app.conversations.hub.cancelAuth("claude") } },
-                                    onDismiss = { app.conversations.hub.dismissAuthState("claude") },
-                                )
-                            }
-                        }
-                        "token" -> {
-                            Text(
-                                if (settings.hasClaudeOauthToken) "已保存长效 OAuth Token" else "粘贴 claude setup-token 生成的 Token",
-                                style = SolTheme.typography.labelSmall,
-                                color = if (settings.hasClaudeOauthToken) G.success else G.inkMuted,
-                            )
-                            GaliaisTextField(
-                                value = claudeOauthInput,
-                                onValueChange = { claudeOauthInput = it.trim() },
-                                label = { Text("CLAUDE_CODE_OAUTH_TOKEN") },
-                                singleLine = true,
-                                shape = D.fieldShape,
-                                colors = galiaisTextFieldColors(),
-                                visualTransformation = PasswordVisualTransformation(),
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                PrimaryPillButton(
-                                    text = "保存 Token",
-                                    enabled = claudeOauthInput.isNotBlank(),
-                                    onClick = {
-                                        report("保存 Token 失败") {
-                                            app.settings.setClaudeOauthToken(claudeOauthInput)
-                                            claudeOauthInput = ""
-                                            app.conversations.notify("已加密保存 OAuth Token，新会话生效")
+                                "token" -> {
+                                    Text(
+                                        if (settings.hasClaudeOauthToken) "已保存长效 OAuth Token" else "粘贴 claude setup-token 生成的 Token",
+                                        style = SolTheme.typography.labelSmall,
+                                        color = if (settings.hasClaudeOauthToken) G.success else G.inkMuted,
+                                    )
+                                    GaliaisTextField(
+                                        value = claudeOauthInput,
+                                        onValueChange = { claudeOauthInput = it.trim() },
+                                        label = { Text("CLAUDE_CODE_OAUTH_TOKEN") },
+                                        singleLine = true,
+                                        shape = D.fieldShape,
+                                        colors = galiaisTextFieldColors(),
+                                        visualTransformation = PasswordVisualTransformation(),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        PrimaryPillButton(
+                                            text = "保存 Token",
+                                            enabled = claudeOauthInput.isNotBlank(),
+                                            onClick = {
+                                                report("保存 Token 失败") {
+                                                    app.settings.setClaudeOauthToken(claudeOauthInput)
+                                                    claudeOauthInput = ""
+                                                    app.conversations.notify("已加密保存 OAuth Token，新会话生效")
+                                                }
+                                            },
+                                        )
+                                        if (settings.hasClaudeOauthToken) {
+                                            SecondaryPillButton("删除 Token", danger = true, onClick = { app.settings.setClaudeOauthToken(null) })
                                         }
-                                    },
-                                )
-                                if (settings.hasClaudeOauthToken) {
-                                    SecondaryPillButton("删除 Token", danger = true, onClick = { app.settings.setClaudeOauthToken(null) })
+                                    }
                                 }
-                            }
-                        }
-                        else -> {
-                            Text(
-                                if (settings.hasClaudeKey) "已保存 Anthropic API Key" else "输入 Anthropic API Key",
-                                style = SolTheme.typography.labelSmall,
-                                color = if (settings.hasClaudeKey) G.success else G.inkMuted,
-                            )
-                            GaliaisTextField(
-                                value = claudeKey,
-                                onValueChange = { claudeKey = it.trim() },
-                                label = { Text("Anthropic API Key") },
-                                singleLine = true,
-                                shape = D.fieldShape,
-                                colors = galiaisTextFieldColors(),
-                                visualTransformation = PasswordVisualTransformation(),
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                PrimaryPillButton(
-                                    text = "保存密钥",
-                                    enabled = claudeKey.isNotBlank(),
-                                    onClick = {
-                                        report("保存失败") {
-                                            app.settings.setClaudeApiKey(claudeKey)
-                                            claudeKey = ""
-                                            app.conversations.notify("已保存，新会话生效")
-                                        }
-                                    },
-                                )
-                                if (settings.hasClaudeKey) SecondaryPillButton("删除密钥", danger = true, onClick = { app.settings.setClaudeApiKey(null) })
+                                else -> {
+                                    Text(
+                                        if (settings.hasClaudeKey) "已保存 Anthropic API Key" else "输入 Anthropic API Key",
+                                        style = SolTheme.typography.labelSmall,
+                                        color = if (settings.hasClaudeKey) G.success else G.inkMuted,
+                                    )
+                                    GaliaisTextField(
+                                        value = claudeKey,
+                                        onValueChange = { claudeKey = it.trim() },
+                                        label = { Text("Anthropic API Key") },
+                                        singleLine = true,
+                                        shape = D.fieldShape,
+                                        colors = galiaisTextFieldColors(),
+                                        visualTransformation = PasswordVisualTransformation(),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        PrimaryPillButton(
+                                            text = "保存密钥",
+                                            enabled = claudeKey.isNotBlank(),
+                                            onClick = {
+                                                report("保存失败") {
+                                                    app.settings.setClaudeApiKey(claudeKey)
+                                                    claudeKey = ""
+                                                    app.conversations.notify("已保存，新会话生效")
+                                                }
+                                            },
+                                        )
+                                        if (settings.hasClaudeKey) SecondaryPillButton("删除密钥", danger = true, onClick = { app.settings.setClaudeApiKey(null) })
+                                    }
+                                }
                             }
                         }
                     }
@@ -2184,8 +2191,8 @@ private fun ProviderPickerRow(label: String, currentId: String?, officialLabel: 
 internal fun ModelPickerRow(
     label: String, current: String?, options: List<ModelOption>, allowDefault: Boolean = true, onSelect: (String?) -> Unit,
 ) {
-    var open by remember { mutableStateOf(false) }
     val catalog = remember(options) { deduplicateModelOptions(options) }
+    var open by remember(catalog, allowDefault) { mutableStateOf(false) }
     val selectedId = current?.let { id -> catalog.selectedModel(id)?.id ?: id }
     val currentText = catalog.firstOrNull { it.id == selectedId }?.label ?: current ?: "引擎默认"
     Box {

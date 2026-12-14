@@ -110,6 +110,7 @@ fun LinuxEnvManagerScreen(
                     "running" -> Quad("运行中", StatusVisual.SUCCESS, G.success, G.successTint)
                     "installing" -> Quad("安装中", StatusVisual.RUNNING, G.accent, G.accentContainer)
                     "starting" -> Quad("启动中", StatusVisual.RUNNING, G.accent, G.accentContainer)
+                    "sleeping" -> Quad("休眠中", StatusVisual.STOPPED, G.inkMuted, G.surfaceSubtle)
                     "error" -> Quad("异常", StatusVisual.DANGER, G.danger, G.dangerTint)
                     else -> Quad("已停止", StatusVisual.STOPPED, G.inkMuted, G.surfaceSubtle)
                 }

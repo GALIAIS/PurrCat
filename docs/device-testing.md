@@ -1,18 +1,34 @@
 # Android device acceptance tests
 
-Build both APKs with `-PsolbraidDeviceAcceptance=true` for the full suite. Only the `.acceptance` target registers the test activity and frame runner. The `.design` build provides the gallery and icon catalog for manual review. Default optimized builds exclude both catalogs and the test host.
+Build both APKs with `-PgaliaisDeviceAcceptance=true` for the full suite. Only the `.acceptance` target registers the test activity and frame runner. The `.design` build provides the gallery and icon catalog for manual review. Default optimized builds exclude both catalogs and the test host.
 
 The instrumented chat tests run the production Compose screen, engine adapters, and approval response serializers on an Android device. Protocol fixtures supply Codex, Claude Code, and Antigravity events. A recording transport captures approval responses; these tests do not call model providers or execute Agent commands.
 
 The tests check the initially collapsed progress entry, manual expansion and collapse across updates, approval and active execution step placement above the composer, editable drafts, the on-screen keyboard, long approval content, approval queues, allow and deny responses, step advancement, and animated active steps. Completed or stopped execution steps become a collapsible output in their conversation turn and leave the composer area. The tests check that these outputs remain static and that the next turn does not inherit the previous dock. Unit tests cover local snapshot persistence and history restoration. The Codex cases check the mode menu, inherited plan mode, native plan review controls, and mode changes during a turn. Ordinary assistant messages remain text, including messages that describe a plan.
 
+`CodexGoalTest` checks the `/goal` command, native status and budget updates, retry after failure, and the order of goal and turn requests. It checks that an unloaded goal waits for confirmation and the selected model settings before resuming. It uses a recording transport on an isolated display. A goal must never send an extra user message or start a second turn. The suite also checks exact control commands, a negative clear acknowledgement and switching Persistent on supported models. A change during an active goal must reach both thread and turn settings.
+
+Run `python3 tools/regressions.py device-plan AsyncQuestionAcceptanceTest CodexGoalTest` for both isolated suites. The question tests compare the exact input sent to Codex with the rendered question, check that the answer appears once, and verify retry, draft preservation, skipped questions and history replay.
+
 Image acceptance tests use physical taps on the production chat screen for each Agent. They check absolute and relative file paths, file URIs, encoded filenames, Base64 images, remote images served on localhost, user attachments, compact Markdown image links, double-tap zoom, closing and back navigation, and retry after a missing file becomes available. These cases use generated image files and do not require an external image service.
 
 Activity acceptance tests check that commands, file reads, searches, edits and image tools are directly accessible in execution order, with independent expandable details and visible command failures. They also check that an output update preserves the expanded row and that a trace containing 250 commands only composes visible rows while allowing access to the last command.
 
+Run `AdaptiveAppearanceAcceptanceTest` with `ActivityRowsAcceptanceTest` and `ActivityStatusAcceptanceTest` to check command output. The tests cover report colors and counts, wrapped commands, copying the full output and the timeline boundary after entering a long draft. Verify that the scroll control stays horizontally centered while running, after completion and with a long draft. With delivery actions visible it sits above the bar, clear of the send icon and both actions.
+
 Activity status tests check changing reasoning summaries, current tool labels, text animation, approval pauses, and static completed or interrupted turns for all three Agents. The scroll control is checked for animated dots during a running turn, an arrow after completion, and working navigation in both states. Animation checks compare rendered frames with a controlled Compose clock.
 
+Run `python3 tools/regressions.py device-plan ProviderSwitchTest` on an isolated installation. The tests open the model picker from the chat composer inside the app’s window host. They check which window contains the model prompt, cancellation, manual input, busy states, retry, draft retention and the next turn. Codex and gateway replies are local fixtures. The separate `node tools/test-provider-parameters.mjs` test sends requests through the gateway to local HTTP endpoints after rebinding a thread.
+
+Run `python3 tools/regressions.py device-plan AgentReloadAcceptanceTest` on the isolated target. The chat tests cancel restart confirmation and queued work, then verify MCP pagination and forced skill discovery in the selected directory. They also check that a failed Claude MCP connection is reported even when plugin reload succeeded and that each request names the selected session. The recording transport never restarts a real daemon.
+
+For live coverage, use a separate acceptance installation in each runtime mode. Create two temporary profiles and a local MCP fixture. Keep a shell open, queue a restart while a request awaits approval, then finish the turn. Check that only the selected profile changes generation. Reopen an empty thread by ID and confirm that its draft and a paused goal survive. Modify a skill, verify the change notice and tool count, and repeat with a broken server. Check the original shell and sibling profile before removing the temporary resources.
+
 Reasoning effort tests use the Codex model catalog through a recording transport to check custom-provider capabilities, selection and persistence of `max` and `ultra`, preserved drafts, and the effort sent in a turn request. Model picker cases cover a long catalog, the visible current model, expandable advanced parameters, and a failed catalog refresh that preserves previously loaded capabilities.
+
+## Agent clones and Linux environments
+
+Run `CloneEnvironmentAcceptanceTest` in the isolated acceptance app. It covers the Pi suite selector, failed local imports and stale edits. For live checks use disposable environments and accounts. Verify Root and PRoot separately. Create two clones of the same engine, change the provider and instructions in one, restart it and check the other. Open the bound terminal from session details and verify its environment ID. Export a snapshot with a sentinel on a shared mount and confirm that the sentinel is absent from the archive. Stop services, restore the snapshot and remove only the test environment.
 
 ## Component library and workspace
 
@@ -23,6 +39,8 @@ Reasoning effort tests use the Codex model catalog through a recording transport
 `WorkspaceLayoutAcceptanceTest` opens the file browser, an empty terminal and an editor on a temporary file. These tests require no login or live terminal session.
 
 ## Tabs and predictive back
+
+`PageMotionTest` checks nested page reversals, physical back edges, commit without replay and conversation route transitions using local test content. Use `python3 tools/regressions.py device-plan FilesScreenTest PageMotionTest RoleRouteAndDeletionTest#deletingAFileKeepsItsSiblingAndCurrentDirectory` for the isolated batch.
 
 `MotionAcceptanceTest` drives the production tab controls, route host, file browser and component gallery. It checks retained pages and short-lived forms at the start, midpoint and end of a tab change. It also checks list position, touch isolation, adjacent and distant indicator movement, clipped labels and both layout directions. Back events come from the activity dispatcher. The test measures the revealed page at several progress values, reverses and cancels, checks completed navigation and sends a fast flick within a single frame. It also checks reduced motion and file history.
 
@@ -52,12 +70,20 @@ Use an isolated application ID to keep the installed application and its data in
 
 ```sh
 bash gradlew :app:assembleDebug :app:assembleDebugAndroidTest \
-  -PsolbraidDeviceAcceptance=true -PsolbraidAbis=arm64-v8a
+  -PgaliaisDeviceAcceptance=true -PgaliaisAbis=arm64-v8a
 adb install -r app/build/outputs/apk/debug/app-arm64-v8a-debug.apk
 adb install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 ```
 
 Use `x86_64` instead for a matching device or emulator. Other build requirements are described in [building.md](building.md).
+
+## Host control and chat layout
+
+Run `python3 tools/regressions.py device-plan ChatAcceptanceTest DelegationAcceptanceTest` on a separate acceptance build. The Codex fixture replays a restored tool call and the current tool call. Each must produce exactly one hub request and one success response. No real Android command runs in this fixture.
+
+Review the narrow layout with enlarged text, both color schemes and the keyboard open. Check the parent action, approval count, current step, completed fraction, model label and pause button. The generated step title should be absent. Keep real plan notes visible. A zero context reading must have an empty track. Verify the assistant can still navigate back and the draft survives approval.
+
+In an isolated installation compare the Linux runtime label with Android command status. With system commands disabled, in independent display mode or during an emergency stop, the command status must be unavailable. Leave the user's stop state and permissions untouched. Record any untested drivers.
 
 ## Android archive parsing
 
@@ -95,9 +121,11 @@ adb shell am instrument -w -e class "$suite.ToolImagePreviewTest" "$runner"
 
 - The first test boots with zero Agents, writes and reads text and binary files, runs commands, searches a project and checks Git status. Add `-e expected claude,codex` to verify a specified set of existing installations. Add `-e disconnect true` with Claude installed to simulate a lost channel, verify the workspace remains usable and reload Claude.
 - `ConversationForkTest` uses a secondary display and local protocol fixtures. It opens a saved copy from the list, copies a completed turn from the reply actions, checks attachment access after source removal, and samples both list edges during a drag.
-- `ChatTopEdgeTest` compares the top 10 dp of the chat with composer blur off and on, both at the latest message and after scrolling back. It uses a secondary display with light, dark and simulated streaming states. On Android 13 and higher it also checks the effect behind the composer for completed replies. The test saves crops and pixel counts in `device-acceptance/chat-top-*`.
-- `BackdropImportAcceptanceTest` checks image import, orientation, transparency and failed replacements. On a secondary display it compares the top edge of each tab with the same full-screen backdrop, using fixed insets for floating and docked navigation.
-- `MaintenanceStoreTest` checks concurrent claims, revision conflicts, recovery and shared budgets in SQLite.
+- `ChatTopEdgeTest` compares the top 10 dp and bottom 20 dp of the chat with the composer shadow off and on at the latest message and after scrolling back. It excludes the animated button from the lower sample and moves the same text to the lower edge to detect a fixed gradient. It runs on a secondary display in light, dark and simulated streaming states. On Android 13 and higher it also checks that the shadow changes pixels inside the composer for completed replies. Find crops and pixel counts under `device-acceptance/chat-top-*` and `device-acceptance/chat-bottom-*`.
+- `BackdropImportAcceptanceTest` checks image import, orientation, transparency and failed replacements. On a secondary display it compares the top edge of each tab with the same full-screen backdrop, using fixed insets for floating and docked navigation. It checks the mode selector, bubble content and standalone settings scaffold. During predictive back, a blue marker on the previous page must appear only in the exposed strip. The test covers both edges, reversal, cancellation, commit, reduced motion and a narrow RTL layout with nested pages.
+- Use `python3 tools/regressions.py device-plan --live-runtime SuperAgentDeliveryTest` for the live PRoot batch. The link test moves one page referenced from two documents, associates a local report, opens the board, reads the exported ZIP in memory and rejects export after the target advances. It leaves the Android document picker and external storage providers untested. Check that the device has cooled down before the batch.
+- The same live batch runs a pinned Node test against a two-file snapshot. It rejects an untrusted project and an unbound plan, ignores dirty files, observes a real assertion failure and a repaired commit, then verifies that replacing the test stops the plan. This batch needs no model credentials. Run the [optional provider test](super-agent-testing.md#可选的真实模型验证) separately.
+- `MaintenanceStoreTest` checks concurrent claims, revision conflicts, recovery and shared budgets in SQLite. It reopens a custom plan, verifies the pending JobScheduler time and checks that eight authorized rounds cannot admit a ninth. A separate unlimited plan must still stop at the shared project budget and after revocation.
 - Add `-e systemSchedule true` to the delivery test on a charging device. The test temporarily fills the execution slots in the acceptance app. After the one-minute retry delay, it waits up to three minutes for a real JobScheduler callback, checks the recorded source and commit, and verifies that the next wakeup is scheduled and then cancelled. Do not force a job or simulate battery state. The test runner writes its result to the acceptance app's external files directory under `device-acceptance/result.json`.
 - `SuperAgentDeliveryTest` creates a local Git fixture, checks it through Node in PRoot, changes the files after verification, and attempts delivery through the actual dialog. It checks that the late edit is retained and only a freshly verified candidate reaches the target. No installed Agent or credentials are required.
 - `AgentChooserTest` uses a secondary display on Android 12 or later to open the chooser from the home screen, check all four install buttons and cancel each confirmation. Run this on a fresh environment without download caches.
@@ -153,7 +181,7 @@ The frame test launches an Activity on the system clock, warms the gallery, inje
 
 ### Reproducible catalog scrolling
 
-Keep the device, runner, build flags, compilation mode and motion settings constant when comparing layouts. The AndroidX runner loads a second APK. Its timing can differ substantially from the standalone platform runner even with the same target APK. Use the standalone runner on both builds for performance comparisons and the AndroidX runner for UI regression tests. For the isolated ARM64 AOT variant append `-PsolbraidAot=true` to the build command above. Record whether R8 was enabled. The following optional command fully compiles **only the isolated app** for a controlled benchmark. A normal install may instead use the shipped baseline profile, a local profile, or JIT.
+Keep the device, runner, build flags, compilation mode and motion settings constant when comparing layouts. The AndroidX runner loads a second APK. Its timing can differ substantially from the standalone platform runner even with the same target APK. Use the standalone runner on both builds for performance comparisons and the AndroidX runner for UI regression tests. For the isolated ARM64 AOT variant append `-PgaliaisAot=true` to the build command above. Record whether R8 was enabled. The following optional command fully compiles **only the isolated app** for a controlled benchmark. A normal install may instead use the shipped baseline profile, a local profile, or JIT.
 
 ```sh
 adb shell cmd package compile -m speed -f com.galiais.agent.acceptance
@@ -172,11 +200,11 @@ done
 node tools/catalog-frames.mjs samples/frames-*.tsv
 ```
 
-For a standalone measurement, build **only the isolated target** using the command below. Omit `-PsolbraidR8=true` to measure the unminified target with the same runner. Omit the `cmd package compile` step for a fresh-install series and record the actual dexopt status before and after sampling. Its instrumentation and catalog are compiled together. This keeps AndroidX Test from calling APIs that R8 removed or rewrote. Run the full UI suite separately on the non-minified isolated build. Do not use a standalone frame run as a functional test result.
+For a standalone measurement, build **only the isolated target** using the command below. Omit `-PgaliaisR8=true` to measure the unminified target with the same runner. Omit the `cmd package compile` step for a fresh-install series and record the actual dexopt status before and after sampling. Its instrumentation and catalog are compiled together. This keeps AndroidX Test from calling APIs that R8 removed or rewrote. Run the full UI suite separately on the non-minified isolated build. Do not use a standalone frame run as a functional test result.
 
 ```sh
 bash gradlew :app:assembleDebug :app:verifyDebugRuntimePackage \
-  -PsolbraidAbis=arm64-v8a -PsolbraidDeviceAcceptance=true -PsolbraidAot=true -PsolbraidR8=true
+  -PgaliaisAbis=arm64-v8a -PgaliaisDeviceAcceptance=true -PgaliaisAot=true -PgaliaisR8=true
 adb install -r app/build/outputs/apk/debug/app-arm64-v8a-debug.apk
 adb shell cmd package compile -m speed -f com.galiais.agent.acceptance
 mkdir -p optimized

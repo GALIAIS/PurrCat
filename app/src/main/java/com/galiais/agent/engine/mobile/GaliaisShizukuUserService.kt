@@ -31,7 +31,7 @@ internal fun parseShizukuSentinelExitCode(line: String, marker: String): Int? {
  * - 大二进制流命令（`execToFd`，如截屏 PNG）经 FD 管道零拷贝传输，规避 Android Binder 1MB 事务缓冲上限。
  */
 @Keep
-class SolbraidShizukuUserService : ISolbraidShizukuService.Stub() {
+class GaliaisShizukuUserService : IGaliaisShizukuService.Stub() {
     private data class ActiveFdExec(
         val proc: java.lang.Process,
         val wrapperPid: Int,
@@ -266,7 +266,7 @@ class SolbraidShizukuUserService : ISolbraidShizukuService.Stub() {
             for (attempt in 0..1) {
                 var timer: ScheduledFuture<*>? = null
                 val timedOut = AtomicBoolean(false)
-                val marker = "__SOLBRAID_SHIZUKU_END_${UUID.randomUUID().toString().replace("-", "")}__"
+                val marker = "__GALIAIS_SHIZUKU_END_${UUID.randomUUID().toString().replace("-", "")}__"
                 try {
                     ensurePersistentShellLocked()
                     val proc = shellProcess!!
@@ -283,9 +283,9 @@ class SolbraidShizukuUserService : ISolbraidShizukuService.Stub() {
                     try {
                         w.write("(\n")
                         w.write(cmd)
-                        w.write("\n)\n__solbraid_ec=\$?\nprintf '\\n%s:%d\\n' '")
+                        w.write("\n)\n__galiais_ec=\$?\nprintf '\\n%s:%d\\n' '")
                         w.write(marker)
-                        w.write("' \"\$__solbraid_ec\"\n")
+                        w.write("' \"\$__galiais_ec\"\n")
                         w.flush()
                         commandDispatched = true
                     } catch (writeErr: Exception) {

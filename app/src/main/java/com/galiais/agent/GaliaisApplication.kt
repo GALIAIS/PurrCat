@@ -162,7 +162,7 @@ class GaliaisApplication : Application() {
         if (!ceInitialized.compareAndSet(false, true)) return
         cleanupStaleLeases()
         // 后台异步修剪超额文件预览暂存与过期临时包，避免阻塞冷启动同时根治 cache/file-viewer 失控膨胀
-        kotlin.concurrent.thread(start = true, isDaemon = true, name = "solbraid-cache-prune") {
+        kotlin.concurrent.thread(start = true, isDaemon = true, name = "galiais-cache-prune") {
             runCatching { LinuxRuntime.pruneTransientAppCaches(this@GaliaisApplication) }
             runCatching {
                 com.galiais.agent.ui.SyntaxHighlight.reloadCustomGrammars(
@@ -175,6 +175,7 @@ class GaliaisApplication : Application() {
         }
         // 原生 Root / PRoot 模式已脱离旧 QEMU 方案，不再冷启动常驻 VmNetworkBroker 线程与抽象 Socket。
         runtime.bind()
+        if (settings.state.value.linuxEnvs.any { it.backup.enabled }) linuxEnvs.toString()
         conversations.toString() // 立即开始订阅运行服务事件
         dynamicIsland.toString() // 启动灵动岛 / 实时更新协调器
         appScope.launch {

@@ -69,7 +69,7 @@ func (a *DesktopAgent) handleUsbHello(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("cache-control", "no-store")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"ok":                  true,
-		"magic":               "SOLBRAID_USB_V1",
+		"magic":               "GALIAIS_USB_V1",
 		"id":                  sanitizeHostID(host),
 		"name":                host,
 		"hostname":            host,
@@ -118,9 +118,9 @@ func (a *DesktopAgent) handlePairUI(w http.ResponseWriter, r *http.Request) {
 				label = d.Serial
 			}
 			badge := "已连接"
-			if d.SolbraidRunning && d.Reversed {
+			if d.GaliaisRunning && d.Reversed {
 				badge = "PurrCat 运行中 · USB 直连就绪"
-			} else if d.SolbraidInstalled && d.Reversed {
+			} else if d.GaliaisInstalled && d.Reversed {
 				badge = "已安装 PurrCat · 通道就绪"
 			} else if d.Reversed {
 				badge = "USB 通道已建立"

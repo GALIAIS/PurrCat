@@ -1,5 +1,6 @@
 package com.galiais.agent.engine.server
 
+import com.galiais.agent.engine.PREVIOUS_NAMESPACE
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
@@ -59,7 +60,7 @@ internal fun digest(value: String): ByteArray = MessageDigest.getInstance("SHA-2
 internal fun File.inside(root: File) = toPath().startsWith(root.toPath())
 internal fun atomicFile(target: File, write: (File) -> Unit) {
     val parent = requireNotNull(target.absoluteFile.parentFile)
-    val temp = Files.createTempFile(parent.toPath(), ".solbraid-stage-", ".tmp").toFile()
+    val temp = Files.createTempFile(parent.toPath(), ".galiais-stage-", ".tmp").toFile()
     try {
         write(temp)
         Files.move(temp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
@@ -100,7 +101,7 @@ private fun McpServerConfig.validated(): McpServerConfig {
 
 internal fun isProtected(file: File): Boolean {
     val p = file.path
-    if (file.toPath().any { it.toString().startsWith(".solbraid-stage-") }) return true
+    if (file.toPath().any { it.toString().startsWith(".galiais-stage-") || it.toString().startsWith(".$PREVIOUS_NAMESPACE-stage-") }) return true
     if (listOf("/proc", "/sys", "/dev", "/data/misc/keystore").any { file.inside(File(it)) }) return true
     return Regex("""^/data/(?:data|user(?:_de)?/\d+)/com\.galiais\.agent(?:\.acceptance)?/(?:shared_prefs|databases|no_backup|files/(?:mcp-tokens\.json|mobile-server))(?:/|$)""").containsMatchIn(p)
 }

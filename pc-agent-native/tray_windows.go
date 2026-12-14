@@ -262,7 +262,7 @@ func (t *TrayController) runMessageLoop(ready chan<- bool) {
 	defer close(t.doneCh)
 
 	hInst, _, _ := pGetModuleHandleW.Call(0)
-	className, _ := syscall.UTF16PtrFromString("SolbraidDesktopTrayWindowClass")
+	className, _ := syscall.UTF16PtrFromString("GaliaisDesktopTrayWindowClass")
 	tbName, _ := syscall.UTF16PtrFromString("TaskbarCreated")
 	tbMsg, _, _ := pRegisterWindowMessageW.Call(uintptr(unsafe.Pointer(tbName)))
 	t.wmTaskbarCreate = uint32(tbMsg)
@@ -300,8 +300,8 @@ func (t *TrayController) runMessageLoop(ready chan<- bool) {
 		return
 	}
 
-	t.iconIdle = createSolbraidTrayIcon(false)
-	t.iconConnected = createSolbraidTrayIcon(true)
+	t.iconIdle = createGaliaisTrayIcon(false)
+	t.iconConnected = createGaliaisTrayIcon(true)
 	if t.iconIdle == 0 {
 		t.iconIdle, _, _ = pLoadIconW.Call(0, idiApplication)
 	}
@@ -456,9 +456,9 @@ func (t *TrayController) showContextMenu() {
 			if name == "" {
 				name = d.Serial
 			}
-			if d.SolbraidRunning && d.Reversed {
+			if d.GaliaisRunning && d.Reversed {
 				labels = append(labels, name+" · PurrCat 运行中")
-			} else if d.SolbraidInstalled && d.Reversed {
+			} else if d.GaliaisInstalled && d.Reversed {
 				labels = append(labels, name+" · 已就绪")
 			} else if d.Reversed {
 				labels = append(labels, name+" · USB 通道已通")
@@ -628,9 +628,9 @@ func trayWriteClipboardText(text string) error {
 	return nil
 }
 
-// createSolbraidTrayIcon synthesizes a crisp 32x32 terracotta rounded-square tray icon
+// createGaliaisTrayIcon synthesizes a crisp 32x32 terracotta rounded-square tray icon
 // with a "P" monogram and optional live green connection dot, requiring zero external .ico files.
-func createSolbraidTrayIcon(usbConnected bool) uintptr {
+func createGaliaisTrayIcon(usbConnected bool) uintptr {
 	const size = 32
 	var bi trayBitmapInfo
 	bi.BmiHeader.BiSize = uint32(unsafe.Sizeof(bi.BmiHeader))

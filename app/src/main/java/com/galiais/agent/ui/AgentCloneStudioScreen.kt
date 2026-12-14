@@ -78,7 +78,7 @@ fun AgentCloneStudioScreen(
             verticalArrangement = Arrangement.spacedBy(D.space(10.dp)),
         ) {
             item(key = "base-header") {
-                SectionHeader(title = "基础三 Agent") {
+                SectionHeader(title = "内置 Agent") {
                     TagPill("只读基准", fg = G.success, bg = G.successTint)
                 }
             }
@@ -117,7 +117,7 @@ fun AgentCloneStudioScreen(
             item(key = "quick-actions") {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     PrimaryPillButton(
-                        text = "克隆三 Agent 套装",
+                        text = "创建分身套装",
                         icon = GaliaisIcons.Layers,
                         onClick = { createSuiteMode = true; createBaseId = "claude" },
                         modifier = Modifier.weight(1f),

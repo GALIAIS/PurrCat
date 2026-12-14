@@ -9,7 +9,7 @@ import {resolveCliInstallation, bundledCliInstallation, cliPathDirectories} from
 import {readDownloadNetwork, downloadEnvironment} from "./download-network.mjs";
 import {RemoteEndpointStore} from "./native-remote-bridges.mjs";
 import {
-  readAgentControlProfileSync,
+  readLaunchControlSync,
   applyRuntimeEnvOverrides,
   buildCodexLaunchArgs,
   applyCodexRpcOverrides,
@@ -122,10 +122,12 @@ const CHANNELS = {
   } : {}),
 };
 
-const PROFILE_CHANNEL_RE = /^(codex|claude):([a-z0-9][a-z0-9_-]{1,31})$/;
+const PROFILE_CHANNEL_RE = /^(codex|claude):((?:cx|cc|cl)_[a-z0-9_-]{1,29})$/;
 
 function isValidChannel(channel) {
-  return Object.hasOwn(CHANNELS, channel) || PROFILE_CHANNEL_RE.test(String(channel || ""));
+  if (Object.hasOwn(CHANNELS, channel)) return true;
+  const match = PROFILE_CHANNEL_RE.exec(channel);
+  return !!match && (match[1] === "codex" ? match[2].startsWith("cx_") : /^(cc|cl)_/.test(match[2]));
 }
 
 function safeChannelFileKey(channel) {
@@ -198,7 +200,7 @@ async function resolveCodexChannelSpec() {
 export async function acquireStartupLock(lockPath, timeoutMs = 8000) {
   const dir = fs.statSync(path.dirname(lockPath), {bigint: true});
   const id = createHash("sha256").update([dir.dev, dir.ino, path.basename(lockPath)].join("/")).digest("hex");
-  const address = "\0solbraid-mux-" + id;
+  const address = "\0galiais-mux-" + id;
   const deadline = Date.now() + timeoutMs;
   while (true) {
     const lock = net.createServer(socket => socket.destroy());
@@ -217,21 +219,26 @@ async function resolveChannelSpec(channel) {
   if (channel === "codex") return {...(await resolveCodexChannelSpec()), controlAgentId: "codex"};
   if (Object.hasOwn(CHANNELS, channel)) return CHANNELS[channel];
   const m = PROFILE_CHANNEL_RE.exec(String(channel || ""));
-  if (!m) throw new Error(`Unsupported mux channel: ${channel}`);
+  if (!m || !isValidChannel(channel)) throw new Error(`Unsupported mux channel: ${channel}`);
   const [, baseEngine, profileId] = m;
-  const profilesRoot = process.env.SOLBRAID_PROFILES_ROOT || "/opt/solbraid-profiles";
+  const profilesRoot = process.env.GALIAIS_PROFILES_ROOT || "/opt/galiais-profiles";
   const profileRoot = path.join(profilesRoot, profileId);
+  if (fs.realpathSync(profileRoot) !== profileRoot) throw new Error("分身目录无效");
+  const directory = name => {
+    const dir = path.join(profileRoot, name);
+    try { fs.mkdirSync(dir, {mode: 0o700}); }
+    catch (err) { if (err.code !== "EEXIST") throw err; }
+    if (!fs.lstatSync(dir).isDirectory()) throw new Error("分身配置目录无效");
+    return dir;
+  };
   if (baseEngine === "codex") {
     const baseSpec = await resolveCodexChannelSpec();
-    const codexHome = path.join(profileRoot, "codex");
-    const virtualHome = path.join(profileRoot, "home");
-    fs.mkdirSync(codexHome, {recursive: true, mode: 0o700});
-    fs.mkdirSync(virtualHome, {recursive: true, mode: 0o700});
-    return {...baseSpec, controlAgentId: profileId, extraEnv: {CODEX_HOME: codexHome, HOME: virtualHome, SOLBRAID_PROFILE_ID: profileId, SOLBRAID_PROFILE_ROOT: profileRoot}};
+    const codexHome = directory("codex");
+    const virtualHome = directory("home");
+    return {...baseSpec, controlAgentId: profileId, extraEnv: {CODEX_HOME: codexHome, HOME: virtualHome, GALIAIS_PROFILE_ID: profileId, GALIAIS_PROFILE_ROOT: profileRoot}};
   }
-  const claudeConfigDir = path.join(profileRoot, "claude");
-  fs.mkdirSync(claudeConfigDir, {recursive: true, mode: 0o700});
-  return {...CHANNELS.claude, extraEnv: {CLAUDE_CONFIG_DIR: claudeConfigDir, SOLBRAID_PROFILE_ID: profileId, SOLBRAID_PROFILE_ROOT: profileRoot}};
+  const claudeConfigDir = directory("claude");
+  return {...CHANNELS.claude, controlAgentId: profileId, extraEnv: {CLAUDE_CONFIG_DIR: claudeConfigDir, GALIAIS_PROFILE_ID: profileId, GALIAIS_PROFILE_ROOT: profileRoot}};
 }
 
 async function runDaemon(channel) {
@@ -495,11 +502,12 @@ async function runDaemon(channel) {
     let effectiveArgs = Array.isArray(spec.args) ? [...spec.args] : [];
     const effectiveEnv = {...childEnv};
     if (spec.controlAgentId) {
-      const ctrl = readAgentControlProfileSync(spec.controlAgentId, {home: HOME});
+      const ctrl = readLaunchControlSync(spec.controlAgentId, {home: HOME});
       if (effectiveArgs.includes("app-server")) {
         effectiveArgs = buildCodexLaunchArgs(effectiveArgs, ctrl);
       }
       applyRuntimeEnvOverrides(effectiveEnv, ctrl);
+      Object.assign(effectiveEnv, spec.extraEnv);
     }
     const proc = spawn(spec.cmd, effectiveArgs, {
       cwd,
@@ -675,6 +683,12 @@ async function runDaemon(channel) {
       let msg;
       try { msg = JSON.parse(line); } catch { return; }
 
+      // A detached client must not take over the session just to check for work.
+      if (msg.method === "galiais/reloadState" && socket !== activeClient) {
+        const busy = activeTurn || pendingServerReqs.size > 0 || recovering || terminating || !!activeClient;
+        socket.end(JSON.stringify({pid:process.pid, channel, busy}) + "\n");
+        return;
+      }
       // 连通性探测不接管会话；只有正式握手才能替换当前客户端。
       if (msg.method === "initialize" && Object.hasOwn(msg, "id")) {
         if (activeClient && activeClient !== socket && !activeClient.destroyed) activeClient.destroy();
@@ -720,7 +734,7 @@ async function runDaemon(channel) {
         }
         syncGuardWakeLock();
         if (Object.hasOwn(msg, "id")) {
-          sendClient(socket, JSON.stringify({id: msg.id, result: {activeTurn, screenOff, appForeground, guardLockActive}}));
+          sendClient(socket, JSON.stringify({id: msg.id, result: {activeTurn, pendingRequests:pendingServerReqs.size, generation:cachedInitResult?.galiaisGeneration, screenOff, appForeground, guardLockActive}}));
         }
         return;
       }
@@ -768,8 +782,9 @@ async function runDaemon(channel) {
       if (channel === "gateway" && msg.method === "providers/sync" && Object.hasOwn(msg, "id")) {
         gatewaySyncRequests.set(String(msg.id), msg.params);
       }
-      if (spec.controlAgentId && (msg.method === "thread/start" || msg.method === "thread/resume" || msg.method === "turn/start")) {
-        const ctrl = readAgentControlProfileSync(spec.controlAgentId, {home: HOME});
+      if ((spec.controlAgentId === "codex" || spec.controlAgentId?.startsWith("cx_")) && (msg.method === "thread/start" || msg.method === "thread/resume" ||
+          msg.method === "turn/start" || msg.method === "thread/settings/update")) {
+        const ctrl = readLaunchControlSync(spec.controlAgentId, {home: HOME});
         const config = msg.params?.config;
         if (spec.controlAgentId.startsWith("cx_") && config && typeof config === "object") {
           for (const [key, value] of Object.entries(config)) {
@@ -875,7 +890,26 @@ async function runDaemon(channel) {
   }
 }
 
-async function stopChannelDaemon(channel) {
+async function detachedDaemonBusy(sockPath, channel, pid) {
+  const socket = net.createConnection(sockPath);
+  try {
+    socket.setTimeout(2000, () => socket.destroy(new Error("未收到后台任务状态")));
+    socket.write('{"method":"galiais/reloadState"}\n');
+    let reply = "";
+    for await (const chunk of socket) {
+      reply += chunk;
+      if (reply.length > 1024) throw new Error("后台状态无效");
+      if (reply.includes("\n")) break;
+    }
+    const state = JSON.parse(reply);
+    if (state.pid !== pid || state.channel !== channel || typeof state.busy !== "boolean") {
+      throw new Error("无法核对后台进程身份");
+    }
+    return state.busy;
+  } finally { socket.destroy(); }
+}
+
+async function stopChannelDaemon(channel, onlyIdle = false) {
   const sockPath = sockPathFor(channel);
   const pidFile = metaPathFor(channel, "pid");
   const metaFiles = [sockPath, pidFile, metaPathFor(channel, "generation"), metaPathFor(channel, "sha256")];
@@ -884,7 +918,7 @@ async function stopChannelDaemon(channel) {
       try { fs.unlinkSync(file); } catch (error) { if (error.code !== "ENOENT") throw error; }
     }
   };
-  const socketAlive = await canConnect(sockPath).catch(() => false);
+  const socketAlive = await canConnect(sockPath);
   if (!fs.existsSync(pidFile)) {
     if (socketAlive) throw new Error(`${channel} 缺少进程身份，未关闭`);
     unlinkAll();
@@ -916,6 +950,10 @@ async function stopChannelDaemon(channel) {
   if (!isOurDaemon) {
     if (!socketAlive) { unlinkAll(); return; }
     throw new Error(`${channel} 进程身份已变化，未发送信号`);
+  }
+  if (present && onlyIdle) {
+    if (!socketAlive) throw new Error("无法确认后台进程是否空闲");
+    if (await detachedDaemonBusy(sockPath, channel, pid)) return false;
   }
   if (present) {
     try { process.kill(pid, "SIGTERM"); } catch (e) { if (e.code !== "ESRCH") throw e; }
@@ -1027,7 +1065,22 @@ async function runProxy(channel) {
 }
 
 async function stopAllDaemons() {
+  // Profile daemons outlive their UI connections, including across host restarts.
+  const files = await fs.promises.readdir(MUX_DIR).catch(error => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  });
+  const profiles = new Set();
+  for (const file of files) {
+    const match = /^(codex|claude)-([a-z0-9_-]+)\.(?:pid|sock)$/.exec(file);
+    if (!match) continue;
+    const channel = match[1] + ":" + match[2];
+    if (isValidChannel(channel)) profiles.add(channel);
+  }
   const failures = [];
+  await Promise.all([...profiles].map(async channel => {
+    try { await stopChannelDaemon(channel); } catch (error) { failures.push(error.message); }
+  }));
   for (const channel of ["agent-hub", "claude", "codex", "gateway"]) {
     try {
       await stopChannelDaemon(channel);
@@ -1042,12 +1095,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     stopAllDaemons().catch(error => { process.stderr.write(error.message + "\n"); process.exitCode = 1; });
   } else if (args[0] === "--stop" && args[1]) {
     const ch = args[1];
-    if (!Object.hasOwn(CHANNELS, ch)) {
-      process.stderr.write(`Unsupported mux channel: ${ch}\n`);
-      process.exitCode = 1;
-    } else {
-      stopChannelDaemon(ch).catch(error => { process.stderr.write(error.message + "\n"); process.exitCode = 1; });
-    }
+    stopChannelDaemon(ch).catch(error => { process.stderr.write(error.message + "\n"); process.exitCode = 1; });
+  } else if (args[0] === "--stop-idle" && args[1]) {
+    stopChannelDaemon(args[1], true).then(stopped => {
+      if (stopped === false) process.stdout.write("busy\n");
+    }).catch(error => { process.stderr.write(error.message + "\n"); process.exitCode = 1; });
   } else if (args[0] === "--daemon") {
     runDaemon(args[1]).catch(err => {
       process.stderr.write((err?.message || String(err)) + "\n");

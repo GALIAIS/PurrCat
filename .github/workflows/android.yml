@@ -109,7 +109,7 @@ jobs:
           packages: 'platforms;android-36 build-tools;36.0.0'
       - name: 下载 arm64 构建输入
         env:
-          COMPONENTS_URL: ${{ vars.SOLBRAID_COMPONENTS_URL }}
+          COMPONENTS_URL: ${{ vars.GALIAIS_COMPONENTS_URL || vars.SOLBRAID_COMPONENTS_URL }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
@@ -123,21 +123,26 @@ jobs:
       - name: 构建并校验 arm64 Release APK
         id: package
         env:
-          KEYSTORE_BASE64: ${{ secrets.SOLBRAID_RELEASE_KEYSTORE_BASE64 }}
-          SIGNING_PROPERTIES: ${{ secrets.SOLBRAID_RELEASE_SIGNING_PROPERTIES }}
+          KEYSTORE_BASE64: ${{ secrets.GALIAIS_RELEASE_KEYSTORE_BASE64 || secrets.SOLBRAID_RELEASE_KEYSTORE_BASE64 }}
+          SIGNING_PROPERTIES: ${{ secrets.GALIAIS_RELEASE_SIGNING_PROPERTIES || secrets.SOLBRAID_RELEASE_SIGNING_PROPERTIES }}
         run: |
-          : "${KEYSTORE_BASE64:?缺少 SOLBRAID_RELEASE_KEYSTORE_BASE64}"
-          : "${SIGNING_PROPERTIES:?缺少 SOLBRAID_RELEASE_SIGNING_PROPERTIES}"
+          : "${KEYSTORE_BASE64:?缺少 GALIAIS_RELEASE_KEYSTORE_BASE64}"
+          : "${SIGNING_PROPERTIES:?缺少 GALIAIS_RELEASE_SIGNING_PROPERTIES}"
           umask 077
-          signing_dir=$(mktemp -d "$RUNNER_TEMP/solbraid-signing.XXXXXX")
+          signing_dir=$(mktemp -d "$RUNNER_TEMP/galiais-signing.XXXXXX")
           trap 'rm -f -- "$signing_dir/release.keystore" "$signing_dir/release.properties"; rmdir -- "$signing_dir"' EXIT
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$signing_dir/release.keystore"
           printf '%s\nstoreFile=%s\n' "$SIGNING_PROPERTIES" "$signing_dir/release.keystore" > "$signing_dir/release.properties"
           unset KEYSTORE_BASE64 SIGNING_PROPERTIES
-          export SOLBRAID_RELEASE_SIGNING_PROPERTIES="$signing_dir/release.properties"
+          export GALIAIS_RELEASE_SIGNING_PROPERTIES="$signing_dir/release.properties"
+          abi_flag=-PgaliaisAbis=arm64-v8a
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] && ! grep -q 'galiaisAbis' app/build.gradle.kts; then
+            export SOLBRAID_RELEASE_SIGNING_PROPERTIES="$GALIAIS_RELEASE_SIGNING_PROPERTIES"
+            abi_flag=-PsolbraidAbis=arm64-v8a
+          fi
           # 单测和打包复用同一份 Release 编译结果。
           bash gradlew :app:testReleaseUnitTest :app:assembleRelease \
-            -Pandroid.onlyEnableUnitTestForTheTestedBuildType=false -PsolbraidAbis=arm64-v8a \
+            -Pandroid.onlyEnableUnitTestForTheTestedBuildType=false "$abi_flag" \
             --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8' --stacktrace --console=plain
           # Older tags may predate the repository regression checker.
           if [[ "$GITHUB_EVENT_NAME" == push || -f tools/regressions.py ]]; then

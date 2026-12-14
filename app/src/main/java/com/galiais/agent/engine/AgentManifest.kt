@@ -502,7 +502,9 @@ fun AgentProfile.toManifest(): AgentManifest {
         baseEngineId = baseEngineId,
         profileId = id,
         launch = base.launch.copy(
-            args = base.launch.args + extraCliArgs,
+            args = base.launch.args + extraCliArgs + if (baseEngineId == "pi" && systemPromptPrefix.isNotBlank()) {
+                listOf("--append-system-prompt", systemPromptPrefix)
+            } else emptyList(),
             env = base.launch.env + extraEnv,
         ),
     )
@@ -525,11 +527,11 @@ object AgentCatalog {
 
     fun isClonedProfile(id: String): Boolean =
         id !in setOf("codex", "claude", "antigravity", "pi") &&
-            (profileOf(id) != null || id.startsWith("cx_") || id.startsWith("cc_") || id.startsWith("ag_") || id.startsWith("pi_"))
+            (profileOf(id) != null || id.startsWith("cx_") || id.startsWith("cc_") || id.startsWith("cl_") || id.startsWith("ag_") || id.startsWith("pi_"))
 
     fun baseEngineOf(id: String): String = profileOf(id)?.baseEngineId ?: when {
         id.startsWith("cx_") -> "codex"
-        id.startsWith("cc_") -> "claude"
+        id.startsWith("cc_") || id.startsWith("cl_") -> "claude"
         id.startsWith("ag_") -> "antigravity"
         id.startsWith("pi_") -> "pi"
         else -> id

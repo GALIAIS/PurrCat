@@ -10,9 +10,9 @@ data class ConversationKey(val engine: EngineKind, val id: String) {
         "${engine.id}/${java.net.URLEncoder.encode(id, "UTF-8").replace("+", "%20")}"
     }
 
-    /** 完整唯一会话链接，例如 `solbraid://session/antigravity/<id>`（兼容旧链接与完整引用）。 */
+    /** 完整唯一会话链接，例如 `galiais://session/antigravity/<id>`（兼容旧链接与完整引用）。 */
     val sessionLink: String by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        "solbraid://session/$route"
+        "galiais://session/$route"
     }
 
     /** 简短会话 ID（标准 UUID 取前 8 位，其余保留原 ID）。 */
@@ -46,7 +46,7 @@ data class ConversationKey(val engine: EngineKind, val id: String) {
         private val SHORT_TO_ENGINE = mapOf("agy" to "antigravity", "cc" to "claude", "cx" to "codex", "pi" to "pi")
 
         val SESSION_LINK_RE = Regex(
-            """(?:solbraid://session|sb://s)/([a-zA-Z0-9_-]{1,48})/([^\s\]\)"'<>`「」『』【】（）《》，。；：！？、]+)""",
+            """(?:galiais://session|$PREVIOUS_NAMESPACE://session|sb://s)/([a-zA-Z0-9_-]{1,48})/([^\s\]\)"'<>`「」『』【】（）《》，。；：！？、]+)""",
             RegexOption.IGNORE_CASE,
         )
         private val LEADING_WRAP_RE = Regex("""^["'`(<\[「『【（《]+""")
@@ -745,7 +745,7 @@ data class AgyArtifactEntry(
 /** 离线 / Linux 原生 LaTeX 编译状态与结果。 */
 @Immutable
 data class LatexEngineStatus(
-    val offlineEngine: String = "solbraid-latex-v1",
+    val offlineEngine: String = "galiais-latex-v1",
     val nativeAvailable: Boolean = false,
     val nativeEngine: String? = null,
     val nativePath: String? = null,
@@ -754,7 +754,7 @@ data class LatexEngineStatus(
 data class LatexCompileResult(
     val ok: Boolean,
     val nativeAvailable: Boolean = false,
-    val engine: String = "solbraid-latex-v1",
+    val engine: String = "galiais-latex-v1",
     val pdfPath: String? = null,
     val pdfSize: Long = 0L,
     val log: String = "",
@@ -788,9 +788,11 @@ sealed interface TimelineItem {
         val delivery: String? = null,
         val questions: List<Question> = emptyList(),
         val questionAnswers: Map<String, List<String>>? = null,
-        val questionSubmitting: Boolean = false,
+        val pendingQuestionReply: String? = null,
         val aborted: Boolean = false,
-    ) : TimelineItem
+    ) : TimelineItem {
+        val questionSubmitting get() = pendingQuestionReply != null
+    }
 
     @androidx.compose.runtime.Immutable
     data class Reasoning(
@@ -1262,7 +1264,7 @@ data class ConversationState(
     /** 当前会话中已确认为后台运行的 Claude tool_use_id 集合，避免误触发「转入后台 (Ctrl+B)」。 */
     val claudeBackgroundedToolIds: Set<String> = emptySet(),
     val guardianDenied: GuardianDeniedAction? = null,
-    val activeGoal: String? = null,
+    val codexGoal: CodexGoalState = CodexGoalState(),
     val nextPromptPrediction: String? = null,
     val outputStyle: String? = null,
     val availableOutputStyles: List<String> = emptyList(),
@@ -1324,6 +1326,15 @@ data class ModelOption(
 data class ServiceTierOption(val id: String, val name: String, val description: String = "")
 
 val REASONING_EFFORT_VALUES = listOf("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+const val CODEX_PERSISTENT = "persistent"
+
+internal fun ModelOption?.checkCodexEffort(effort: String?) {
+    if (effort == null) return
+    val allowed = this?.reasoningEfforts().orEmpty()
+    require(effort in allowed || allowed.isEmpty() && effort != CODEX_PERSISTENT) {
+        "当前模型不支持所选推理强度，请重新选择"
+    }
+}
 
 val BUILTIN_SERVICE_TIERS = listOf(
     ServiceTierOption("priority", "Fast", "加速响应档位"),

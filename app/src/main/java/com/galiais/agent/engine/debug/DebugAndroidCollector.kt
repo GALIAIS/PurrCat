@@ -371,7 +371,7 @@ internal class DebugAndroidCollector(private val app: GaliaisApplication) {
         val rt = app.runtime.snapshot.value
         val out = mutableListOf(
             DebugServiceInfo("VmRuntimeService", if (rt.ready) "running" else rt.state, rt.mode, rt.message),
-            DebugServiceInfo("SolbraidAccessibilityService", if (mobile.accessibilityConnected) "running" else "stopped", "无障碍 UI 树"),
+            DebugServiceInfo("GaliaisAccessibilityService", if (mobile.accessibilityConnected) "running" else "stopped", "无障碍 UI 树"),
             DebugServiceInfo("ShizukuBridge", if (mobile.shizukuAlive && mobile.shizukuGranted) "running" else "stopped", "无线调试特权通道"),
             DebugServiceInfo("DynamicIslandCoordinator", if (app.settings.state.value.dynamicIsland.enabled) "running" else "disabled", "实况/灵动岛通知"),
         )

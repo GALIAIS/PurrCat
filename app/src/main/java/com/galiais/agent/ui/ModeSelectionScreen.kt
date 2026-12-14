@@ -50,6 +50,15 @@ import kotlinx.coroutines.launch
  */
 @Composable
 fun ModeSelectionScreen(app: GaliaisApplication) {
+    LaunchedEffect(app) {
+        app.runtime.probeRoot()
+        app.runtime.refreshEnvironment(RUNTIME_MODE_ROOT)
+    }
+    ModeSelectionContent(app)
+}
+
+@Composable
+internal fun ModeSelectionContent(app: GaliaisApplication) {
     val rootAvailable by app.runtime.rootAvailable.collectAsState()
     val rootAccess by app.runtime.rootAccess.collectAsState()
     val requestingRoot by app.runtime.requestingRoot.collectAsState()
@@ -66,10 +75,6 @@ fun ModeSelectionScreen(app: GaliaisApplication) {
         app.runtime.start()
     }
 
-    LaunchedEffect(Unit) {
-        app.runtime.probeRoot()
-        app.runtime.refreshEnvironment(RUNTIME_MODE_ROOT)
-    }
     LaunchedEffect(rootAvailable) {
         if (!userPicked && rootAvailable != null) {
             // Root 优先：检测到 Root 默认推荐 Root 模式，否则自动选中免 Root 模式
@@ -77,7 +82,7 @@ fun ModeSelectionScreen(app: GaliaisApplication) {
         }
     }
 
-    Surface(color = G.canvas, modifier = Modifier.fillMaxSize()) {
+    Surface(color = Color.Transparent, modifier = Modifier.fillMaxSize().galiaisCanvasBackground()) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -96,7 +101,7 @@ fun ModeSelectionScreen(app: GaliaisApplication) {
                     } else {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Image(
-                                painter = painterResource(R.drawable.ic_solbraid_brand),
+                                painter = painterResource(R.drawable.ic_galiais_brand),
                                 contentDescription = APP_NAME,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.size(36.dp).clip(D.shape(10.dp)).border(0.75.dp, G.border, D.shape(10.dp)),

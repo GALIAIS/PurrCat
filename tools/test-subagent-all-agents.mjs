@@ -15,7 +15,7 @@ import {
   getClaudeSubagentMessagesMerged,
 } from "../runtime/claude-subagents.mjs";
 
-const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "solbraid-subagent-test-"));
+const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "galiais-subagent-test-"));
 
 async function writeTranscript(baseDir, convId, lines) {
   const dir = path.join(baseDir, convId, ".system_generated", "logs");
@@ -67,8 +67,8 @@ try {
   insert.run(childKotlin, parentOld, "", "", "DONE", 41, "2026-12-10 11:01:48.141475283+00:00", "research", "/workspace");
   db.close();
 
-  const promptTier = "Trace TWO areas thoroughly in /workspace/Solbraid/runtime/account-pool.mjs for subscription tier.";
-  const promptRuntime = "Perform a deep, high-signal security and correctness audit of ALL uncommitted changes in /workspace/Solbraid/runtime/.";
+  const promptTier = "Trace TWO areas thoroughly in /workspace/Galiais/runtime/account-pool.mjs for subscription tier.";
+  const promptRuntime = "Perform a deep, high-signal security and correctness audit of ALL uncommitted changes in /workspace/Galiais/runtime/.";
   const promptKotlin = "Perform a deep, high-signal correctness, stability, and UI audit of ALL uncommitted Android Kotlin files.";
 
   await writeTranscript(brainRoot, parentOld, [
@@ -94,7 +94,7 @@ try {
   ]);
   await writeTranscript(brainRoot, childRuntime, [
     {step_index: 0, source: "SYSTEM", type: "SYSTEM_MESSAGE", created_at: "2026-12-10T10:46:05Z", content: `Prefix text\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-10T10:46:05Z sender=${parentOld} priority=HIGH content=${promptRuntime}\n</SYSTEM_MESSAGE>`},
-    {step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", created_at: "2026-12-10T10:46:20Z", thinking: "Inspecting runtime/safe-file-io.mjs first.", tool_calls: [{name: "read_file", args: {Path: JSON.stringify("/workspace/Solbraid/runtime/safe-file-io.mjs")}}]},
+    {step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", created_at: "2026-12-10T10:46:20Z", thinking: "Inspecting runtime/safe-file-io.mjs first.", tool_calls: [{name: "read_file", args: {Path: JSON.stringify("/workspace/Galiais/runtime/safe-file-io.mjs")}}]},
     {step_index: 2, source: "MODEL", type: "GENERIC", created_at: "2026-12-10T10:46:21Z", content: "Created At: 2026-12-10T10:46:21Z\nCompleted At: 2026-12-10T10:46:21Z\nShowing lines 1-50 of safe-file-io.mjs"},
     {step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", created_at: "2026-12-10T11:03:06Z", tool_calls: [{name: "send_message", args: {Recipient: JSON.stringify(parentOld), Message: JSON.stringify(longFinalReport)}}]},
   ]);
@@ -134,7 +134,7 @@ try {
   assert.ok(tr, "transcript must be readable");
   assert.equal(tr.messages[0].role, "user");
   assert.equal(tr.messages[0].name, "任务指令");
-  assert.ok(tr.messages[0].text.includes("uncommitted changes in /workspace/Solbraid/runtime/"));
+  assert.ok(tr.messages[0].text.includes("uncommitted changes in /workspace/Galiais/runtime/"));
   assert.ok(tr.messages.some(m => m.role === "thought" && m.text.includes("safe-file-io.mjs")));
   assert.ok(tr.messages.some(m => m.role === "tool" && m.text.startsWith("Showing lines 1-50")), "GENERIC timestamps should be stripped");
   const reportMsg = tr.messages.find(m => m.role === "assistant" && m.name === "向主代理汇报");

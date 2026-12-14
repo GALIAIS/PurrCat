@@ -420,7 +420,7 @@ internal fun LazyListScope.wireControlTabItems(
                 label = "设置请求头，每行填写 Name: Value",
                 value = draft.extraHeadersText,
                 onValueChange = { onChange(draft.copy(extraHeadersText = it)) },
-                placeholder = "x-custom-trace: solbraid",
+                placeholder = "x-custom-trace: galiais",
                 minLines = 2,
                 mono = true,
             )

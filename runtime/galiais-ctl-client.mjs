@@ -1,5 +1,5 @@
 // PurrCat 统一宿主控制总线客户端（零第三方依赖）。
-// 供原生 `solbraid` CLI、Claude 进程内 SDK 工具、Codex 原生工具以及兼容层 MCP 共享：
+// 供原生 `galiais` CLI、Claude 进程内 SDK 工具、Codex 原生工具以及兼容层 MCP 共享：
 // - 统一解析 `~/.galiais/run/plugin-ctl.sock` 与 0600 令牌文件，执行四重 Socket 安全校验；
 // - 按动作精细化超时（长委派 / 异步等待支持无上限 0），仅对幂等只读操作在瞬态断开时做单次退避重试；
 // - 自动将大体积截图 Base64 落盘为 0600 本地图片文件，避免 JSON-RPC / stdio 管道断流。
@@ -7,9 +7,13 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import {randomBytes} from "node:crypto";
+import {legacyName} from "./agent-migration.mjs";
 import {validateSocketSecurity} from "./security-policy.mjs";
 
 export const MAX_CONTROL_FRAME_BYTES = 10 * 1024 * 1024;
+
+// Android can wait 120 s for approval, then run the command for up to 90 s.
+export const MOBILE_HOST_REPLY_MS = 120_000 + 90_000 + 10_000;
 
 export const ACTION_TIMEOUT_MS = Object.freeze({
   hostHealth: 10_000,
@@ -50,7 +54,7 @@ export const ACTION_TIMEOUT_MS = Object.freeze({
   mobileIntent: 180_000,
   mobileNotification: 180_000,
   mobileFiles: 90_000,
-  mobileHost: 120_000,
+  mobileHost: MOBILE_HOST_REPLY_MS + 10_000,
   pcHosts: 360_000,
   pcScreenshot: 60_000,
   pcUiTree: 45_000,
@@ -141,14 +145,41 @@ export const LOCAL_ONLY_ACTIONS = new Set([
   "pcWake",
 ]);
 
+export function localOnlyTarget(action, params) {
+  const target = action === "jobStart" ? String(params?.action || "").trim() : String(action).trim();
+  return LOCAL_ONLY_ACTIONS.has(target) ? target : null;
+}
+
+export const MOBILE_HOST_USAGE = "先用 mobileStatus 检查 hostShell。Android 命令用 mobileHost，例如 galiais mobile host --json '{\"operation\":\"shell\",\"command\":\"id\"}'。电脑命令用 pcShell。";
+
+// Only suggest registered actions. A typo must never trigger a device operation.
+export function unknownActionMessage(action) {
+  const input = String(action || "").trim().slice(0, 80);
+  const key = input.replace(/[-_. /]/g, "").toLowerCase();
+  const actions = Object.keys(ACTION_TIMEOUT_MS);
+  const exact = actions.find(name => name.toLowerCase() === key);
+  const close = key.length < 4 ? [] : actions.filter(name => {
+    const target = name.toLowerCase();
+    if (Math.abs(target.length - key.length) > 1) return false;
+    let i = 0;
+    while (i < key.length && key[i] === target[i]) i++;
+    return target.slice(i + Number(target.length >= key.length)) === key.slice(i + Number(key.length >= target.length));
+  });
+  const suggested = exact || (close.length === 1 ? close[0] : null);
+  const hint = suggested === "mobileHost" || /^(?:mobile|android)?(?:host|root)?(?:shell|exec|command|root|host)$/.test(key)
+    ? MOBILE_HOST_USAGE
+    : suggested ? "请检查动作名 " + suggested + "。" : "可用 hostHealth 检查服务，mobileStatus 检查手机权限。";
+  return `未知控制动作「${input}」。${hint}运行 galiais actions 查看全部动作。`;
+}
+
 export function resolveHostControlConfig(env = process.env) {
   const home = env.HOME || "/home/agent";
   const defaultSock = path.join(home, ".galiais", "run", "plugin-ctl.sock");
   const defaultTokenFile = path.join(home, ".galiais", "run", "plugin-ctl.token");
-  const socketPath = env.SOLBRAID_PLUGIN_CTL_SOCKET || defaultSock;
-  let token = env.SOLBRAID_PLUGIN_CTL_TOKEN || "";
+  const socketPath = env.GALIAIS_PLUGIN_CTL_SOCKET || defaultSock;
+  let token = env.GALIAIS_PLUGIN_CTL_TOKEN || "";
   if (!token) {
-    const tokenFile = env.SOLBRAID_PLUGIN_CTL_TOKEN_FILE || defaultTokenFile;
+    const tokenFile = env.GALIAIS_PLUGIN_CTL_TOKEN_FILE || defaultTokenFile;
     try {
       token = fs.readFileSync(tokenFile, "utf8").trim();
     } catch {}
@@ -259,9 +290,9 @@ function sendControlFrameOnce({socketPath, token, action, params, timeoutMs, sig
  */
 export async function callHostControl(action, params = {}, options = {}) {
   const env = options.env || process.env;
-  const nestedAction = action === "jobStart" ? String(params?.action || "").trim() : "";
-  if (env.SOLBRAID_REMOTE_SESSION === "1" && (LOCAL_ONLY_ACTIONS.has(action) || (nestedAction && LOCAL_ONLY_ACTIONS.has(nestedAction)))) {
-    return {ok: false, error: `远端会话已启用 localOnly 隔离，禁止调用仅限本机动作：${nestedAction || action}`};
+  const target = localOnlyTarget(action, params);
+  if (target && (env.GALIAIS_REMOTE_SESSION === "1" || env[legacyName.toUpperCase() + "_REMOTE_SESSION"] === "1")) {
+    return {ok: false, error: `远端会话已启用 localOnly 隔离，禁止调用仅限本机动作：${target}`};
   }
   const resolved = resolveHostControlConfig(env);
   const socketPath = options.socketPath || resolved.socketPath;

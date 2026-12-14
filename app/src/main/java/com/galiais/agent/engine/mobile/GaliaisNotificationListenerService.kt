@@ -16,11 +16,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Solbraid 通知监听与直接回复服务（chroot 与 PRoot 免 Root 均完整可用）：
+ * Galiais 通知监听与直接回复服务（chroot 与 PRoot 免 Root 均完整可用）：
  * - 读取当前通知栏全部通知（包名、标题、正文、大段文本、动作按钮与可回复标记）；
  * - 支持验证码自动提取、点击通知按钮、RemoteInput 免切屏内联回复消息与清除通知。
  */
-class SolbraidNotificationListenerService : NotificationListenerService() {
+class GaliaisNotificationListenerService : NotificationListenerService() {
 
     override fun onListenerConnected() {
         super.onListenerConnected()
@@ -171,15 +171,15 @@ class SolbraidNotificationListenerService : NotificationListenerService() {
     }
 
     companion object {
-        @Volatile var instance: SolbraidNotificationListenerService? = null
+        @Volatile var instance: GaliaisNotificationListenerService? = null
             private set
 
         private val connectedFlow = MutableStateFlow(false)
         val connected: StateFlow<Boolean> = connectedFlow.asStateFlow()
 
         fun isEnabledInSystemSettings(context: Context): Boolean {
-            val expected = ComponentName(context, SolbraidNotificationListenerService::class.java).flattenToString()
-            val expectedShort = ComponentName(context, SolbraidNotificationListenerService::class.java).flattenToShortString()
+            val expected = ComponentName(context, GaliaisNotificationListenerService::class.java).flattenToString()
+            val expectedShort = ComponentName(context, GaliaisNotificationListenerService::class.java).flattenToShortString()
             val raw = runCatching {
                 Settings.Secure.getString(context.contentResolver, "enabled_notification_listeners")
             }.getOrNull().orEmpty()

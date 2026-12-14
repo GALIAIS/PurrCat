@@ -103,11 +103,11 @@ cat > "$resources/npm" << 'EOF'
 exec /opt/galiais-codex/usr/lib/chatgpt/resources/node /opt/galiais-codex/usr/lib/chatgpt/resources/lib/node_modules/npm/bin/npm-cli.js "$@"
 EOF
 chmod 755 "$resources/npm"
-cat > "$resources/solbraid" << 'EOF'
+cat > "$resources/galiais" << 'EOF'
 #!/bin/sh
-exec /opt/galiais-codex/usr/lib/chatgpt/resources/node /opt/galiais-codex/android/solbraid-cli.mjs "$@"
+exec /opt/galiais-codex/usr/lib/chatgpt/resources/node /opt/galiais-codex/android/galiais-cli.mjs "$@"
 EOF
-chmod 755 "$resources/solbraid"
+chmod 755 "$resources/galiais"
 /system/bin/sh "$source/prepare-installer-tools.sh" "$root" "$nlib" "$source"
 
 echo "GALIAIS_PROGRESS 85 正在配置本地运行服务"
@@ -130,6 +130,8 @@ while IFS= read -r name; do
     case "$name" in *.sh) chmod 755 "$root/opt/galiais-codex/android/$name.next" ;; *) chmod 644 "$root/opt/galiais-codex/android/$name.next" ;; esac
     mv "$root/opt/galiais-codex/android/$name.next" "$root/opt/galiais-codex/android/$name"
 done < "$source/guest-runtime.list"
+. "$source/runtime-migration.sh"
+remove_previous_launchers "$root"
 find "$root/opt/galiais-codex" ! -type l -exec chmod a+rX {} + 2>/dev/null || true
 
 printf 'native-direct-v1\n' > "$root/home/agent/.galiais/vm/.provisioned"

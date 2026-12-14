@@ -45,11 +45,11 @@ import com.galiais.agent.ui.G
 import com.galiais.agent.ui.GaliaisIcons
 import com.galiais.agent.ui.Hairline
 import com.galiais.agent.ui.LocalReducedMotion
-import com.galiais.agent.ui.rememberSolbraidHaptics
+import com.galiais.agent.ui.rememberGaliaisHaptics
 import kotlinx.coroutines.delay
 
 /**
- * Solbraid 扩展包 A（Part 2）：可滑动清除的 Toast 通知栈与命令面板（Command Palette）。
+ * Galiais 扩展包 A（Part 2）：可滑动清除的 Toast 通知栈与命令面板（Command Palette）。
  * 吸收 beUI `Animated Toast Stack` / `Command Palette`、Base UI `Toast` 与 shadcn `Command`。
  */
 
@@ -196,7 +196,7 @@ fun SolCommandPalette(
     if (!visible) return
     val g = G
     val d = D
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     var query by remember { mutableStateOf("") }
     val grouped = remember(items, query) { filterSolCommands(items, query) }
 

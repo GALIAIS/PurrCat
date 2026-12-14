@@ -191,7 +191,7 @@ object RuntimeKeepAliveManager {
             "cmd appops set $packageName RUN_ANY_IN_BACKGROUND allow && " +
             "cmd appops set $packageName WAKE_LOCK allow\""
 
-    private const val HOST_DIR = "/data/local/solbraid-keepalive"
+    private const val HOST_DIR = "/data/local/galiais-keepalive"
 
     internal fun trustedHostScriptCommand(
         context: Context,
@@ -222,9 +222,9 @@ object RuntimeKeepAliveManager {
                 val bytes = context.assets.open("$RUNTIME_ASSETS/$name").use { it.readBytes() }
                 val digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
                     .joinToString("") { "%02x".format(it) }
-                appendLine("install_entry '$name' '$digest' <<'__SOLBRAID_ASSET_B64__'")
+                appendLine("install_entry '$name' '$digest' <<'__GALIAIS_ASSET_B64__'")
                 appendLine(b64Encoder.encodeToString(bytes))
-                appendLine("__SOLBRAID_ASSET_B64__")
+                appendLine("__GALIAIS_ASSET_B64__")
             }
         }
         return """
@@ -232,7 +232,7 @@ object RuntimeKeepAliveManager {
             set -eu
             export PATH=/system/bin
             ${androidHostEnvPrefix()}
-            export SOLBRAID_APP_FILES=${shQuote(context.filesDir.absolutePath)}
+            export GALIAIS_APP_FILES=${shQuote(context.filesDir.absolutePath)}
             $envExports
             dir=$HOST_DIR
             test ! -L /data/local && test "${'$'}(stat -c %u /data/local)" = 0 || { echo "不可信的 /data/local 目录" >&2; exit 126; }
@@ -628,7 +628,7 @@ class RuntimeBootReceiver : BroadcastReceiver() {
         }
 
         val pending = goAsync()
-        kotlin.concurrent.thread(isDaemon = true, name = "solbraid-boot-recover") {
+        kotlin.concurrent.thread(isDaemon = true, name = "galiais-boot-recover") {
             try {
                 // 不在 BroadcastReceiver（10s ANR 上限）内阻塞等待 Root shell；
                 // 系统级 Root 加固已由 VmRuntimeService.scheduleAsyncRootHardening() 或开机 service.d 脚本异步执行。

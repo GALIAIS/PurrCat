@@ -83,12 +83,12 @@ import com.galiais.agent.ui.G
 import com.galiais.agent.ui.GaliaisIcons
 import com.galiais.agent.ui.Hairline
 import com.galiais.agent.ui.LocalReducedMotion
-import com.galiais.agent.ui.rememberSolbraidHaptics
+import com.galiais.agent.ui.rememberGaliaisHaptics
 
 /**
- * Solbraid 内置组件库补全包（Part 1）：
+ * Galiais 内置组件库补全包（Part 1）：
  * 开关/复选/单选控件、分段控制、标签栏、多步进度条、面包屑与结构化弹出菜单。
- * 全部原生消费 `G`、`D`、`LocalReducedMotion`、`SolbraidHaptics` 与 `SolSingleLineText`。
+ * 全部原生消费 `G`、`D`、`LocalReducedMotion`、`GaliaisHaptics` 与 `SolSingleLineText`。
  */
 
 @Immutable
@@ -174,7 +174,7 @@ fun SolSlider(
     val g = G
     val d = D
     val reducedMotion = LocalReducedMotion.current
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val isHardware = d.cardStyle == "hardware_tactile"
 
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
@@ -496,7 +496,7 @@ fun SolSwitch(
     tone: SolTone = SolTone.Accent,
 ) {
     val d = D
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val trackShape = if (d.cardStyle == "hardware_tactile") d.shape(5.dp) else CircleShape
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
@@ -588,7 +588,7 @@ fun SolCheckbox(
     tone: SolTone = SolTone.Accent,
 ) {
     val d = D
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val interaction = remember { MutableInteractionSource() }
 
     val standalone = label.isNullOrBlank()
@@ -698,7 +698,7 @@ fun SolRadio(
 ) {
     val g = G
     val d = D
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val interaction = remember { MutableInteractionSource() }
 
     val standalone = label.isNullOrBlank()
@@ -761,7 +761,7 @@ fun <T> SolSegmentedControl(
     val g = G
     val d = D
     val reducedMotion = LocalReducedMotion.current
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val dur = SolMotionTokens.resolveDuration(SolMotionTokens.PRESS_MS, reducedMotion)
     val outerShape = d.segmentedShape
     val innerShape = d.segmentedInnerShape
@@ -971,7 +971,7 @@ fun <T> SolTabs(
     if (items.isEmpty()) return
     val g = G
     val reducedMotion = LocalReducedMotion.current
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val dur = SolMotionTokens.resolveDuration(SolMotionTokens.PRESS_MS, reducedMotion)
     val selectedIndex = items.indexOfFirst { it.value == selected }
     val animatedIndex = rememberTabIndicator(selectedIndex, items.size, reducedMotion)
@@ -1227,7 +1227,7 @@ fun SolMenu(
 ) {
     val g = G
     val d = D
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     SolPopover(
         expanded = expanded,
         onDismissRequest = onDismissRequest,

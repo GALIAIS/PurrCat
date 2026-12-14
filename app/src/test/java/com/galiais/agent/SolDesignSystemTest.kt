@@ -366,7 +366,7 @@ class SolDesignSystemTest {
 
     @Test
     fun completionPackControlsBreadcrumbsStepperAvatarAndContextMeterWork() {
-        assertEquals(listOf("home", "…", "ui", "ds"), collapseSolBreadcrumbs(listOf("home", "agent", "workspace", "Solbraid", "ui", "ds"), maxVisible = 4))
+        assertEquals(listOf("home", "…", "ui", "ds"), collapseSolBreadcrumbs(listOf("home", "agent", "workspace", "Galiais", "ui", "ds"), maxVisible = 4))
         assertEquals(listOf("a", "b"), collapseSolBreadcrumbs(listOf("a", "", "  ", "b"), maxVisible = 4))
 
         assertEquals(SolStatusKind.Completed, resolveSolStepStatus(0, activeIndex = 1))
@@ -424,7 +424,7 @@ class SolDesignSystemTest {
         assertTrue(aiSrc.contains("SolAiEffectPolicy.resolve"))
 
         assertTrue(File(root, "docs/design/UI_ECOSYSTEM_BENCHMARK.md").isFile)
-        assertTrue(File(root, "docs/design/SOLBRAID_UI_SPEC.md").isFile)
+        assertTrue(File(root, "docs/design/GALIAIS_UI_SPEC.md").isFile)
     }
 
     @Test
@@ -474,7 +474,7 @@ class SolDesignSystemTest {
 
         // 3. Breadcrumb entries preserve original non-blank indices across ellipsis collapse
         val entries = resolveSolBreadcrumbEntries(
-            listOf("home", "", "agent", "workspace", "Solbraid", "ui", "ds"),
+            listOf("home", "", "agent", "workspace", "Galiais", "ui", "ds"),
             maxVisible = 4,
         )
         assertEquals(
@@ -853,8 +853,8 @@ class SolDesignSystemTest {
         assertTrue("SolPopover must use resolveSolPopoverSurfaceTokens", solOverlaysSrc.contains("resolveSolPopoverSurfaceTokens("))
         assertTrue("SolPopover must shrink-wrap with IntrinsicSize.Max", solOverlaysSrc.contains("IntrinsicSize.Max"))
 
-        val specDoc = File(root, "docs/design/SOLBRAID_UI_SPEC.md").readText()
-        assertTrue("SOLBRAID_UI_SPEC.md must codify v2.0 concentric radius & SolControlSpec rules", specDoc.contains("设计规范 v2.0") && specDoc.contains("SolControlSpec") && specDoc.contains("resolveSolPopoverSurfaceTokens"))
+        val specDoc = File(root, "docs/design/GALIAIS_UI_SPEC.md").readText()
+        assertTrue("GALIAIS_UI_SPEC.md must codify v2.0 concentric radius & SolControlSpec rules", specDoc.contains("设计规范 v2.0") && specDoc.contains("SolControlSpec") && specDoc.contains("resolveSolPopoverSurfaceTokens"))
 
         // 5. Regression guard against D8 >= 256 DEX register truncation crash in ChatScreen
         val chatSrc = File(uiDir, "ChatScreen.kt").readText()

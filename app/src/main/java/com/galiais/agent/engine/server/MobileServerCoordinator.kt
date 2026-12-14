@@ -31,7 +31,7 @@ data class MobileServerSnapshot(
 
 class MobileServerCoordinator(private val app: GaliaisApplication) {
     val aclStore = McpAclStore(File(app.filesDir, "mobile-server/mcp-tokens.json"))
-    val mcpServer = SolbraidMcpServer(aclStore, AndroidMcpHostBridge(app))
+    val mcpServer = GaliaisMcpServer(aclStore, AndroidMcpHostBridge(app))
     val mediaServer = LocalMediaStreamServer()
     private val mounts = listOf(FileScope.LINUX_WORKSPACE, FileScope.ANDROID_STORAGE).map { scope ->
         WebMount(scope.id, scope.label, File(app.fileManager.physicalPathFor(scope, scope.defaultRoot)), scope.defaultRoot)

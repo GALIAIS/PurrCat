@@ -186,7 +186,7 @@ async function testClaude(fixture, server) {
     await rpc.call("turn/interrupt", {sessionId});
     const interrupted = await rpc.wait(e => e.params?.sessionId === sessionId &&
       ((e.method === "claude/sessionClosed" && e.params.interrupted) || (e.method === "claude/message" && e.params.message.type === "result")), after);
-    assert.ok(interrupted.params.interrupted || interrupted.params.message?.solbraidInterrupted, "Interrupted Claude turn must carry an interruption outcome");
+    assert.ok(interrupted.params.interrupted || interrupted.params.message?.galiaisInterrupted, "Interrupted Claude turn must carry an interruption outcome");
     console.log("Claude interruption confirmed");
     assert.ok((await rpc.call("session/active")).sessions.every(s => s.sessionId !== sessionId || !s.busy));
     server.setMode("success");
@@ -237,7 +237,7 @@ async function testAntigravity(binary, fixture, server) {
 }
 
 export async function testSuperAgentClis(selected = ["codex", "claude", "antigravity"]) {
-  const fixture = await fs.mkdtemp(path.join(os.tmpdir(), "solbraid-superagent-clis-"));
+  const fixture = await fs.mkdtemp(path.join(os.tmpdir(), "galiais-superagent-clis-"));
   const server = await modelServer();
   try {
     for (const id of selected) {

@@ -55,7 +55,7 @@ function testShellAndManifestContracts() {
   assert.ok(keepaliveSrc.includes('CLIENT_DETACHED') && keepaliveSrc.includes('tempwhitelist'), "chroot-keepalive.sh must handle idle CLIENT_DETACHED revive with tempwhitelist");
   assert.ok(keepaliveSrc.includes('guard_ver_file') && keepaliveSrc.includes('script_fingerprint'), "chroot-keepalive.sh must auto-restart stale guard-loop after APK update");
   assert.ok(keepaliveSrc.includes('stop_guard_process_only'), "chroot-keepalive.sh must separate internal guard restart from explicit stop_power_guard");
-  assert.ok(keepaliveSrc.includes('modules_update_dir') && keepaliveSrc.includes('chmod 755 "$stage/system/priv-app/Solbraid/lib/"*/*.so') && keepaliveSrc.includes('u:object_r:system_file:s0'), "chroot-keepalive.sh must stage live updates into modules_update, preserve 0755 on native .so, and restore SELinux labels");
+  assert.ok(keepaliveSrc.includes('modules_update_dir') && keepaliveSrc.includes('chmod 755 "$stage/system/priv-app/Galiais/lib/"*/*.so') && keepaliveSrc.includes('u:object_r:system_file:s0'), "chroot-keepalive.sh must stage live updates into modules_update, preserve 0755 on native .so, and restore SELinux labels");
   assert.ok(keepaliveSrc.includes('runtime-target.state'), "chroot-keepalive.sh must respect explicit runtime-target.state before reviving VmRuntimeService");
   assert.ok(!keepaliveSrc.includes('/dev/cpuctl/top-app/cgroup.procs'), "chroot-keepalive.sh must never force background daemons into top-app cpuctl boost group");
   assert.ok(keepaliveSrc.includes('/dev/cpuset/system-background/cgroup.procs') && keepaliveSrc.includes('demote_build_daemons'), "chroot-keepalive.sh must pin background daemons to efficiency cpuset and demote build daemons");
@@ -69,7 +69,7 @@ function testShellAndManifestContracts() {
   assert.ok(keepaliveSrc.includes('read_proc_cmdline') && keepaliveSrc.includes('bs=4096 count=1'), "chroot-keepalive.sh must read /proc/<pid>/cmdline via bounded dd count=1 pipe");
   assert.ok(keepaliveSrc.includes('kill -TERM -- "-$_pg"') && keepaliveSrc.includes('kill -KILL -- "-$_pg"'), "stop_guard_process_only must terminate verified exclusive guard process groups and descendant trees");
   assert.ok(keepaliveSrc.includes('run_bounded') && keepaliveSrc.includes('timeout -k 2'), "run_bounded must enforce hard timeout with SIGKILL escalation");
-  assert.ok(keepaliveSrc.includes('guard_lifecycle_lock') && keepaliveSrc.includes('guard_meta_file') && keepaliveSrc.includes('SOLBRAID_GUARD_TOKEN'), "guard lifecycle must use cross-process mutex lock and persisted instance token");
+  assert.ok(keepaliveSrc.includes('guard_lifecycle_lock') && keepaliveSrc.includes('guard_meta_file') && keepaliveSrc.includes('GALIAIS_GUARD_TOKEN'), "guard lifecycle must use cross-process mutex lock and persisted instance token");
 
   // 3a. Behavioral POSIX sh tests for read_proc_cmdline, read_proc_int, and ps-based exact PKG matching
   const cmdlineOut = execFileSync("sh", ["-c", `
@@ -201,7 +201,7 @@ function connectMux(sockPath) {
 }
 
 async function testGuestMuxPowerGuardAndAutoHeal() {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "solbraid-keepalive-"));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "galiais-keepalive-"));
   const muxDir = path.join(tmpDir, "mux");
   fs.mkdirSync(muxDir, {recursive: true});
   const guardFifo = path.join(muxDir, "guard.ctl");
@@ -369,7 +369,7 @@ rl.on("line", line => {
 }
 
 async function testGuestMuxClaudeSessionsAndInitError() {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "solbraid-mux-p0-"));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "galiais-mux-p0-"));
   const muxDir = path.join(tmpDir, "mux");
   fs.mkdirSync(muxDir, {recursive: true});
   const guardFifo = path.join(muxDir, "guard.ctl");
@@ -491,7 +491,7 @@ async function testKeepAliveFunctionsDirectly() {
     set -eu
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    SOLBRAID_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
+    GALIAIS_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
     wake_lock_file="$tmp/wake_lock"
     : > "$wake_lock_file"
     acquire_kernel_wakelock 90
@@ -508,7 +508,7 @@ async function testKeepAliveFunctionsDirectly() {
   `], {encoding: "utf8"}).trim();
   assert.equal(
     wlRes,
-    "solbraid_chroot_turn 90000000000|solbraid_chroot_turn 90000000000|solbraid_chroot_turn 120000000000|solbraid_chroot_turn 30000000000",
+    "galiais_chroot_turn 90000000000|galiais_chroot_turn 90000000000|galiais_chroot_turn 120000000000|galiais_chroot_turn 30000000000",
     "acquire_kernel_wakelock must write exact positive nanosecond strings without 32-bit overflow",
   );
 
@@ -517,7 +517,7 @@ async function testKeepAliveFunctionsDirectly() {
     set -eu
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    SOLBRAID_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
+    GALIAIS_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
     guard_pid_file="$tmp/guard.pid"
     guard_meta_file="$tmp/guard.meta"
     guard_ver_file="$tmp/guard.ver"
@@ -571,7 +571,7 @@ async function testKeepAliveFunctionsDirectly() {
     set -eu
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    SOLBRAID_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
+    GALIAIS_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
     guard_pid_file="$tmp/guard.pid"
     guard_meta_file="$tmp/guard.meta"
     guard_ver_file="$tmp/guard.ver"
@@ -588,7 +588,7 @@ async function testKeepAliveFunctionsDirectly() {
         *) return 1 ;;
       esac
     }
-    proc_has_env_exact() { [ "$1" = "29981" ] && [ "$2" = "SOLBRAID_GUARD_TOKEN=sg-tok-abc" ]; }
+    proc_has_env_exact() { [ "$1" = "29981" ] && [ "$2" = "GALIAIS_GUARD_TOKEN=sg-tok-abc" ]; }
     ps() {
       printf '  PID  PPID  PGID ARGS\n'
       printf '29981     1   600 tr \\000  \n'
@@ -610,7 +610,7 @@ async function testKeepAliveFunctionsDirectly() {
     set -eu
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    SOLBRAID_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
+    GALIAIS_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
     guard_pid_file="$tmp/guard.pid"
     guard_meta_file="$tmp/guard.meta"
     guard_ver_file="$tmp/guard.ver"
@@ -642,7 +642,7 @@ async function testKeepAliveFunctionsDirectly() {
   const t0 = Date.now();
   const rbOut = execFileSync("sh", ["-c", `
     set -eu
-    SOLBRAID_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
+    GALIAIS_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
     if run_bounded 1 sh -c 'trap "" TERM; sleep 10'; then
       echo "UNEXPECTED_OK"
       exit 1
@@ -659,7 +659,7 @@ async function testKeepAliveFunctionsDirectly() {
     set -eu
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    SOLBRAID_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
+    GALIAIS_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
     base="$tmp"
     mux_dir="$tmp/mux"
     mkdir -p "$mux_dir"
@@ -674,7 +674,7 @@ async function testKeepAliveFunctionsDirectly() {
     sys_mod_update_dir="$tmp/no_sysmod_upd"
     sys_wl_mounted="$tmp/no_wl_mounted"
     wake_lock_file="$tmp/wake_lock"
-    printf 'other_lock solbraid_chroot_turn\n' > "$wake_lock_file"
+    printf 'other_lock galiais_chroot_turn\n' > "$wake_lock_file"
     run_bounded() { return 1; }
     find_android_app_pid() { return 1; }
     print_status
@@ -689,7 +689,7 @@ async function testKeepAliveFunctionsDirectly() {
     set -eu
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    SOLBRAID_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
+    GALIAIS_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
     ld="$tmp/.test.lock"
     acquire_dir_lock "$ld" 0
     if acquire_dir_lock "$ld" 0; then echo "STOLEN"; exit 1; fi
@@ -704,7 +704,7 @@ async function testKeepAliveFunctionsDirectly() {
     set -eu
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    SOLBRAID_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
+    GALIAIS_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
     d="$tmp/real"
     mkdir -p "$d"
     ln -s "$d" "$tmp/sym"
@@ -742,14 +742,14 @@ EOF
     set -eu
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    SOLBRAID_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
+    GALIAIS_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
     adb_dir="$tmp/adb"
-    boot_script="$adb_dir/service.d/99-solbraid-chroot.sh"
+    boot_script="$adb_dir/service.d/99-galiais-chroot.sh"
     modules_dir="$adb_dir/modules"
-    sys_mod_dir="$modules_dir/solbraid_systemize"
-    sys_mod_update_dir="$adb_dir/modules_update/solbraid_systemize"
+    sys_mod_dir="$modules_dir/galiais_systemize"
+    sys_mod_update_dir="$adb_dir/modules_update/galiais_systemize"
     local_dir="$tmp/local"
-    host_dir="$local_dir/solbraid-keepalive"
+    host_dir="$local_dir/galiais-keepalive"
     script_dir="$host_dir"
     mkdir -p "$adb_dir" "$modules_dir" "$host_dir"
     : > "$host_dir/chroot-keepalive.sh"
@@ -768,7 +768,7 @@ EOF
       _fmt=$2 _p=$3
       case "$_p" in
         */local) _u=0 _g=2000 _m=751 ;;
-        */adb|*/modules|*/solbraid_systemize) _u=0 _g=0 _m=770 ;;
+        */adb|*/modules|*/galiais_systemize) _u=0 _g=0 _m=770 ;;
         *) _u=0 _g=0 _m=700 ;;
       esac
       case "$_fmt" in

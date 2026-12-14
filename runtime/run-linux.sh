@@ -2,12 +2,14 @@
 # Root 原生直跑执行器：支持默认主环境与任意多发行版 chroot，零 QEMU 开销。
 set -eu
 script_dir=$(cd "$(dirname "$0")" && pwd)
-base="${SOLBRAID_APP_FILES:-$(dirname "$script_dir")}"
+base="${GALIAIS_APP_FILES:-$(dirname "$script_dir")}"
 case "$base" in
     /data/user/*/com.galiais.agent/files|/data/data/com.galiais.agent/files) ;;
     *) base=/data/user/0/com.galiais.agent/files ;;
 esac
 env_id="${GALIAIS_ENV_ID:-default}"
+case "$env_id" in *[!a-z0-9]*|?|??|???) echo "环境编号无效" >&2; exit 126 ;; esac
+test "${#env_id}" -le 12 || exit 126
 root="${GALIAIS_ENV_ROOT:-$base/linux}"
 test "$(id -u)" = 0
 test "$#" -gt 0
@@ -26,7 +28,7 @@ ensure_trusted_perl() {
     test -n "$apk" && test -f "$apk" || { echo "无法定位已安装的可信 APK" >&2; exit 126; }
     payload="$(dirname "$apk")/lib/$abi/libpayload_rootfs.so"
     test -f "$payload" || { echo "安装包缺少可信宿主降权组件" >&2; exit 126; }
-    cache=/data/local/solbraid-credentials
+    cache=/data/local/galiais-credentials
     test ! -L /data/local && test "$(stat -c %u /data/local)" = 0 || { echo "不可信的宿主缓存目录" >&2; exit 126; }
     _dl_gid=$(stat -c %g /data/local 2>/dev/null || echo 0)
     mode=$(stat -c %a /data/local)
@@ -102,7 +104,10 @@ if test "$1" = --verify-install; then
     drop_and_exec /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/agent /bin/sh /tmp/galiais-verify.sh
 fi
 
-test -f "$root/.galiais-ready"
+if test "$env_id" != default; then
+    test "$root" = "$base/lx/$env_id" && test ! -L "$base/lx" || exit 126
+fi
+test ! -L "$root" && test ! -L "$root/.galiais-ready" && test -f "$root/.galiais-ready" || exit 126
 test -f "$base/native-lib.path"
 IFS= read -r nlib < "$base/native-lib.path"
 test -d "$nlib" && test -f "$nlib/libbin_node.so"
@@ -114,7 +119,7 @@ if test "$env_id" = default && test -s "$base/workspace-mounts.list"; then
     generation="$nlib:${digest%% *}"
 fi
 
-run_user="${SOLBRAID_TARGET_USER:-${GALIAIS_RUN_USER:-${GALIAIS_ENV_USER:-agent}}}"
+run_user="${GALIAIS_TARGET_USER:-${GALIAIS_RUN_USER:-${GALIAIS_ENV_USER:-agent}}}"
 case "$run_user" in
     ''|[!a-z_]*|*[!a-z0-9_-]*) echo "非法 Linux 登录名" >&2; exit 126 ;;
 esac
@@ -281,7 +286,21 @@ EOF
 setup_mounts() {
     run_user_dir="$run_user"
     if test "$run_user_dir" = root; then run_user_dir=agent; fi
-    mkdir -p "$root/proc" "$root/dev" "$root/tmp" "$root/opt/galiais-native" "$root/opt/solbraid-profiles" "$root/home/$run_user_dir/workspace" "$base/ap"
+    # 镜像中的路径不能把宿主启动文件写到环境外。
+    for _rel in opt opt/galiais-native opt/galiais-glibc opt/galiais-codex opt/galiais-profiles opt/galiais-oci-stage \
+        home "home/$run_user_dir" "home/$run_user_dir/workspace" proc dev tmp; do
+        test ! -L "$root/$_rel" || { echo "环境目录包含符号链接" >&2; exit 126; }
+    done
+    if test "$env_id" != default; then
+        for _rel in android usr usr/lib usr/lib/chatgpt usr/lib/chatgpt/resources; do
+            test ! -L "$root/opt/galiais-codex/$_rel" || { echo "运行时目录包含符号链接" >&2; exit 126; }
+        done
+        for _entry in node rg galiais; do
+            _file="$root/opt/galiais-codex/usr/lib/chatgpt/resources/$_entry"
+            test ! -L "$_file" && { test ! -e "$_file" || test -f "$_file"; } || exit 126
+        done
+    fi
+    mkdir -p "$root/proc" "$root/dev" "$root/tmp" "$root/opt/galiais-native" "$root/opt/galiais-profiles" "$root/home/$run_user_dir/workspace"
     chmod 1777 "$root/tmp"
     if ! is_mounted "/proc"; then
         if test "${GALIAIS_HIDEPID:-1}" = "0"; then
@@ -343,20 +362,28 @@ setup_mounts() {
         IFS="$_old_ifs"
     fi
 
-    # 统一托管的克隆 Agent 分身目录（Android filesDir/ap -> /opt/solbraid-profiles）
-    test ! -L "$base/ap" && test ! -L "$root/opt/solbraid-profiles" || { echo "分身目录不可为链接" >&2; exit 126; }
-    if test "$(stat -c '%u:%g:%a' "$base/ap")" != "$uid:$uid:700"; then
-        chown -h "$uid:$uid" "$base/ap"
-        chmod 0700 "$base/ap"
-        if command -v restorecon >/dev/null 2>&1; then restorecon "$base/ap" || true; fi
+    # 子环境发现旧版挂载时，先等待用户停止环境。
+    if test "$env_id" != default && { is_mounted "/opt/galiais-profiles" || is_mounted "/opt/solbraid-profiles"; }; then
+        echo "请先停止此环境以卸载旧分身目录" >&2
+        exit 126
     fi
-    bind_custom_mount "$base/ap" "/opt/solbraid-profiles" "rw"
-    test "$base/ap" -ef "$root/opt/solbraid-profiles" || { echo "分身目录挂载失败" >&2; exit 126; }
+    # 仅主运行环境自动挂载分身。
+    if test "$env_id" = default && test "${GALIAIS_PACKAGE_ADMIN:-0}" != 1; then
+        mkdir -p "$base/ap"
+        test ! -L "$base/ap" && test ! -L "$root/opt/galiais-profiles" || { echo "分身目录不可为链接" >&2; exit 126; }
+        if test "$(stat -c '%u:%g:%a' "$base/ap")" != "$uid:$uid:700"; then
+            chown -h "$uid:$uid" "$base/ap"
+            chmod 0700 "$base/ap"
+            if command -v restorecon >/dev/null 2>&1; then restorecon "$base/ap" || true; fi
+        fi
+        bind_custom_mount "$base/ap" "/opt/galiais-profiles" "rw"
+        test "$base/ap" -ef "$root/opt/galiais-profiles" || { echo "分身目录挂载失败" >&2; exit 126; }
+    fi
 
     # 仅主环境挂载 OCI/RootFS 暂存交换目录与只读宿主 vm-runtime（供离线自编译直接复用内置 .tgz 资产，零挂载传播风险）
     if test "$env_id" = "default"; then
         mkdir -p "$base/lx-stage"
-        bind_custom_mount "$base/lx-stage" "/opt/solbraid-oci-stage" "rw"
+        bind_custom_mount "$base/lx-stage" "/opt/galiais-oci-stage" "rw"
         bind_custom_mount "$base/vm-runtime" "/opt/galiais-codex/vm-runtime" "ro"
     fi
 
@@ -370,19 +397,37 @@ setup_mounts() {
     test "${GALIAIS_MOUNT_NOEXEC:-0}" = "1" && extra_mount_opts="${extra_mount_opts:+${extra_mount_opts},}noexec"
     test "${GALIAIS_MOUNT_NOSUID:-0}" = "1" && extra_mount_opts="${extra_mount_opts:+${extra_mount_opts},}nosuid"
     test "${GALIAIS_MOUNT_NODEV:-0}" = "1" && extra_mount_opts="${extra_mount_opts:+${extra_mount_opts},}nodev"
-    if test -z "${GALIAIS_EXTRA_MOUNTS_FILE:-}" && test -f "$base/lx-mounts-${env_id}.list"; then
+    if test "${GALIAIS_PACKAGE_ADMIN:-0}" = 1; then
+        unset GALIAIS_EXTRA_MOUNTS_FILE
+    elif test -z "${GALIAIS_EXTRA_MOUNTS_FILE:-}" && test -f "$base/lx-mounts-${env_id}.list"; then
         GALIAIS_EXTRA_MOUNTS_FILE="$base/lx-mounts-${env_id}.list"
     fi
     if test -n "${GALIAIS_EXTRA_MOUNTS_FILE:-}"; then
         test -f "$GALIAIS_EXTRA_MOUNTS_FILE" || exit 1
+        test ! -L "$GALIAIS_EXTRA_MOUNTS_FILE" || exit 126
         while IFS='|' read -r _m_src _m_dst _m_mode || test -n "${_m_src:-}"; do
-            test -n "${_m_src:-}" && test -n "${_m_dst:-}" || exit 1
+            case "$_m_src" in /*) ;; *) exit 126 ;; esac
+            case "$_m_dst" in /*) ;; *) exit 126 ;; esac
+            for _path in "$_m_src" "$_m_dst"; do
+                case "$_path/" in *//*|*/../*|*/./*|*:*) echo "挂载路径无效" >&2; exit 126 ;; esac
+            done
+            case "$_m_dst/" in
+                /opt/*|/sys/*|/proc/*|/dev/*|/bin/*|/sbin/*|/lib/*|/lib64/*|/usr/*|/etc/*|/var/*|/tmp/*)
+                    echo "不能覆盖系统目录" >&2; exit 126 ;;
+            esac
+            test -e "$_m_src" || { echo "挂载源不存在" >&2; exit 1; }
+            _check="$root$_m_dst"
+            while test "$_check" != "$root"; do
+                test ! -L "$_check" || { echo "挂载目录包含符号链接" >&2; exit 126; }
+                _check="${_check%/*}"
+            done
             case "$_m_mode" in ro|rw) ;; *) echo "挂载模式无效" >&2; exit 1 ;; esac
             bind_custom_mount "$_m_src" "$_m_dst" "${_m_mode:-rw}" "$extra_mount_opts"
+            test "$_m_src" -ef "$root$_m_dst" || { echo "挂载未生效，请停止环境后重试" >&2; exit 126; }
         done < "$GALIAIS_EXTRA_MOUNTS_FILE"
     fi
 
-    if test "$env_id" = default && test ! -L "$root/mnt"; then
+    if test "$env_id" = default && test "${GALIAIS_PACKAGE_ADMIN:-0}" != 1 && test ! -L "$root/mnt"; then
         # Remove only mounts managed here. Never delete files at a mount point.
         for point in "$root"/mnt/purrcat-*; do
             test -d "$point" && test ! -L "$point" || continue
@@ -427,13 +472,14 @@ setup_mounts() {
         bind_custom_mount "$base/vm-runtime" "/opt/galiais-codex/android" "ro"
         write_musl_aware_wrapper "$resources/node" "/opt/galiais-native/libbin_node.so"
         test -f "$nlib/libbin_rg.so" && write_musl_aware_wrapper "$resources/rg" "/opt/galiais-native/libbin_rg.so"
-        cat > "$resources/solbraid" <<'EOF'
+        cat > "$resources/galiais" <<'EOF'
 #!/bin/sh
-exec /opt/galiais-codex/usr/lib/chatgpt/resources/node /opt/galiais-codex/android/solbraid-cli.mjs "$@"
+exec /opt/galiais-codex/usr/lib/chatgpt/resources/node /opt/galiais-codex/android/galiais-cli.mjs "$@"
 EOF
-        chmod 755 "$resources/solbraid"
+        chmod 755 "$resources/galiais"
     fi
 
+    test ! -L "$root/opt/.galiais-nlib" || exit 126
     prev_nlib=""
     if test -f "$root/opt/.galiais-nlib"; then
         IFS= read -r prev_nlib < "$root/opt/.galiais-nlib" || true

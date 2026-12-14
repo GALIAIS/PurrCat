@@ -14,7 +14,7 @@ import java.io.FileNotFoundException
 import java.nio.file.Files
 import java.util.ArrayDeque
 
-class SolbraidDocumentsProvider : DocumentsProvider() {
+class GaliaisDocumentsProvider : DocumentsProvider() {
     companion object {
         private val rootColumns = arrayOf(Root.COLUMN_ROOT_ID, Root.COLUMN_DOCUMENT_ID, Root.COLUMN_TITLE,
             Root.COLUMN_FLAGS, Root.COLUMN_MIME_TYPES, Root.COLUMN_AVAILABLE_BYTES, Root.COLUMN_ICON)

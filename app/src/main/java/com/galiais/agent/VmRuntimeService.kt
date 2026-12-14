@@ -23,6 +23,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.system.Os
 import com.galiais.agent.engine.Decision
+import com.galiais.agent.engine.nativeProfileMuxChannel
 import com.galiais.agent.engine.PendingRequest
 import com.galiais.agent.island.DynamicIslandNotificationAdapter
 import com.galiais.agent.engine.RUNTIME_MODE_PROOT
@@ -147,7 +148,7 @@ class VmRuntimeService : Service() {
     inner class LocalBinder : Binder() { val runtime: VmRuntimeService get() = this@VmRuntimeService }
     private val worker = Executors.newSingleThreadExecutor()
     private val hardeningExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "solbraid-root-harden").apply { isDaemon = true }
+        Thread(r, "galiais-root-harden").apply { isDaemon = true }
     }
     private val main = Handler(Looper.getMainLooper())
     private val cancelled = AtomicBoolean(false)
@@ -252,7 +253,7 @@ class VmRuntimeService : Service() {
     private val dnsSyncRunnable = Runnable {
         if (destroyed.get() || state != "ready" || stopping.get()) return@Runnable
         val mode = activeMode
-        kotlin.concurrent.thread(isDaemon = true, name = "solbraid-dns-sync") {
+        kotlin.concurrent.thread(isDaemon = true, name = "galiais-dns-sync") {
             runCatching { LinuxRuntime(this@VmRuntimeService, mode).syncResolvConf(installControl) }
         }
     }
@@ -674,52 +675,71 @@ class VmRuntimeService : Service() {
         }.forEach(callback)
         return AutoCloseable { observers.remove(callback) }
     }
-    private fun resolveProfileMuxChannel(name: String): String? = when {
-        name.startsWith("cx_") -> "codex:$name"
-        name.startsWith("cc_") -> "claude:$name"
-        else -> null
+    private fun registeredProfileChannel(id: String): String? {
+        val channel = nativeProfileMuxChannel(id) ?: return null
+        return channel.takeIf { settings.agentProfiles.any { it.id == id && it.baseEngineId == channel.substringBefore(':') } }
     }
 
-    private fun getOrStartProfileConnection(engineName: String): CliRpcConnection {
-        profileConnections[engineName]?.let { return it }
-        val muxChannel = resolveProfileMuxChannel(engineName)
-            ?: error("未知编码引擎：$engineName")
-        return synchronized(processLock) {
-            profileConnections[engineName]?.let { return@synchronized it }
-            val mode = activeMode
-            val launcher = if (mode == RUNTIME_MODE_PROOT) "run-proot.sh" else "run-linux.sh"
-            val conn = CliRpcConnection(
-                context = this,
-                event = { engineEvent(engineName, it) },
-                stopped = { reason ->
-                    profileConnections.remove(engineName)
-                    android.util.Log.w("VmRuntimeService", "克隆引擎通道 $engineName 已停止：$reason")
-                },
-                launcher = launcher,
-                mode = mode,
-                arguments = listOf(GUEST_NODE, GUEST_MUX, muxChannel),
-            )
-            conn.start()
-            profileConnections[engineName] = conn
-            conn
+    private val profileLock = Any()
+
+    private fun startProfileConnection(id: String, mode: String): Pair<CliRpcConnection, JSONObject> {
+        val channel = registeredProfileChannel(id) ?: error("分身不存在或类型不匹配")
+        check(!stopping.get() && state == "ready" && mode == activeMode) { "运行环境已切换" }
+        lateinit var conn: CliRpcConnection
+        conn = CliRpcConnection(
+            context = this,
+            event = { engineEvent(id, it) },
+            stopped = { reason ->
+                if (profileConnections.remove(id, conn)) {
+                    android.util.Log.w("VmRuntimeService", "分身通道 $id 已停止")
+                    engineEvent(id, JSONObject().put("method", "galiais/daemonRestarting")
+                        .put("params", JSONObject().put("disconnected", true).put("reason", reason.take(512))))
+                }
+            },
+            launcher = runScript(mode),
+            mode = mode,
+            arguments = listOf(GUEST_NODE, GUEST_MUX, channel),
+        )
+        try {
+            val info = conn.start()
+            check(!stopping.get() && mode == activeMode && registeredProfileChannel(id) == channel) { "分身或运行环境已变更" }
+            profileConnections[id] = conn
+            return conn to info
+        } catch (error: Exception) {
+            runCatching { conn.close() }
+            throw error
         }
     }
 
-    fun stopProfileConnection(profileId: String, stopDaemon: Boolean = true) {
-        val removed = profileConnections.remove(profileId)
-        runCatching { removed?.close() }
+    internal fun needsProfileConnection(id: String) =
+        nativeProfileMuxChannel(id) != null && id !in profileConnections.keys
+
+    private fun getOrStartProfileConnection(id: String): CliRpcConnection =
+        profileConnections[id] ?: synchronized(profileLock) {
+            check(id !in reloadingChannels) { "分身正在重启" }
+            profileConnections[id] ?: startProfileConnection(id, activeMode).first
+        }
+
+    fun stopProfileConnection(profileId: String, stopDaemon: Boolean = true): CompletableFuture<Unit> {
+        val mux = nativeProfileMuxChannel(profileId) ?: return CompletableFuture.completedFuture(Unit)
+        val mode = activeMode
+        val generation = lifecycleGen.get()
+        return CompletableFuture.supplyAsync({
+            check(generation == lifecycleGen.get()) { "运行环境已切换" }
+            val removed = synchronized(profileLock) { profileConnections.remove(profileId) }
+            removed?.close()
+            clearProfileRequests(profileId)
+            if (stopDaemon && state == "ready") stopSingleMuxDaemon(mode, mux)
+            recoveringChannels.remove(profileId)
+            Unit
+        }, worker)
+    }
+
+    private fun clearProfileRequests(profileId: String) {
         synchronized(serverRequests) {
             serverRequests.keys.filter { it.startsWith("$profileId:") }.toList().forEach { key ->
                 serverRequests.remove(key)?.let { (_, data) ->
                     serverRequestBytes = (serverRequestBytes - data.toString().length).coerceAtLeast(0)
-                }
-            }
-        }
-        val muxChannel = resolveProfileMuxChannel(profileId)
-        if (stopDaemon && muxChannel != null) {
-            worker.execute {
-                runCatching {
-                    runPlatform(activeMode, runScript(activeMode), listOf(GUEST_NODE, GUEST_MUX, "--stop", muxChannel), 20)
                 }
             }
         }
@@ -730,7 +750,7 @@ class VmRuntimeService : Service() {
         "claude" -> claude ?: error("Claude Code 连接已断开")
         "gateway" -> gateway ?: error("本地协议网关已断开")
         "agent-hub" -> agentHub ?: error("Agent 服务已断开")
-        else -> if (resolveProfileMuxChannel(name) != null) getOrStartProfileConnection(name) else error("未知编码引擎：$name")
+        else -> if (nativeProfileMuxChannel(name) != null) getOrStartProfileConnection(name) else error("未知编码引擎：$name")
     }
     fun request(method: String, params: JSONObject? = null, engineName: String = "codex", timeoutMs: Long = 120_000): CompletableFuture<Any?> {
         check(state == "ready") { "引擎尚未连接，请先启动运行环境" }
@@ -900,8 +920,8 @@ class VmRuntimeService : Service() {
 
     private fun copyProotGuestAssets() {
         val cli = setOf(
-            "solbraid-cli.mjs",
-            "solbraid-ctl-client.mjs",
+            "galiais-cli.mjs",
+            "galiais-ctl-client.mjs",
             "security-policy.mjs",
             "env-pty-bridge.mjs",
             "terminal-hub.mjs",
@@ -1003,7 +1023,8 @@ class VmRuntimeService : Service() {
     }
 
     private fun daemonPresent(mode: String = activeMode): Boolean =
-        listOf("gateway", "codex", "claude", "agent-hub").any { channel ->
+        (listOf("gateway", "codex", "claude", "agent-hub") +
+            settings.agentProfiles.mapNotNull { nativeProfileMuxChannel(it.id)?.replace(':', '-') }).any { channel ->
             val sockFile = File(linuxRoot(mode), "home/agent/.galiais/mux/$channel.sock")
             val exists = runCatching { Os.lstat(sockFile.absolutePath); true }.getOrDefault(false)
             if (!exists) return@any false
@@ -1040,85 +1061,100 @@ class VmRuntimeService : Service() {
         check(result.code == 0) { "未能停止后台引擎：${result.diagnostic.ifBlank { result.output }}" }
     }
 
-    private fun stopSingleMuxDaemon(mode: String, channel: String) {
-        require(channel in setOf("codex", "claude")) { "不支持单通道停止：$channel" }
+    private fun stopSingleMuxDaemon(mode: String, channel: String, onlyIdle: Boolean = false): Boolean {
+        require(channel in setOf("codex", "claude") || nativeProfileMuxChannel(channel.substringAfter(':')) == channel) { "不支持单通道停止：$channel" }
         writeNativeLibMarker()
         if (!File(filesDir, "vm-runtime/${runScript(mode)}").isFile) copyRuntimeAssets()
-        val result = runPlatform(mode, runScript(mode), listOf(GUEST_NODE, GUEST_MUX, "--stop", channel), 30)
-        check(result.code == 0) { "未能停止 $channel 后台引擎：${result.diagnostic.ifBlank { result.output }}" }
+        val command = if (onlyIdle) "--stop-idle" else "--stop"
+        val result = runPlatform(mode, runScript(mode), listOf(GUEST_NODE, GUEST_MUX, command, channel), 30)
+        check(result.code == 0) { "未能停止 $channel 后台引擎 · ${result.diagnostic.ifBlank { result.output }}" }
+        return !onlyIdle || result.output.lineSequence().none { it.trim() == "busy" }
     }
 
-    /**
-     * 单引擎进程级热重载：仅重启 codex 或 claude 守护通道，完全保留运行中的本地终端 PTY、SSH、SFTP、Gateway 与 Agent Hub。
-     * 单个引擎握手失败时保留已安装版本，允许在管理页重试。
-     */
+    /** 按完整实例 ID 重启，保留其他守护进程和终端。 */
     fun reloadSingleEngine(channel: String): CompletableFuture<JSONObject> {
         val future = CompletableFuture<JSONObject>()
-        if (channel !in setOf("codex", "claude")) {
-            future.completeExceptionally(IllegalArgumentException("仅支持 Codex 与 Claude Code 单引擎热重载"))
-            return future
-        }
-        if (state != "ready" || stopping.get() || maintaining) {
-            future.completeExceptionally(IllegalStateException("当前状态不支持热重载 · $state"))
+        val mux = registeredProfileChannel(channel) ?: channel.takeIf { it == "codex" || it == "claude" }
+        if (mux == null || state != "ready" || stopping.get() || maintaining || destroyed.get()) {
+            future.completeExceptionally(IllegalStateException("当前 Agent 无法重启"))
             return future
         }
         if (!reloadingChannels.add(channel)) {
-            future.completeExceptionally(IllegalStateException("$channel 正在热重载中，请稍候"))
+            future.completeExceptionally(IllegalStateException("当前 Agent 正在重启"))
             return future
         }
         val mode = activeMode
-        val proot = mode == RUNTIME_MODE_PROOT
-        worker.execute {
-            try {
-                // 1. 仅关闭目标通道连接并清理其挂起审批，不触碰其他通道
-                if (channel == "codex") {
-                    runCatching { engine?.close() }
-                    engine = null
-                } else {
-                    runCatching { claude?.close() }
-                    claude = null
-                }
-                synchronized(serverRequests) {
-                    serverRequests.keys.filter { it.startsWith("$channel:") }.toList().forEach { key ->
-                        serverRequests.remove(key)?.let { (_, data) ->
-                            serverRequestBytes = (serverRequestBytes - data.toString().length).coerceAtLeast(0)
-                        }
-                    }
-                }
-                // 2. 仅停止目标通道守护进程
-                stopSingleMuxDaemon(mode, channel)
+        val generation = lifecycleGen.get()
+        val previousLaunch = JSONObject(engineInfo ?: "{}").optJSONObject(channel)?.optString("galiaisGeneration")
+        fun checkRuntime() = check(state == "ready" && !stopping.get() && !destroyed.get() &&
+            !maintaining && lifecycleGen.get() == generation && mode == activeMode) { "运行环境已变更" }
 
-                fun connectChannel(): JSONObject {
-                    val launcher = when (channel) {
-                        "codex" -> if (proot) "launch-engine-proot.sh" else "launch-engine.sh"
-                        else -> if (proot) "launch-claude-proot.sh" else "launch-claude.sh"
-                    }
-                    val conn = newOptionalConnection(channel, launcher, mode)
-                    return conn.start()
-                }
-
-                // An unavailable optional engine must not invalidate the shared runtime or delete its release.
-                val info = connectChannel()
-                if (channel == "codex") {
-                    codexVersion = info.optString("userAgent").substringAfter('/', "").substringBefore(' ').ifBlank { BuildConfig.BUNDLED_CODEX_VERSION }
-                }
-                val merged = runCatching { JSONObject(engineInfo ?: "{}") }.getOrDefault(JSONObject())
-                merged.put(channel, info)
-                recoveringChannels.remove(channel)
-                engineInfo = merged.toString()
-                emit(snapshot())
-                future.complete(JSONObject().put("channel", channel).put("info", info))
-            } catch (error: Exception) {
-                if (channel == "codex") { runCatching { engine?.close() }; engine = null; codexVersion = null }
-                else { runCatching { claude?.close() }; claude = null }
-                val merged = JSONObject(engineInfo ?: "{}")
-                merged.remove(channel)
-                engineInfo = merged.toString()
-                emit(snapshot())
-                future.completeExceptionally(error)
-            } finally {
-                reloadingChannels.remove(channel)
+        fun restart(): JSONObject {
+            checkRuntime()
+            val previous = when (channel) {
+                "codex" -> engine
+                "claude" -> claude
+                else -> synchronized(profileLock) { profileConnections[channel] }
             }
+            // 重连时界面可能还没有收到积压的任务和审批。
+            val power = previous?.request("galiais/powerState", JSONObject(), 5_000)?.get(6, TimeUnit.SECONDS) as? JSONObject
+            check(previous == null || power?.opt("activeTurn") is Boolean) { "未确认后台任务状态" }
+            val oldGeneration = power?.optString("generation")?.takeIf { it.isNotBlank() } ?: previousLaunch
+            if (power?.optBoolean("activeTurn") == true || (power?.optInt("pendingRequests") ?: 0) > 0 || synchronized(serverRequests) {
+                    serverRequests.keys.any { it.startsWith("$channel:") }
+                }) return JSONObject().put("busy", true)
+            checkRuntime()
+            when (channel) {
+                "codex" -> engine = null
+                "claude" -> claude = null
+                else -> profileConnections.remove(channel)
+            }
+            try {
+                previous?.close()
+                if (!stopSingleMuxDaemon(mode, mux, onlyIdle = previous == null)) return JSONObject().put("busy", true)
+                checkRuntime()
+                val info = if (mux != channel) {
+                    synchronized(profileLock) { startProfileConnection(channel, mode).second }
+                } else {
+                    val script = if (channel == "codex") "launch-engine" else "launch-claude"
+                    val launcher = script + if (mode == RUNTIME_MODE_PROOT) "-proot.sh" else ".sh"
+                    newOptionalConnection(channel, launcher, mode).start()
+                }
+                val launch = info.optString("galiaisGeneration")
+                check(launch.isNotBlank() && launch != oldGeneration) { "未确认新进程启动" }
+                synchronized(processLock) {
+                    checkRuntime()
+                    if (channel == "codex") {
+                        codexVersion = info.optString("userAgent").substringAfter('/', "").substringBefore(' ').ifBlank { BuildConfig.BUNDLED_CODEX_VERSION }
+                    }
+                    recoveringChannels.remove(channel)
+                    engineInfo = JSONObject(engineInfo ?: "{}").put(channel, info).toString()
+                }
+                emit(snapshot())
+                return JSONObject().put("channel", channel).put("info", info)
+            } catch (error: Exception) {
+                if (lifecycleGen.get() == generation) {
+                    val failed = when (channel) {
+                        "codex" -> engine.also { engine = null; codexVersion = null }
+                        "claude" -> claude.also { claude = null }
+                        else -> profileConnections.remove(channel)
+                    }
+                    runCatching { failed?.close() }
+                    engineInfo = JSONObject(engineInfo ?: "{}").apply { remove(channel) }.toString()
+                    emit(snapshot())
+                }
+                throw error
+            }
+        }
+        try {
+            worker.execute {
+                val result = runCatching { restart() }
+                reloadingChannels.remove(channel)
+                result.fold({ future.complete(it) }, { future.completeExceptionally(it) })
+            }
+        } catch (error: java.util.concurrent.RejectedExecutionException) {
+            reloadingChannels.remove(channel)
+            future.completeExceptionally(error)
         }
         return future
     }
@@ -1528,6 +1564,8 @@ class VmRuntimeService : Service() {
             if (killDaemons && mode == RUNTIME_MODE_ROOT) {
                 stopPowerGuardSerialized()?.let(::record)
             }
+            val profiles = synchronized(profileLock) { profileConnections.values.toList().also { profileConnections.clear() } }
+            profiles.forEach { try { it.close() } catch (cleanup: Exception) { record(cleanup) } }
             try { agentHub?.close() } catch (cleanup: Exception) { record(cleanup) }
             try { engine?.close() } catch (cleanup: Exception) { record(cleanup) }
             try { claude?.close() } catch (cleanup: Exception) { record(cleanup) }

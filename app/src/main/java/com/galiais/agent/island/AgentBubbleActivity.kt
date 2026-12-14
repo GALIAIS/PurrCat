@@ -59,7 +59,8 @@ import com.galiais.agent.ui.GaliaisTheme
 import com.galiais.agent.ui.Hairline
 import com.galiais.agent.ui.Markdown
 import com.galiais.agent.ui.TagPill
-import com.galiais.agent.ui.rememberSolbraidHaptics
+import com.galiais.agent.ui.galiaisCanvasBackground
+import com.galiais.agent.ui.rememberGaliaisHaptics
 
 /**
  * Android 系统悬浮气泡内嵌迷你工作窗（对标 ChatGPT `CodexRemoteBubbleActivity`）：
@@ -124,12 +125,12 @@ internal fun PendingRequest.supportsBubbleApproval(): Boolean = when (this) {
 }
 
 @Composable
-private fun AgentBubbleWorkbench(
+internal fun AgentBubbleWorkbench(
     app: GaliaisApplication,
     initialKey: ConversationKey?,
     onOpenMain: (ConversationKey?) -> Unit,
 ) {
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val convMap by app.conversations.conversations.collectAsState()
     val requests by app.conversations.requests.collectAsState()
     val islandState by app.dynamicIsland.state.collectAsState()
@@ -154,7 +155,7 @@ private fun AgentBubbleWorkbench(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(G.canvas)
+            .galiaisCanvasBackground()
             .statusBarsPadding()
             .navigationBarsPadding()
             .imePadding(),

@@ -28,13 +28,13 @@ internal object MobileUseExtraOps {
         }
         val op = params.optString("operation", "list").trim().lowercase()
         val hasPriv = backend == MobileBackendKind.ROOT || backend == MobileBackendKind.SHIZUKU
-        val listenerComp = ComponentName(app, SolbraidNotificationListenerService::class.java).flattenToString()
+        val listenerComp = ComponentName(app, GaliaisNotificationListenerService::class.java).flattenToString()
 
         if (op == "status") {
             return JSONObject()
                 .put("ok", true)
-                .put("connected", SolbraidNotificationListenerService.instance != null)
-                .put("settingEnabled", SolbraidNotificationListenerService.isEnabledInSystemSettings(app))
+                .put("connected", GaliaisNotificationListenerService.instance != null)
+                .put("settingEnabled", GaliaisNotificationListenerService.isEnabledInSystemSettings(app))
         }
         if (op == "auto_grant") {
             if (!hasPriv) throw IllegalStateException("免 Root 无障碍模式无法自动授权通知监听，请通过设置页手动开启「$APP_NAME 通知读取与回复」")
@@ -44,10 +44,10 @@ internal object MobileUseExtraOps {
             return JSONObject()
                 .put("ok", true)
                 .put("granted", true)
-                .put("connected", SolbraidNotificationListenerService.instance != null)
+                .put("connected", GaliaisNotificationListenerService.instance != null)
         }
 
-        val activeSvc = SolbraidNotificationListenerService.instance
+        val activeSvc = GaliaisNotificationListenerService.instance
             ?: throw IllegalStateException("请在「设置 → 手机操控」中启用「$APP_NAME 通知读取与回复」")
 
         return when (op) {
@@ -375,32 +375,18 @@ internal object MobileUseExtraOps {
         }
     }
 
-    suspend fun executeHost(
-        cfg: MobileUseConfig,
-        backend: MobileBackendKind,
+    internal suspend fun executeHost(
+        access: HostShellAccess,
         params: JSONObject,
         privilegedExec: suspend (String, Int) -> RootFsDaemon.ExecOutput?,
     ): JSONObject {
-        if (!cfg.allowHostShell) {
-            throw IllegalStateException(
-                "系统命令默认关闭。如需执行，请在「设置 → 手机操控」中开启「允许执行系统命令」。",
-            )
-        }
-        val hasPriv = backend == MobileBackendKind.ROOT || backend == MobileBackendKind.SHIZUKU
-        if (!hasPriv) {
-            throw IllegalStateException("手机系统命令需要 Root 或 Shizuku，当前仅连接无障碍服务")
-        }
+        access.requireReady()
         val op = params.optString("operation", "shell").trim().lowercase()
         val timeoutSec = params.optInt("timeoutSec", 20).coerceIn(1, 90)
         val maxOutputChars = 48_000
 
         val cmd = when (op) {
-            "shell" -> {
-                val raw = params.optString("command").trim()
-                val blocked = MobileUseLogic.checkDangerousHostCommand(raw)
-                if (blocked != null) throw IllegalStateException(blocked)
-                raw
-            }
+            "shell" -> MobileUseLogic.hostCommand(params)
             "logcat" -> {
                 val lines = params.optInt("lines", 120).coerceIn(10, 600)
                 val tag = params.optString("tag").trim()
@@ -465,7 +451,9 @@ internal object MobileUseExtraOps {
         val truncated = res.stdout.length > maxOutputChars
         return JSONObject()
             .put("ok", res.exitCode == 0)
-            .put("backend", backend.id)
+            .put("scope", "android")
+            .put("backend", access.backend.id)
+            .put("uid", access.uid ?: JSONObject.NULL)
             .put("operation", op)
             .put("exitCode", res.exitCode)
             .put("truncated", truncated)

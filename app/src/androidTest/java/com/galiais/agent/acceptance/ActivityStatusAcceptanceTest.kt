@@ -170,6 +170,11 @@ class ActivityStatusAcceptanceTest {
             TimelineItem.AgentMessage("old-answer-$index", "历史任务 $index 已完成。\n".repeat(5), phase = "final_answer"),
         ) }
         start(EngineKind.CODEX, history)
+        fun checkCentered() {
+            val list = node("chat-timeline").fetchSemanticsNode().boundsInRoot
+            val control = node("scroll-to-latest").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            assertEquals(list.center.x, control.center.x, 1f)
+        }
         compose.onNodeWithTag("chat-timeline").performTouchInput {
             swipeDown(startY = height * 0.25f, endY = height * 0.65f, durationMillis = 400)
         }
@@ -177,11 +182,25 @@ class ActivityStatusAcceptanceTest {
         node("scroll-running-dots").assertIsDisplayed()
         node("scroll-idle-arrow").assertDoesNotExist()
         animation("scroll-running-dots", moving = true)
+        checkCentered()
         screenshot("running-scroll-dots")
+        val original = node("chat-timeline").fetchSemanticsNode().boundsInRoot
+        compose.onNode(hasSetTextAction()).performTextReplacement("逐项复核输出和失败用例\n".repeat(9))
+        settle()
+        val viewport = node("chat-timeline").fetchSemanticsNode().boundsInRoot
+        val composer = node("chat-composer").fetchSemanticsNode().boundsInRoot
+        assertTrue(viewport.height < original.height)
+        assertTrue(viewport.bottom <= composer.top + 1f)
+        val dock = node("chat-queue-steer-dock").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        assertTrue(dock.contains(node("scroll-to-latest").fetchSemanticsNode().boundsInRoot.center))
+        checkCentered()
+        screenshot("long-draft-scroll-control")
         compose.onNodeWithTag("scroll-to-latest").performClick()
         settle()
         node(thinking).assertIsDisplayed()
         compose.onNodeWithTag("scroll-to-latest").assertDoesNotExist()
+        compose.onNode(hasSetTextAction()).performTextClearance()
+        settle()
         compose.onNodeWithTag("chat-timeline").performTouchInput {
             swipeDown(startY = height * 0.25f, endY = height * 0.65f, durationMillis = 400)
         }
@@ -191,6 +210,10 @@ class ActivityStatusAcceptanceTest {
         node("scroll-idle-arrow").assertIsDisplayed()
         node("scroll-running-dots").assertDoesNotExist()
         animation("scroll-idle-arrow", moving = false)
+        checkCentered()
+        val idle = node("scroll-to-latest").fetchSemanticsNode().boundsInRoot
+        assertTrue(idle.bottom <= node("chat-composer").fetchSemanticsNode().boundsInRoot.top)
+        screenshot("idle-scroll-arrow")
         compose.onNodeWithTag("scroll-to-latest").performClick()
         settle()
         compose.onNodeWithText("本轮已完成").assertIsDisplayed()

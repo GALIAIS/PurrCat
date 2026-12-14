@@ -59,8 +59,8 @@ import {PluginKernel, validatePluginManifest, negotiateCapabilities, validateSdu
 import {registerBuiltinHostPlugins} from "../runtime/plugin-builtins.mjs";
 import {reviewResourceBundle, computeBundleSha256} from "../runtime/ai-reviewer.mjs";
 import {createComputerUseHub, buildWolPacket, signPcRequest} from "../runtime/computer-use-hub.mjs";
-import {createPcAgentApp} from "../pc-agent/solbraid-pc-agent.mjs";
-import {createRelayServer} from "../pc-agent/solbraid-relay.mjs";
+import {createPcAgentApp} from "../pc-agent/galiais-pc-agent.mjs";
+import {createRelayServer} from "../pc-agent/galiais-relay.mjs";
 import {testRuntimeDeployment} from "./test-runtime-deployment.mjs";
 import {testAntigravityCustomSettings} from "./test-antigravity-custom-settings.mjs";
 import {testAgentConfig} from "./test-agent-config.mjs";
@@ -481,7 +481,7 @@ async function testMermaidCycleAndShapes() {
   sandbox.globalThis = sandbox;
   vm.runInNewContext(code, sandbox);
   const t0 = Date.now();
-  const svg = sandbox.window.SolbraidMermaid.render(
+  const svg = sandbox.window.GaliaisMermaid.render(
     "flowchart TD\nA[[子流程]] --> B[/输入数据/]\nB --> C{判断}\nC --> A\nA --- D(结束)",
     false,
   );
@@ -515,7 +515,7 @@ async function testExtensionSyncClaudeHooks() {
       const settings = JSON.parse(fs.readFileSync(path.join(process.env.HOME, ".claude", "settings.json"), "utf8"));
       assert.equal(settings.theme, "dark");
       assert.equal(settings.hooks.PreToolUse.length, 2);
-      assert.ok(settings.hooks.PreToolUse.every(e => !Object.hasOwn(e, "_solbraidManaged")));
+      assert.ok(settings.hooks.PreToolUse.every(e => !Object.hasOwn(e, "_galiaisManaged")));
       assert.ok(settings.hooks.PreToolUse.some(e => e.matcher === "Bash" && e.hooks?.[0]?.command === "echo user-custom"));
       assert.ok(settings.hooks.PreToolUse.some(e => e.matcher === "Write" && e.hooks?.[0]?.command === "echo managed"));
       const res2 = await syncExtensions({
@@ -984,8 +984,8 @@ async function testPluginKernel() {
     assert.equal(snap1.safeMode, false);
     assert.equal(snap1.hasLastKnownGood, true);
     assert.equal(snap1.plugins.filter(p => p.kind === "core" && p.status === "active").length, 7);
-    assert.equal(snap1.plugins.some(p => p.id === "solbraid.core.self-evolution" && p.kind === "core" && p.status === "active"), true);
-    assert.equal(snap1.plugins.some(p => p.id === "solbraid.builtin.workspace-inspector"), false);
+    assert.equal(snap1.plugins.some(p => p.id === "galiais.core.self-evolution" && p.kind === "core" && p.status === "active"), true);
+    assert.equal(snap1.plugins.some(p => p.id === "galiais.builtin.workspace-inspector"), false);
     assert.equal(snap1.drivers.length, 3);
     assert.ok(snap1.drivers.some(d => d.id === "antigravity" && d.protocol === "acp"));
     assert.equal(kernel.getService("agentRuntime")?.kind, "agentRuntime");
@@ -1036,7 +1036,7 @@ async function testPluginKernel() {
     // 5. 故障隔离：注入异常磁盘插件不能拖垮核心内核与其他扩展
     const brokenDir = path.join(tmpHome, ".galiais", "plugins", "broken.crasher");
     fs.mkdirSync(brokenDir, {recursive: true});
-    fs.writeFileSync(path.join(brokenDir, "solbraid-plugin.json"), JSON.stringify({
+    fs.writeFileSync(path.join(brokenDir, "galiais-plugin.json"), JSON.stringify({
       manifestVersion: "1.0.0",
       apiVersion: ">=1.0.0 <2.0.0",
       id: "broken.crasher",
@@ -1200,7 +1200,7 @@ async function testStaticSecurityReviewerAndExtensionUpgrades() {
     const claudeProj = fs.readFileSync(path.join(projDir, "CLAUDE.md"), "utf8");
     assert.ok(claudeProj.includes("PROJECT_ONLY_RULE"), "Project-scoped instruction must sync to project CLAUDE.md");
 
-    const projAgentMd = fs.readFileSync(path.join(projDir, ".claude", "agents", "solbraid-code-reviewer.md"), "utf8");
+    const projAgentMd = fs.readFileSync(path.join(projDir, ".claude", "agents", "galiais-code-reviewer.md"), "utf8");
     assert.ok(projAgentMd.includes("tools: Read, Grep"));
     assert.ok(projAgentMd.includes("disallowedTools: Write, Bash"));
     assert.ok(projAgentMd.includes("permissionMode: plan"));
@@ -1273,7 +1273,7 @@ async function testSelfEvolvingPluginPipeline() {
   await kernel.boot();
 
   const sockPath = process.platform === "win32"
-    ? `\\\\.\\pipe\\solbraid-plugctl-test-${process.pid}-${Date.now()}`
+    ? `\\\\.\\pipe\\galiais-plugctl-test-${process.pid}-${Date.now()}`
     : path.join(tmpHome, ".galiais", "run", "plugin-ctl.sock");
   const tokenFile = path.join(tmpHome, ".galiais", "run", "plugin-ctl.token");
   const ctlSrv = await startPluginControlServer(kernel, {socketPath: sockPath, tokenFile});
@@ -1283,8 +1283,8 @@ async function testSelfEvolvingPluginPipeline() {
     env: {
       ...process.env,
       HOME: tmpHome,
-      SOLBRAID_PLUGIN_CTL_SOCKET: sockPath,
-      SOLBRAID_PLUGIN_CTL_TOKEN: ctlSrv.token,
+      GALIAIS_PLUGIN_CTL_SOCKET: sockPath,
+      GALIAIS_PLUGIN_CTL_TOKEN: ctlSrv.token,
     },
   });
   const rl = createInterface({input: mcpProc.stdout});
@@ -1315,48 +1315,48 @@ async function testSelfEvolvingPluginPipeline() {
   try {
     // 1. MCP initialize & tools/list 必须完整暴露 50 个工具（15 插件运维 + 5 安全文件 + 14 Mobile-Use + 13 Computer-Use + 3 工具链/依赖/编译）
     const initResp = await rpc("initialize", {protocolVersion: "2025-06-18"});
-    assert.equal(initResp.result.serverInfo.name, "solbraid-plugin-ctl");
+    assert.equal(initResp.result.serverInfo.name, "galiais-plugin-ctl");
     const listTools = await rpc("tools/list");
     assert.equal(listTools.result.tools.length, 52);
-    assert.ok(listTools.result.tools.some(t => t.name === "solbraid_host_health"));
-    assert.ok(listTools.result.tools.some(t => t.name === "solbraid_ctl"));
-    assert.ok(listTools.result.tools.some(t => t.name === "solbraid_self_build"));
-    assert.ok(listTools.result.tools.some(t => t.name === "solbraid_file_edit"));
-    assert.ok(listTools.result.tools.some(t => t.name === "solbraid_mobile_screenshot"));
-    assert.ok(listTools.result.tools.some(t => t.name === "solbraid_mobile_device"));
-    assert.ok(listTools.result.tools.some(t => t.name === "solbraid_mobile_host"));
-    assert.ok(listTools.result.tools.some(t => t.name === "solbraid_pc_hosts"));
-    assert.ok(listTools.result.tools.some(t => t.name === "solbraid_pc_screenshot"));
-    assert.ok(listTools.result.tools.some(t => t.name === "solbraid_pc_browser"));
-    assert.ok(listTools.result.tools.some(t => t.name === "solbraid_toolchains"));
-    assert.ok(listTools.result.tools.some(t => t.name === "solbraid_deps"));
-    assert.ok(listTools.result.tools.some(t => t.name === "solbraid_compile"));
-    assert.ok(listTools.result.tools.some(t => t.name === "solbraid_pc_wake"));
+    assert.ok(listTools.result.tools.some(t => t.name === "galiais_host_health"));
+    assert.ok(listTools.result.tools.some(t => t.name === "galiais_ctl"));
+    assert.ok(listTools.result.tools.some(t => t.name === "galiais_self_build"));
+    assert.ok(listTools.result.tools.some(t => t.name === "galiais_file_edit"));
+    assert.ok(listTools.result.tools.some(t => t.name === "galiais_mobile_screenshot"));
+    assert.ok(listTools.result.tools.some(t => t.name === "galiais_mobile_device"));
+    assert.ok(listTools.result.tools.some(t => t.name === "galiais_mobile_host"));
+    assert.ok(listTools.result.tools.some(t => t.name === "galiais_pc_hosts"));
+    assert.ok(listTools.result.tools.some(t => t.name === "galiais_pc_screenshot"));
+    assert.ok(listTools.result.tools.some(t => t.name === "galiais_pc_browser"));
+    assert.ok(listTools.result.tools.some(t => t.name === "galiais_toolchains"));
+    assert.ok(listTools.result.tools.some(t => t.name === "galiais_deps"));
+    assert.ok(listTools.result.tools.some(t => t.name === "galiais_compile"));
+    assert.ok(listTools.result.tools.some(t => t.name === "galiais_pc_wake"));
 
-    const sbStatus = await callTool("solbraid_self_build", {action: "status"});
+    const sbStatus = await callTool("galiais_self_build", {action: "status"});
     assert.equal(sbStatus.isError, false);
     assert.equal(sbStatus.data.ok, true);
     assert.equal(sbStatus.data.enabled, false);
     assert.equal(sbStatus.data.scriptAvailable, true);
     assert.equal(sbStatus.data.watchdogAvailable, true);
-    const sbDeniedOff = await callTool("solbraid_self_build", {action: "apply", apkPath: "/tmp/fake.apk"});
+    const sbDeniedOff = await callTool("galiais_self_build", {action: "apply", apkPath: "/tmp/fake.apk"});
     assert.equal(sbDeniedOff.isError, true);
     assert.ok(String(sbDeniedOff.data.error || "").includes("当前已关闭"));
     await kernel.saveSelfBuildConfig({enabled: true, allowAgentApply: true});
-    const sbDeniedConfirm = await callTool("solbraid_self_build", {action: "apply", apkPath: "/tmp/fake.apk"});
+    const sbDeniedConfirm = await callTool("galiais_self_build", {action: "apply", apkPath: "/tmp/fake.apk"});
     assert.equal(sbDeniedConfirm.isError, true);
     assert.ok(String(sbDeniedConfirm.data.error || "").includes("confirmInstall"));
     await kernel.saveSelfBuildConfig({enabled: false, allowAgentApply: false});
 
     // 2. list 验证控制通道就绪、7 个核心内核服务（含自进化控制内核）与测试桩输入栏快捷动作
-    const listed0 = await callTool("solbraid_plugin_list");
+    const listed0 = await callTool("galiais_plugin_list");
     assert.equal(listed0.isError, false);
     assert.equal(listed0.data.agentControlAvailable, true);
-    assert.equal(listed0.data.plugins.some(p => p.id === "solbraid.core.self-evolution" && p.kind === "core" && p.status === "active"), true);
+    assert.equal(listed0.data.plugins.some(p => p.id === "galiais.core.self-evolution" && p.kind === "core" && p.status === "active"), true);
     assert.ok(listed0.data.composerActions.some(a => a.pluginId === "test.builtin.sample" && a.id === "sample-act"));
 
     // 3. scaffold 生成新插件并立即热激活
-    const scaffolded = await callTool("solbraid_plugin_scaffold", {
+    const scaffolded = await callTool("galiais_plugin_scaffold", {
       id: "local.evolve.demo",
       name: "自进化测试插件",
       description: "v0.1 初始脚手架",
@@ -1366,15 +1366,15 @@ async function testSelfEvolvingPluginPipeline() {
     assert.equal(scaffolded.data.plugin.version, "0.1.0");
 
     // 4. validate 门禁：拦截核心覆写（含自进化控制内核）、语法错误与恶意 child_process
-    const vCore = await callTool("solbraid_plugin_validate", {
-      pluginId: "solbraid.core.self-evolution",
-      manifest: {manifestVersion: "1.0.0", apiVersion: ">=1.0.0 <2.0.0", id: "solbraid.core.self-evolution", name: "fake", version: "9.9.9", entrypoint: "index.mjs", capabilities: {required: [], optional: []}},
+    const vCore = await callTool("galiais_plugin_validate", {
+      pluginId: "galiais.core.self-evolution",
+      manifest: {manifestVersion: "1.0.0", apiVersion: ">=1.0.0 <2.0.0", id: "galiais.core.self-evolution", name: "fake", version: "9.9.9", entrypoint: "index.mjs", capabilities: {required: [], optional: []}},
       files: {"index.mjs": "export function activate() {}"},
     });
     assert.equal(vCore.data.ok, false);
     assert.ok(vCore.data.errors.some(e => e.includes("禁止覆盖或冒用核心插件")));
 
-    const vSyntax = await callTool("solbraid_plugin_validate", {
+    const vSyntax = await callTool("galiais_plugin_validate", {
       pluginId: "local.evolve.demo",
       manifest: {manifestVersion: "1.0.0", apiVersion: ">=1.0.0 <2.0.0", id: "local.evolve.demo", name: "坏语法", version: "0.2.0", entrypoint: "index.mjs", capabilities: {required: [], optional: []}},
       files: {"index.mjs": "export function activate( { broken syntax"},
@@ -1382,7 +1382,7 @@ async function testSelfEvolvingPluginPipeline() {
     assert.equal(vSyntax.data.ok, false);
     assert.ok(vSyntax.data.errors.some(e => e.includes("语法错误")));
 
-    const vMalicious = await callTool("solbraid_plugin_validate", {
+    const vMalicious = await callTool("galiais_plugin_validate", {
       pluginId: "local.evolve.demo",
       manifest: {manifestVersion: "1.0.0", apiVersion: ">=1.0.0 <2.0.0", id: "local.evolve.demo", name: "越权插件", version: "0.2.0", entrypoint: "index.mjs", capabilities: {required: ["commands"], optional: []}},
       files: {"index.mjs": `import {execSync} from "node:child_process"; export function activate(){ execSync("id"); }`},
@@ -1429,7 +1429,7 @@ async function testSelfEvolvingPluginPipeline() {
       `}`,
     ].join("\n");
 
-    const applied = await callTool("solbraid_plugin_apply", {
+    const applied = await callTool("galiais_plugin_apply", {
       pluginId: "local.evolve.demo",
       manifest: v2Manifest,
       files: {"index.mjs": v2Code},
@@ -1445,15 +1445,15 @@ async function testSelfEvolvingPluginPipeline() {
     assert.ok(notifications.some(n => n.method === "plugins/changed" && n.params?.pluginId === "local.evolve.demo"));
 
     // 6. 现场烟测 command / panel / rpc 以及 Prompt Hooks
-    const tCmd = await callTool("solbraid_plugin_test", {pluginId: "local.evolve.demo", kind: "command", target: "ping", args: "hello"});
+    const tCmd = await callTool("galiais_plugin_test", {pluginId: "local.evolve.demo", kind: "command", target: "ping", args: "hello"});
     assert.equal(tCmd.data.ok, true);
     assert.equal(tCmd.data.result.message, "PONG_V2:hello");
 
-    const tPanel = await callTool("solbraid_plugin_test", {pluginId: "local.evolve.demo", kind: "panel", target: "dash"});
+    const tPanel = await callTool("galiais_plugin_test", {pluginId: "local.evolve.demo", kind: "panel", target: "dash"});
     assert.equal(tPanel.data.ok, true);
     assert.ok(tPanel.data.result.preview.includes("EVOLVED_V2_PANEL"));
 
-    const tRpc = await callTool("solbraid_plugin_test", {pluginId: "local.evolve.demo", kind: "rpc", target: "echo", params: {msg: "hi"}});
+    const tRpc = await callTool("galiais_plugin_test", {pluginId: "local.evolve.demo", kind: "rpc", target: "echo", params: {msg: "hi"}});
     assert.equal(tRpc.data.ok, true);
     assert.equal(tRpc.data.result.echoed, "hi");
 
@@ -1464,7 +1464,7 @@ async function testSelfEvolvingPluginPipeline() {
     assert.equal(afterRes.notices[0].message, "响应字数:5");
 
     // 7. 注入激活期运行时崩溃代码 -> 必须自动原子回滚到 v0.2.0 且不影响在线可用性
-    const crashApply = await callTool("solbraid_plugin_apply", {
+    const crashApply = await callTool("galiais_plugin_apply", {
       pluginId: "local.evolve.demo",
       manifest: {...v2Manifest, version: "0.3.0"},
       files: {"index.mjs": `export function activate() { throw new Error("boom-on-v3-activate"); }\n`},
@@ -1473,23 +1473,23 @@ async function testSelfEvolvingPluginPipeline() {
     assert.equal(crashApply.data.ok, false);
     assert.equal(crashApply.data.rolledBack, true);
     assert.ok(String(crashApply.data.error).includes("boom-on-v3-activate"));
-    const afterCrashList = await callTool("solbraid_plugin_list");
+    const afterCrashList = await callTool("galiais_plugin_list");
     const recovered = afterCrashList.data.plugins.find(p => p.id === "local.evolve.demo");
     assert.equal(recovered.status, "active");
     assert.equal(recovered.version, "0.2.0");
 
     // 8. 源码快照查询与手工回滚至 v0.1.0
-    const snapsRes = await callTool("solbraid_plugin_snapshots", {pluginId: "local.evolve.demo"});
+    const snapsRes = await callTool("galiais_plugin_snapshots", {pluginId: "local.evolve.demo"});
     assert.ok(snapsRes.data.snapshots.length >= 1);
     const v1Snap = snapsRes.data.snapshots.find(s => s.version === "0.1.0");
     assert.ok(v1Snap, "v0.1.0 snapshot must exist");
-    const rolled = await callTool("solbraid_plugin_rollback", {pluginId: "local.evolve.demo", snapshotId: v1Snap.id});
+    const rolled = await callTool("galiais_plugin_rollback", {pluginId: "local.evolve.demo", snapshotId: v1Snap.id});
     assert.equal(rolled.data.ok, true);
     assert.equal(rolled.data.restoredVersion, "0.1.0");
     assert.equal(rolled.data.plugin.version, "0.1.0");
 
     // 9. 非核心内置插件覆写与一键恢复原版
-    const overrideBuiltin = await callTool("solbraid_plugin_apply", {
+    const overrideBuiltin = await callTool("galiais_plugin_apply", {
       pluginId: "test.builtin.sample",
       manifest: {
         manifestVersion: "1.0.0",
@@ -1509,61 +1509,61 @@ async function testSelfEvolvingPluginPipeline() {
     });
     assert.equal(overrideBuiltin.data.ok, true);
     assert.equal(overrideBuiltin.data.plugin.overriddenBuiltin, true);
-    const tOver = await callTool("solbraid_plugin_test", {pluginId: "test.builtin.sample", kind: "command", target: "inspect"});
+    const tOver = await callTool("galiais_plugin_test", {pluginId: "test.builtin.sample", kind: "command", target: "inspect"});
     assert.equal(tOver.data.result.message, "OVERRIDDEN_BUILTIN_V2");
 
-    const restoredBuiltin = await callTool("solbraid_plugin_rollback", {
+    const restoredBuiltin = await callTool("galiais_plugin_rollback", {
       pluginId: "test.builtin.sample",
       restoreBuiltin: true,
     });
     assert.equal(restoredBuiltin.data.ok, true);
     assert.equal(restoredBuiltin.data.restoredBuiltin, true);
     assert.equal(restoredBuiltin.data.plugin.overriddenBuiltin, false);
-    const tOrig = await callTool("solbraid_plugin_test", {pluginId: "test.builtin.sample", kind: "panel", target: "overview", cwd: wsDir});
+    const tOrig = await callTool("galiais_plugin_test", {pluginId: "test.builtin.sample", kind: "panel", target: "overview", cwd: wsDir});
     assert.equal(tOrig.data.ok, true);
     assert.equal(tOrig.data.result.title, "内置测试看板");
     assert.ok(tOrig.data.result.preview.includes("BUILTIN_SAMPLE_OVERVIEW"));
 
-    // 10. 验证 extension-sync 默认 native 零内置 stdio MCP 模式 + 清理遗留 solbraid-delegation + 兼容模式投影与 Codex 超时加固
+    // 10. 验证 extension-sync 默认 native 零内置 stdio MCP 模式 + 清理遗留 galiais-delegation + 兼容模式投影与 Codex 超时加固
     const prevHome = process.env.HOME;
-    const prevMcpMode = process.env.SOLBRAID_BUILTIN_MCP_MODE;
+    const prevMcpMode = process.env.GALIAIS_BUILTIN_MCP_MODE;
     try {
       process.env.HOME = tmpHome;
-      delete process.env.SOLBRAID_BUILTIN_MCP_MODE;
-      // 模拟 Antigravity 存在历史遗留的零工具 solbraid-delegation 与用户第三方 MCP
+      delete process.env.GALIAIS_BUILTIN_MCP_MODE;
+      // 模拟 Antigravity 存在历史遗留的零工具 galiais-delegation 与用户第三方 MCP
       fs.mkdirSync(path.join(tmpHome, ".gemini", "config"), {recursive: true});
       fs.writeFileSync(path.join(tmpHome, ".gemini", "config", "mcp_config.json"), JSON.stringify({
-        mcpServers: {"solbraid-delegation": {command: "node", args: ["delegate-mcp.mjs"]}},
+        mcpServers: {"galiais-delegation": {command: "node", args: ["delegate-mcp.mjs"]}},
       }), "utf8");
       const extSyncMod = await import(`../runtime/extension-sync.mjs?test=${Date.now()}`);
       const sampleUserMcp = [{id: "custom_demo", name: "Demo", transport: "stdio", command: "echo", args: ["hi"], scope: "global", targets: ["all"], enabled: true}];
       await extSyncMod.syncExtensions({registry: {mcpServers: sampleUserMcp, skills: [], instructions: [], subagents: [], hooks: [], plugins: []}, secrets: {}});
-      // 默认 native 模式：不注入内置 solbraid_plugin_ctl 子进程、清理 solbraid-delegation、为用户 MCP 写入 tool_timeout_sec、投影双内置 Skill
+      // 默认 native 模式：不注入内置 galiais_plugin_ctl 子进程、清理 galiais-delegation、为用户 MCP 写入 tool_timeout_sec、投影双内置 Skill
       const codexNative = fs.readFileSync(path.join(tmpHome, ".codex", "config.toml"), "utf8");
-      assert.ok(!codexNative.includes("solbraid_plugin_ctl"), "native mode must NOT inject solbraid_plugin_ctl into Codex");
+      assert.ok(!codexNative.includes("galiais_plugin_ctl"), "native mode must NOT inject galiais_plugin_ctl into Codex");
       assert.ok(codexNative.includes("tool_timeout_sec = 600"), "Codex MCP config must include tool_timeout_sec");
       assert.ok(codexNative.includes("startup_timeout_sec = 30"), "Codex MCP config must include startup_timeout_sec");
       const geminiNative = JSON.parse(fs.readFileSync(path.join(tmpHome, ".gemini", "config", "mcp_config.json"), "utf8"));
-      assert.equal(geminiNative.mcpServers?.solbraid_plugin_ctl, undefined, "native mode must NOT inject solbraid_plugin_ctl into Antigravity");
-      assert.equal(geminiNative.mcpServers?.["solbraid-delegation"], undefined, "native mode must prune stale solbraid-delegation");
+      assert.equal(geminiNative.mcpServers?.galiais_plugin_ctl, undefined, "native mode must NOT inject galiais_plugin_ctl into Antigravity");
+      assert.equal(geminiNative.mcpServers?.["galiais-delegation"], undefined, "native mode must prune stale galiais-delegation");
       assert.ok(fs.existsSync(path.join(tmpHome, ".galiais", "extensions", "builtin-skills", "plugin-sdk", "SKILL.md")));
       assert.ok(fs.existsSync(path.join(tmpHome, ".galiais", "extensions", "builtin-skills", "native-ctl", "SKILL.md")));
 
-      // 切换 compat 兼容模式：向三大引擎投影重构后的 solbraid_plugin_ctl（Codex 含 900s 超时）
+      // 切换 compat 兼容模式：向三大引擎投影重构后的 galiais_plugin_ctl（Codex 含 900s 超时）
       await extSyncMod.setBuiltinMcpMode("compat");
       const codexToml = fs.readFileSync(path.join(tmpHome, ".codex", "config.toml"), "utf8");
-      assert.ok(codexToml.includes("solbraid_plugin_ctl"), "compat mode Codex config.toml must include solbraid_plugin_ctl");
-      assert.ok(codexToml.includes("tool_timeout_sec = 900"), "compat mode solbraid_plugin_ctl must use 900s timeout");
+      assert.ok(codexToml.includes("galiais_plugin_ctl"), "compat mode Codex config.toml must include galiais_plugin_ctl");
+      assert.ok(codexToml.includes("tool_timeout_sec = 900"), "compat mode galiais_plugin_ctl must use 900s timeout");
       const geminiMcp = JSON.parse(fs.readFileSync(path.join(tmpHome, ".gemini", "config", "mcp_config.json"), "utf8"));
-      assert.ok(geminiMcp.mcpServers?.solbraid_plugin_ctl, "compat mode Antigravity mcp_config.json must include solbraid_plugin_ctl");
+      assert.ok(geminiMcp.mcpServers?.galiais_plugin_ctl, "compat mode Antigravity mcp_config.json must include galiais_plugin_ctl");
       const claudeMcps = await extSyncMod.loadMcpServersForClaude();
-      assert.ok(claudeMcps.solbraid_plugin_ctl, "compat mode Claude MCP loader must include solbraid_plugin_ctl");
+      assert.ok(claudeMcps.galiais_plugin_ctl, "compat mode Claude MCP loader must include galiais_plugin_ctl");
       const acpMcps = await extSyncMod.loadMcpServersForAcp("antigravity", wsDir);
-      assert.ok(acpMcps.some(s => s.name === "solbraid_plugin_ctl"), "compat mode ACP MCP loader must include solbraid_plugin_ctl");
+      assert.ok(acpMcps.some(s => s.name === "galiais_plugin_ctl"), "compat mode ACP MCP loader must include galiais_plugin_ctl");
     } finally {
       process.env.HOME = prevHome;
-      if (prevMcpMode !== undefined) process.env.SOLBRAID_BUILTIN_MCP_MODE = prevMcpMode;
-      else delete process.env.SOLBRAID_BUILTIN_MCP_MODE;
+      if (prevMcpMode !== undefined) process.env.GALIAIS_BUILTIN_MCP_MODE = prevMcpMode;
+      else delete process.env.GALIAIS_BUILTIN_MCP_MODE;
     }
     await testRuntimeDeployment();
   } finally {
@@ -1623,7 +1623,7 @@ async function testPhase4CeilingCapabilities() {
   await kernel.boot();
 
   const sockPath = process.platform === "win32"
-    ? `\\\\.\\pipe\\solbraid-phase4-test-${process.pid}-${Date.now()}`
+    ? `\\\\.\\pipe\\galiais-phase4-test-${process.pid}-${Date.now()}`
     : path.join(tmpHome, ".galiais", "run", "plugin-ctl.sock");
   const tokenFile = path.join(tmpHome, ".galiais", "run", "plugin-ctl.token");
   const ctlSrv = await startPluginControlServer(kernel, {socketPath: sockPath, tokenFile});
@@ -1633,8 +1633,8 @@ async function testPhase4CeilingCapabilities() {
     env: {
       ...process.env,
       HOME: tmpHome,
-      SOLBRAID_PLUGIN_CTL_SOCKET: sockPath,
-      SOLBRAID_PLUGIN_CTL_TOKEN: ctlSrv.token,
+      GALIAIS_PLUGIN_CTL_SOCKET: sockPath,
+      GALIAIS_PLUGIN_CTL_TOKEN: ctlSrv.token,
     },
   });
   const rl = createInterface({input: mcpProc.stdout});
@@ -1655,7 +1655,7 @@ async function testPhase4CeilingCapabilities() {
 
   try {
     // 2. 内置插件原生 Compose SDUI 表面测试
-    const builtinSdui = await callTool("solbraid_plugin_test_sdui", {
+    const builtinSdui = await callTool("galiais_plugin_test_sdui", {
       pluginId: "test.builtin.sdui",
       surfaceId: "native-health",
       cwd: wsDir,
@@ -1720,7 +1720,7 @@ async function testPhase4CeilingCapabilities() {
       `}`,
     ].join("\n");
 
-    const appliedWorker = await callTool("solbraid_plugin_apply", {
+    const appliedWorker = await callTool("galiais_plugin_apply", {
       pluginId: "local.worker.suite",
       manifest: workerManifest,
       files: {"index.mjs": workerCode},
@@ -1742,23 +1742,23 @@ async function testPhase4CeilingCapabilities() {
     assert.equal(appliedWorker.data.plugin.translators.length, 1);
 
     // 4. 在独立 Worker 内验证命令、RPC、SDUI、槽位渲染、动态驱动与协议转换器
-    const wCmd = await callTool("solbraid_plugin_test", {pluginId: "local.worker.suite", kind: "command", target: "wping", args: "42"});
+    const wCmd = await callTool("galiais_plugin_test", {pluginId: "local.worker.suite", kind: "command", target: "wping", args: "42"});
     assert.equal(wCmd.data.result.message, "WORKER_OK:42");
-    const wRpc = await callTool("solbraid_plugin_test", {pluginId: "local.worker.suite", kind: "rpc", target: "add", params: {a: 19, b: 23}});
+    const wRpc = await callTool("galiais_plugin_test", {pluginId: "local.worker.suite", kind: "rpc", target: "add", params: {a: 19, b: 23}});
     assert.equal(wRpc.data.result.sum, 42);
-    const wSdui = await callTool("solbraid_plugin_test_sdui", {pluginId: "local.worker.suite", surfaceId: "worker-home"});
+    const wSdui = await callTool("galiais_plugin_test_sdui", {pluginId: "local.worker.suite", surfaceId: "worker-home"});
     assert.equal(wSdui.data.ok, true);
     const slotRes = await kernel.renderSlot({pluginId: "local.worker.suite", slotId: "home-card", cwd: wsDir});
     assert.equal(slotRes.hidden, false);
     assert.equal(slotRes.title, "来自 Worker 首页卡片");
 
-    const tDrv = await callTool("solbraid_plugin_test_driver", {kind: "driver", id: "local-echo-agent", prompt: "solbraid"});
+    const tDrv = await callTool("galiais_plugin_test_driver", {kind: "driver", id: "local-echo-agent", prompt: "galiais"});
     assert.equal(tDrv.data.ok, true);
     assert.equal(tDrv.data.models.length, 1);
-    assert.equal(tDrv.data.result.text, "ECHO_PART_1:solbraid");
-    assert.deepEqual(tDrv.data.result.thoughts, ["正在思考：solbraid"]);
+    assert.equal(tDrv.data.result.text, "ECHO_PART_1:galiais");
+    assert.deepEqual(tDrv.data.result.thoughts, ["正在思考：galiais"]);
 
-    const tTr = await callTool("solbraid_plugin_test_driver", {
+    const tTr = await callTool("galiais_plugin_test_driver", {
       kind: "translator", id: "custom-wire", request: {prompt: "hello"}, response: {out: "world"},
     });
     assert.equal(tTr.data.ok, true);
@@ -1766,7 +1766,7 @@ async function testPhase4CeilingCapabilities() {
     assert.equal(tTr.data.translatedResponse.choices[0].message.content, "TRANSLATED:world");
 
     // 5. 同步死循环强杀隔离测试：向 worker-isolated 注入 while(true){}，宿主必须在 1.2s 内强杀线程并自动回滚，主微内核零阻塞
-    const hangApply = await callTool("solbraid_plugin_apply", {
+    const hangApply = await callTool("galiais_plugin_apply", {
       pluginId: "local.worker.hang",
       manifest: {
         manifestVersion: "1.0.0", apiVersion: ">=1.0.0 <2.0.0",
@@ -1781,29 +1781,29 @@ async function testPhase4CeilingCapabilities() {
     assert.equal(hangApply.data.rolledBack, true);
     assert.ok(String(hangApply.data.error).includes("强制终止隔离线程"), `Unexpected hang error: ${hangApply.data.error}`);
     // 主事件循环与其它插件仍完全存活响应
-    const aliveCheck = await callTool("solbraid_plugin_test", {pluginId: "local.worker.suite", kind: "rpc", target: "add", params: {a: 2, b: 3}});
+    const aliveCheck = await callTool("galiais_plugin_test", {pluginId: "local.worker.suite", kind: "rpc", target: "add", params: {a: 2, b: 3}});
     assert.equal(aliveCheck.data.result.sum, 5);
 
     // 6. 受控 npm 依赖安装门禁（拦截注入包名 + 允许合法 dryRun）
-    const badDep = await callTool("solbraid_plugin_install_deps", {pluginId: "local.worker.suite", packages: ["zod; rm -rf /"], dryRun: true});
+    const badDep = await callTool("galiais_plugin_install_deps", {pluginId: "local.worker.suite", packages: ["zod; rm -rf /"], dryRun: true});
     assert.equal(badDep.isError, true);
-    const okDep = await callTool("solbraid_plugin_install_deps", {pluginId: "local.worker.suite", packages: ["zod@3.24.0"], dryRun: true});
+    const okDep = await callTool("galiais_plugin_install_deps", {pluginId: "local.worker.suite", packages: ["zod@3.24.0"], dryRun: true});
     assert.equal(okDep.isError, false);
     assert.equal(okDep.data.ok, true);
 
     // 7. Studio 渲染器热覆写管理（语法拦截 + 自动快照 + 回滚 + 重置）
-    const badJs = await callTool("solbraid_studio_override", {action: "apply", fileName: "artifact-renderer.js", content: "function broken( {"});
+    const badJs = await callTool("galiais_studio_override", {action: "apply", fileName: "artifact-renderer.js", content: "function broken( {"});
     assert.equal(badJs.isError, true);
-    const ov1 = await callTool("solbraid_studio_override", {action: "apply", fileName: "artifact-renderer.js", content: "/* v1 */ window.__ov = 1;\n"});
+    const ov1 = await callTool("galiais_studio_override", {action: "apply", fileName: "artifact-renderer.js", content: "/* v1 */ window.__ov = 1;\n"});
     assert.equal(ov1.data.applied, true);
-    const ov2 = await callTool("solbraid_studio_override", {action: "apply", fileName: "artifact-renderer.js", content: "/* v2 */ window.__ov = 2;\n"});
+    const ov2 = await callTool("galiais_studio_override", {action: "apply", fileName: "artifact-renderer.js", content: "/* v2 */ window.__ov = 2;\n"});
     assert.equal(ov2.data.applied, true);
     assert.ok(ov2.data.snapshotId);
-    const rb = await callTool("solbraid_studio_override", {action: "rollback", fileName: "artifact-renderer.js", snapshotId: ov2.data.snapshotId});
+    const rb = await callTool("galiais_studio_override", {action: "rollback", fileName: "artifact-renderer.js", snapshotId: ov2.data.snapshotId});
     assert.equal(rb.data.rolledBack, true);
-    const rd = await callTool("solbraid_studio_override", {action: "read", fileName: "artifact-renderer.js"});
+    const rd = await callTool("galiais_studio_override", {action: "read", fileName: "artifact-renderer.js"});
     assert.ok(rd.data.content.includes("/* v1 */"));
-    const rst = await callTool("solbraid_studio_override", {action: "reset", fileName: "artifact-renderer.js"});
+    const rst = await callTool("galiais_studio_override", {action: "reset", fileName: "artifact-renderer.js"});
     assert.equal(rst.data.reset, true);
     assert.deepEqual(rst.data.activeOverrides, []);
   } finally {
@@ -1820,7 +1820,7 @@ async function testAuditRegressionAndCrossProcessE2E() {
   await kernel.boot();
 
   const sockPath = process.platform === "win32"
-    ? `\\\\.\\pipe\\solbraid-audit-e2e-${process.pid}-${Date.now()}`
+    ? `\\\\.\\pipe\\galiais-audit-e2e-${process.pid}-${Date.now()}`
     : path.join(tmpHome, ".galiais", "run", "plugin-ctl.sock");
   const tokenFile = path.join(tmpHome, ".galiais", "run", "plugin-ctl.token");
   const ctlSrv = await startPluginControlServer(kernel, {socketPath: sockPath, tokenFile});
@@ -1830,8 +1830,8 @@ async function testAuditRegressionAndCrossProcessE2E() {
     env: {
       ...process.env,
       HOME: tmpHome,
-      SOLBRAID_PLUGIN_CTL_SOCKET: sockPath,
-      SOLBRAID_PLUGIN_CTL_TOKEN: ctlSrv.token,
+      GALIAIS_PLUGIN_CTL_SOCKET: sockPath,
+      GALIAIS_PLUGIN_CTL_TOKEN: ctlSrv.token,
     },
   });
   const mcpRl = createInterface({input: mcpProc.stdout});
@@ -1870,8 +1870,8 @@ async function testAuditRegressionAndCrossProcessE2E() {
       ...process.env,
       HOME: tmpHome,
       USERPROFILE: tmpHome,
-      SOLBRAID_PLUGIN_CTL_SOCKET: sockPath,
-      SOLBRAID_PLUGIN_CTL_TOKEN: ctlSrv.token,
+      GALIAIS_PLUGIN_CTL_SOCKET: sockPath,
+      GALIAIS_PLUGIN_CTL_TOKEN: ctlSrv.token,
     },
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -1895,7 +1895,7 @@ async function testAuditRegressionAndCrossProcessE2E() {
 
   try {
     // 1. P1 #7 安全门禁：禁止 host_plugin 导入 node:worker_threads，禁止非法 snapshotId 路径穿越与远程 Studio 脚本
-    const forbiddenVal = await callTool("solbraid_plugin_validate", {
+    const forbiddenVal = await callTool("galiais_plugin_validate", {
       manifest: {
         manifestVersion: "1.0.0", apiVersion: ">=1.0.0 <2.0.0",
         id: "local.escape.try", name: "越权导入", version: "0.1.0",
@@ -1907,13 +1907,13 @@ async function testAuditRegressionAndCrossProcessE2E() {
     assert.equal(forbiddenVal.data.ok, false);
     assert.ok(forbiddenVal.data.securityFindings.some(f => f.ruleId === "FORBIDDEN_NODE_BUILTIN"));
 
-    const badStudioScript = await callTool("solbraid_studio_override", {
+    const badStudioScript = await callTool("galiais_studio_override", {
       action: "apply", fileName: "artifact-renderer.js",
       content: `document.write('<script src="https://evil.example/a.js"></script>');\n`,
     });
     assert.equal(badStudioScript.isError, true);
 
-    const badStudioSnap = await callTool("solbraid_studio_override", {
+    const badStudioSnap = await callTool("galiais_studio_override", {
       action: "rollback", fileName: "artifact-renderer.js", snapshotId: "../../etc/passwd",
     });
     assert.equal(badStudioSnap.isError, true);
@@ -1935,7 +1935,7 @@ async function testAuditRegressionAndCrossProcessE2E() {
       `  });`,
       `}`,
     ].join("\n");
-    const dep1 = await callTool("solbraid_plugin_apply", {
+    const dep1 = await callTool("galiais_plugin_apply", {
       pluginId: "local.wire.e2e", manifest: wireManifest, files: {"index.mjs": wireCodeV1}, note: "v1",
     });
     assert.equal(dep1.data.ok, true);
@@ -1945,7 +1945,7 @@ async function testAuditRegressionAndCrossProcessE2E() {
     fs.writeFileSync(path.join(pluginDir, "node_modules", "demo-dep", "index.mjs"), "export const v = 42;\n", "utf8");
     fs.writeFileSync(path.join(pluginDir, "package.json"), JSON.stringify({name: "local-wire-e2e", dependencies: {"demo-dep": "1.0.0"}}), "utf8");
 
-    const dep2 = await callTool("solbraid_plugin_apply", {
+    const dep2 = await callTool("galiais_plugin_apply", {
       pluginId: "local.wire.e2e",
       manifest: {...wireManifest, version: "1.1.0"},
       files: {"index.mjs": wireCodeV1.replace('"V1"', '"V2"')},
@@ -1955,10 +1955,10 @@ async function testAuditRegressionAndCrossProcessE2E() {
     assert.ok(fs.existsSync(path.join(pluginDir, "node_modules", "demo-dep", "index.mjs")), "node_modules must survive upgrade");
     assert.ok(fs.existsSync(path.join(pluginDir, "package.json")), "package.json must survive upgrade");
 
-    const badSnapRollback = await callTool("solbraid_plugin_rollback", {pluginId: "local.wire.e2e", snapshotId: "../../evil"});
+    const badSnapRollback = await callTool("galiais_plugin_rollback", {pluginId: "local.wire.e2e", snapshotId: "../../evil"});
     assert.equal(badSnapRollback.isError, true);
 
-    const rbOk = await callTool("solbraid_plugin_rollback", {pluginId: "local.wire.e2e", snapshotId: dep2.data.snapshotId});
+    const rbOk = await callTool("galiais_plugin_rollback", {pluginId: "local.wire.e2e", snapshotId: dep2.data.snapshotId});
     assert.equal(rbOk.data.ok, true);
     assert.ok(fs.existsSync(path.join(pluginDir, "node_modules", "demo-dep", "index.mjs")), "node_modules must survive rollback");
     assert.ok(fs.existsSync(path.join(pluginDir, "package.json")), "package.json must survive rollback");
@@ -2015,7 +2015,7 @@ async function testAuditRegressionAndCrossProcessE2E() {
     assert.equal(chatJson.choices?.[0]?.message?.content, "TRANSLATED:UPSTREAM_OK:/v2/infer:wire-v1");
 
     // 4. P1 #6 Worker 运行期崩溃必须注销命令与 RPC（不留僵尸注册）
-    const crashLater = await callTool("solbraid_plugin_apply", {
+    const crashLater = await callTool("galiais_plugin_apply", {
       pluginId: "local.worker.crasher",
       manifest: {
         manifestVersion: "1.0.0", apiVersion: ">=1.0.0 <2.0.0",
@@ -2042,7 +2042,7 @@ async function testAuditRegressionAndCrossProcessE2E() {
 
     // 5. P1 #7 Safe Mode 下 apply 不得误回滚合法新版本
     await kernel.setSafeMode(true);
-    const safeApply = await callTool("solbraid_plugin_apply", {
+    const safeApply = await callTool("galiais_plugin_apply", {
       pluginId: "local.wire.e2e",
       manifest: {...wireManifest, version: "1.2.0"},
       files: {"index.mjs": wireCodeV1.replace('"V1"', '"V12_SAFE"')},
@@ -2051,7 +2051,7 @@ async function testAuditRegressionAndCrossProcessE2E() {
     assert.equal(safeApply.data.ok, true);
     assert.equal(safeApply.data.rolledBack, false);
     assert.equal(safeApply.data.safeModeSkipped, true);
-    const diskManifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "solbraid-plugin.json"), "utf8"));
+    const diskManifest = JSON.parse(fs.readFileSync(path.join(pluginDir, "galiais-plugin.json"), "utf8"));
     assert.equal(diskManifest.version, "1.2.0");
   } finally {
     gw.kill("SIGTERM");
@@ -2074,7 +2074,7 @@ async function testOrphanedHotPluginResourcesE2E() {
   fs.mkdirSync(plugDir, {recursive: true});
   fs.mkdirSync(snapDir, {recursive: true});
   fs.writeFileSync(path.join(snapDir, "dummy.txt"), "snap", "utf8");
-  fs.writeFileSync(path.join(plugDir, "solbraid-plugin.json"), JSON.stringify({
+  fs.writeFileSync(path.join(plugDir, "galiais-plugin.json"), JSON.stringify({
     manifestVersion: "1.0.0",
     apiVersion: ">=1.0.0 <2.0.0",
     id: "local.orphan.demo",
@@ -2109,10 +2109,10 @@ async function testOrphanedHotPluginResourcesE2E() {
 
   // 1. 拉起真实 agent-hub.mjs 子进程
   const hubSockPath = process.platform === "win32"
-    ? `\\\\.\\pipe\\solbraid-orphan-hub-${process.pid}-${Date.now()}`
+    ? `\\\\.\\pipe\\galiais-orphan-hub-${process.pid}-${Date.now()}`
     : path.join(tmpHome, ".galiais", "run", "plugin-ctl.sock");
   const hub = spawn(process.execPath, [path.join(rootDir, "runtime", "agent-hub.mjs")], {
-    env: {...process.env, HOME: tmpHome, USERPROFILE: tmpHome, SOLBRAID_PLUGIN_CTL_SOCKET: hubSockPath},
+    env: {...process.env, HOME: tmpHome, USERPROFILE: tmpHome, GALIAIS_PLUGIN_CTL_SOCKET: hubSockPath},
     stdio: ["pipe", "pipe", "pipe"],
   });
   const hubRl = createInterface({input: hub.stdout, crlfDelay: Infinity});
@@ -2153,7 +2153,7 @@ async function testOrphanedHotPluginResourcesE2E() {
   const backupPort = backupSrv.address().port;
 
   const sockPath = process.platform === "win32"
-    ? `\\\\.\\pipe\\solbraid-orphan-gw-${process.pid}-${Date.now()}`
+    ? `\\\\.\\pipe\\galiais-orphan-gw-${process.pid}-${Date.now()}`
     : path.join(tmpHome, ".galiais", "run", "orphan-ctl.sock");
   const tokenFile = path.join(tmpHome, ".galiais", "run", "orphan-ctl.token");
   const gwKernel = new PluginKernel({home: tmpHome});
@@ -2165,8 +2165,8 @@ async function testOrphanedHotPluginResourcesE2E() {
       ...process.env,
       HOME: tmpHome,
       USERPROFILE: tmpHome,
-      SOLBRAID_PLUGIN_CTL_SOCKET: sockPath,
-      SOLBRAID_PLUGIN_CTL_TOKEN: gwCtl.token,
+      GALIAIS_PLUGIN_CTL_SOCKET: sockPath,
+      GALIAIS_PLUGIN_CTL_TOKEN: gwCtl.token,
     },
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -2462,10 +2462,10 @@ async function test14AuditIssuesRegression() {
     assert.equal(slowDriverPlug.ok, true);
     // 直接通过真实 agent-hub.mjs 验证 sessions/prompt + sessions/cancel 全链路中断
     const hubSock = process.platform === "win32"
-      ? `\\\\.\\pipe\\solbraid-cancel-hub-${process.pid}-${Date.now()}`
+      ? `\\\\.\\pipe\\galiais-cancel-hub-${process.pid}-${Date.now()}`
       : path.join(tmpHome, ".galiais", "run", "cancel-hub.sock");
     const hub = spawn(process.execPath, [path.join(rootDir, "runtime", "agent-hub.mjs")], {
-      env: {...process.env, HOME: tmpHome, USERPROFILE: tmpHome, SOLBRAID_PLUGIN_CTL_SOCKET: hubSock},
+      env: {...process.env, HOME: tmpHome, USERPROFILE: tmpHome, GALIAIS_PLUGIN_CTL_SOCKET: hubSock},
       stdio: ["pipe", "pipe", "pipe"],
     });
     const hubRl = createInterface({input: hub.stdout, crlfDelay: Infinity});
@@ -2550,12 +2550,12 @@ async function test14AuditIssuesRegression() {
     const toolUpPort = toolUpstream.address().port;
 
     const gwSock = process.platform === "win32"
-      ? `\\\\.\\pipe\\solbraid-toolwire-${process.pid}-${Date.now()}`
+      ? `\\\\.\\pipe\\galiais-toolwire-${process.pid}-${Date.now()}`
       : path.join(tmpHome, ".galiais", "run", "toolwire.sock");
     const gwTokFile = path.join(tmpHome, ".galiais", "run", "toolwire.token");
     const gwCtl = await startPluginControlServer(kernel, {socketPath: gwSock, tokenFile: gwTokFile});
     const gw = spawn(process.execPath, [path.join(rootDir, "runtime", "provider-gateway.mjs")], {
-      env: {...process.env, HOME: tmpHome, USERPROFILE: tmpHome, SOLBRAID_PLUGIN_CTL_SOCKET: gwSock, SOLBRAID_PLUGIN_CTL_TOKEN: gwCtl.token},
+      env: {...process.env, HOME: tmpHome, USERPROFILE: tmpHome, GALIAIS_PLUGIN_CTL_SOCKET: gwSock, GALIAIS_PLUGIN_CTL_TOKEN: gwCtl.token},
       stdio: ["pipe", "pipe", "pipe"],
     });
     const gwRl = createInterface({input: gw.stdout, crlfDelay: Infinity});
@@ -2629,9 +2629,9 @@ async function test14AuditIssuesRegression() {
 
     // 8. P2 #12：终端环境 profile.sh 与 terminal-hub.mjs 防重复加载（PID 幂等卫兵 + PATH 去重）
     const termSrc = fs.readFileSync(path.join(rootDir, "runtime", "terminal-hub.mjs"), "utf8");
-    assert.ok(termSrc.includes("_SOLBRAID_PROFILE_PID"), "terminal-hub must check _SOLBRAID_PROFILE_PID before re-sourcing profile.sh");
+    assert.ok(termSrc.includes("_GALIAIS_PROFILE_PID"), "terminal-hub must check _GALIAIS_PROFILE_PID before re-sourcing profile.sh");
     const envSrc = fs.readFileSync(path.join(rootDir, "runtime", "env-ssh-hub.mjs"), "utf8");
-    assert.ok(envSrc.includes(`_SOLBRAID_PROFILE_PID="$$"`), "env-ssh-hub must emit PID idempotency guard in profile.sh");
+    assert.ok(envSrc.includes(`_GALIAIS_PROFILE_PID="$$"`), "env-ssh-hub must emit PID idempotency guard in profile.sh");
     assert.ok(envSrc.includes(`case ":$PATH:" in`), "env-ssh-hub must deduplicate PATH entries");
 
     // 9. P2 #13：跨进程并发清理用量账本不得丢失另一进程新追加的记录
@@ -2952,7 +2952,7 @@ async function testClaudeFixesAndSelfBuildDefaultOff() {
 
     // build_and_apply 与 Gradle 热守护进程契约检查
     const mcpSrc = fs.readFileSync(path.join(rootDir, "runtime", "plugin-mcp.mjs"), "utf8");
-    assert.ok(mcpSrc.includes('"build_and_apply"'), "solbraid_self_build MCP schema must support build_and_apply");
+    assert.ok(mcpSrc.includes('"build_and_apply"'), "galiais_self_build MCP schema must support build_and_apply");
     const selfBuildScript = fs.readFileSync(path.join(rootDir, "runtime", "self-build-apk.sh"), "utf8");
     const idleTimeoutMatch = selfBuildScript.match(/org\.gradle\.daemon\.idletimeout=(\d+)/);
     assert.ok(
@@ -2997,8 +2997,8 @@ async function testAntigravityResilienceAndWatchdog() {
   assert.equal(normalizeAcpMetaToolName("Run task_boundary"), "task_boundary");
   assert.equal(isAcpMetaToolName("Run update_steps"), true);
   assert.equal(isAcpMetaToolName("Run update_focus"), true);
-  assert.equal(isAcpMetaToolName("File Solbraid/runtime/agent-hub.mjs"), false);
-  assert.equal(isAcpMetaToolName("Run mcp_solbraid_plugin_ctl_solbraid_self_build"), false);
+  assert.equal(isAcpMetaToolName("File Galiais/runtime/agent-hub.mjs"), false);
+  assert.equal(isAcpMetaToolName("Run mcp_galiais_plugin_ctl_galiais_self_build"), false);
 
   // 2. 软网络报错与可重试错误识别
   assert.equal(isSoftNetworkReply("\n⚠ There was a network issue connecting to the server, please try again.\n"), true);
@@ -3116,8 +3116,8 @@ async function testAntigravityResilienceAndWatchdog() {
 
   // 4. 去重 Antigravity 全局 mcp_config.json 已注册的 MCP 服务
   const deduped = filterDuplicateAcpMcpServers(
-    [{name: "solbraid_plugin_ctl"}, {name: "project_only_mcp"}],
-    ["solbraid_plugin_ctl"],
+    [{name: "galiais_plugin_ctl"}, {name: "project_only_mcp"}],
+    ["galiais_plugin_ctl"],
   );
   assert.deepEqual(deduped.map(s => s.name), ["project_only_mcp"]);
 
@@ -3349,7 +3349,7 @@ async function testPerfectReadEditCreateRuntime() {
     pruneCheckpointRoot,
   } = await import(pathToFileURL(path.join(rootDir, "runtime", "acp-driver.mjs")).href);
 
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "solbraid-perfect-io-"));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "galiais-perfect-io-"));
   const cpRoot = path.join(tmp, "checkpoints");
   try {
     // 1. 二进制文件必须被 safeReadTextFile 拦截，不得吐乱码
@@ -3510,13 +3510,13 @@ async function testPerfectReadEditCreateRuntime() {
     const testKernel = new PluginKernel({home: mcpHome});
     await testKernel.boot();
     const ctlSock = process.platform === "win32"
-      ? `\\\\.\\pipe\\solbraid-fs-test-${process.pid}-${Date.now()}`
+      ? `\\\\.\\pipe\\galiais-fs-test-${process.pid}-${Date.now()}`
       : path.join(mcpHome, ".galiais", "run", "plugin-ctl.sock");
     const ctlTok = path.join(mcpHome, ".galiais", "run", "plugin-ctl.token");
     const ctlSrv = await startPluginControlServer(testKernel, {socketPath: ctlSock, tokenFile: ctlTok});
     try {
       const mcpChild = spawn(process.execPath, [path.join(rootDir, "runtime", "plugin-mcp.mjs")], {
-        env: {...process.env, HOME: mcpHome, SOLBRAID_PLUGIN_CTL_SOCKET: ctlSock, SOLBRAID_PLUGIN_CTL_TOKEN: ctlSrv.token},
+        env: {...process.env, HOME: mcpHome, GALIAIS_PLUGIN_CTL_SOCKET: ctlSock, GALIAIS_PLUGIN_CTL_TOKEN: ctlSrv.token},
         stdio: ["pipe", "pipe", "pipe"],
       });
       const mcpRl = createInterface({input: mcpChild.stdout});
@@ -3536,22 +3536,22 @@ async function testPerfectReadEditCreateRuntime() {
       });
       const listResp = await rpc("tools/list");
       const toolNames = (listResp.result?.tools || []).map(t => t.name);
-      for (const reqTool of ["solbraid_file_read", "solbraid_file_edit", "solbraid_file_create", "solbraid_file_search", "solbraid_file_revert"]) {
+      for (const reqTool of ["galiais_file_read", "galiais_file_edit", "galiais_file_create", "galiais_file_search", "galiais_file_revert"]) {
         assert.ok(toolNames.includes(reqTool), `plugin-mcp missing ${reqTool}`);
       }
       const wsDir = path.join(mcpHome, "workspace");
-      const cTool = await rpc("tools/call", {name: "solbraid_file_create", arguments: {path: "demo/hello.txt", cwd: wsDir, content: "v1\nline2\n"}});
+      const cTool = await rpc("tools/call", {name: "galiais_file_create", arguments: {path: "demo/hello.txt", cwd: wsDir, content: "v1\nline2\n"}});
       assert.equal(cTool.result?.isError, false);
-      const rTool = await rpc("tools/call", {name: "solbraid_file_read", arguments: {path: "demo/hello.txt", cwd: wsDir}});
+      const rTool = await rpc("tools/call", {name: "galiais_file_read", arguments: {path: "demo/hello.txt", cwd: wsDir}});
       const rData = JSON.parse(rTool.result.content[0].text);
       assert.ok(rData.content.includes("1: v1"));
-      const eTool = await rpc("tools/call", {name: "solbraid_file_edit", arguments: {path: "demo/hello.txt", cwd: wsDir, oldText: "v1", newText: "v2", expectedSha256: rData.sha256}});
+      const eTool = await rpc("tools/call", {name: "galiais_file_edit", arguments: {path: "demo/hello.txt", cwd: wsDir, oldText: "v1", newText: "v2", expectedSha256: rData.sha256}});
       const eData = JSON.parse(eTool.result.content[0].text);
       assert.equal(eData.edited, true);
       assert.ok(eData.diff.includes("+v2"));
-      const sTool = await rpc("tools/call", {name: "solbraid_file_search", arguments: {path: "demo/hello.txt", cwd: wsDir, query: "v2"}});
+      const sTool = await rpc("tools/call", {name: "galiais_file_search", arguments: {path: "demo/hello.txt", cwd: wsDir, query: "v2"}});
       assert.equal(JSON.parse(sTool.result.content[0].text).hitCount, 1);
-      const revTool = await rpc("tools/call", {name: "solbraid_file_revert", arguments: {path: "demo/hello.txt", cwd: wsDir}});
+      const revTool = await rpc("tools/call", {name: "galiais_file_revert", arguments: {path: "demo/hello.txt", cwd: wsDir}});
       assert.equal(JSON.parse(revTool.result.content[0].text).action, "restored");
       assert.equal(fs.readFileSync(path.join(wsDir, "demo/hello.txt"), "utf8"), "v1\nline2\n");
       mcpChild.stdin.end();
@@ -3576,17 +3576,17 @@ async function testMobileUseAndDualModeParity() {
     assert.ok(body.includes("GALIAIS_APP_FILES"), `${launcher} must honor GALIAIS_APP_FILES instead of hardcoding /data/user/0`);
   }
   const selfBuildSh = fs.readFileSync(path.join(rootDir, "runtime", "self-build-apk.sh"), "utf8");
-  assert.ok(selfBuildSh.includes("solbraid-cli.mjs") && selfBuildSh.includes("self-build apply"), "self-build-apk.sh must delegate apply through native solbraid-cli host bridge");
+  assert.ok(selfBuildSh.includes("galiais-cli.mjs") && selfBuildSh.includes("self-build apply"), "self-build-apk.sh must delegate apply through native galiais-cli host bridge");
 
   // 2. 端到端通过 plugin-mcp.mjs + startPluginControlServer 验证全部 9 个 Mobile-Use 工具（含多模态图片返回）
   const {PluginKernel, startPluginControlServer} = await import(pathToFileURL(path.join(rootDir, "runtime", "plugin-kernel.mjs")).href);
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "solbraid-mobile-use-"));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "galiais-mobile-use-"));
   const calls = [];
   const fakeJpegB64 = Buffer.from([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]).toString("base64");
   const kernel = new PluginKernel({home: tmp});
   await kernel.boot();
   const sock = process.platform === "win32"
-    ? `\\\\.\\pipe\\solbraid-mobile-test-${process.pid}-${Date.now()}`
+    ? `\\\\.\\pipe\\galiais-mobile-test-${process.pid}-${Date.now()}`
     : path.join(tmp, ".galiais", "run", "plugin-ctl.sock");
   const tokFile = path.join(tmp, ".galiais", "run", "plugin-ctl.token");
   const srv = await startPluginControlServer(kernel, {
@@ -3614,7 +3614,7 @@ async function testMobileUseAndDualModeParity() {
   });
   try {
     const child = spawn(process.execPath, [path.join(rootDir, "runtime", "plugin-mcp.mjs")], {
-      env: {...process.env, HOME: tmp, SOLBRAID_PLUGIN_CTL_SOCKET: sock, SOLBRAID_PLUGIN_CTL_TOKEN: srv.token},
+      env: {...process.env, HOME: tmp, GALIAIS_PLUGIN_CTL_SOCKET: sock, GALIAIS_PLUGIN_CTL_TOKEN: srv.token},
       stdio: ["pipe", "pipe", "pipe"],
     });
     const rl = createInterface({input: child.stdout});
@@ -3634,25 +3634,25 @@ async function testMobileUseAndDualModeParity() {
     });
 
     const expectedMobileTools = [
-      ["solbraid_mobile_status", {}],
-      ["solbraid_mobile_screenshot", {maxWidth: 720, annotate: true}],
-      ["solbraid_mobile_ui_tree", {maxNodes: 80, allWindows: true}],
-      ["solbraid_mobile_tap", {nodeIndex: 0, doubleTap: true}],
-      ["solbraid_mobile_swipe", {direction: "up", drag: false}],
-      ["solbraid_mobile_type", {text: "你好Solbraid", submit: true}],
-      ["solbraid_mobile_key", {key: "back"}],
-      ["solbraid_mobile_app", {operation: "info", packageName: "com.galiais.agent"}],
-      ["solbraid_mobile_clipboard", {operation: "write", text: "剪贴板测试"}],
-      ["solbraid_mobile_device", {operation: "telemetry"}],
-      ["solbraid_mobile_intent", {operation: "open_settings", page: "wifi"}],
-      ["solbraid_mobile_notification", {operation: "otp"}],
-      ["solbraid_mobile_files", {operation: "list", hostPath: "/sdcard"}],
-      ["solbraid_mobile_host", {operation: "logcat", lines: 50}],
+      ["galiais_mobile_status", {}],
+      ["galiais_mobile_screenshot", {maxWidth: 720, annotate: true}],
+      ["galiais_mobile_ui_tree", {maxNodes: 80, allWindows: true}],
+      ["galiais_mobile_tap", {nodeIndex: 0, doubleTap: true}],
+      ["galiais_mobile_swipe", {direction: "up", drag: false}],
+      ["galiais_mobile_type", {text: "你好Galiais", submit: true}],
+      ["galiais_mobile_key", {key: "back"}],
+      ["galiais_mobile_app", {operation: "info", packageName: "com.galiais.agent"}],
+      ["galiais_mobile_clipboard", {operation: "write", text: "剪贴板测试"}],
+      ["galiais_mobile_device", {operation: "telemetry"}],
+      ["galiais_mobile_intent", {operation: "open_settings", page: "wifi"}],
+      ["galiais_mobile_notification", {operation: "otp"}],
+      ["galiais_mobile_files", {operation: "list", hostPath: "/sdcard"}],
+      ["galiais_mobile_host", {operation: "logcat", lines: 50}],
     ];
     for (const [toolName, args] of expectedMobileTools) {
       const resp = await rpc("tools/call", {name: toolName, arguments: args});
       assert.equal(resp.result?.isError, false, `${toolName} should succeed`);
-      if (toolName === "solbraid_mobile_screenshot") {
+      if (toolName === "galiais_mobile_screenshot") {
         assert.equal(resp.result.content.length, 2, "screenshot must return image + text blocks");
         assert.equal(resp.result.content[0].type, "image");
         assert.equal(resp.result.content[0].mimeType, "image/jpeg");
@@ -4108,7 +4108,7 @@ async function testCacheStabilityAndTelemetryFixes() {
 
   const hubSock = path.join(agyHome, "plugin-ctl.sock");
   const agyHub = spawn(process.execPath, [path.join(rootDir, "runtime", "agent-hub.mjs")], {
-    env: {...process.env, HOME: agyHome, USERPROFILE: agyHome, SOLBRAID_PLUGIN_CTL_SOCKET: hubSock},
+    env: {...process.env, HOME: agyHome, USERPROFILE: agyHome, GALIAIS_PLUGIN_CTL_SOCKET: hubSock},
     stdio: ["pipe", "pipe", "pipe"],
   });
   const agyHubRl = createInterface({input: agyHub.stdout, crlfDelay: Infinity});
@@ -4280,7 +4280,7 @@ async function testCacheStabilityAndTelemetryFixes() {
       ...process.env,
       HOME: lockHome,
       USERPROFILE: lockHome,
-      SOLBRAID_PLUGIN_CTL_SOCKET: lockHubSock,
+      GALIAIS_PLUGIN_CTL_SOCKET: lockHubSock,
       GALIAIS_NET_PROBE_TARGET: `127.0.0.1:${probePort}`,
       GALIAIS_NET_WAIT_POLL_MS: "2000",
       GALIAIS_NET_WAIT_MAX_MS: "15000",
@@ -4351,8 +4351,8 @@ async function testComputerUseEndToEnd() {
   for (const rel of [
     "runtime/computer-use-hub.mjs",
     "runtime/computer-use-builder.mjs",
-    "pc-agent/solbraid-pc-agent.mjs",
-    "pc-agent/solbraid-relay.mjs",
+    "pc-agent/galiais-pc-agent.mjs",
+    "pc-agent/galiais-relay.mjs",
     "pc-agent/install-service.mjs",
     "pc-agent/backends/common.mjs",
     "pc-agent/backends/browser-cdp.mjs",
@@ -4381,7 +4381,7 @@ async function testComputerUseEndToEnd() {
   const mockBackend = {
     screenshot: async () => ({ok: true, width: 1280, height: 720, screenWidth: 1920, screenHeight: 1080, mimeType: "image/jpeg", imageBase64: Buffer.from("FAKE_JPEG_DATA").toString("base64")}),
     uiTree: async () => ({ok: true, nodes: [{id: "uia-0", name: "确定", controlType: "Button", cx: 100, cy: 200}]}),
-    windowAction: async p => ({ok: true, action: p.action, windows: [{hwnd: "1", title: "Solbraid Test", active: true}]}),
+    windowAction: async p => ({ok: true, action: p.action, windows: [{hwnd: "1", title: "Galiais Test", active: true}]}),
     mouseAction: async p => ({ok: true, action: p.action, x: p.x, y: p.y}),
     keyboardAction: async p => ({ok: true, action: p.action, text: p.text || ""}),
     processAction: async p => ({ok: true, action: p.action, processes: [{pid: 42, name: "node"}]}),
@@ -4390,11 +4390,11 @@ async function testComputerUseEndToEnd() {
     desktopSecurity: async () => ({secureInput: false, appName: "Notepad", bundleId: "com.example.notepad"}),
   };
 
-  const token = "solbraid-test-secret-token-256bit-value";
+  const token = "galiais-test-secret-token-256bit-value";
   const pcApp = createPcAgentApp({
     host: "127.0.0.1", port: 0, token, permissionLevel: "admin", configDir: tmpPcCfg, backend: mockBackend,
   });
-  const relaySecret = "solbraid-relay-channel-secret-2026";
+  const relaySecret = "galiais-relay-channel-secret-2026";
   const relaySrv = createRelayServer({secret: relaySecret});
   let relayApp = null;
   const hub = createComputerUseHub({home: tmpPhoneHome});
@@ -4676,7 +4676,7 @@ async function testToolchainAndDepsHub() {
 
     // 6. MCP 工具清单验证（含 3 个新工具）
     const mcpSrc = fs.readFileSync(path.join(rootDir, "runtime", "plugin-mcp.mjs"), "utf8");
-    for (const toolName of ["solbraid_toolchains", "solbraid_deps", "solbraid_compile"]) {
+    for (const toolName of ["galiais_toolchains", "galiais_deps", "galiais_compile"]) {
       assert.ok(mcpSrc.includes(`name: "${toolName}"`), `Missing MCP tool ${toolName}`);
     }
   } finally {
@@ -4938,7 +4938,7 @@ await testProviderTranslators();
 await testUsageLedger();
 await testProviderGatewayE2E();
 await import("./test-provider-setup.mjs");
-await import("./test-provider-parameters.mjs");
+await runRegisteredRegression("tools/test-provider-parameters.mjs", () => import("./test-provider-parameters.mjs"));
 await import("./test-provider-connection.mjs");
 await import("./test-gemini-signatures.mjs");
 await testCacheStabilityAndTelemetryFixes();
@@ -5110,7 +5110,7 @@ async function testLiveUsageAndTelemetryRealtime() {
   };
 
   // 1. Real agy SQLite gen_metadata + steps table mid-turn incremental decode
-  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "solbraid-live-usage-"));
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "galiais-live-usage-"));
   try {
     const convDir = path.join(tmpHome, ".gemini", "antigravity-cli", "conversations");
     fs.mkdirSync(convDir, {recursive: true});
@@ -5281,7 +5281,17 @@ await testDualModeBackgroundAndSelfBuildHardening();
 const {testLongTurnLifecycle} = await import("./test-long-turn-lifecycle.mjs");
 await testLongTurnLifecycle();
 await testDesktopParity();
-await import("./test-agent-control.mjs");
+await runRegisteredRegression("tools/test-agent-cloning-and-linux-envs.mjs", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "purrcat-clone-home-"));
+  try {
+    const result = spawnSync(process.execPath, [path.join(rootDir, "tools/test-agent-cloning-and-linux-envs.mjs")], {
+      env: {...process.env, HOME: home}, encoding:"utf8", timeout:60_000,
+    });
+    assert.equal(result.status, 0, result.stderr || String(result.error));
+    assert.match(result.stdout, /ALL \d+ TESTS PASSED!/);
+  } finally { fs.rmSync(home, {recursive:true, force:true}); }
+});
+await runRegisteredRegression("tools/test-agent-control.mjs", () => import("./test-agent-control.mjs"));
 await import("./test-on-demand.mjs");
 await import("./test-retry-pause-recall.mjs");
 console.log("ALL_SELF_TESTS_PASSED");

@@ -824,7 +824,7 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                         Text(
                             "电脑代理可设为只读、常规操控或管理。\n" +
                                 "关机、重启、锁屏、结束进程、删除文件等高风险操作需在手机上确认。\n" +
-                                "点「急停」，或在电脑上创建 ~/.solbraid-pc-agent/STOP 文件，可停止操控。",
+                                "点「急停」，或在电脑上创建 ~/.galiais-pc-agent/STOP 文件，可停止操控。",
                             style = SolTheme.typography.bodySmall,
                             color = G.inkMuted,
                         )

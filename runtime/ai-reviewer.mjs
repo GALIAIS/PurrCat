@@ -136,7 +136,7 @@ export function scanStaticSecurity(rawBundle) {
     const files = rawBundle.payload?.files;
     const manifest = rawBundle.payload?.manifest;
     if (!manifest || typeof manifest !== "object") {
-      pushFinding("MISSING_MANIFEST", "high", "Host 插件缺少 solbraid-plugin.json 清单", "payload.manifest", "必须提供静态 manifest");
+      pushFinding("MISSING_MANIFEST", "high", "Host 插件缺少 galiais-plugin.json 清单", "payload.manifest", "必须提供静态 manifest");
     } else if (manifest.kind === "core") {
       pushFinding("FORBIDDEN_CORE_KIND", "critical", "禁止社区插件伪造 core 内核身份", "payload.manifest.kind", "community 插件不可声明 kind=core");
     }
@@ -273,7 +273,7 @@ export async function reviewResourceBundle(bundle, options = {}) {
       riskLevel: worst,
       score: worst === "critical" ? 5 : 20,
       reviewerMode: "static-gate",
-      reviewerModel: "solbraid-static-guard-v1",
+      reviewerModel: "galiais-static-guard-v1",
       auditedAt,
       sha256,
       summary: `发现 ${staticRes.findings.length} 项高风险，已拒绝入库。首项为${staticRes.findings[0]?.title || "恶意特征"}。`,
@@ -282,11 +282,11 @@ export async function reviewResourceBundle(bundle, options = {}) {
     };
   }
 
-  const llmConfig = options.llmConfig || (process.env.SOLBRAID_REVIEWER_API_URL ? {
-    baseUrl: process.env.SOLBRAID_REVIEWER_API_URL,
-    apiKey: process.env.SOLBRAID_REVIEWER_API_KEY || "",
-    model: process.env.SOLBRAID_REVIEWER_MODEL || "gpt-4o-mini",
-    wireApi: process.env.SOLBRAID_REVIEWER_WIRE || "openai",
+  const llmConfig = options.llmConfig || (process.env.GALIAIS_REVIEWER_API_URL ? {
+    baseUrl: process.env.GALIAIS_REVIEWER_API_URL,
+    apiKey: process.env.GALIAIS_REVIEWER_API_KEY || "",
+    model: process.env.GALIAIS_REVIEWER_MODEL || "gpt-4o-mini",
+    wireApi: process.env.GALIAIS_REVIEWER_WIRE || "openai",
   } : null);
 
   if (llmConfig && llmConfig.baseUrl) {
@@ -346,7 +346,7 @@ export async function reviewResourceBundle(bundle, options = {}) {
       reviewerModel: "unconfigured",
       auditedAt,
       sha256,
-      summary: "仓库开启强制 AI 语义审查，但尚未配置 SOLBRAID_REVIEWER_API_URL，按 Fail-Closed 策略拒绝自动入库。",
+      summary: "仓库开启强制 AI 语义审查，但尚未配置 GALIAIS_REVIEWER_API_URL，按 Fail-Closed 策略拒绝自动入库。",
       checks: [...staticRes.checks, "尚未配置必需的 AI 审查，已阻止发布"],
       findings: staticRes.findings,
     };
@@ -359,7 +359,7 @@ export async function reviewResourceBundle(bundle, options = {}) {
     riskLevel: hasMedium ? "medium" : "low",
     score: hasMedium ? 80 : 94,
     reviewerMode: "static-only",
-    reviewerModel: "solbraid-static-guard-v1",
+    reviewerModel: "galiais-static-guard-v1",
     auditedAt,
     sha256,
     summary: hasMedium
@@ -402,7 +402,7 @@ export async function reviewToolAction(action, params = {}, options = {}) {
   if ((actLow.includes("system") && ["lock", "sleep", "restart", "shutdown"].includes(subAct))
     || (actLow.includes("process") && subAct === "kill")
     || (actLow.includes("files") && subAct === "delete")
-    || actLow === "solbraid_self_build") {
+    || actLow === "galiais_self_build") {
     findings.push({
       ruleId: "HIGH_RISK_HOST_ACTION",
       severity: "high",
@@ -431,11 +431,11 @@ export async function reviewToolAction(action, params = {}, options = {}) {
     : "未命中高危规则";
   let reviewerMode = "deterministic-guardian";
 
-  const llmConfig = options.llmConfig || (options.allowLlm && process.env.SOLBRAID_REVIEWER_API_URL ? {
-    baseUrl: process.env.SOLBRAID_REVIEWER_API_URL,
-    apiKey: process.env.SOLBRAID_REVIEWER_API_KEY || "",
-    model: process.env.SOLBRAID_REVIEWER_MODEL || "gpt-4o-mini",
-    wireApi: process.env.SOLBRAID_REVIEWER_WIRE || "openai",
+  const llmConfig = options.llmConfig || (options.allowLlm && process.env.GALIAIS_REVIEWER_API_URL ? {
+    baseUrl: process.env.GALIAIS_REVIEWER_API_URL,
+    apiKey: process.env.GALIAIS_REVIEWER_API_KEY || "",
+    model: process.env.GALIAIS_REVIEWER_MODEL || "gpt-4o-mini",
+    wireApi: process.env.GALIAIS_REVIEWER_WIRE || "openai",
   } : null);
 
   if (llmConfig?.baseUrl && riskLevel !== "critical") {

@@ -16,7 +16,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Solbraid 统一扩展中心仓库：单源管理 MCP、Skills 与原子化 Plugin 插件包，
+ * Galiais 统一扩展中心仓库：单源管理 MCP、Skills 与原子化 Plugin 插件包，
  * 密钥经 Android Keystore AES-GCM 加密，变更时自动投影到 Codex / Claude / 外部 ACP Agent。
  */
 class ExtensionRepository(
@@ -516,7 +516,7 @@ class ExtensionRepository(
             .distinctBy { "${it.pluginId}:${it.id}" }
     }
 
-    // ── Solbraid Host 插件微内核管理（Generation / 安全模式 / Schema 设置 / WebView 面板） ──
+    // ── Galiais Host 插件微内核管理（Generation / 安全模式 / Schema 设置 / WebView 面板） ──
 
     suspend fun refreshHostPlugins(): HostPluginSnapshot = hostPluginsMutex.withLock {
         if (!runtime.hubAvailable) return@withLock hostPluginsFlow.value
@@ -577,7 +577,7 @@ class ExtensionRepository(
 
     /** 导出全部托管资源库配置（指令/MCP/子代理/钩子/插件包元信息，不含加密密钥明文）。 */
     fun exportAllExtensionsJson(): String = JSONObject()
-        .put("format", "solbraid-extensions-v1")
+        .put("format", "galiais-extensions-v1")
         .put("exportedAt", System.currentTimeMillis())
         .put("registry", registryFlow.value.toJson())
         .toString(2)

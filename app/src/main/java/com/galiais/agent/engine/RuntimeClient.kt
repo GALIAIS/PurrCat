@@ -551,7 +551,7 @@ class RuntimeClient(val app: Application) {
         return msg
     }
 
-    /** 单引擎进程级热重载（仅重启 codex 或 claude 守护通道，不中断本地终端 PTY、SSH、SFTP 与其它引擎）。 */
+    /** 使用实例 ID 重启单个原生 Agent 或分身。 */
     suspend fun reloadSingleEngine(channel: String): JSONObject = try {
         connected().reloadSingleEngine(channel).await()
     } catch (error: CliRpcException) {
@@ -563,8 +563,8 @@ class RuntimeClient(val app: Application) {
     }
 
     /** 停止并回收指定克隆 Agent 的独立守护通道（不影响基础三 Agent 及其他克隆）。 */
-    fun stopProfileConnection(profileId: String, stopDaemon: Boolean = true) {
-        runCatching { service?.stopProfileConnection(profileId, stopDaemon) }
+    suspend fun stopProfileConnection(profileId: String, stopDaemon: Boolean = true) {
+        service?.stopProfileConnection(profileId, stopDaemon)?.await()
     }
 
     private fun connected(): VmRuntimeService = service ?: throw EngineException(-32000, "本地运行服务未连接")
@@ -573,7 +573,11 @@ class RuntimeClient(val app: Application) {
         val trace = com.galiais.agent.engine.debug.DebugWiretap.enabled
         val started = if (trace) System.nanoTime() else 0L
         return try {
-            val future = connected().request(method, params, engine.id)
+            val service = connected()
+            val future = if (service.needsProfileConnection(engine.id)) {
+                // A cold profile connection waits for the CLI handshake.
+                withContext(Dispatchers.IO) { service.request(method, params, engine.id) }
+            } else service.request(method, params, engine.id)
             val res = try {
                 future.await()
             } catch (failure: Exception) {

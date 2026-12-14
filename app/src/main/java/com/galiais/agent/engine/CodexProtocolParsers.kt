@@ -23,7 +23,7 @@ private val CURATED_CODEX_FEATURES: Map<String, CuratedCodexFeatureMeta> = linke
     "unified_exec" to CuratedCodexFeatureMeta("统一终端执行", "使用持久化 PTY 终端会话执行命令，支持交互与后台任务"),
     "shell_snapshot" to CuratedCodexFeatureMeta("Shell 环境快照", "缓存工作区 Shell 环境变量以加速重复命令执行"),
     "sleep_tool" to CuratedCodexFeatureMeta("定时等待工具", "允许模型在轮询构建或后台任务时执行可控等待"),
-    "goals" to CuratedCodexFeatureMeta("会话目标锚点", "为长任务设置目标与进度追踪"),
+    "goals" to CuratedCodexFeatureMeta("持续模式", "围绕目标自动推进多轮任务"),
     "image_generation" to CuratedCodexFeatureMeta("图像生成工具", "允许在对话中直接调用原生图像生成能力"),
     "network_proxy" to CuratedCodexFeatureMeta("受管网络代理", "在沙盒内启用域名策略过滤与网络规则审批"),
     "secret_auth_storage" to CuratedCodexFeatureMeta("系统密钥环存储", "将登录凭证保存至安全密钥存储"),
@@ -282,15 +282,6 @@ internal fun parseCodexBackgroundTerminals(res: JSONObject): List<BackgroundTask
             cwd = item.str("cwd"),
         )
     }
-
-internal fun parseCodexGoalText(obj: JSONObject?): String? {
-    if (obj == null) return null
-    val goalObj = obj.obj("goal")
-    if (goalObj != null) {
-        return (goalObj.str("objective") ?: goalObj.str("text"))?.takeIf { it.isNotBlank() }
-    }
-    return (obj.str("objective") ?: obj.str("goal"))?.takeIf { it.isNotBlank() }
-}
 
 internal fun parseCodexPredictionText(obj: JSONObject?): String? {
     if (obj == null) return null

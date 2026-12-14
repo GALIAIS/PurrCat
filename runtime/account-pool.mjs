@@ -1,3 +1,4 @@
+import {statePath, legacyName} from "./agent-migration.mjs";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
@@ -548,7 +549,7 @@ export function clearLiveAgentCredential(agentId, home = process.env.HOME || os.
 export class AccountPoolStore {
   constructor({dataDir, home} = {}) {
     this.home = home || process.env.HOME || os.homedir();
-    this.dataDir = dataDir || path.join(this.home, ".solbraid", "accounts");
+    this.dataDir = dataDir || statePath(this.home, "accounts");
     this.poolPath = path.join(this.dataDir, "pool.json");
     this.poolBackupPath = path.join(this.dataDir, "pool.json.bak");
     this.vaultDir = path.join(this.dataDir, "vault");
@@ -1098,7 +1099,7 @@ export class AccountPoolStore {
       agentsOut[ag] = {activeKey: pool.activeKey || null, slots};
     }
     return {
-      schema: "solbraid.accounts.backup.v1",
+      schema: "galiais.accounts.backup.v1",
       exportedAt: new Date().toISOString(),
       totalSlots,
       agents: agentsOut,
@@ -1107,7 +1108,7 @@ export class AccountPoolStore {
 
   /**
    * 导入账号凭据：
-   * 1. 支持完整 `solbraid.accounts.backup.v1` 多账号池备份恢复；
+   * 1. 支持完整 `galiais.accounts.backup.v1` 多账号池备份恢复；
    * 2. 支持直接粘贴单个 Agent 原始凭据 JSON（Antigravity oauth token / Claude .credentials.json / Codex auth.json）或 OpenAI/Anthropic API Key 一键入池！
    */
   importPoolBackup(rawInput, {agentId = null, alias = "", note = "", overwrite = true, activate = false} = {}) {
@@ -1133,7 +1134,7 @@ export class AccountPoolStore {
     let lastImportedAgent = null;
     let lastImportedKey = null;
 
-    if (parsed.schema === "solbraid.accounts.backup.v1" && parsed.agents && typeof parsed.agents === "object") {
+    if (["galiais.accounts.backup.v1", legacyName + ".accounts.backup.v1"].includes(parsed.schema) && parsed.agents && typeof parsed.agents === "object") {
       const targetFilter = cleanAccountText(agentId).toLowerCase();
       for (const [ag, agData] of Object.entries(parsed.agents)) {
         if (!SUPPORTED_POOL_AGENTS.includes(ag)) continue;

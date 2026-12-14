@@ -70,6 +70,7 @@ import com.galiais.agent.engine.FileDiff
 import com.galiais.agent.engine.ItemStatus
 import com.galiais.agent.engine.SubagentInspectTarget
 import com.galiais.agent.engine.TimelineItem
+import com.galiais.agent.engine.formatAsyncQuestionAnswer
 import com.galiais.agent.ui.ds.solPressScale
 import com.galiais.agent.engine.extractArtifactsFromItems
 import com.galiais.agent.engine.isMidTurnTraceNotice
@@ -181,6 +182,13 @@ class ChatTimelineActions(
  * 复用内容和状态相同的轮次，只为变化的轮次保留新的条目快照。
  */
 class TurnBlockIncrementalCache {
+    private fun TimelineItem.AgentMessage.replyText(): String? {
+        pendingQuestionReply?.let { return it }
+        if (questionAnswers.isNullOrEmpty()) return null
+        // A stale answer saved for an older version of a question must not hide a real message.
+        return try { formatAsyncQuestionAnswer(questions, questionAnswers) } catch (_: IllegalArgumentException) { null }
+    }
+
     private data class CachedTurn(
         val id: String,
         val user: TimelineItem.UserMessage?,
@@ -224,19 +232,33 @@ class TurnBlockIncrementalCache {
         val cap = maxOf(previous.size, 8)
         val nextCache = HashMap<String, CachedTurn>(cap)
         val out = ArrayList<TurnBlock>(cap)
+        // A restored card can arrive after the reply. Only index cards in this visible slice.
+        val replyTexts by lazy(LazyThreadSafetyMode.NONE) {
+            visibleItems.mapNotNullTo(hashSetOf()) { (it as? TimelineItem.AgentMessage)?.replyText() }
+        }
         var cursor = 0
         while (cursor < visibleItems.size) {
             checkCancelled()
             val idx = out.size
-            val user = visibleItems[cursor] as? TimelineItem.UserMessage
-            if (user != null) cursor++
+            val boundary = visibleItems[cursor] as? TimelineItem.UserMessage
+            if (boundary != null) cursor++
+            // New replies have a dedicated client ID. Older history only permits adjacent matching.
+            val user = boundary?.takeUnless { message ->
+                if (message.submissionUnknown || message.executionPlan != null || message.imageCount != 0 ||
+                    message.images.isNotEmpty() || message.documents.isNotEmpty() || message.text.isBlank()) return@takeUnless false
+                if (message.id.startsWith("steer-answer-") || message.id.startsWith("local-answer-")) {
+                    message.text in replyTexts
+                } else {
+                    out.lastOrNull()?.questionMessages.orEmpty().any { it.replyText() == message.text }
+                }
+            }
             val start = cursor
             while (cursor < visibleItems.size && visibleItems[cursor] !is TimelineItem.UserMessage) cursor++
             val inProgress = running && cursor == visibleItems.size
-            val durMs = user?.durationMs
-                ?: user?.turnId?.let { turnDurations[it] }
-                ?: user?.id?.let { turnDurations[it] }
-            val stableId = user?.id
+            val durMs = boundary?.durationMs
+                ?: boundary?.turnId?.let { turnDurations[it] }
+                ?: boundary?.id?.let { turnDurations[it] }
+            val stableId = boundary?.id
                 ?: visibleItems.getOrNull(start)?.id?.let { "turn-head-$it" }
                 ?: "turn-head-$idx"
             val prev = previous[stableId]
@@ -1426,7 +1448,7 @@ private fun TurnFooterActionBar(
     emphasizeRetry: Boolean = false,
 ) {
     val clipboard = LocalClipboard.current
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val scope = rememberCoroutineScope()
     var copied by remember { mutableStateOf(false) }
     LaunchedEffect(copied) { if (copied) { delay(1500); copied = false } }

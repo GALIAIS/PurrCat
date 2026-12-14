@@ -391,8 +391,8 @@ fun GeneralSettingsScreen(
                 )
                 Hairline()
                 SettingsToggleRow(
-                    title = "输入区背景模糊",
-                    subtitle = "Android 13 及以上支持，关闭或不支持时使用渐变",
+                    title = "输入框阴影",
+                    subtitle = "在输入框边缘显示柔和阴影，需 Android 13 及以上版本",
                     checked = settings.progressiveGlassChrome,
                     onCheckedChange = app.settings::setProgressiveGlassChrome,
                 )

@@ -1,6 +1,9 @@
+import {legacyName} from "./agent-migration.mjs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import {createHash, randomBytes} from "node:crypto";
+import {computeAgentControlFingerprint, readLaunchControlSync, readProfileLaunchSync} from "./agent-control.mjs";
+import {resolveProfilePaths} from "./profile-manager.mjs";
 import toml from "./vendor-smol-toml.cjs";
 import {resolveSafeHomePath} from "./safe-file-io.mjs";
 
@@ -72,7 +75,7 @@ function resolveAgentSpecId(agentId) {
   const id = String(agentId || "").trim();
   if (SPECS[id]) return id;
   if (id.startsWith("cx_")) return "codex";
-  if (id.startsWith("cc_")) return "claude";
+  if (id.startsWith("cc_") || id.startsWith("cl_")) return "claude";
   if (id.startsWith("ag_")) return "antigravity";
   if (id.startsWith("pi_")) return "pi";
   return id;
@@ -106,13 +109,208 @@ function fieldsOf(value, keys = [], out = [], format = "json") {
   return out;
 }
 
-export function createAgentConfigStore(home) {
+// Only the user's own file may supply commands to the SDK. Project .mcp.json stays
+// under the CLI's project trust and approval checks.
+export async function claudeSessionMcp({home, profilesRoot, agentId, cwd, control, loadManaged}) {
+  if (agentId !== "claude" && !/^(cc|cl)_[a-z0-9_-]{1,29}$/.test(agentId)) throw new Error("无效的 Claude 实例");
+  const profile = resolveProfilePaths(agentId, {baseHome:home, profilesRoot});
+  const injections = control?.enabled ? control.injections || {} : {};
+  const sources = injections.claudeStrictMcpConfig === true ? [] :
+    injections.claudeSettingSources ?? ["user", "local", "project"];
+  const file = profile.claudeJsonFile;
+  let data = {};
+  if (sources.length) {
+    try {
+      if (await fs.realpath(file) !== file) throw new Error();
+      const stat = await fs.lstat(file);
+      if (!stat.isFile() || stat.size > 8 * MAX_BYTES) throw new Error();
+      data = parse(await fs.readFile(file, "utf8"), "json");
+    } catch (error) {
+      if (error.code !== "ENOENT") throw new Error("无法读取 Claude 的 MCP 配置");
+    }
+  }
+  const local = cwd ? data.projects?.[cwd] : null;
+  const disabled = new Set([data.disabledMcpServers, local?.disabledMcpServers].filter(Array.isArray).flat());
+  const definitions = {
+    ...(sources.includes("user") && data.mcpServers),
+    ...(sources.includes("local") && local?.mcpServers),
+  };
+  const servers = {};
+  for (const [name, value] of Object.entries(definitions)) {
+    if (!name.trim() || ["galiais", "galiais_plugin_ctl", legacyName + "_plugin_ctl", "__proto__", "constructor", "prototype"].includes(name) ||
+        disabled.has(name) || value?.enabled === false || value?.disabled === true) continue;
+    if ((!value?.type || value.type === "stdio") && typeof value?.command === "string" && value.command.trim()) {
+      servers[name] = {type:"stdio", command:value.command, args:Array.isArray(value.args) ? value.args.map(String) : [],
+        ...(value.env && {env:value.env})};
+    } else if (["http", "sse"].includes(value?.type) && typeof value.url === "string" && /^https?:\/\//i.test(value.url)) {
+      servers[name] = {type:value.type, url:value.url, ...(value.headers && {headers:value.headers})};
+    } else {
+      throw new Error(`无法重载 MCP 服务 ${name}`);
+    }
+  }
+  if (profile.isBase && loadManaged) {
+    for (const [name, value] of Object.entries(await loadManaged(cwd))) {
+      if (!disabled.has(name)) servers[name] = value;
+    }
+  }
+  return {servers, disabled, project:sources.includes("project")};
+}
+
+export function createAgentConfigStore(home, {
+  profilesRoot = process.env.GALIAIS_PROFILES_ROOT || "/opt/galiais-profiles", loadClaudeManaged,
+} = {}) {
+  async function location(params, scope) {
+    const id = String(params.agentId || "");
+    const engine = resolveAgentSpecId(id);
+    if (!Object.hasOwn(SPECS, engine) || (id !== engine && !/^(cx|cc|cl|ag|pi)_[a-z0-9_-]{1,29}$/.test(id))) {
+      throw new Error("无效的 Agent");
+    }
+    if (scope === "project" || id === engine) {
+      const base = scope === "project" ? await resolveSafeHomePath(params.cwd, {allowedRoot: home}) : home;
+      return {base, locate: name => path.join(base, name)};
+    }
+    const profile = resolveProfilePaths(id, {baseHome: home, profilesRoot: await fs.realpath(profilesRoot)});
+    const base = profile.root;
+    if (await fs.realpath(base) !== base) throw new Error("分身目录无效");
+    const roots = [
+      [".codex", profile.codexHome], [".claude", profile.claudeConfigDir],
+      [".claude.json", profile.claudeJsonFile], [".pi/agent", profile.piAgentDir],
+      [".gemini", profile.geminiDir],
+    ];
+    return {base, locate(name) {
+      const prefix = roots.find(([key]) => name === key || name.startsWith(key + "/"));
+      return prefix ? path.join(prefix[1], name.slice(prefix[0].length)) : path.join(profile.home, name);
+    }};
+  }
+
+  // Return digests and enabled server names only. Never return file bodies or credentials.
+  async function revision(params) {
+    const id = String(params.agentId || "");
+    const engine = resolveAgentSpecId(id);
+    const global = await location(params, "global");
+    const spec = SPECS[engine];
+    const launch = readProfileLaunchSync(id, {profilesRoot});
+    const control = readLaunchControlSync(id, {home}, launch);
+    const startup = [computeAgentControlFingerprint(control)];
+    // Pi and Antigravity also receive instance arguments through their manifests.
+    if (launch) startup.push(digest(JSON.stringify(launch)));
+    const mcp = [], skills = [], servers = new Set();
+    const claude = engine === "claude" ? await claudeSessionMcp({
+      home, profilesRoot, agentId:id, cwd:params.cwd, control, loadManaged:loadClaudeManaged,
+    }) : null;
+    if (claude) {
+      mcp.push(["claude", digest(JSON.stringify(claude.servers))]);
+      for (const name of Object.keys(claude.servers)) servers.add(name);
+    }
+    const key = id === engine ? id : engine + "-" + id;
+    const mux = process.env.GALIAIS_MUX_DIR || path.join(home, ".galiais", "mux");
+    const started = await fs.stat(path.join(mux, key + ".pid")).then(s => s.mtimeMs, () => 0);
+    let newerConfig = false, newerSkills = false, scanned = 0;
+    if (launch && started > 0) {
+      newerConfig = (await fs.lstat(path.join(global.base, "profile.launch.json"))).mtimeMs > started;
+    }
+    const managedRoots = ["skills", "plugins", "builtin-skills"].map(dir =>
+      path.join(global.base, id === engine ? ".galiais/extensions" : "extensions", dir) + path.sep);
+    const encode = value => JSON.stringify(value, (_, v) => typeof v === "bigint" ? String(v) : v);
+    async function physical(file) {
+      try { return await fs.realpath(file) === file; }
+      catch (e) {
+        if (e.code !== "ENOENT" && e.code !== "ENOTDIR") throw e;
+        return false;
+      }
+    }
+    async function scan({base, locate}, scope) {
+      for (const name of spec[scope]) {
+        if (name === ".claude.json" || (name === ".mcp.json" && !claude?.project)) continue;
+        const file = locate(name);
+        if (!await physical(file)) continue;
+        const stat = await fs.lstat(file, {bigint:true});
+        if (!stat.isFile()) continue;
+        const newer = started > 0 && Number(stat.mtimeMs) > started;
+        const isCodex = name === ".codex/config.toml";
+        const isClaude = name === ".mcp.json";
+        if ((isCodex || isClaude) && stat.size <= MAX_BYTES) {
+          const content = await fs.readFile(file, "utf8");
+          let data;
+          try { data = parse(content, formatOf(name)); } catch { /* Track malformed files by metadata. */ }
+          if (data) {
+            const definitions = isCodex ? data.mcp_servers : data.mcpServers;
+            if (definitions && Object.keys(definitions).length) {
+              mcp.push([file, digest(encode(definitions))]);
+              for (const [server, value] of Object.entries(definitions)) {
+                if (claude?.disabled.has(server) || value?.enabled === false || value?.disabled === true) servers.delete(server);
+                else servers.add(server);
+              }
+              newerSkills ||= newer;
+            }
+            if (isClaude) continue;
+            delete data.mcp_servers;
+            // The gateway rewrites its generated provider URLs at every startup.
+            if (data.model_providers && typeof data.model_providers === "object") {
+              for (const wire of Object.keys(data.model_providers)) {
+                if (wire === "galiais" || wire === legacyName || wire.startsWith("galiais_")) delete data.model_providers[wire];
+              }
+              if (!Object.keys(data.model_providers).length) delete data.model_providers;
+            }
+            if (Object.keys(data).length) {
+              startup.push([file, digest(encode(data))]);
+              newerConfig ||= newer;
+            }
+            continue;
+          }
+        }
+        startup.push([file, String(stat.mtimeNs), String(stat.ctimeNs), Number(stat.size)]);
+        newerConfig ||= newer;
+      }
+      async function recordSkill(file, identity) {
+        const stat = await fs.lstat(file, {bigint:true});
+        if (!stat.isFile()) return;
+        skills.push([identity, file, String(stat.mtimeNs), String(stat.ctimeNs), Number(stat.size)]);
+        newerSkills ||= started > 0 && Number(stat.mtimeMs) > started;
+      }
+      async function visit(dir, depth) {
+        if (!dir.startsWith(base + path.sep) || !await physical(dir)) return;
+        const entries = await fs.opendir(dir);
+        for await (const entry of entries) {
+          if (++scanned > 4096) throw new Error("技能目录过大，无法核对变更");
+          const file = path.join(dir, entry.name);
+          if (entry.isDirectory() && depth < 4 && ![".git", "node_modules"].includes(entry.name)) {
+            await visit(file, depth + 1);
+          } else if (entry.isSymbolicLink() && entry.name.startsWith("galiais-")) {
+            const target = await fs.realpath(file).catch(() => null);
+            if (!target || !managedRoots.some(root => target.startsWith(root))) continue;
+            const manifest = path.join(target, "SKILL.md");
+            if (await physical(manifest)) {
+              const link = await fs.lstat(file);
+              newerSkills ||= started > 0 && link.mtimeMs > started;
+              await recordSkill(manifest, file);
+            }
+          } else if (entry.isFile() && entry.name === "SKILL.md") {
+            await recordSkill(file, file);
+          }
+        }
+      }
+      for (const dir of spec.dirs.filter(d => d.endsWith("/skills"))) await visit(locate(dir), 0);
+    }
+    await scan(global, "global");
+    if (params.cwd) {
+      const project = await location(params, "project").catch(() => null);
+      if (project && project.base !== global.base) await scan(project, "project");
+    }
+    return {
+      configuration: digest(encode([startup, mcp])),
+      startup: digest(encode(startup)), mcp: digest(encode(mcp)),
+      skills: digest(encode(skills.sort())), servers: [...servers].sort(),
+      newerConfig, newerSkills,
+    };
+  }
+
   async function target(params) {
     const specId = resolveAgentSpecId(params.agentId);
     const spec = SPECS[specId];
     if (!spec) throw new Error("仅支持 Codex、Claude Code、Antigravity 和 Pi 配置");
     const scope = params.scope === "project" ? "project" : "global";
-    const base = scope === "global" ? home : await resolveSafeHomePath(params.cwd, {allowedRoot: home});
+    const {base, locate} = await location(params, scope);
     if (!(await fs.stat(base)).isDirectory()) throw new Error("项目目录不存在");
     const relative = String(params.file || "").replace(/\\/g, "/");
     if (path.isAbsolute(relative) || relative.split("/").some(p => !p || p === "." || p === "..")) throw new Error("配置路径无效");
@@ -120,9 +318,9 @@ export function createAgentConfigStore(home) {
     const isHookScript = (relative.startsWith(".claude/hooks/") || relative.startsWith(".codex/hooks/") || relative.startsWith(".agents/hooks/")) && /\.(sh|mjs|js|cjs|py)$/i.test(relative);
     const isPiExtension = (relative.startsWith(".pi/agent/extensions/") || relative.startsWith(".pi/extensions/")) && /\.(ts|tsx|mjs|js|cjs)$/i.test(relative);
     if (!isHookScript && !isPiExtension && !/\.(json|toml|md|rules|yaml|yml)$/i.test(relative)) throw new Error("不支持的配置文件类型");
-    const file = await resolveSafeHomePath(path.join(base, relative), {allowedRoot: base, allowMissing: true});
+    const file = await resolveSafeHomePath(locate(relative), {allowedRoot: base, allowMissing: true});
     // Do not let a symlink change which configuration the user is editing.
-    if (file !== path.join(await fs.realpath(base), relative)) throw new Error("配置文件是符号链接，请直接编辑其实际路径");
+    if (file !== locate(relative)) throw new Error("配置文件是符号链接，请直接编辑其实际路径");
     return {file, format: formatOf(relative), relative, scope};
   }
   async function snapshot(file) {
@@ -186,19 +384,20 @@ export function createAgentConfigStore(home) {
     const state = await snapshot(t.file);
     if (!state.exists && t.format === "json") state.content = "{}\n";
     const hasBackup = await fs.access(backupPath(t.file)).then(() => true, () => false);
-    return {...t, ...state, ...describe(state.content, t.format, params.agentId, t.relative), hasBackup};
+    return {...t, ...state, ...describe(state.content, t.format, resolveAgentSpecId(params.agentId), t.relative), hasBackup};
   }
   return {
+    revision,
     async list(params) {
       const specId = resolveAgentSpecId(params.agentId);
       const spec = SPECS[specId];
       if (!spec) throw new Error("未知 Agent");
       const scope = params.scope === "project" ? "project" : "global";
-      const base = scope === "global" ? home : await resolveSafeHomePath(params.cwd, {allowedRoot: home});
+      const {base, locate} = await location(params, scope);
       const names = new Set(spec[scope]);
       async function walk(dir, depth = 0) {
         if (depth > 5 || names.size >= 300) return;
-        const safe = await resolveSafeHomePath(path.join(base, dir), {allowedRoot: base, allowMissing: true});
+        const safe = await resolveSafeHomePath(locate(dir), {allowedRoot: base, allowMissing: true});
         for (const entry of await fs.readdir(safe, {withFileTypes: true}).catch(e => { if (e.code === "ENOENT") return []; throw e; })) {
           if (entry.isSymbolicLink()) continue;
           const relative = `${dir}/${entry.name}`;
@@ -213,7 +412,9 @@ export function createAgentConfigStore(home) {
       }
       for (const dir of spec.dirs) await walk(dir);
       const files = await Promise.all([...names].map(async file => {
-        const exists = await fs.stat(path.join(base, file)).then(s => s.isFile(), () => false);
+        const target = locate(file);
+        const exists = await fs.realpath(target).then(async actual =>
+          actual === target && (await fs.lstat(target)).isFile(), () => false);
         return {file, exists, format: formatOf(file)};
       }));
       return {files, directories: spec.dirs, scope, base};

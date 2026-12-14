@@ -27,7 +27,7 @@ class SelfBuildConfigTest {
     private fun sampleInstall(id: String = "inst-1", staged: String = "/tmp/$id.apk", confirm: Boolean = false) =
         PendingSelfBuildInstall(
             id = id,
-            guestApkPath = "/home/agent/workspace/Solbraid/app/build/outputs/apk/debug/app-arm64-v8a-debug.apk",
+            guestApkPath = "/home/agent/workspace/Galiais/app/build/outputs/apk/debug/app-arm64-v8a-debug.apk",
             stagedApkPath = staged,
             fileName = "app-arm64-v8a-debug.apk",
             requireConfirmation = confirm,
@@ -40,7 +40,7 @@ class SelfBuildConfigTest {
         val defaultPath = "/home/agent/workspace/PurrCat"
         assertEquals(defaultPath, SelfBuildConfig().repoDir)
         assertEquals(defaultPath, SelfBuildConfig.fromJson("{}").repoDir)
-        for (path in listOf("/home/agent/workspace/Solbraid", "/home/agent/projects/my-fork")) {
+        for (path in listOf("/home/agent/workspace/Galiais", "/home/agent/projects/my-fork")) {
             val saved = SelfBuildConfig(repoDir = path)
             assertEquals(path, SelfBuildConfig.fromJson(saved.toJson().toString()).repoDir)
         }

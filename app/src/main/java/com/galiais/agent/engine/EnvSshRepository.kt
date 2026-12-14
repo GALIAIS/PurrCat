@@ -26,7 +26,7 @@ import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Solbraid 统一环境中心与完整 SSH 套件仓库：
+ * Galiais 统一环境中心与完整 SSH 套件仓库：
  * - 管理全局/项目环境变量（含 Keystore 加密 Secret）、PATH、Shell 别名/启动片段与 Git 全局身份
  * - 管理 SSH 主机簿（自动无损同步 ~/.ssh/config）、多密钥生成/导入、后台隧道与 SFTP 传输
  */
@@ -399,7 +399,7 @@ class EnvSshRepository(
         return list
     }
 
-    suspend fun generateSshKey(name: String, type: String = "ed25519", comment: String = "solbraid-mobile", passphrase: String = ""): SshKeyInfo? {
+    suspend fun generateSshKey(name: String, type: String = "ed25519", comment: String = "galiais-mobile", passphrase: String = ""): SshKeyInfo? {
         val key = nativeSsh.generateKey(name, type, comment, passphrase)
         settings.setExtensionSecret(SSH_KEY_SECRET_BUCKET, name, passphrase)
         refreshSshKeys()

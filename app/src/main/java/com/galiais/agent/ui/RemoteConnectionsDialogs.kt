@@ -85,43 +85,47 @@ internal fun AddRemoteEndpointDialog(
             }
             Text(selectedKind.subtitle, style = SolTheme.typography.labelSmall, color = G.inkMuted)
             GaliaisTextField(value = name, onValueChange = { name = it }, label = { Text("显示名称") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-            when (selectedKind) {
-                RemoteEndpointKind.CODEX_WS -> {
-                    GaliaisTextField(value = url, onValueChange = { url = it }, label = { Text("WebSocket 地址，如 ws://host:4500") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    GaliaisTextField(
-                        value = bearerToken,
-                        onValueChange = { bearerToken = it },
-                        label = { Text("认证令牌") },
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-                RemoteEndpointKind.CODEX_DAEMON -> {
-                    GaliaisTextField(value = url, onValueChange = { url = it }, label = { Text("守护进程套接字路径") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                }
-                RemoteEndpointKind.CLAUDE_CCR -> {
-                    GaliaisTextField(value = sessionId, onValueChange = { sessionId = it }, label = { Text("桌面 CCR 会话 ID，格式为 cse_* 或 session_*") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    GaliaisTextField(value = url, onValueChange = { url = it }, label = { Text("API 地址，默认 https://api.anthropic.com") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    GaliaisTextField(
-                        value = bearerToken,
-                        onValueChange = { bearerToken = it },
-                        label = { Text("OAuth 或会话令牌，留空复用 Claude 登录状态") },
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-                RemoteEndpointKind.ANTIGRAVITY_DESKTOP_HOST -> {
-                    GaliaisTextField(value = pubKey, onValueChange = { pubKey = it }, label = { Text("DesktopHost ECDSA P-256 公钥") }, modifier = Modifier.fillMaxWidth())
-                }
-                else -> {
-                    GaliaisTextField(value = sshHost, onValueChange = { sshHost = it }, label = { Text("SSH 主机或 ~/.ssh/config 别名") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        GaliaisTextField(value = sshUser, onValueChange = { sshUser = it }, label = { Text("用户名") }, singleLine = true, modifier = Modifier.weight(1f))
-                        GaliaisTextField(value = sshPort, onValueChange = { sshPort = it.filter(Char::isDigit) }, label = { Text("端口") }, singleLine = true, modifier = Modifier.weight(0.6f))
+            AnimatedTabContent(selectedKind, Modifier.fillMaxWidth(), label = "connectionKind") { kind ->
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    when (kind) {
+                        RemoteEndpointKind.CODEX_WS -> {
+                            GaliaisTextField(value = url, onValueChange = { url = it }, label = { Text("WebSocket 地址，如 ws://host:4500") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                            GaliaisTextField(
+                                value = bearerToken,
+                                onValueChange = { bearerToken = it },
+                                label = { Text("认证令牌") },
+                                singleLine = true,
+                                visualTransformation = PasswordVisualTransformation(),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        RemoteEndpointKind.CODEX_DAEMON -> {
+                            GaliaisTextField(value = url, onValueChange = { url = it }, label = { Text("守护进程套接字路径") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                        }
+                        RemoteEndpointKind.CLAUDE_CCR -> {
+                            GaliaisTextField(value = sessionId, onValueChange = { sessionId = it }, label = { Text("桌面 CCR 会话 ID，格式为 cse_* 或 session_*") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                            GaliaisTextField(value = url, onValueChange = { url = it }, label = { Text("API 地址，默认 https://api.anthropic.com") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                            GaliaisTextField(
+                                value = bearerToken,
+                                onValueChange = { bearerToken = it },
+                                label = { Text("OAuth 或会话令牌，留空复用 Claude 登录状态") },
+                                singleLine = true,
+                                visualTransformation = PasswordVisualTransformation(),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        RemoteEndpointKind.ANTIGRAVITY_DESKTOP_HOST -> {
+                            GaliaisTextField(value = pubKey, onValueChange = { pubKey = it }, label = { Text("DesktopHost ECDSA P-256 公钥") }, modifier = Modifier.fillMaxWidth())
+                        }
+                        else -> {
+                            GaliaisTextField(value = sshHost, onValueChange = { sshHost = it }, label = { Text("SSH 主机或 ~/.ssh/config 别名") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                GaliaisTextField(value = sshUser, onValueChange = { sshUser = it }, label = { Text("用户名") }, singleLine = true, modifier = Modifier.weight(1f))
+                                GaliaisTextField(value = sshPort, onValueChange = { sshPort = it.filter(Char::isDigit) }, label = { Text("端口") }, singleLine = true, modifier = Modifier.weight(0.6f))
+                            }
+                            GaliaisTextField(value = remoteCwd, onValueChange = { remoteCwd = it }, label = { Text("电脑端项目目录") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                        }
                     }
-                    GaliaisTextField(value = remoteCwd, onValueChange = { remoteCwd = it }, label = { Text("电脑端项目目录") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 }
             }
         }

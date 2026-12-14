@@ -88,7 +88,7 @@ data class SettingsState(
     val autoScroll: Boolean = true,
     /** Claude 式「提问置顶 + 动态底部留白」流式阅读：发消息后提问平滑置顶，回复向下生长零追字。 */
     val anchorTopStreaming: Boolean = true,
-    /** Android 13 及以上的聊天输入区背景模糊与阴影。 */
+    /** Android 13 及以上的输入框阴影，沿用旧版偏好键。 */
     val progressiveGlassChrome: Boolean = true,
     /** Agent 审批 / 异步提问到达时播放极轻提示音（自动遵循系统静音/勿扰模式）。 */
     val approvalSoundEnabled: Boolean = true,
@@ -176,6 +176,7 @@ data class SettingsState(
     val effectiveRuntimeMode: String get() = runtimeMode ?: RUNTIME_MODE_ROOT
     fun agentProfile(id: String?): AgentProfile? = id?.let { t -> agentProfiles.firstOrNull { it.id == t } }
     fun linuxEnv(id: String?): LinuxEnvConfig? = id?.let { t -> linuxEnvs.firstOrNull { it.id == t } }
+    fun requireLinuxEnv(id: String): LinuxEnvConfig = linuxEnv(id) ?: error("环境已删除或不存在")
     fun defaultLinuxEnv(): LinuxEnvConfig =
         linuxEnvs.firstOrNull { it.isDefault } ?: linuxEnvs.firstOrNull() ?: LinuxEnvConfig.defaultPrimary(effectiveRuntimeMode)
     fun provider(id: String?): CustomProvider? = id?.let { target ->
@@ -786,54 +787,44 @@ class AppSettings(context: Context) {
     private fun loadAgentProfiles(): List<AgentProfile> {
         val raw = prefs.getString(AGENT_PROFILES_KEY, null) ?: return emptyList()
         return memoizedParse(AGENT_PROFILES_KEY, raw) {
-            runCatching {
-                val arr = JSONArray(raw)
-                buildList {
-                    for (i in 0 until arr.length()) {
-                        AgentProfile.fromJson(arr.optJSONObject(i))?.let(::add)
-                    }
-                }.distinctBy { it.id }
-            }.getOrDefault(emptyList())
+            decodeSettingsEntries(raw, AgentProfile::fromJson).distinctBy { it.id }
         }
     }
 
     private fun loadLinuxEnvs(fallbackBackend: String): List<LinuxEnvConfig> {
-        val raw = prefs.getString(LINUX_ENVS_KEY, null)
-        val parsed = if (raw != null) {
-            memoizedParse(LINUX_ENVS_KEY, raw) {
-                runCatching {
-                    val arr = JSONArray(raw)
-                    buildList {
-                        for (i in 0 until arr.length()) {
-                            LinuxEnvConfig.fromJson(arr.optJSONObject(i))?.let(::add)
-                        }
-                    }.distinctBy { it.id }
-                }.getOrDefault(emptyList())
-            }
-        } else emptyList()
-        val hasPrimary = parsed.any { it.id == DEFAULT_LINUX_ENV_ID }
-        val baseList = if (hasPrimary) parsed else listOf(LinuxEnvConfig.defaultPrimary(fallbackBackend)) + parsed
-        return if (baseList.any { it.isDefault }) baseList else baseList.mapIndexed { idx, e -> e.copy(isDefault = idx == 0) }
+        val raw = prefs.getString(LINUX_ENVS_KEY, null) ?: "[]"
+        val parsed = memoizedParse(LINUX_ENVS_KEY, raw) { decodeSettingsEntries(raw, LinuxEnvConfig::fromJson) }
+        return normalizeEnvironments(parsed, fallbackBackend)
     }
 
-    fun saveAgentProfile(profile: AgentProfile) {
-        val clean = profile.normalized()
-        require(!clean.isBase) { "默认三 Agent 不可覆盖为克隆分身" }
-        val next = stateFlow.value.agentProfiles.filterNot { it.id == clean.id } + clean
+    @Synchronized
+    internal fun publishAgentProfiles(profiles: List<AgentProfile>, updating: Boolean) {
+        val snapshot = stateFlow.value
+        val byId = profiles.associateBy { it.id }
+        check(byId.size == profiles.size)
+        for (p in profiles) {
+            require(AgentProfile.matchesEngine(p.id, p.baseEngineId)) { "分身与基础引擎不匹配" }
+            snapshot.requireLinuxEnv(p.defaultLinuxEnvId)
+            val old = snapshot.agentProfile(p.id)
+            if (updating) check(old != null && old.baseEngineId == p.baseEngineId) { "分身已删除或不存在" }
+            else check(old == null) { "分身已存在" }
+        }
+        val next = if (updating) snapshot.agentProfiles.map { byId[it.id] ?: it } else snapshot.agentProfiles + profiles
         val arr = JSONArray().apply { next.forEach { put(it.toJson()) } }
         edit { putString(AGENT_PROFILES_KEY, arr.toString()) }
     }
 
     /** 删除克隆分身并彻底清理其 Android 侧所有残留偏好键（不影响默认三 Agent）。 */
+    @Synchronized
     fun deleteAgentProfile(profileId: String) {
-        if (profileId in setOf("codex", "claude", "antigravity")) return
+        if (stateFlow.value.agentProfile(profileId) == null) return
         val next = stateFlow.value.agentProfiles.filterNot { it.id == profileId }
         val arr = JSONArray().apply { next.forEach { put(it.toJson()) } }
         val staleKeys = prefs.all.keys.filter { k ->
-            k.contains(".$profileId.") ||
-                k.startsWith("$PROFILE_EXT_PREFIX$profileId") ||
+            ownsProfilePreference(k, profileId) ||
                 k.startsWith("${EXT_SECRET_PREFIX}prof_$profileId.") ||
                 k.startsWith("${CHAT_DRAFT_PREFIX}$profileId:") ||
+                k.startsWith("${CHAT_DRAFT_PREFIX}$profileId/") ||
                 k.startsWith("${CHAT_EDIT_HANDLE_PREFIX}$profileId/") ||
                 k.startsWith("${CHAT_EDIT_BODY_PREFIX}$profileId/") ||
                 k.startsWith("$CONV_LINUX_ENV_PREFIX$profileId.")
@@ -841,6 +832,10 @@ class AppSettings(context: Context) {
         val resetScope = stateFlow.value.activeWorkspaceScope == "profile:$profileId"
         edit {
             putString(AGENT_PROFILES_KEY, arr.toString())
+            for (key in listOf("agents.providers", "agents.models")) {
+                val old = loadStringMap(key)
+                if (profileId in old) putString(key, JSONObject(old - profileId).toString())
+            }
             staleKeys.forEach(::remove)
             if (resetScope) putString(ACTIVE_WORKSPACE_SCOPE_KEY, "")
         }
@@ -853,15 +848,19 @@ class AppSettings(context: Context) {
         prefs.edit().putString("$PROFILE_EXT_PREFIX$profileId", raw).apply()
     }
 
-    fun saveLinuxEnv(env: LinuxEnvConfig) {
+    @Synchronized
+    internal fun saveLinuxEnv(env: LinuxEnvConfig, creating: Boolean = false) {
+        val snapshot = stateFlow.value
         val clean = env.normalized()
-        val current = stateFlow.value.linuxEnvs.filterNot { it.id == clean.id }
-        val merged = if (clean.isDefault) current.map { it.copy(isDefault = false) } + clean else current + clean
-        val normalized = if (merged.any { it.isDefault }) merged else merged.mapIndexed { i, e -> e.copy(isDefault = i == 0) }
-        val arr = JSONArray().apply { normalized.forEach { put(it.toJson()) } }
+        val old = snapshot.linuxEnv(clean.id)
+        check((old == null) == creating) { if (creating) "环境编号已存在" else "环境已删除或不存在" }
+        val next = if (old == null) snapshot.linuxEnvs + clean.copy(isDefault = false)
+            else snapshot.linuxEnvs.map { if (it.id == clean.id) clean.copy(isDefault = it.isDefault) else it }
+        val arr = JSONArray().apply { next.forEach { put(it.toJson()) } }
         edit { putString(LINUX_ENVS_KEY, arr.toString()) }
     }
 
+    @Synchronized
     fun setDefaultLinuxEnv(envId: String) {
         val current = stateFlow.value.linuxEnvs
         if (current.none { it.id == envId }) return
@@ -871,8 +870,9 @@ class AppSettings(context: Context) {
     }
 
     /** 删除指定 Linux 环境配置并清理关联偏好键；克隆分身指向该环境时自动回退至默认主环境（绝不误删克隆分身）。 */
+    @Synchronized
     fun deleteLinuxEnv(envId: String) {
-        if (envId == DEFAULT_LINUX_ENV_ID) return
+        if (envId == DEFAULT_LINUX_ENV_ID || stateFlow.value.linuxEnv(envId) == null) return
         val nextEnvs = stateFlow.value.linuxEnvs.filterNot { it.id == envId }.let { list ->
             if (list.any { it.isDefault }) list else list.mapIndexed { i, e -> e.copy(isDefault = i == 0) }
         }
@@ -880,9 +880,7 @@ class AppSettings(context: Context) {
             if (p.defaultLinuxEnvId == envId) p.copy(defaultLinuxEnvId = DEFAULT_LINUX_ENV_ID) else p
         }
         val staleKeys = prefs.all.keys.filter { k ->
-            k.startsWith("conversation.options.$envId.") ||
-                k.startsWith("conversation.question.$envId.") ||
-                (k.startsWith(CONV_LINUX_ENV_PREFIX) && prefs.getString(k, null) == envId)
+            k.startsWith(CONV_LINUX_ENV_PREFIX) && prefs.getString(k, null) == envId
         }
         val resetScope = stateFlow.value.activeWorkspaceScope == "linux:$envId"
         edit {
@@ -908,34 +906,37 @@ class AppSettings(context: Context) {
         else "$CONV_LINUX_ENV_PREFIX$route"
     }
 
-    fun conversationLinuxEnvId(key: ConversationKey): String =
-        prefs.getString("$CONV_LINUX_ENV_PREFIX${key.engine.id}.${key.id}", null)
-            ?.takeIf { id -> stateFlow.value.linuxEnvs.any { it.id == id } }
-            ?: AgentCatalog.profileOf(key.engine.id)?.defaultLinuxEnvId
-            ?: stateFlow.value.defaultLinuxEnv().id
+    fun conversationLinuxEnvId(key: ConversationKey): String = conversationLinuxEnvId(key.route)
 
     fun conversationLinuxEnvId(route: String): String {
-        val engineId = route.substringBefore('/')
-        return prefs.getString(convEnvPrefKey(route), null)
-            ?.takeIf { id -> stateFlow.value.linuxEnvs.any { it.id == id } }
-            ?: AgentCatalog.profileOf(engineId)?.defaultLinuxEnvId
-            ?: stateFlow.value.defaultLinuxEnv().id
+        val snapshot = stateFlow.value
+        val bound = prefs.getString(convEnvPrefKey(route), null) ?: if ('%' in route) {
+            val legacy = runCatching { java.net.URLDecoder.decode(route, "UTF-8") }.getOrNull()
+            legacy?.let { prefs.getString(convEnvPrefKey(it), null) }
+        } else null
+        val inherited = snapshot.agentProfile(route.substringBefore('/'))?.defaultLinuxEnvId
+        return snapshot.linuxEnv(bound)?.id ?: snapshot.linuxEnv(inherited)?.id ?: snapshot.defaultLinuxEnv().id
     }
 
-    fun setConversationLinuxEnvId(key: ConversationKey, envId: String) {
-        prefs.edit().putString("$CONV_LINUX_ENV_PREFIX${key.engine.id}.${key.id}", envId).apply()
-    }
+    fun setConversationLinuxEnvId(key: ConversationKey, envId: String) = setConversationLinuxEnvId(key.route, envId)
 
+    @Synchronized
     fun setConversationLinuxEnvId(route: String, envId: String) {
+        stateFlow.value.requireLinuxEnv(envId)
         prefs.edit().putString(convEnvPrefKey(route), envId).apply()
     }
 
     fun removeConversationLinuxEnvId(key: ConversationKey) {
-        prefs.edit().remove("$CONV_LINUX_ENV_PREFIX${key.engine.id}.${key.id}").apply()
+        prefs.edit().remove(convEnvPrefKey(key.route))
+            .remove("$CONV_LINUX_ENV_PREFIX${key.engine.id}.${key.id}").apply()
     }
 
     fun removeConversationLinuxEnvId(route: String) {
-        prefs.edit().remove(convEnvPrefKey(route)).apply()
+        val edit = prefs.edit().remove(convEnvPrefKey(route))
+        if ('%' in route) runCatching { java.net.URLDecoder.decode(route, "UTF-8") }.getOrNull()?.let {
+            edit.remove(convEnvPrefKey(it))
+        }
+        edit.apply()
     }
 
     fun setDownloadNetwork(config: DownloadNetworkConfig) {
@@ -997,6 +998,7 @@ class AppSettings(context: Context) {
         edit { putString("superagent.roleRoutes", obj.toString()) }
     }
 
+    @Synchronized
     private fun edit(block: android.content.SharedPreferences.Editor.() -> Unit) {
         prefs.edit().apply(block).apply()
         stateFlow.value = load()
@@ -1529,7 +1531,14 @@ class AppSettings(context: Context) {
         }
     }
 
+    @Synchronized
     fun setAgentProvider(agentId: String, providerId: String?) {
+        stateFlow.value.agentProfile(agentId)?.let { profile ->
+            if (profile.providerId != providerId) {
+                publishAgentProfiles(listOf(profile.copy(providerId = providerId, model = null, effort = null)), updating = true)
+            }
+            return
+        }
         if (agentId == "codex") { setCodexProvider(providerId); return }
         if (agentId == "claude") { setClaudeProvider(providerId); return }
         val existing = stateFlow.value.agentProviders[agentId]
@@ -1544,7 +1553,14 @@ class AppSettings(context: Context) {
         }
     }
 
+    @Synchronized
     fun setAgentModel(agentId: String, model: String?) {
+        stateFlow.value.agentProfile(agentId)?.let { profile ->
+            if (profile.model != model) {
+                publishAgentProfiles(listOf(profile.copy(model = model?.trim()?.ifBlank { null }, effort = null)), updating = true)
+            }
+            return
+        }
         if (agentId == "codex") { setCodexModel(model); return }
         if (agentId == "claude") { setClaudeModel(model); return }
         val nextMod = stateFlow.value.agentModels.toMutableMap().apply {
@@ -1715,3 +1731,22 @@ class AppSettings(context: Context) {
         const val CONV_LINUX_ENV_PREFIX = "conv.linuxEnv."
     }
 }
+
+internal fun <T : Any> decodeSettingsEntries(raw: String, parse: (JSONObject?) -> T?): List<T> {
+    val array = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+    return (0 until array.length()).mapNotNull { index -> runCatching { parse(array.optJSONObject(index)) }.getOrNull() }
+}
+
+internal fun normalizeEnvironments(saved: List<LinuxEnvConfig>, mode: String): List<LinuxEnvConfig> {
+    val backend = if (mode == RUNTIME_MODE_PROOT) mode else RUNTIME_MODE_ROOT
+    val primary = saved.firstOrNull { it.isPrimaryDefault }?.copy(backend = backend)
+        ?: LinuxEnvConfig.defaultPrimary(backend)
+    val unique = (listOf(primary) + saved).distinctBy { it.id }
+    val selected = saved.firstOrNull { it.isDefault }?.id ?: primary.id
+    return unique.map { it.copy(isDefault = it.id == selected) }
+}
+
+internal fun ownsProfilePreference(key: String, id: String): Boolean =
+    key == "profile.ext.$id" || listOf("options", "question").any { kind ->
+        listOf(RUNTIME_MODE_ROOT, RUNTIME_MODE_PROOT).any { mode -> key.startsWith("conversation.$kind.$mode.$id.") }
+    }

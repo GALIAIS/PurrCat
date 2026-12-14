@@ -905,16 +905,15 @@ fun QueueAndTasksSheet(
     }
 }
 
-/** Codex 长期记忆与会话目标面板（`/memory` · `/goal`）。 */
+/** Codex 长期记忆。 */
 @Composable
-fun MemoryAndGoalSheet(
+fun CodexMemorySheet(
     app: GaliaisApplication,
     key: ConversationKey,
-    currentGoal: String?,
+    onOpenGoal: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    var goalInput by remember(currentGoal) { mutableStateOf(currentGoal.orEmpty()) }
     var memory by remember { mutableStateOf<MemoryStatusSummary?>(null) }
     var loading by remember { mutableStateOf(true) }
     var confirmReset by remember { mutableStateOf(false) }
@@ -924,7 +923,6 @@ fun MemoryAndGoalSheet(
             loading = true
             if (key.engine.isCodexFamily) {
                 val codex = app.conversations.codexFor(key.engine)
-                runCatching { codex.getGoal(key) }.getOrNull()?.let { if (goalInput.isBlank()) goalInput = it }
                 memory = runCatching { codex.memoryStatus(key) }.getOrNull()
             }
             loading = false
@@ -943,34 +941,10 @@ fun MemoryAndGoalSheet(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("长期记忆与目标锚点", style = SolTheme.typography.titleLarge, color = G.ink)
+            Text("长期记忆", style = SolTheme.typography.titleLarge, color = G.ink)
             if (key.engine.isCodexFamily) {
                 val codex = app.conversations.codexFor(key.engine)
-                CrispCard {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("会话目标锚点", style = SolTheme.typography.titleSmall, color = G.ink)
-                        GaliaisTextField(value = goalInput, onValueChange = { goalInput = it }, placeholder = "为当前长任务设定明确目标…")
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            PrimaryPillButton("保存目标", enabled = goalInput.isNotBlank(), onClick = {
-                                scope.launch {
-                                    runCatching { codex.setGoal(key, goalInput) }
-                                        .onSuccess { app.conversations.notify("已更新会话目标") }
-                                        .onFailure { app.conversations.notify("设置目标失败：${it.message}") }
-                                }
-                            })
-                            if (!currentGoal.isNullOrBlank()) {
-                                SecondaryPillButton("清除目标", onClick = {
-                                    scope.launch {
-                                        runCatching { codex.clearGoal(key) }
-                                            .onSuccess { goalInput = ""; app.conversations.notify("已清除会话目标") }
-                                            .onFailure { app.conversations.notify("清除失败：${it.message}") }
-                                    }
-                                })
-                            }
-                        }
-                    }
-                }
-
+                SecondaryPillButton("持续模式", onClick = onOpenGoal, icon = GaliaisIcons.Refresh)
                 CrispCard {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("Codex 长期记忆状态", style = SolTheme.typography.titleSmall, color = G.ink)

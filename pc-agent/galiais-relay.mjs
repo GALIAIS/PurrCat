@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Solbraid 轻量公网反连中继服务器（零外部依赖，支持无公网 IP / NAT 后电脑反向连接）
+// Galiais 轻量公网反连中继服务器（零外部依赖，支持无公网 IP / NAT 后电脑反向连接）
 // 中继密钥验证通道身份。命令和结果的签名分别由电脑和手机验证。
 import fs from "node:fs";
 import http from "node:http";
@@ -9,7 +9,7 @@ import {createHmac, randomUUID, timingSafeEqual} from "node:crypto";
 const args = process.argv.slice(2);
 let host = "0.0.0.0";
 let port = 29845;
-let secret = process.env.SOLBRAID_RELAY_SECRET || "";
+let secret = process.env.GALIAIS_RELAY_SECRET || "";
 let tlsEnabled = false;
 let certFile = "";
 let keyFile = "";
@@ -43,9 +43,9 @@ function readBody(req, maxBytes = 32 * 1024 * 1024) {
 
 export function verifyRelayChannelAuth(headers, relaySecret, pairId, endpoint, seenNonces = null) {
   if (!relaySecret) return {ok: false, error: "中继服务器未配置密钥"};
-  const tsRaw = String(headers["x-solbraid-relay-ts"] || "").trim();
-  const nonce = String(headers["x-solbraid-relay-nonce"] || "").trim();
-  const sig = String(headers["x-solbraid-relay-auth"] || "").trim().toLowerCase();
+  const tsRaw = String(headers["x-galiais-relay-ts"] || "").trim();
+  const nonce = String(headers["x-galiais-relay-nonce"] || "").trim();
+  const sig = String(headers["x-galiais-relay-auth"] || "").trim().toLowerCase();
   if (!tsRaw || !nonce || !sig) return {ok: false, error: "中继认证信息不完整，请更新电脑代理并检查密钥"};
   const ts = Number(tsRaw);
   const now = Date.now();
@@ -76,7 +76,7 @@ export function verifyRelayChannelAuth(headers, relaySecret, pairId, endpoint, s
 
 export function createRelayServer(options = {}) {
   const relaySecret = String(options.secret ?? "").trim();
-  if (!relaySecret) throw new Error("请通过 --secret 或 SOLBRAID_RELAY_SECRET 配置中继密钥");
+  if (!relaySecret) throw new Error("请通过 --secret 或 GALIAIS_RELAY_SECRET 配置中继密钥");
   const channels = new Map(); // pairId -> { pollRes, pendingJobs: [], waitingReplies: Map<reqId, {res, timer}>, createdAt, lastAgentSeen }
   const seenNonces = new Map();
 
@@ -225,7 +225,7 @@ export function createRelayServer(options = {}) {
       }
       const reqId = randomUUID();
       const forwardHeaders = {};
-      for (const k of ["x-solbraid-timestamp", "x-solbraid-nonce", "x-solbraid-signature"]) {
+      for (const k of ["x-galiais-timestamp", "x-galiais-nonce", "x-galiais-signature"]) {
         if (req.headers[k]) forwardHeaders[k] = String(req.headers[k]);
       }
       const dropPending = () => {
@@ -271,7 +271,7 @@ export function createRelayServer(options = {}) {
   return srv;
 }
 
-const isMain = process.argv[1] && process.argv[1].endsWith("solbraid-relay.mjs");
+const isMain = process.argv[1] && process.argv[1].endsWith("galiais-relay.mjs");
 if (isMain) {
   const srv = createRelayServer({secret, tls: tlsEnabled, certFile, keyFile});
   srv.listen(port, host, () => {

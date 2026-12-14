@@ -38,8 +38,8 @@ async function closeChild(child) {
 function startHub(fixtureHome) {
   const child = spawn(process.execPath, [hubFile], {
     env: {...process.env, HOME: fixtureHome, USERPROFILE: fixtureHome,
-      SOLBRAID_PLUGIN_CTL_SOCKET: process.platform === "win32"
-        ? `\\\\.\\pipe\\solbraid-long-turn-${process.pid}` : path.join(fixtureHome, "ctl.sock")},
+      GALIAIS_PLUGIN_CTL_SOCKET: process.platform === "win32"
+        ? `\\\\.\\pipe\\galiais-long-turn-${process.pid}` : path.join(fixtureHome, "ctl.sock")},
     stdio: ["pipe", "pipe", "pipe"],
   });
   const frames = [];
@@ -144,7 +144,7 @@ async function testHubLifecycle(fixtureHome) {
   const pluginDir = path.join(fixtureHome, ".galiais", "plugins", pluginId);
   await fs.mkdir(cwd, {recursive: true});
   await fs.mkdir(pluginDir, {recursive: true});
-  await fs.writeFile(path.join(pluginDir, "solbraid-plugin.json"), JSON.stringify({
+  await fs.writeFile(path.join(pluginDir, "galiais-plugin.json"), JSON.stringify({
     manifestVersion: "1.0.0", apiVersion: ">=1.0.0 <2.0.0", id: pluginId,
     name: "Long turn lifecycle fixture", version: "1.0.0", kind: "local",
     executionTier: "trusted-in-process", entrypoint: "index.mjs",
@@ -491,7 +491,7 @@ const timer = setInterval(() => {
 }
 
 export async function testLongTurnLifecycle() {
-  const fixtureHome = await fs.mkdtemp(path.join(os.tmpdir(), "solbraid-long-turn-"));
+  const fixtureHome = await fs.mkdtemp(path.join(os.tmpdir(), "galiais-long-turn-"));
   try {
     await testHubLifecycle(fixtureHome);
     await testAcpTimeouts(fixtureHome);

@@ -1,7 +1,33 @@
 import assert from "node:assert/strict";
-import {claudeAttachmentMap, claudeAttachmentPrompts, claudeForkCheckpoint, interruptClaudeTurn} from "../runtime/claude-turn-lifecycle.mjs";
+import {claudeAttachmentMap, claudeAttachmentPrompts, claudeForkCheckpoint, interruptClaudeTurn, reloadClaudeMcp} from "../runtime/claude-turn-lifecycle.mjs";
 
 export async function testClaudeTurnLifecycle() {
+  const delegation = {type:"sdk",name:"galiais"};
+  const calls = [];
+  const target = {delegation:{sdkServer:delegation}, query:{
+    async setMcpServers(servers) { calls.push(servers); return {errors:{}}; },
+  }};
+  const demo = {type:"stdio",command:"demo",env:{TOKEN:"private"}};
+  assert.deepEqual(await reloadClaudeMcp(target, async () => ({demo})), {servers:["demo","galiais"]});
+  assert.equal(calls[0].galiais, delegation);
+  assert.equal(calls[0].demo, demo);
+  await reloadClaudeMcp(target, async () => ({}));
+  assert.deepEqual(calls[1], {galiais:delegation});
+  target.busy = true;
+  await assert.rejects(reloadClaudeMcp(target, () => assert.fail("busy")), /执行任务/);
+  target.busy = false;
+  await assert.rejects(reloadClaudeMcp(target, async () => {
+    target.busy = true;
+    return {demo};
+  }), /状态已变化/);
+  assert.equal(calls.length, 2);
+  target.busy = false;
+  target.query.setMcpServers = async () => ({errors:{demo:"token=private"}});
+  await assert.rejects(reloadClaudeMcp(target, async () => ({demo})), e => e.message.includes("demo") && !e.message.includes("private"));
+  assert.equal(target.reloadingMcp, false);
+  target.closed = true;
+  await assert.rejects(reloadClaudeMcp(target, () => assert.fail("closed")), /不支持/);
+
   const history = [
     {uuid: "a", type: "user"}, {uuid: "tool", type: "assistant"}, {uuid: "data", type: "user", tool: true},
     {uuid: "reply", type: "assistant"}, {uuid: "metadata", type: "system"},

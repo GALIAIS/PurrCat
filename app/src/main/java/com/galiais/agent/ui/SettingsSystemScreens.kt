@@ -135,7 +135,7 @@ fun AboutSettingsScreen(
         CrispCard {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Image(
-                    painter = painterResource(R.drawable.ic_solbraid_brand),
+                    painter = painterResource(R.drawable.ic_galiais_brand),
                     contentDescription = null,
                     modifier = Modifier.size(48.dp).clip(D.shape(12.dp)),
                 )
@@ -161,10 +161,10 @@ fun AboutSettingsScreen(
             SettingsNavRow(
                 icon = GaliaisIcons.Globe,
                 title = "GitHub 仓库",
-                subtitle = SOLBRAID_REPO_URL.removePrefix("https://"),
+                subtitle = GALIAIS_REPO_URL.removePrefix("https://"),
                 iconTint = G.accent,
                 iconBg = G.accentContainer,
-                onClick = { openExternalBrowserUrl(context, SOLBRAID_REPO_URL) },
+                onClick = { openExternalBrowserUrl(context, GALIAIS_REPO_URL) },
             )
             Hairline(Modifier.padding(start = 66.dp))
             SettingsNavRow(

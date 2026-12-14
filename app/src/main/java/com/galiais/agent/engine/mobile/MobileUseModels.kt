@@ -144,6 +144,44 @@ data class UiTreeNode(
 }
 
 @Immutable
+internal data class HostShellAccess(
+    val backend: MobileBackendKind,
+    val uid: Int?,
+    val approvalRequired: Boolean,
+    val reason: String?,
+) {
+    val ready get() = reason == null
+    val identity: String get() = when (uid) {
+        0 -> if (backend == MobileBackendKind.SHIZUKU) "Shizuku · Root" else "Root"
+        2000 -> "Shizuku · Shell"
+        null -> backend.label
+        else -> "${backend.label} · UID $uid"
+    }
+
+    fun requireReady(): HostShellAccess {
+        reason?.let { error(it) }
+        check(backend == MobileBackendKind.ROOT || backend == MobileBackendKind.SHIZUKU) {
+            "Android 系统命令需要 Root 或 Shizuku"
+        }
+        return this
+    }
+
+    fun verifyCurrent(current: HostShellAccess) {
+        current.requireReady()
+        check(this == current) { "Android 命令权限已变化，请重新检查 mobileStatus" }
+    }
+
+    fun toJson() = JSONObject()
+        .put("scope", "android")
+        .put("ready", ready)
+        .put("backend", backend.id)
+        .put("uid", uid ?: JSONObject.NULL)
+        .put("root", uid?.let { it == 0 } ?: JSONObject.NULL)
+        .put("approvalRequired", approvalRequired)
+        .put("reason", reason ?: JSONObject.NULL)
+}
+
+@Immutable
 data class MobileUseStatus(
     val foreground: Boolean = false,
     val displayId: Int? = null,
@@ -171,9 +209,35 @@ data class MobileUseStatus(
     val lastActionAtMs: Long = 0L,
     val actionCount: Int = 0,
 ) {
+    val ready get() = enabled && !emergencyStopped && activeBackend != MobileBackendKind.NONE && (foreground || displaySupported)
+
+    // The shell belongs to the active Android driver, regardless of the Linux runtime mode.
+    internal val hostShell: HostShellAccess get() {
+        val uid = when (activeBackend) {
+            MobileBackendKind.ROOT -> 0.takeIf { rootAvailable }
+            MobileBackendKind.SHIZUKU -> shizukuUid.takeIf { shizukuAlive && shizukuGranted && it >= 0 }
+            else -> null
+        }
+        val reason = when {
+            emergencyStopped -> "手机操控已紧急停止"
+            !enabled -> "手机操控已关闭"
+            !foreground -> "系统命令仅限「控制当前屏幕」模式"
+            !allowHostShell -> "请在「设置 → 手机操控」开启「允许执行系统命令」"
+            activeBackend == MobileBackendKind.ACCESSIBILITY -> "无障碍服务无法执行系统命令，请检查 Root 或 Shizuku 授权"
+            activeBackend == MobileBackendKind.SHIZUKU && (!shizukuAlive || !shizukuGranted) -> "Shizuku 未连接或未授权"
+            activeBackend == MobileBackendKind.ROOT && !rootAvailable -> "Android Root 权限未确认"
+            activeBackend == MobileBackendKind.NONE -> "请在「设置 → 手机操控」检查 Root 或 Shizuku 授权"
+            else -> null
+        }
+        return HostShellAccess(activeBackend, uid, safetyMode != MOBILE_SAFETY_UNRESTRICTED, reason)
+    }
+
     fun toJson(): JSONObject = JSONObject()
         .put("enabled", enabled)
-        .put("ready", enabled && !emergencyStopped && activeBackend != MobileBackendKind.NONE && (foreground || displaySupported))
+        .put("ready", ready)
+        .put("controlMode", if (foreground) "foreground" else "background")
+        .put("displayId", displayId ?: JSONObject.NULL)
+        .put("hostShell", hostShell.toJson())
         .put("activeBackend", activeBackend.id)
         .put("activeBackendLabel", activeBackend.label)
         .put("preferredBackend", preferredBackend)
@@ -314,7 +378,7 @@ object MobileUseLogic {
         if (isUnknownPackage(clean)) return true
         if (clean in DEFAULT_SENSITIVE_EXACT) return true
         if (customPackages.any { it.trim().equals(clean, ignoreCase = true) }) return true
-        // 避免误伤 Solbraid 自身或普通系统启动器
+        // 避免误伤 Galiais 自身或普通系统启动器
         if (clean == "com.galiais.agent" || clean.contains("launcher")) return false
         return DEFAULT_SENSITIVE_KEYWORDS.any { kw -> clean.contains(kw) }
     }
@@ -557,6 +621,13 @@ object MobileUseLogic {
         Regex("""\b(?:mkfs|mke2fs|fastboot|flash_image)\b""") to "禁止格式化或刷写底层分区",
         Regex("""\breboot\s+(?:bootloader|recovery|edl)\b""") to "禁止自动重启至刷机/恢复模式",
     )
+
+    fun hostCommand(params: JSONObject): String {
+        val command = (params.opt("command") as? String)?.trim().orEmpty()
+        require(command.isNotEmpty()) { "mobileHost 需要 params.command，例如 {\"operation\":\"shell\",\"command\":\"id\"}" }
+        checkDangerousHostCommand(command)?.let { error(it) }
+        return command
+    }
 
     /** 拦截可能导致变砖或不可逆清盘的极端破坏性宿主命令。 */
     fun checkDangerousHostCommand(cmd: String): String? {

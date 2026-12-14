@@ -618,7 +618,7 @@ function formatNumberedLines(lines, startLine) {
 }
 
 /**
- * 统一安全读取（供 ACP `fs/read_text_file` 与 Agent `solbraid_file_read` 共用）：
+ * 统一安全读取（供 ACP `fs/read_text_file` 与 Agent `galiais_file_read` 共用）：
  * - 8KB 头部魔数与二进制拦截；
  * - 自动识别 UTF-8 / UTF-8 BOM / GB18030(GBK) / UTF-16 LE·BE 及 CRLF/LF；
  * - UTF-8 大文件全程流式按行读取（>20MB 未传 limit 自动软限 500 行），零 OOM；
@@ -1020,7 +1020,7 @@ export async function revertFileCheckpoint({
 
 async function writeBufferAtomic(resolvedTarget, buf, mode) {
   await fs.mkdir(path.dirname(resolvedTarget), {recursive: true});
-  const tmpName = `.${path.basename(resolvedTarget)}.solbraid.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  const tmpName = `.${path.basename(resolvedTarget)}.galiais.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   const tmpPath = path.join(path.dirname(resolvedTarget), tmpName);
   const fh = await fs.open(tmpPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, mode);
   try {
@@ -1226,7 +1226,7 @@ async function streamPatchLargeLineRange(resolvedTarget, {
   encoding,
 }) {
   const nlSeq = lineEnding === "CRLF" ? "\r\n" : "\n";
-  const tmpName = `.${path.basename(resolvedTarget)}.solbraid.patch.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  const tmpName = `.${path.basename(resolvedTarget)}.galiais.patch.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   const tmpPath = path.join(path.dirname(resolvedTarget), tmpName);
   const input = await fs.open(resolvedTarget, "r");
   let out;
@@ -1333,7 +1333,7 @@ async function streamPatchLargeLineRange(resolvedTarget, {
 }
 
 /**
- * 精准局部编辑文件（供 Agent `solbraid_file_edit` 与运行时工具共用）：
+ * 精准局部编辑文件（供 Agent `galiais_file_edit` 与运行时工具共用）：
  * - 支持多段原子替换 `edits: [{oldText, newText, replaceAll?}]`（或单段 `oldText`/`newText`）与行号区间替换 `startLine..endLine`；
  * - 支持 `expectedSha256` 乐观锁并发防踩踏；
  * - 完整保留原编码/BOM（含 GB18030/UTF-16）、原换行符（CRLF/LF）、文件尾换行、POSIX 权限与软链；

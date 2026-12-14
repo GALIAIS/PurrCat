@@ -13,6 +13,21 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ActivityStatusTest {
+    @Test fun hostActionsAreReadableInRestoredAndLiveActivity() {
+        val old = com.galiais.agent.engine.PREVIOUS_NAMESPACE
+        for (name in listOf("galiais_ctl", "${old}_ctl", "${old}_plugin_ctl.${old}_ctl", "galiais_plugin_ctl.galiais_ctl")) {
+            val call = TimelineItem.ToolCall("host", name, """{"action":"mobileStatus"}""", null, ItemStatus.RUNNING)
+            assertEquals("正在检查手机权限", label(call))
+            assertEquals("正在检查控制服务", label(call.copy(input = """{"action":"hostHealth"}""")))
+            val command = call.copy(input = """{"action":"mobileHost","params":{"operation":"shell","command":"private text"}}""")
+            assertEquals("正在执行 Android 系统命令", label(command))
+            assertFalse(label(command.copy(status = ItemStatus.FAILED))!!.contains("private text"))
+        }
+        val direct = TimelineItem.ToolCall("shell", "${old}_plugin_ctl.${old}_mobile_host",
+            """{"operation":"logcat"}""", null, ItemStatus.RUNNING)
+        assertEquals("正在读取系统日志", label(direct))
+    }
+
     private fun label(vararg items: TimelineItem, running: Boolean = true, paused: Boolean = false, focus: String? = null): String? {
         val block = groupIntoTurnBlocks(listOf(TimelineItem.UserMessage("user", "Task")) + items, emptyMap(), running).last()
         return turnActivityLabel(block, focus, paused)

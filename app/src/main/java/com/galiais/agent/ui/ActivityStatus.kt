@@ -130,18 +130,23 @@ internal fun turnActivityLabel(block: TurnBlock, focusText: String?, awaitingApp
     if (block.finalMessage?.streaming == true) return "正在回复"
     if (block.visualToolCalls.any { it.status == ItemStatus.RUNNING }) return "正在生成可视化内容"
     if (block.planItems.any { it.streaming }) return "正在制定计划"
-    return when (val item = block.traceItems.lastOrNull { it.isActiveActivity() }) {
+    return traceActivityLabel(block.traceItems, focusText)
+}
+
+internal fun traceActivityLabel(items: List<TimelineItem>, focusText: String?): String {
+    return when (val item = items.lastOrNull { it.isActiveActivity() }) {
         is TimelineItem.CommandRun -> commandActivityLabel(item)
         is TimelineItem.FileEdit -> withSubject("正在编辑文件", item.changes.firstOrNull()?.path?.substringAfterLast('/'))
         is TimelineItem.ToolCall -> {
             val meta = describeToolCall(item.name, item.input, item.kind)
+            meta.runningLabel?.let { return it }
             val verb = activityVerb(meta.kind) ?: "正在调用 ${item.name}"
             val detail = meta.summary.takeUnless { it == item.name || it == meta.badge }
             val progress = focusText?.takeIf { it.startsWith("工具进度 · ") || it.startsWith("任务进度 · ") }?.substringAfter(" · ")
             withSubject(verb, if (meta.kind == ToolCallKind.SUBAGENT) progress ?: detail else detail ?: progress)
         }
         is TimelineItem.Delegation -> {
-            val runningDelegations = block.traceItems
+            val runningDelegations = items
                 .filterIsInstance<TimelineItem.Delegation>()
                 .filter { it.status == ItemStatus.RUNNING }
             val waitingApproval = runningDelegations.firstOrNull { it.awaitingApproval }
@@ -153,9 +158,9 @@ internal fun turnActivityLabel(block: TurnBlock, focusText: String?, awaitingApp
             }
         }
         is TimelineItem.Reasoning -> activityDetail(reasoningActivityLabel(item.summaryText))
-            ?: block.traceItems.asReversed().firstNotNullOfOrNull(::previousStep)?.let { "思考中 · $it" } ?: "正在思考"
+            ?: items.asReversed().firstNotNullOfOrNull(::previousStep)?.let { "思考中 · $it" } ?: "正在思考"
         is TimelineItem.AgentMessage -> "正在回复"
-        else -> waitingActivityLabel(block.traceItems, focusText)
+        else -> waitingActivityLabel(items, focusText)
     }
 }
 
@@ -173,5 +178,6 @@ private fun activityVerb(kind: ToolCallKind): String? = when (kind) {
     ToolCallKind.SKILL -> "正在使用技能"
     ToolCallKind.PLAN_TODO -> "正在更新计划"
     ToolCallKind.IMAGE -> "正在查看图片"
+    ToolCallKind.MOBILE -> "正在操控手机"
     else -> null
 }

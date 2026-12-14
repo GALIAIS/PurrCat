@@ -32,7 +32,8 @@ NODE = {
     "tools/test-ci-components.mjs": "CI_COMPONENTS_TESTS_PASSED",
 }
 SELF_TESTS = {"tools/test-super-agent-maintenance.mjs", "tools/test-super-agent-worktrees.mjs",
-              "tools/test-claude-turn-lifecycle.mjs"}
+              "tools/test-claude-turn-lifecycle.mjs", "tools/test-provider-parameters.mjs",
+              "tools/test-agent-control.mjs", "tools/test-agent-cloning-and-linux-envs.mjs"}
 TAP = ["tools/test-catalog-frames.mjs", "tools/test-cli-watch.mjs"]
 
 
@@ -331,8 +332,8 @@ def run_node(required):
 def gradle(device_abi=None):
     tasks = ([":app:assembleDebug", ":app:assembleDebugAndroidTest"] if device_abi
              else [":app:testDebugUnitTest", ":app:compileDebugAndroidTestKotlin"])
-    args = ["bash", "gradlew", *tasks, "-PsolbraidDeviceAcceptance=true",
-            "-PsolbraidAbis=" + (device_abi or "arm64-v8a")]
+    args = ["bash", "gradlew", *tasks, "-PgaliaisDeviceAcceptance=true",
+            "-PgaliaisAbis=" + (device_abi or "arm64-v8a")]
     if platform.system() == "Linux" and platform.machine() in ("aarch64", "arm64"):
         args.extend(["-Pkotlin.compiler.execution.strategy=in-process", "--max-workers=3"])
         sdk = os.environ.get("ANDROID_HOME")

@@ -538,7 +538,7 @@ internal class RootFsDaemon(
             __leaf=${'$'}{__target##*/}
             cd -P -- "${'$'}__parent" || exit 1
             __target=./${'$'}__leaf
-            __work_path=${'$'}(mktemp -d -- ./.solbraid-edit.XXXXXXXX) || exit 1
+            __work_path=${'$'}(mktemp -d -- ./.galiais-edit.XXXXXXXX) || exit 1
             (
               trap 'rm -f -- "${'$'}__work/body" "${'$'}__work/backup"; rmdir -- "${'$'}__work_path" 2>/dev/null || true' EXIT
               __work=/proc/self/fd/7

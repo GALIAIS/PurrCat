@@ -55,8 +55,8 @@ node .github/scripts/fetch-components.cjs
 
 | 平台 | 命令 |
 | --- | --- |
-| Linux / macOS | `bash gradlew :app:assembleDebug -PsolbraidAbis=arm64-v8a` |
-| Windows PowerShell | `.\gradlew.bat :app:assembleDebug -PsolbraidAbis=arm64-v8a` |
+| Linux / macOS | `bash gradlew :app:assembleDebug -PgaliaisAbis=arm64-v8a` |
+| Windows PowerShell | `.\gradlew.bat :app:assembleDebug -PgaliaisAbis=arm64-v8a` |
 
 输出文件：
 
@@ -80,7 +80,7 @@ bash runtime/self-build-apk.sh build --repo "$PWD" --abi arm64-v8a --fast
 
 首次编译会生成缓存。反复修改界面时，保持构建参数一致并保留 `.gradle` 和 `app/build`。脚本的 `elapsedSeconds` 从启动构建计至 APK 摘要计算完成。无改动重建、修改源码后的增量构建和首次构建应分别计时。
 
-本机构建复用 Gradle 进程，空闲五分钟后自动退出。需要立即释放进程时，可在本次命令前设置 `SOLBRAID_GRADLE_NO_DAEMON=1`。
+本机构建复用 Gradle 进程，空闲五分钟后自动退出。需要立即释放进程时，可在本次命令前设置 `GALIAIS_GRADLE_NO_DAEMON=1`。
 
 ## 界面开发与验收
 
@@ -89,16 +89,16 @@ bash runtime/self-build-apk.sh build --repo "$PWD" --abi arm64-v8a --fast
 | 用途 | Debug 构建参数 | 应用 ID |
 | --- | --- | --- |
 | 日常使用 | 无 | `com.galiais.agent` |
-| 查看组件库和图标图鉴 | `-PsolbraidDesignTools=true` | `com.galiais.agent.design` |
-| [设备验收](device-testing.md) | `-PsolbraidDeviceAcceptance=true` | `com.galiais.agent.acceptance` |
+| 查看组件库和图标图鉴 | `-PgaliaisDesignTools=true` | `com.galiais.agent.design` |
+| [设备验收](device-testing.md) | `-PgaliaisDeviceAcceptance=true` | `com.galiais.agent.acceptance` |
 
 开发版和验收版默认关闭裁剪。两者可以和普通版并存。Release 忽略设计工具与验收开关。
 
 ```sh
-bash gradlew :app:assembleDebug -PsolbraidAbis=arm64-v8a -PsolbraidDesignTools=true
+bash gradlew :app:assembleDebug -PgaliaisAbis=arm64-v8a -PgaliaisDesignTools=true
 ```
 
-普通 Debug 默认不可附加调试器。传入 `-PsolbraidDebuggable=true` 可调试。显式关闭 R8 的调试包可能保留未调用的代码与图形，不能用于核对裁剪结果。
+普通 Debug 默认不可附加调试器。传入 `-PgaliaisDebuggable=true` 可调试。显式关闭 R8 的调试包可能保留未调用的代码与图形，不能用于核对裁剪结果。
 
 ## 正式签名与构建
 
@@ -124,20 +124,20 @@ Release 构建需要独立的签名密钥库和 Java properties 配置文件。�
 | `keyAlias` | 签名密钥别名 |
 | `keyPassword` | 签名密钥密码 |
 
-可通过 Gradle 参数 `-PsolbraidReleaseSigningProperties=<文件路径>` 显式指定配置，也可使用环境变量 `SOLBRAID_RELEASE_SIGNING_PROPERTIES` 指定配置文件路径，或将配置保存为仓库根目录的 `release-signing.properties` 或用户主目录下的 `.galiais/release-signing.properties`。
+可通过 Gradle 参数 `-PgaliaisReleaseSigningProperties=<文件路径>` 显式指定配置，也可使用环境变量 `GALIAIS_RELEASE_SIGNING_PROPERTIES` 指定配置文件路径，或将配置保存为仓库根目录的 `release-signing.properties` 或用户主目录下的 `.galiais/release-signing.properties`。
 
 正式构建不接受名为 `debug.keystore` 的密钥库、`androiddebugkey` 别名或默认密码 `android`，两项密码均须至少 12 个字符。密钥库和签名配置不应提交到版本库。签名规则以[应用构建配置](../app/build.gradle.kts)为准。
 
 | 平台 | 命令 |
 | --- | --- |
-| Linux / macOS | `bash gradlew :app:assembleRelease -PsolbraidAbis=arm64-v8a` |
-| Windows PowerShell | `.\gradlew.bat :app:assembleRelease -PsolbraidAbis=arm64-v8a` |
+| Linux / macOS | `bash gradlew :app:assembleRelease -PgaliaisAbis=arm64-v8a` |
+| Windows PowerShell | `.\gradlew.bat :app:assembleRelease -PgaliaisAbis=arm64-v8a` |
 
 同时执行单元测试和打包时，使用与发布工作流一致的命令，避免额外编译 Debug。
 
 ```sh
 bash gradlew :app:testReleaseUnitTest :app:assembleRelease \
-  -Pandroid.onlyEnableUnitTestForTheTestedBuildType=false -PsolbraidAbis=arm64-v8a --max-workers=2
+  -Pandroid.onlyEnableUnitTestForTheTestedBuildType=false -PgaliaisAbis=arm64-v8a --max-workers=2
 ```
 
 输出文件：
@@ -161,10 +161,12 @@ app/build/outputs/apk/release/app-arm64-v8a-release.apk
 
 | 名称 | 内容 |
 | --- | --- |
-| `SOLBRAID_RELEASE_KEYSTORE_BASE64` | 正式密钥库文件的 Base64 内容 |
-| `SOLBRAID_RELEASE_SIGNING_PROPERTIES` | Java properties 格式的 `keyAlias`、`keyPassword` 和 `storePassword`；`storeFile` 由工作流设置 |
+| `GALIAIS_RELEASE_KEYSTORE_BASE64` | 正式密钥库文件的 Base64 内容 |
+| `GALIAIS_RELEASE_SIGNING_PROPERTIES` | Java properties 格式的 `keyAlias`、`keyPassword` 和 `storePassword`；`storeFile` 由工作流设置 |
 
-组件默认取自 `ci-components` Release 草稿。使用镜像时，在 Actions Variables 中设置 `SOLBRAID_COMPONENTS_URL`；工作流会将其传给下载脚本的 `COMPONENTS_URL` 环境变量。
+旧版签名密钥与组件地址仅作迁移回退。请使用新名称配置后续构建。
+
+组件默认取自 `ci-components` Release 草稿。使用镜像时，在 Actions Variables 中设置 `GALIAIS_COMPONENTS_URL`；工作流会将其传给下载脚本的 `COMPONENTS_URL` 环境变量。
 
 ### 按标签重新构建
 
@@ -172,7 +174,7 @@ app/build/outputs/apk/release/app-arm64-v8a-release.apk
 
 首次发布失败时，只有已合入 `main` 的提交可以补建。工作流会核对原标签、提交和自动构建失败记录。补建成功后创建 Release，无需重新打标签。草稿版本不支持补建。
 
-对于已发布版本，工作流只替换内容有变化的 APK 和校验文件。更名前的版本沿用 Solbraid 文件名和发布标题。
+对于已发布版本，工作流只替换内容有变化的 APK 和校验文件。手动重建更名前的历史版本时，沿用该版本的原始文件名和发布标题。
 
 ### 发布说明
 
@@ -193,4 +195,4 @@ app/build/outputs/apk/release/app-arm64-v8a-release.apk
 node .github/scripts/fetch-components.cjs --pack
 ```
 
-此命令校验并打包无法直接从上游取得的项目归档，输出带内容摘要的 `solbraid-components-arm64-<摘要>.zip` 路径；Linux / macOS 使用 zip，Windows 使用 `tar.exe`。维护者须按生成的文件名将其上传到 `ci-components` Release 草稿，供后续构建获取。
+此命令校验并打包无法直接从上游取得的项目归档，输出带内容摘要的 `galiais-components-arm64-<摘要>.zip` 路径；Linux / macOS 使用 zip，Windows 使用 `tar.exe`。维护者须按生成的文件名将其上传到 `ci-components` Release 草稿，供后续构建获取。

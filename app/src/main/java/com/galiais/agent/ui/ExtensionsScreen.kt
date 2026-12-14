@@ -987,7 +987,7 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
             else -> Triple(
                 "导入资源库备份 JSON",
                 "合并导入指令、MCP、子代理、钩子和插件包信息，保留已有加密密钥",
-                "{\"format\": \"solbraid-extensions-v1\", \"registry\": {...}}",
+                "{\"format\": \"galiais-extensions-v1\", \"registry\": {...}}",
             )
         }
         PasteImportSheet(

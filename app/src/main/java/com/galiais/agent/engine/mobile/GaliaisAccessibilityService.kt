@@ -5,24 +5,16 @@ import android.accessibilityservice.GestureDescription
 import android.content.ComponentName
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Color
 import android.graphics.Path
-import android.graphics.PixelFormat
 import android.graphics.Rect
-import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
-import android.util.TypedValue
 import android.view.Display
-import android.view.Gravity
-import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
-import android.widget.LinearLayout
-import android.widget.TextView
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -35,14 +27,14 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 /**
- * Solbraid 内置无障碍服务（PRoot / 免 Root 手机操控核心引擎）：
+ * Galiais 内置无障碍服务（PRoot / 免 Root 手机操控核心引擎）：
  * - Android 11+ (API 30+) 原生 `takeScreenshot(DEFAULT_DISPLAY)` 零弹窗截屏；
  * - 毫秒级 `rootInActiveWindow` UI 节点树读取；
  * - `dispatchGesture` 精准点击 / 长按 / 滑动；
  * - `ACTION_SET_TEXT` 原生中文与 Emoji 文本输入；
- * - `TYPE_ACCESSIBILITY_OVERLAY` 悬浮「AI 操控中 · 紧急停止」胶囊（免额外悬浮窗权限）。
+ * - `TYPE_ACCESSIBILITY_OVERLAY` 复用贴边急停按钮。
  */
-class SolbraidAccessibilityService : AccessibilityService() {
+class GaliaisAccessibilityService : AccessibilityService() {
 
     data class ScreenshotBytes(
         val jpeg: ByteArray,
@@ -60,8 +52,7 @@ class SolbraidAccessibilityService : AccessibilityService() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val mainExecutor = Executor { cmd -> mainHandler.post(cmd) }
-    private var overlayView: LinearLayout? = null
-    private var overlayLabelView: TextView? = null
+    internal val stopOverlay = MobileStopOverlay()
     @Volatile private var lastWindowPackage: String = ""
 
     override fun onServiceConnected() {
@@ -78,14 +69,14 @@ class SolbraidAccessibilityService : AccessibilityService() {
     override fun onInterrupt() = Unit
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
-        removeFloatingPillNow()
+        stopOverlay.hide()
         if (instance === this) instance = null
         connectedFlow.value = false
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
-        removeFloatingPillNow()
+        stopOverlay.hide()
         if (instance === this) instance = null
         connectedFlow.value = false
         super.onDestroy()
@@ -450,30 +441,7 @@ class SolbraidAccessibilityService : AccessibilityService() {
                     }
                 }
             }
-            if (target.isPassword) {
-                throw SecurityException("当前焦点位于密码输入框，已阻止自动输入")
-            }
-
-            if (!target.isFocused) {
-                checkTarget()
-                target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-                checkTarget()
-                target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            }
-            val finalText = if (clearFirst) text else {
-                val cur = target.text?.toString().orEmpty()
-                if (cur.isEmpty()) text else cur + text
-            }
-            val args = Bundle().apply {
-                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, finalText)
-            }
-            checkTarget()
-            val ok = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-            if (ok && submit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                checkTarget()
-                target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
-            }
-            ok
+            setMobileText(target, text, clearFirst, submit, ::checkTarget)
         }
 
     private fun findFirstEditable(node: AccessibilityNodeInfo?, depth: Int): AccessibilityNodeInfo? {
@@ -501,86 +469,57 @@ class SolbraidAccessibilityService : AccessibilityService() {
         performGlobalAction(action)
     }
 
-    /** 在任意 App 顶层显示/隐藏无障碍悬浮「AI 操控中 · 停止」急停胶囊（无需 SYSTEM_ALERT_WINDOW 权限）。 */
-    fun updateFloatingStopPill(visible: Boolean, label: String, onStopClick: () -> Unit) {
-        mainHandler.post {
-            if (!visible) {
-                removeFloatingPillNow()
-                return@post
-            }
-            val wm = getSystemService(WindowManager::class.java) ?: return@post
-            val existing = overlayView
-            if (existing != null && overlayLabelView != null) {
-                overlayLabelView?.text = label
-                existing.setOnClickListener { onStopClick() }
-                return@post
-            }
-            val dp = { v: Float -> TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics).toInt() }
-            val container = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(12f), dp(7f), dp(14f), dp(7f))
-                background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#E61C1917"))
-                    cornerRadius = dp(24f).toFloat()
-                    setStroke(dp(1f), Color.parseColor("#FFEF4444"))
-                }
-                elevation = dp(8f).toFloat()
-                setOnClickListener { onStopClick() }
-            }
-            val dot = TextView(this).apply {
-                text = "● "
-                setTextColor(Color.parseColor("#FFEF4444"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            }
-            val tv = TextView(this).apply {
-                text = label
-                setTextColor(Color.WHITE)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            }
-            container.addView(dot)
-            container.addView(tv)
-
-            val lp = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                PixelFormat.TRANSLUCENT,
-            ).apply {
-                gravity = Gravity.TOP or Gravity.END
-                x = dp(12f)
-                y = dp(48f)
-            }
-            runCatching {
-                wm.addView(container, lp)
-                overlayView = container
-                overlayLabelView = tv
-            }
-        }
-    }
-
-    private fun removeFloatingPillNow() {
-        val view = overlayView ?: return
-        overlayView = null
-        overlayLabelView = null
-        runCatching { getSystemService(WindowManager::class.java)?.removeViewImmediate(view) }
-    }
-
     companion object {
-        @Volatile var instance: SolbraidAccessibilityService? = null
+        @Volatile var instance: GaliaisAccessibilityService? = null
             private set
 
         private val connectedFlow = MutableStateFlow(false)
         val connected: StateFlow<Boolean> = connectedFlow.asStateFlow()
 
         fun isEnabledInSystemSettings(context: Context): Boolean {
-            val expected = ComponentName(context, SolbraidAccessibilityService::class.java).flattenToString()
-            val expectedShort = ComponentName(context, SolbraidAccessibilityService::class.java).flattenToShortString()
+            val expected = ComponentName(context, GaliaisAccessibilityService::class.java).flattenToString()
+            val expectedShort = ComponentName(context, GaliaisAccessibilityService::class.java).flattenToShortString()
             val enabled = runCatching {
                 Settings.Secure.getString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
             }.getOrNull().orEmpty()
             return enabled.split(':').any { it.equals(expected, ignoreCase = true) || it.equals(expectedShort, ignoreCase = true) }
         }
     }
+}
+
+internal fun setMobileText(
+    target: AccessibilityNodeInfo,
+    text: String,
+    clearFirst: Boolean,
+    submit: Boolean,
+    checkTarget: () -> Unit,
+): Boolean {
+    fun verifyEditor() {
+        checkTarget()
+        if (target.isPassword) throw SecurityException("禁止向密码输入框自动输入")
+        check(target.isEditable && target.isEnabled) { "目标输入框不可编辑" }
+    }
+
+    // ACTION_SET_TEXT 可直接写入。先点击会调起软键盘，还可能触发应用的点击事件。
+    verifyEditor()
+    val finalText = if (clearFirst || target.isShowingHintText) text else target.text?.toString().orEmpty() + text
+    val args = Bundle().apply {
+        putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, finalText)
+    }
+    if (!target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return false
+    if (submit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        // 系统 EditText 仅在聚焦时处理回车。写入后失败不能回退到粘贴，否则会重复输入。
+        check(target.refresh()) { "文字已写入，输入框已关闭" }
+        verifyEditor()
+        if (!target.isFocused) {
+            check(target.performAction(AccessibilityNodeInfo.ACTION_FOCUS) && target.refresh() && target.isFocused) {
+                "文字已写入，无法聚焦提交"
+            }
+            verifyEditor()
+        }
+        check(target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)) {
+            "文字已写入，输入框不支持提交"
+        }
+    }
+    return true
 }

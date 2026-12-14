@@ -613,7 +613,7 @@ class NetworkResilienceTest {
         assertEquals(listOf(user, TimelineItem.Notice("a-raw", cleanLocationErr, error = true)), normalized)
 
         // 旧快照缓存反序列化时即刻升格为错误 Notice，保证秒开首帧不闪现黑色 `⚠ ...`
-        val tmpDir = Files.createTempDirectory("solbraid-soft-err-snap").toFile()
+        val tmpDir = Files.createTempDirectory("galiais-soft-err-snap").toFile()
         try {
             val cache = ConversationSnapshotCache(tmpDir)
             val key = ConversationKey(EngineKind.of("antigravity"), "sess-err-render")
@@ -706,7 +706,7 @@ class NetworkResilienceTest {
         assertFalse(hasCurrentTurnNotice(listOf(realUser, TimelineItem.Notice("i1", "已中断", error = false), TimelineItem.UserMessage("u2", "下一轮")), "已中断", error = false))
 
         // 6. 旧快照缓存反序列化时自动过滤 `[Request interrupted by user]` 与重复报错助手文本
-        val tmpDir = Files.createTempDirectory("solbraid-synth-snap").toFile()
+        val tmpDir = Files.createTempDirectory("galiais-synth-snap").toFile()
         try {
             val cache = ConversationSnapshotCache(tmpDir)
             val key = ConversationKey(EngineKind.CLAUDE, "sess-int-snap")

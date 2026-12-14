@@ -13,7 +13,7 @@ import {startEffortGateway} from "./test-agent-model-options.mjs";
 // Run without CLI arguments for the settings contract; pass real agy binaries to
 // additionally verify CLI parsing and a complete Gemini stream against localhost.
 export async function testAntigravityCustomSettings(binaries = []) {
-  const home = await fs.mkdtemp(path.join(os.tmpdir(), "solbraid-agy-settings-"));
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "galiais-agy-settings-"));
   let gateway;
   try {
     // Load the production writer without starting the hub or touching user state.
@@ -101,7 +101,7 @@ export async function testAntigravityCustomSettings(binaries = []) {
       const imageParts = requests[0].body.messages.flatMap(m => Array.isArray(m.content) ? m.content : []).filter(p => p.type === "image_url");
       assert.equal(imageParts.length, 1, "Real CLI input must reach the provider as image content");
       assert.equal(imageParts[0].image_url.url, "data:image/png;base64," + imageBase64);
-      assert.ok(!JSON.stringify(requests[0].body).includes("solbraid-image:"));
+      assert.ok(!JSON.stringify(requests[0].body).includes("galiais-image:"));
     }
   } finally {
     if (gateway) await gateway.close();

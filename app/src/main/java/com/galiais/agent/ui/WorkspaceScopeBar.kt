@@ -33,7 +33,7 @@ internal data class WorkspaceScopeOption(val id: String, val label: String, val 
 
 internal fun buildWorkspaceScopeOptions(settings: SettingsState): List<WorkspaceScopeOption> = buildList {
     add(WorkspaceScopeOption("all", "全部", "展示默认基础层、全部克隆分身与 Linux 环境"))
-    add(WorkspaceScopeOption("base", "默认", "仅展示受保护的默认三 Agent"))
+    add(WorkspaceScopeOption("base", "默认", "仅显示内置 Agent"))
     val groups = settings.agentProfiles.map { it.groupName.trim() }.filter { it.isNotEmpty() }.distinct()
     groups.forEach { grp ->
         val count = settings.agentProfiles.count { it.groupName.trim() == grp }

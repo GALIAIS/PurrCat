@@ -159,7 +159,7 @@ class CatalogFrameProbe(
         }
         try {
             instrumentation.runOnMainSync { activity.window.addOnFrameMetricsAvailableListener(listener, handler) }
-            Trace.beginSection("Solbraid.catalog.scroll")
+            Trace.beginSection("Galiais.catalog.scroll")
             try {
                 repeat(3) { drag(x, low, high) }
                 repeat(3) { drag(x, high, low) }

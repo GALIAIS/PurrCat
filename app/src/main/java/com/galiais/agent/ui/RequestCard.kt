@@ -248,7 +248,7 @@ fun DockedApprovalPanel(
     modifier: Modifier = Modifier,
 ) {
     if (requests.isEmpty()) return
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     var activeRequestId by remember { mutableStateOf<Any?>(null) }
     val safeIndex = requests.indexOfFirst { it.requestId == activeRequestId }.takeIf { it >= 0 } ?: 0
     val active = requests[safeIndex]
@@ -640,9 +640,10 @@ internal fun isHighRiskApprovalRequest(request: PendingRequest): Boolean = when 
             request.toolName.equals("run_command", ignoreCase = true) ||
             request.toolName.contains("shell", ignoreCase = true) ||
             request.toolName.contains("delete", ignoreCase = true) ||
-            request.toolName.startsWith("solbraid_pc_", ignoreCase = true) ||
-            request.toolName.startsWith("solbraid_mobile_", ignoreCase = true) ||
-            request.toolName.equals("solbraid_self_build", ignoreCase = true)
+            controlToolLeaf(request.toolName).let { tool ->
+                tool.startsWith("galiais_pc_") || tool.startsWith("galiais_mobile_") ||
+                    tool == "galiais_self_build" || tool == "galiais_ctl"
+            }
         )
     else -> false
 }
@@ -827,7 +828,7 @@ internal fun QuestionForm(request: PendingRequest.UserInput, onDecision: (Decisi
                         else -> G.surfaceSubtle
                     },
                     border = if (active) null else G.border,
-                    onClick = { activeStep = idx },
+                    onClick = { if (enabled) activeStep = idx },
                 )
             }
         }
@@ -851,7 +852,7 @@ internal fun QuestionForm(request: PendingRequest.UserInput, onDecision: (Decisi
                     )
                 }
             }
-            Text(question.text, style = SolTheme.typography.bodyMedium, color = G.ink, fontWeight = FontWeight.Medium)
+            Text(questionInline(question.text), style = SolTheme.typography.bodyMedium, color = G.ink, fontWeight = FontWeight.Medium)
             if (question.options.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     question.options.forEachIndexed { idx, option ->
@@ -885,7 +886,7 @@ internal fun QuestionForm(request: PendingRequest.UserInput, onDecision: (Decisi
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Text(
-                                        displayLabel,
+                                        questionInline(displayLabel),
                                         style = SolTheme.typography.labelLarge,
                                         color = if (isPicked) G.accent else G.ink,
                                         modifier = Modifier.weight(1f, fill = false),
@@ -894,7 +895,7 @@ internal fun QuestionForm(request: PendingRequest.UserInput, onDecision: (Decisi
                                         TagPill("推荐", fg = G.accent, bg = G.accentContainer)
                                     }
                                 }
-                                if (desc != null) Text(desc, style = SolTheme.typography.bodySmall, color = G.inkMuted)
+                                if (desc != null) Text(questionInline(desc), style = SolTheme.typography.bodySmall, color = G.inkMuted)
                                 if (preview != null) {
                                     Surface(
                                         shape = D.shape(7.dp),

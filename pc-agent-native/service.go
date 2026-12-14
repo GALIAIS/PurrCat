@@ -29,12 +29,12 @@ func setAutostartCache(val bool) {
 }
 
 const (
-	winTaskName         = "SolbraidDesktopAgent"
+	winTaskName         = "GaliaisDesktopAgent"
 	winRunRegKey        = `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
-	winRunRegValueName  = "SolbraidDesktopAgent"
-	macLaunchAgentLabel = "com.galiais.solbraid.desktop"
-	linuxServiceName    = "solbraid-desktop.service"
-	linuxDesktopFile    = "solbraid-desktop.desktop"
+	winRunRegValueName  = "GaliaisDesktopAgent"
+	macLaunchAgentLabel = "com.galiais.desktop"
+	linuxServiceName    = "galiais-desktop.service"
+	linuxDesktopFile    = "galiais-desktop.desktop"
 )
 
 func xmlEscape(s string) string {
@@ -199,7 +199,7 @@ func probeAutostartInstalled() bool {
 	}
 }
 
-// manageAutostartService installs or removes OS-native login autostart for solbraid-desktop.
+// manageAutostartService installs or removes OS-native login autostart for galiais-desktop.
 func manageAutostartService(action string, cfg *AgentConfig) error {
 	exe, err := os.Executable()
 	if err != nil {
@@ -228,7 +228,7 @@ func manageAutostartService(action string, cfg *AgentConfig) error {
 		}
 
 		// Preferred: Scheduled Task XML (hidden window, runs on battery, auto-restarts on failure, no UAC prompt).
-		tmpXML := filepath.Join(os.TempDir(), "solbraid-desktop-task.xml")
+		tmpXML := filepath.Join(os.TempDir(), "galiais-desktop-task.xml")
 		xmlContent := buildWindowsTaskXML(exe, args)
 		taskErr := os.WriteFile(tmpXML, encodeUTF16LEWithBOM(xmlContent), 0o600)
 		if taskErr == nil {
@@ -272,7 +272,7 @@ func manageAutostartService(action string, cfg *AgentConfig) error {
 		home, _ := os.UserHomeDir()
 		plistDir := filepath.Join(home, "Library", "LaunchAgents")
 		plist := filepath.Join(plistDir, macLaunchAgentLabel+".plist")
-		logPath := filepath.Join(home, ".solbraid-pc-agent", "agent.log")
+		logPath := filepath.Join(home, ".galiais-pc-agent", "agent.log")
 		if action == "uninstall" {
 			_ = exec.Command("launchctl", "unload", plist).Run()
 			_ = os.Remove(plist)

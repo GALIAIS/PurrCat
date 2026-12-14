@@ -1,5 +1,7 @@
 // PurrCat Host 插件微内核（借鉴 Cordis Generation 生命周期 + Community Fabric Capability Broker）。
 // 职责：静态 Manifest 校验、能力协商与授权、资源归属（effect/dispose）、故障隔离、安全模式与 Last-Known-Good 回滚。
+import {unknownActionMessage} from "./galiais-ctl-client.mjs";
+import {migratePluginManifest} from "./agent-migration.mjs";
 import fs from "node:fs/promises";
 import net from "node:net";
 import os from "node:os";
@@ -24,7 +26,7 @@ import {
 const execFileAsync = promisify(execFile);
 
 export const HOST_API_VERSION = "1.0.0";
-export const MANIFEST_FILENAME = "solbraid-plugin.json";
+export const MANIFEST_FILENAME = "galiais-plugin.json";
 export const ALLOWED_UI_SLOTS = Object.freeze([
   "nav.tab",
   "global.overlay",
@@ -94,7 +96,7 @@ export const KNOWN_CAPABILITIES = Object.freeze([
 export const ALWAYS_GRANTED_CAPABILITIES = new Set(["host.info", "log", "lifecycle"]);
 
 export const HOST_DESCRIPTOR = Object.freeze({
-  hostId: "solbraid-host",
+  hostId: "galiais-host",
   apiVersion: HOST_API_VERSION,
   manifestVersion: "1.0.0",
   executionTier: "trusted-in-process",
@@ -162,7 +164,7 @@ async function resolveContainedRealPath(targetPath, rootPath, errorMessage) {
   return candidateReal;
 }
 
-/** 静态校验 solbraid-plugin.json 清单（无需执行任何插件代码即可完成检查）。 */
+/** 静态校验 galiais-plugin.json 清单（无需执行任何插件代码即可完成检查）。 */
 export function validatePluginManifest(raw, {allowCore = false} = {}) {
   const errors = [];
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -439,9 +441,9 @@ export class PluginKernel {
     for (const entry of entries) {
       if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
       const dir = path.join(this.pluginsRoot, entry.name);
-      const manifestPath = path.join(dir, MANIFEST_FILENAME);
       let raw;
       try {
+        const manifestPath = migratePluginManifest(dir, MANIFEST_FILENAME);
         raw = JSON.parse(await fs.readFile(manifestPath, "utf8"));
       } catch (err) {
         if (err?.code === "ENOENT") continue;
@@ -1859,7 +1861,7 @@ export class PluginKernel {
     // 对所有 JS / MJS / CJS 源码执行真实 `node --check` 语法校验
     const jsEntries = Object.entries(cleanFiles).filter(([rel]) => /\.(?:mjs|js|cjs)$/i.test(rel));
     if (jsEntries.length > 0 && errors.length === 0) {
-      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "solbraid-plugchk-"));
+      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "galiais-plugchk-"));
       try {
         for (const [rel, code] of jsEntries) {
           const abs = path.resolve(tmpDir, rel);
@@ -2558,16 +2560,16 @@ export class PluginKernel {
     const buildEnv = {
       ...process.env,
       HOME: this.home,
-      SOLBRAID_REPO_DIR: effectiveRepo,
+      GALIAIS_REPO_DIR: effectiveRepo,
       ANDROID_HOME: cfg.androidHome,
       ANDROID_SDK_ROOT: cfg.androidHome,
-      SOLBRAID_GRADLE_HEAP_MB: String(cfg.gradleHeapMb),
-      SOLBRAID_SIGNING_PROPERTIES: cfg.signingPropertiesPath,
-      SOLBRAID_WATCHDOG_ENABLED: cfg.watchdogEnabled ? "true" : "false",
-      SOLBRAID_WATCHDOG_TIMEOUT: String(cfg.watchdogTimeoutSec),
+      GALIAIS_GRADLE_HEAP_MB: String(cfg.gradleHeapMb),
+      GALIAIS_SIGNING_PROPERTIES: cfg.signingPropertiesPath,
+      GALIAIS_WATCHDOG_ENABLED: cfg.watchdogEnabled ? "true" : "false",
+      GALIAIS_WATCHDOG_TIMEOUT: String(cfg.watchdogTimeoutSec),
       ...(cfg.javaHome ? {JAVA_HOME: cfg.javaHome} : {}),
-      ...(cfg.aapt2Path ? {SOLBRAID_AAPT2_BIN: cfg.aapt2Path} : {}),
-      ...(cfg.customGradleArgs ? {SOLBRAID_EXTRA_GRADLE_ARGS: cfg.customGradleArgs} : {}),
+      ...(cfg.aapt2Path ? {GALIAIS_AAPT2_BIN: cfg.aapt2Path} : {}),
+      ...(cfg.customGradleArgs ? {GALIAIS_EXTRA_GRADLE_ARGS: cfg.customGradleArgs} : {}),
     };
 
     if (act === "status") {
@@ -2663,7 +2665,7 @@ export class PluginKernel {
         maxBuffer: 8 * 1024 * 1024,
       });
       const text = String(stdout || "");
-      const match = /SOLBRAID_SELF_BUILD_RESULT:(\{.*\})/.exec(text);
+      const match = /GALIAIS_SELF_BUILD_RESULT:(\{.*\})/.exec(text);
       const meta = match ? JSON.parse(match[1]) : {ok: true};
       return {
         ...meta,
@@ -2849,7 +2851,7 @@ export class PluginKernel {
         throw new Error("安全拦截：Studio 离线渲染器禁止注入远程外部脚本或样式链接");
       }
       if (cleanName.endsWith(".js")) {
-        const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "solbraid-studiochk-"));
+        const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "galiais-studiochk-"));
         try {
           const tmpFile = path.join(tmpDir, cleanName);
           await fs.writeFile(tmpFile, text, "utf8");
@@ -2993,7 +2995,7 @@ export async function startPluginControlServer(kernel, options = {}) {
     finishedAt: job.finishedAt,
     elapsedMs: Math.max(0, (job.finishedAt || Date.now()) - job.startedAt),
     ...(job.status !== "running" ? {ok: job.ok === true} : {}),
-    ...(includeResult && job.status !== "running" ? (job.ok ? {data: job.data} : {error: job.error}) : {}),
+    ...(includeResult && job.status !== "running" ? (job.ok ? {data: job.data} : {error: job.error, ...(job.data != null ? {data: job.data} : {})}) : {}),
   });
   const serialize = (domain, fn) => {
     const key = String(domain || "default");
@@ -3199,7 +3201,13 @@ export async function startPluginControlServer(kernel, options = {}) {
         };
         const mobileAction = mobileActionMap[action];
         const call = () => options.onMobileUse(mobileAction, params || {});
-        return mobileAction === "status" ? await call() : await serialize("mobile", call);
+        if (mobileAction !== "status") return await serialize("mobile", call);
+        const status = await call();
+        return {...status, linuxRuntime: {
+          mode: status.runtimeMode || null,
+          hubUid: process.getuid?.() ?? null,
+          scope: "linux",
+        }};
       }
       case "pcHosts":
       case "pcScreenshot":
@@ -3239,7 +3247,7 @@ export async function startPluginControlServer(kernel, options = {}) {
         const extra = typeof options.onHealth === "function" ? await options.onHealth().catch(() => ({})) : {};
         return {
           ok: true,
-          protocol: "solbraid-ctl-v2",
+          protocol: "galiais-ctl-v2",
           pid: process.pid,
           uptimeSec: Math.round(process.uptime()),
           generationId: snap.generationId,
@@ -3295,7 +3303,12 @@ export async function startPluginControlServer(kernel, options = {}) {
         Promise.resolve()
           .then(() => dispatch(targetAction, targetParams, null))
           .then(
-            data => { job.ok = true; job.data = data; job.status = "completed"; },
+            data => {
+              job.data = data;
+              job.ok = targetAction !== "mobileHost" || data?.ok !== false;
+              job.status = job.ok ? "completed" : "failed";
+              if (!job.ok) job.error = data.error || `Android 命令失败，退出码 ${data.exitCode ?? "未知"}`;
+            },
             err => { job.ok = false; job.error = err?.message || String(err); job.status = "failed"; },
           )
           .finally(() => {
@@ -3371,7 +3384,7 @@ export async function startPluginControlServer(kernel, options = {}) {
         return await options.onToolchain(action, params || {});
       }
       default:
-        throw new Error(`未知插件控制动作：${action}`);
+        throw new Error(unknownActionMessage(action));
     }
   }
 

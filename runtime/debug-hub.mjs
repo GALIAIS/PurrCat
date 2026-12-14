@@ -199,7 +199,7 @@ export function createDebugHub({home}) {
     const n = Math.trunc(Math.min(Math.max(Number(lines) || 200, 20), 500));
     const logDirs = [path.join(home, ".galiais", "logs"), "/tmp"];
     const nameMap = {
-      "agent-hub": ["agent-hub.log", "solbraid-hub.log"],
+      "agent-hub": ["agent-hub.log", "galiais-hub.log"],
       "gateway": ["provider-gateway.log", "gateway.log"],
       "self-build": ["self-build.log", "self-update-watchdog.log"],
       "plugin": ["plugin-kernel.log", "plugin-worker.log"],

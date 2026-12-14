@@ -35,8 +35,8 @@ import java.util.concurrent.ConcurrentHashMap
  */
 internal object DynamicIslandNotificationAdapter {
 
-    const val CHANNEL_ISLAND_LIVE = "solbraid-island-live"
-    const val CHANNEL_ISLAND_ALERT = "solbraid-island-alert"
+    const val CHANNEL_ISLAND_LIVE = "galiais-island-live"
+    const val CHANNEL_ISLAND_ALERT = "galiais-island-alert"
     const val NOTIFICATION_ID_ISLAND = 42
     const val EXTRA_REQUEST_PROMOTED_ONGOING = "android.requestPromotedOngoing"
 
@@ -374,7 +374,7 @@ internal object DynamicIslandNotificationAdapter {
                     fun decisionIntent(decision: String): Intent =
                         Intent(context, VmRuntimeActionReceiver::class.java)
                             .setAction(decision)
-                            .setData(android.net.Uri.Builder().scheme("solbraid-approval")
+                            .setData(android.net.Uri.Builder().scheme("galiais-approval")
                                 .appendPath(action.engineId).appendPath(conversation.id).appendPath(action.requestId).build())
                             .putExtra(VmRuntimeService.EXTRA_ENGINE, action.engineId)
                             .putExtra(VmRuntimeService.EXTRA_CONVERSATION_ID, conversation.id)
@@ -437,7 +437,7 @@ internal object DynamicIslandNotificationAdapter {
             "gemini" in engine -> Triple(R.drawable.agent_gemini, 0xFF1A1E2E.toInt(), true)
             "qwen" in engine -> Triple(R.drawable.agent_qwen, 0xFFEFF3FF.toInt(), false)
             "aider" in engine -> Triple(R.drawable.agent_aider, 0xFFF4F6F8.toInt(), false)
-            else -> Triple(R.drawable.ic_solbraid_brand, 0xFFFAF9F5.toInt(), true)
+            else -> Triple(R.drawable.ic_galiais_brand, 0xFFFAF9F5.toInt(), true)
         }
         val cacheKey = "$drawableRes:$tileBg:$fullBleed:$preRounded"
         brandIconCache[cacheKey]?.let { return@runCatching it }
@@ -522,7 +522,7 @@ internal object DynamicIslandNotificationAdapter {
 
         val paramV2 = JSONObject()
             .put("protocol", 1)
-            .put("business", "solbraid_agent")
+            .put("business", "galiais_agent")
             .put("ticker", "$APP_NAME · $chip")
             .put("tickerPic", "miui.focus.pic_app")
             .put("aodTitle", chip)

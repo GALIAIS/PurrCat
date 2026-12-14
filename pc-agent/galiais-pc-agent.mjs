@@ -10,14 +10,14 @@ import http from "node:http";
 import https from "node:https";
 import {fileURLToPath} from "node:url";
 import {createPrivateKey, X509Certificate, createHash, createHmac, randomBytes, timingSafeEqual} from "node:crypto";
-import {collectSystemInfo, normalizeFileAction, fileActionPolicy, handleDebugAction, handleFilesAction, runShellCommand} from "./backends/common.mjs";
+import {importDesktopState, previousDesktopName, collectSystemInfo, normalizeFileAction, fileActionPolicy, handleDebugAction, handleFilesAction, runShellCommand} from "./backends/common.mjs";
 import {handleBrowserCdp, closeAllCdpConnections} from "./backends/browser-cdp.mjs";
 import {createUsbPhoneWatcher} from "./usb-watcher.mjs";
 import * as winBackend from "./backends/windows.mjs";
 import * as macBackend from "./backends/macos.mjs";
 import * as linuxBackend from "./backends/linux.mjs";
 
-const CONFIG_DIR = path.join(os.homedir(), ".solbraid-pc-agent");
+const CONFIG_DIR = path.join(os.homedir(), ".galiais-pc-agent");
 const CONFIG_FILE = path.join(CONFIG_DIR, "config.json");
 const STOP_FILE = path.join(CONFIG_DIR, "STOP");
 const AUDIT_FILE = path.join(CONFIG_DIR, "audit.jsonl");
@@ -29,7 +29,7 @@ const HARD_DENY_DESKTOP_APP_TOKENS = [
   "1password", "bitwarden", "keepass", "keepassxc", "lastpass", "dashlane", "enpass",
   "keychain access", "com.apple.keychainaccess", "credential manager",
   "securityagent", "coreautha", "localauthentication", "consent.exe", "polkit",
-  "solbraid",
+  "galiais", previousDesktopName, "purrcat",
 ];
 
 function checkDesktopAppTier(method, params = {}) {
@@ -131,6 +131,7 @@ export function createPcAgentApp(options = {}) {
   const auditFile = path.join(cfgDir, "audit.jsonl");
 
   fs.mkdirSync(cfgDir, {recursive: true, mode: 0o700});
+  if (cfgDir === CONFIG_DIR) importDesktopState(os.homedir());
   let saved = {};
   try {
     saved = JSON.parse(fs.readFileSync(cfgFile, "utf8").replace(/^\uFEFF/, ""));
@@ -194,9 +195,9 @@ export function createPcAgentApp(options = {}) {
   }
 
   function verifyAuth(headers, rawBody) {
-    const tsRaw = String(headers["x-solbraid-timestamp"] || "").trim();
-    const nonce = String(headers["x-solbraid-nonce"] || "").trim();
-    const sig = String(headers["x-solbraid-signature"] || "").trim().toLowerCase();
+    const tsRaw = String(headers["x-galiais-timestamp"] || "").trim();
+    const nonce = String(headers["x-galiais-nonce"] || "").trim();
+    const sig = String(headers["x-galiais-signature"] || "").trim().toLowerCase();
     if (!tsRaw || !nonce || !sig) return {ok: false, status: 401, error: "缺少 PurrCat HMAC 认证头"};
     const ts = Number(tsRaw);
     const now = Date.now();
@@ -327,7 +328,7 @@ export function createPcAgentApp(options = {}) {
       const payload = JSON.stringify(result);
       if (req.responseAuth !== 1) return {status, body: payload};
       const signature = createHmac("sha256", config.token)
-        .update(`response.${String(headers["x-solbraid-nonce"] || "").trim()}.${status}.${payload}`, "utf8").digest("hex");
+        .update(`response.${String(headers["x-galiais-nonce"] || "").trim()}.${status}.${payload}`, "utf8").digest("hex");
       return {status, body: JSON.stringify({payload, signature})};
     };
     const started = Date.now();
@@ -373,7 +374,7 @@ export function createPcAgentApp(options = {}) {
       res.writeHead(200, {"content-type": "application/json; charset=utf-8", "cache-control": "no-store"});
       res.end(JSON.stringify({
         ok: true,
-        magic: "SOLBRAID_USB_V1",
+        magic: "GALIAIS_USB_V1",
         id: host.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || "desktop",
         name: host,
         hostname: host,
@@ -443,7 +444,7 @@ export function createPcAgentApp(options = {}) {
     const ts = String(Date.now());
     const nonce = randomBytes(12).toString("hex");
     const sig = createHmac("sha256", config.relaySecret).update(`${ts}.${nonce}.${config.pairId}.${endpoint}`).digest("hex");
-    return {"x-solbraid-relay-ts": ts, "x-solbraid-relay-nonce": nonce, "x-solbraid-relay-auth": sig};
+    return {"x-galiais-relay-ts": ts, "x-galiais-relay-nonce": nonce, "x-galiais-relay-auth": sig};
   }
   async function startRelayLoop() {
     if (!config.relayUrl) return;
@@ -514,7 +515,7 @@ export function createPcAgentApp(options = {}) {
             port: actualPort,
             onDetected: dev => {
               const label = dev.model || dev.serial;
-              const desc = dev.solbraidRunning ? "检测到运行中的 PurrCat，已自动唤醒识别" : "已建立 USB 直连通道";
+              const desc = dev.galiaisRunning ? "检测到运行中的 PurrCat，已自动唤醒识别" : "已建立 USB 直连通道";
               console.log(`[USB] 已识别手机 ${label} · ${dev.serial}：${desc} · 127.0.0.1:${actualPort}`);
             },
           });

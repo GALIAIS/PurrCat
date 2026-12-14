@@ -4,6 +4,79 @@
 
 每节的 JVM 和设备行列出相对 `com.galiais.agent` 和 `com.galiais.agent.acceptance` 的测试方法。Node 行列出脚本路径，Python 行列出维护工具测试类和方法。设备行只代表必须验收的入口。
 
+## 命令摘要误报和长草稿遮挡
+
+2026-12-14 混合日志中的通过字样与另一行的失败字样被拼成一份 pytest 报告。检测应核对完整摘要，区分 unittest、pytest 和 Gradle，跳过项不计入通过数。命令详情采用代码区配色，输出截断不影响复制原文。
+
+长草稿和排队栏超过原渐变高度时，命令卡从输入区间隙透出，居中的回底按钮还会盖住输出。使用输入区实测上沿限制消息绘制和触控，保留列表锚点。为避让命令输出把回底按钮移到右边后，普通聊天和投递时按钮分别偏到右侧和左侧。旧检查只验证按钮可见和可点击。回底按钮应在消息区水平居中，投递时独占操作栏上方一行，长草稿、窄屏和从右到左布局都要检查中心位置。
+
+- JVM `ui.InteractiveVisualComponentsTest.commandReportsRequireRealTestSummaries` `RuntimeKeepAliveTest.scrollControlIsCenteredAboveTheMeasuredComposer`
+- 设备 `AdaptiveAppearanceAcceptanceTest.commandReportUsesCodeColorsAndOnlyAppearsAfterCompletion` `AdaptiveAppearanceAcceptanceTest.bothCommandCardsCopyTheFullPayloadEvenWhenThePreviewIsBounded`
+- 设备 `AdaptiveAppearanceAcceptanceTest.deliveryHintKeepsItsIconAndBothActionsReadableAtLargeText` `ActivityStatusAcceptanceTest.runningScrollControlUsesDotsAndStillScrollsToTheLatestMessage`
+
+## 旧会话工具调用与手机命令权限
+
+2026-12-13 旧会话仍发送创建时登记的工具名。Codex 和 MCP 只识别新名称，导致健康检查被拒绝。兼容入口只接收已登记工具，新会话不重复注册。错误动作只提示正确用法。分身和异步任务检查同一套本机限制。
+
+Linux 就绪曾被当作 Android Root 证据，手机操控可用也没有说明系统命令是否可用。按实际驱动区分身份，执行前复核授权与急停。隔离样本还复现了 Android 命令退出失败却显示任务完成，异步结果应保留退出码。
+
+- JVM `MobileUseAndParityTest.restoredCodexToolKeepsArgumentsAndApprovalChecks`
+- JVM `ActivityStatusTest.hostActionsAreReadableInRestoredAndLiveActivity`
+- JVM `MobileUseAndParityTest.hostShellDoesNotInheritLinuxRootOrGeneralUiReadiness`
+- JVM `MobileUseAndParityTest.hostShellIdentifiesTheAuthorizedDriverAndRechecksApproval`
+- JVM `MobileUseAndParityTest.androidHostExecutorReportsActualExitCodeAndDoesNotRunWhenBlocked`
+- JVM `MobileUseAndParityTest.oldAndNewControlsDescribeAndroidWithoutExposingCommandText`
+- Node `tools/test-native-ctl.mjs`
+- 设备 `ChatAcceptanceTest.restoredCodexControlCallsReachTheSameHubExactlyOnce`
+
+## 子会话导航和执行步骤
+
+2026-12-13 上游将工具默认标题写入说明，展开清单时重复展示。生成计划时只保存实际说明，恢复历史时过滤原有默认标题。父会话导航的固定尾宽会挤压大字号入口，按可用宽度分配标签空间。上下文进度环曾将零用量显示为百分之五，改用共享进度组件。
+
+- JVM `PlanProgressTest.generatedTitlesAreHiddenWithoutDroppingRealPlanNotes`
+- 设备 `ChatAcceptanceTest.composerUsageDistinguishesZeroUnknownAndMissingReadings`
+- 设备 `ChatAcceptanceTest.antigravityApprovalAndPlan`
+- 设备 `DelegationAcceptanceTest.childReturnControlWorksOnNarrowLargeTextLayout`
+- 设备 `DelegationAcceptanceTest.parentShowsWaitingChildAndOpensManager`
+
+## 统一功能名称后的升级兼容
+
+2026-12-13 用旧版配置样本复现改名后读取到默认指令。新配置目录原本已存在，不能直接替换整棵目录。按项迁移账号池和控制配置，新文件优先。旧会话、图片和配方仍可读取，导出和新命令使用 galiais。桌面端迁移必须保留配对和急停状态。旧命令仅在内容校验通过后清理，不删除同名私人脚本。升级样本还复现了旧子代理文件重复加载、同前缀的私人扩展被清理。同步时对照前后两版登记表，核对子代理文件内容与 MCP 启动命令或地址，保留未登记的同前缀配置。
+
+- JVM `AgentProfileAndLinuxEnvTest.legacyDataReadsUseCurrentIdentifiersOnExport`
+- Node `tools/test-agent-control.mjs`
+
+## 分身复制范围和 Linux 环境归属
+
+2026-12-13 在临时目录复现来源分身缺失仍创建成功、同步覆盖同名私人服务。旧解析器还接受错配的引擎编号，允许挂载覆盖系统目录，配方内保留启动命令。旧用例只核对正常复制与基本脱敏。失效详情页通过默认值回退会使管理操作指向主环境。
+
+分身按实例编号核对来源和基础引擎。各复制选项单独验证，禁用扩展只移除上次写入且未被用户修改的内容。安装在新目录中进行，校验系统目录与 Shell 后才登记。管理操作必须找到指定环境，失效编辑不能新建记录。配方只迁移可共享的设置。
+
+同日复现旧启动请求会重建已删除的分身目录，修改分身指令后重启提示不更新，无关引擎的目录链接也会阻断会话复制。启动时必须找到原分身，重启检测读取同一份启动设置。子环境启动失败应逆序关闭本次新开的服务。启动器确认后仍需限制来宾握手长度与等待时间，避免阻塞其他环境操作。隔离启动脚本测试复现子环境挂载全部分身目录，已限制为主运行环境。
+
+- JVM `AgentProfileAndLinuxEnvTest.guestHandshakeRejectsPartialOrUnboundedReplies` `AgentProfileAndLinuxEnvTest.failedBootStopsOnlyServicesLaunchedByThisAttempt` `AgentProfileAndLinuxEnvTest.staleEnvironmentNeverResolvesToPrimaryAndCleanupIsExact` `AgentProfileAndLinuxEnvTest.incompleteAndExternalRootFilesCannotBePublished` `AgentProfileAndLinuxEnvTest.persistedIdsNeverChangeOwnerOrBecomePrimary` `AgentProfileAndLinuxEnvTest.mountsRejectAliasesAndRuntimeOverlays` `AgentProfileAndLinuxEnvTest.recipesNeverReplayHostAccessOrCommands` `AgentProfileAndLinuxEnvTest.profileDefaultsRespectExplicitRoutingAndIsolatedHome` `AgentProfileAndLinuxEnvTest.packageActionsAndBackupConditionsFailClosed`
+- 设备 `CloneEnvironmentAcceptanceTest.suiteAllowsPiAndRequiresAtLeastOneMember` `CloneEnvironmentAcceptanceTest.failedImportDoesNotPublishOrChangeDefault` `CloneEnvironmentAcceptanceTest.staleEditsCannotRecreateDeletedEntries`
+- Node `tools/test-agent-cloning-and-linux-envs.mjs` `tools/test-agent-control.mjs`
+
+## 分身配置和重启误用默认实例
+
+2026-12-13 用两个临时 Codex 分身复现。配置编辑器按基础引擎选文件，分身读到了默认配置。后台可以启动分身，却拒绝单独停止它。专用编辑器还会沿目录链接读到另一分身。原有测试只验证分身专用配置接口，未从通用编辑器和重启入口检查真实进程。使用 Codex 0.177.4 还复现了新会话在首次发送前重启后无法读取。Claude Code 2.1.346 的插件和技能重载均返回成功，新增的 MCP 却没有接入。
+
+配置定位、重启和排队都用完整实例编号。先确认任务和审批结束，保留空会话原有标题，再重启目标并核对新进程。断线后仍须向后台核实任务和待审批请求。工具重载需回读全部 MCP 分页和技能，不能清除尚未应用的启动配置。Claude 通过 SDK 更新当前会话的 MCP，保留内置委派并核对连接状态。检查另外一个分身、默认实例和终端仍可用。
+
+- JVM `AgentReloadTest.channelIdentityAndBusyScope` `AgentReloadTest.waitsForOnlyTheTargetAndCoalescesRequests` `AgentReloadTest.rechecksAfterLockAndDefersIfDaemonBusy` `AgentReloadTest.cancelledWorkDoesNotReturnAndFailedReloadCanRetry` `AgentReloadTest.runningRestartCannotBeCancelledOrDuplicated` `AgentReloadTest.toolsNeverClearAnUnappliedStartupChange` `AgentReloadTest.readbackRejectsMissingOrBrokenServices`
+- 设备 `AgentReloadAcceptanceTest.restartCanBeDismissedOrCancelledWhileBusy` `AgentReloadAcceptanceTest.reloadVerifiesEveryPageAndTheSelectedWorkspace` `AgentReloadAcceptanceTest.claudeReloadChecksTheSelectedSessionAndRejectsFailedServers`
+- Node `tools/test-agent-control.mjs` `tools/test-claude-turn-lifecycle.mjs`
+
+## 会话切换服务商时弹窗被遮挡
+
+2026-12-13 在 Android 16 的独立验收包复现。聊天页的模型抽屉使用独立窗口。多模型和手动填写模型的弹窗挂到了底下的聊天窗口，点击服务商后看不到选项。单模型切换失败时，错误提示也在抽屉后面。原测试只覆盖当前服务商的模型与推理档位，没有检查弹窗所属窗口。
+
+从输入框依次进入「更多模型与服务商」和目标服务商。模型选择框必须在抽屉窗口中，取消不改路由，失败保留原选择并能重试。核对会话历史、草稿、下一轮模型和本地网关的实际转发目标。
+
+- 设备 `ProviderSwitchTest.modelPromptIsInsideTheSheetAndCancellationDoesNotSwitch` `ProviderSwitchTest.singleModelFailureIsVisibleAndCanBeRetried` `ProviderSwitchTest.codexSwitchUsesChosenModelInTheSameConversation` `ProviderSwitchTest.activeTurnBlocksSwitchUntilIdleThenManualModelIsApplied` `ProviderSwitchTest.switchingBackToOfficialMigratesOnlyAfterConfirmation`
+- Node `tools/test-provider-parameters.mjs`
+
 ## 维护检查漏报改动和测试缺项
 
 2026-12-13 在独立仓库复现。只暂存的文件和改名显示为零项。移除设备用例的测试注解后引用检查仍然通过。一份仅含 54 个历史用例、声明有跳过的报告也能通过。旧检查仅查同名函数和部分报告，未核对完整测试清单。旧版只检查 Node 脚本是否存在，未核对实际执行。
@@ -96,18 +169,41 @@
 
 - 设备 `BackdropImportAcceptanceTest.floatingTabsKeepOneBackdropBelowTheStatusBar` `BackdropImportAcceptanceTest.dockedTabsKeepOneBackdropBelowTheStatusBar`
 
-## 聊天顶部持续模糊
+## 返回手势遮住背景图
 
-2026-12-13 复查发现，长会话松手后仍有黑边。聊天列表只要能往回滚，就在实心顶栏下方绘制 10 dp 磨砂或渐变。白底列表的端点拖动测试没有经过聊天页，漏掉了这层遮罩。只在悬浮输入区后方绘制磨砂，贴底时停止录制列表。用长回复把文字滚到顶边，分别在浅色、深色大字号和生成中切换磨砂，比较同一位置的首行像素，并确认底部效果仍可用。
+2026-12-13 在 Android 16 真机上复现。原测试只比对静止标签的顶部。拖动返回时，`PageLayers` 给前后两页铺上纯色，左右各拖到一半，文件列表空白处整行 1080 个像素都变色。嵌套设置页各自绘制背景，拖动到 20% 时有 436 个像素错位。模式选择页和气泡工作台也只绘制了纯色。
+
+主标签和局部页面栈分别由最外层绘制背景。返回时按实际位移裁剪上一页，抵消视差，避免内容透到当前页。独立入口使用整窗主题背景。用内置图和导入色带图检查两个方向、回拉、取消、完成和减弱动效，同时核对文件行位移。
+
+- JVM `UiTransitionAndTabStabilityTest.backRevealClipsOnlyTheExposedStripAfterParallax`
+- 设备 `BackdropImportAcceptanceTest.returningHomeRevealsOnlyTheExposedStripOverTheImportedBackdrop` `BackdropImportAcceptanceTest.rtlLocalStackRevealsOnlyTheExposedStripOverTheImportedBackdrop` `BackdropImportAcceptanceTest.standalonePagesUseTheFullWindowBackdrop`
+
+## 聊天上下边缘持续模糊
+
+2026-12-13 复查发现，长会话松手后仍有黑边。聊天列表只要能往回滚，就在实心顶栏下方绘制 10 dp 磨砂或渐变。白底列表的端点拖动测试没有经过聊天页，漏掉了这层遮罩。当时只移除了顶部遮罩，保留了底部效果。
+
+2026-12-14 消息区已按输入区上沿裁剪，仍在最后 18 dp 叠加磨砂，关闭特效时还会绘制渐变。旧测试要求末行像素发生变化，反而保留了这条横带。停止录制消息列表，阴影仅在输入区内绘制。浅色、深色大字号和生成中切换阴影，检查消息上下沿稳定，并把同一段文字滚到下沿排查常驻渐变。Android 13 及以上另查输入框阴影生效。
+
+- JVM `RuntimeKeepAliveTest.scrollingChatNeverRecordsOrOverlaysTheTimelineForComposerEffects` `FlagshipUxBenchmarkTest.composerShadowUsesOnlyGeometryWithNoMessageTexture`
 
 - 设备 `ChatTopEdgeTest.lightChatKeepsFirstLineClear` `ChatTopEdgeTest.darkChatKeepsFirstLineClear` `ChatTopEdgeTest.streamingChatKeepsFirstLineClear`
 
 ## 标签切换和预测性返回
 
+2026-12-14 真机复现。两页透明度之和为一，逐层覆盖仍会二次衰减下层。黑底红蓝页在 96 毫秒时两个通道之和只有 196。两页各占一半时跳往第三页，首帧又变成了纯红。现在仅在切换期间隔离背景，按权重合成页面。连续切换最多保留两个淡出页，反向时用同一帧的参照画面核对颜色。目录和局部返回不额外持有历史页面。
+
+- JVM `UiTransitionAndTabStabilityTest.thirdTabKeepsBothVisibleFramesAndCanReturnToEitherOne`
+- 设备 `PageMotionTest.tabFramesBlendWithoutExposingTheBackdrop`
+
+2026-12-13 在独立验收包复现。文件页按存储域索引决定是否播放动画，同一标签内进入目录时先清空列表，新行横坐标三次采样均为 42 px。转场应在目标数据可绘制后开始。等待读取时保留原列表并屏蔽输入，过期请求不得回写。手势完成后直接接续预览。
+
+长目录验收还复现了应用专属目录为空时误报缺少所有文件访问权限。公共目录可能被分区存储过滤。应用自己的外部文件或缓存目录成功返回空列表时，应直接显示空态。验证时不授予额外存储权限。
+
 单测只看最终页会漏掉动画硬切。普通模式需检查中间帧和快速反向。返回预览跟随实际边缘，取消不改目录历史，提交后只前进一次。减少动态效果单独验证。
 
 - JVM `UiTransitionAndTabStabilityTest.tabBodiesBothMoveAndPassThroughVisibleIntermediateFrames` `UiTransitionAndTabStabilityTest.gestureDirectionIsPhysicalButToolbarAndTabPositionsFollowLayoutDirection` `UiTransitionAndTabStabilityTest.fileBackPreviewUsesTheSameHistoryOrParentAsTheCommittedReturn`
 - 设备 `MotionAcceptanceTest.bothTabHostsRenderIntermediateFramesAndReducedMotionSettlesDirectly` `MotionAcceptanceTest.directoryPreviewLeavesHistoryAloneAndRespectsSearchAndHiddenTabs`
+- 设备 `PageMotionTest.localPagesReverseInPlaceAndFollowBackGestureWithoutReplaying` `PageMotionTest.conversationRouteMovesOnlyTheFrontPageAndReleasesItAfterPop`
 
 ## 安装器提示缺少签名
 
@@ -179,3 +275,37 @@
 等待按钮期间允许界面暂未挂载，仍须在原时限内找到并点击目标，失败也要撤销测试计划。长任务应保持设备端的测试进程直至正常结束，核对断言、最终状态和退出日志。仅凭 Shell 退出码或前次报告不能判定通过。
 
 - 设备 `SuperAgentDeliveryTest.verifiedIntegrationAndStaleConfirmation`
+
+## Codex 目标丢失状态和暂停后续跑
+
+2026-12-13 在独立验收包复现。`/goal` 带目标时被当作普通消息发送，超过预算后聊天页仍只显示目标文字。旧测试只检查了目标名称。Codex 0.177.3 接本地模拟服务时，单独中断当前轮后目标仍为活跃状态。进程重启后目标仍显示活跃，线程却尚未加载。恢复线程会立即开始下一轮，旧路径没有应用自定义计划指令。
+
+命令和聊天菜单共用目标面板，启动前确认预算，同步模型和计划设置，保留线程权限。以服务端返回状态和用量为准，重新进入会话只读取目标，迟到的读取结果不能覆盖新通知。中断任务先暂停目标再停止当前轮。继续使用目标协议，不额外发送聊天消息。清除前确认，失败保留现场。
+
+- JVM `CodexGoalTest.parsesNativeStatesAndKeepsUsage` `CodexGoalTest.pausedAndClearedGoalsRejectLateReadsAndOlderEvents` `CodexGoalTest.statusOnlyRequestsPreserveObjectiveAndBudget` `CodexGoalTest.slashMatchesOnlyAnExactCodexCommandAndPreservesLines`
+- 设备 `CodexGoalTest.budgetLimitIsVisibleOnComposer` `CodexGoalTest.slashDraftDoesNotSendChatMessage` `CodexGoalTest.nativeStartPauseAndResumeNeverSendSyntheticTurns` `CodexGoalTest.reloadFailureAndLateReadPreserveNewerGoal` `CodexGoalTest.interruptPausesSchedulingBeforeStoppingCurrentTurn` `CodexGoalTest.clearRequiresConfirmationAndKeepsStateOnFailure` `CodexGoalTest.rejectedSettingsKeepDraftAndDoNotStart` `CodexGoalTest.coldGoalWaitsForSettingsBeforeResuming` `CodexGoalTest.plusMenuOpensGoalWithoutConsumingUnrelatedDraft`
+
+2026-12-13 复核 Codex 0.177.3。旧版把控制命令当作目标，网关还会把 Codex 已转换的推理强度改回 `persistent`。只在完整参数匹配时执行 `pause`、`resume`、`edit` 和 `clear`。清除回包为否时保留目标。持续推理由模型能力决定，启动和恢复使用线程设置。活跃目标的当前轮和后续轮分别更新。网关保留 Codex 解析后的请求值。
+
+- JVM `CodexGoalTest.onlyExactControlArgumentsAreReserved` `CodexGoalTest.persistentIsNamedAndNeverOfferedAsGenericEffort` `DelegationConfigurationTest.persistentIsPreservedForCodexOnlyBeforeModelValidation`
+- 设备 `CodexGoalTest.slashPauseResumeAndEditKeepTheExistingObjective` `CodexGoalTest.slashClearWaitsForConfirmationAndRejectsFalse` `CodexGoalTest.persistentSurvivesResumeAndAppliesToNativeGoalSettings` `CodexGoalTest.unsupportedModelDoesNotOfferPersistentOrResumeExhaustedGoal` `CodexGoalTest.customRouteAndOrdinaryChatUsePersistentWithoutAGoal`
+Codex 0.177.3 默认关闭 `step_model_switching`，会拒绝当前轮更新。启动参数开启该功能，保留用户配置的显式关闭。已开始的推理步骤不会被重发。普通聊天和原生目标都要验证切换，退出持续推理时向新模型传递其声明的默认档位。
+
+- Node `tools/test-provider-parameters.mjs` `tools/test-agent-control.mjs`
+
+## 异步回答重复显示
+
+2026-12-13 用已答问题、旧轮回复、回传消息和新轮回复复现。旧时间线同时绘制问答卡和回传气泡。直接删除消息会把两轮合并，丢失第一轮的独立回复和用时。
+
+保留原消息和轮次，只隐藏与问答卡完整匹配的回传气泡。带回答标识的消息可以跨轮匹配，卡片晚于消息恢复时也要核对。旧记录只匹配紧邻的下一条消息。附件、执行计划、提交结果未知和后续手写消息保持可见。题干按行内 Markdown 渲染，提交原文保持不变。
+
+- JVM `AsyncUserQuestionsTest.answerEchoHidesOnlyItsBubbleAndKeepsBothFinalsAcrossCacheUpdates`
+- 设备 `AsyncQuestionAcceptanceTest.inlineCodeRendersWithoutChangingTheSubmittedText` `AsyncQuestionAcceptanceTest.idleMultipleQuestionsSendOneTurnWithCustomAnswer` `AsyncQuestionAcceptanceTest.runningQuestionIsInteractiveRetryableAndRestored` `AsyncQuestionAcceptanceTest.restoredBatchExpandsWithoutExposingSecretAnswers`
+
+## Codex 检查更新遇到 GitHub 限流
+
+2026-12-13 用已安装 0.177.3 的隔离环境复现。GitHub 匿名 API 配额耗尽时返回 403，管理页直接显示 curl 错误。旧测试模拟了更新器的返回值，未经过版本查询和归档校验。
+
+查询接口不可用时读取 OpenAI 的 GitHub 正式发布页。主程序和代码模式组件必须匹配同一版本与架构，分别核对下载地址和同一行的 SHA-256。信息缺失、冲突或重复时停止更新，保留已安装版本。测试覆盖并发检查、403、429、清单异常和服务恢复。另在 ARM64 隔离目录下载并安装 0.177.4，重开更新器复查版本。
+
+- Node `tools/test-cli-watch.mjs`

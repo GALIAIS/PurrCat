@@ -1435,7 +1435,7 @@ export async function installToolchain({
           // 切换前冒烟自检：使用隔离的新版本环境变量，确保探测的是刚解包的版本而非旧 current
           emit(88, `正在验证 ${spec.name} ${resolvedVer} 可执行性…`);
           if (id === "node") {
-            const tools = env.SOLBRAID_INSTALL_TOOLS || "/opt/galiais-install-tools/current";
+            const tools = env.GALIAIS_INSTALL_TOOLS || "/opt/galiais-install-tools/current";
             const libs = "'" + (tools + "/node-libs").replace(/'/g, "'\\''") + "'";
             await fs.mkdir(path.join(extractedRoot, "shims"), {recursive: true});
             await fs.writeFile(path.join(extractedRoot, "shims", "node"),
@@ -1445,7 +1445,7 @@ export async function installToolchain({
           if (id === "dotnet") {
             // A pristine Ubuntu base has no ICU. Isolate the bundled runtime libraries
             // to dotnet and its children instead of changing every agent's loader path.
-            const tools = env.SOLBRAID_INSTALL_TOOLS || "/opt/galiais-install-tools/current";
+            const tools = env.GALIAIS_INSTALL_TOOLS || "/opt/galiais-install-tools/current";
             const triplet = process.arch === "arm64" ? "aarch64-linux-gnu" : "x86_64-linux-gnu";
             const quote = text => "'" + text.replace(/'/g, "'\\''") + "'";
             await fs.mkdir(path.join(extractedRoot, "bin"), {recursive: true});

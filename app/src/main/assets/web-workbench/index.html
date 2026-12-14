@@ -301,8 +301,8 @@ table.file-table { width: 100%; border-collapse: collapse; background: var(--sur
 <script>
 (function(){
   "use strict";
-  const STORAGE_TOKEN = "solbraid_web_token";
-  const STORAGE_THEME = "solbraid_web_dark";
+  const STORAGE_TOKEN = "galiais_web_token";
+  const STORAGE_THEME = "galiais_web_dark";
   const CHUNK_SIZE = 1024 * 1024; // 1 MB chunked resumable upload
 
   let token = localStorage.getItem(STORAGE_TOKEN) || "";
@@ -334,7 +334,7 @@ table.file-table { width: 100%; border-collapse: collapse; background: var(--sur
 
   async function api(url, opts = {}) {
     const headers = Object.assign({}, opts.headers || {});
-    if (token) headers["X-Solbraid-Token"] = token;
+    if (token) headers["X-Galiais-Token"] = token;
     const res = await fetch(url, Object.assign({}, opts, { headers }));
     if (res.status === 401) {
       token = "";
@@ -758,7 +758,7 @@ table.file-table { width: 100%; border-collapse: collapse; background: var(--sur
     try {
       const res = await fetch("/api/fs/download-zip", {
         method: "POST",
-        headers: { "Content-Type": "application/json", "X-Solbraid-Token": token },
+        headers: { "Content-Type": "application/json", "X-Galiais-Token": token },
         body: JSON.stringify({ scope: currentScope, paths: Array.from(selected) })
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);

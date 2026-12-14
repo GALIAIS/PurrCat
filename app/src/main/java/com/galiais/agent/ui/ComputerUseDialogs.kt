@@ -138,75 +138,82 @@ internal fun PcHostEditorSheet(
                 textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
             )
         }
-        when (transport) {
-            "usb" -> {
-                CrispCard(background = G.surfaceSubtle, padding = PaddingValues(10.dp)) {
-                    Text(
-                        "在电脑上运行 adb reverse tcp:${portText.ifBlank { "29840" }} tcp:${portText.ifBlank { "29840" }}，将手机端口转发到电脑。",
-                        style = SolTheme.typography.bodySmall,
-                        color = G.inkMuted,
+        AnimatedTabContent(
+            transport, Modifier.fillMaxWidth(),
+            tabOrder = listOf("usb", "lan", "ssh", "public", "relay"), label = "pcTransport",
+        ) { method ->
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(D.space(10.dp))) {
+                when (method) {
+                    "usb" -> {
+                        CrispCard(background = G.surfaceSubtle, padding = PaddingValues(10.dp)) {
+                            Text(
+                                "在电脑上运行 adb reverse tcp:${portText.ifBlank { "29840" }} tcp:${portText.ifBlank { "29840" }}，将手机端口转发到电脑。",
+                                style = SolTheme.typography.bodySmall,
+                                color = G.inkMuted,
+                            )
+                        }
+                    }
+                    "ssh" -> {
+                        if (sshAliases.isNotEmpty()) {
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                sshAliases.take(6).forEach { alias ->
+                                    SelectableChip(alias, selected = sshAlias == alias, onClick = { sshAlias = alias })
+                                }
+                            }
+                        }
+                        GaliaisTextField(
+                            value = sshAlias, onValueChange = { sshAlias = it.trim() },
+                            label = { Text("SSH 别名或 user@host") }, singleLine = true,
+                            shape = D.fieldShape, colors = galiaisTextFieldColors(),
+                            textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    "relay" -> {
+                        GaliaisTextField(
+                            value = relayUrl, onValueChange = { relayUrl = it.trim() },
+                            label = { Text("公网中继地址") }, singleLine = true,
+                            shape = D.fieldShape, colors = galiaisTextFieldColors(),
+                            textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
+                        )
+                        GaliaisTextField(
+                            value = pairId, onValueChange = { pairId = it.trim() },
+                            label = { Text("中继配对 ID，须与电脑端一致") }, singleLine = true,
+                            shape = D.fieldShape, colors = galiaisTextFieldColors(),
+                            textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
+                        )
+                        GaliaisTextField(
+                            value = relaySecret, onValueChange = { relaySecret = it.trim() },
+                            label = { Text(if (initial?.hasRelaySecret == true) "中继密钥，留空保留原值" else "中继密钥") }, singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    "public" -> {
+                        GaliaisTextField(
+                            value = url, onValueChange = { url = it.trim() },
+                            label = { Text("公网代理完整地址") }, singleLine = true,
+                            shape = D.fieldShape, colors = galiaisTextFieldColors(),
+                            textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    else -> {
+                        GaliaisTextField(
+                            value = address, onValueChange = { address = it.trim() },
+                            label = { Text("局域网 IP 或主机名") }, singleLine = true,
+                            shape = D.fieldShape, colors = galiaisTextFieldColors(),
+                            textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+                if (method != "relay" && method != "public") {
+                    GaliaisTextField(
+                        value = portText, onValueChange = { portText = it.filter { ch -> ch.isDigit() }.take(5) },
+                        label = { Text("电脑代理端口，默认 29840") }, singleLine = true,
+                        shape = D.fieldShape, colors = galiaisTextFieldColors(),
+                        textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
                     )
                 }
             }
-            "ssh" -> {
-                if (sshAliases.isNotEmpty()) {
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        sshAliases.take(6).forEach { alias ->
-                            SelectableChip(alias, selected = sshAlias == alias, onClick = { sshAlias = alias })
-                        }
-                    }
-                }
-                GaliaisTextField(
-                    value = sshAlias, onValueChange = { sshAlias = it.trim() },
-                    label = { Text("SSH 别名或 user@host") }, singleLine = true,
-                    shape = D.fieldShape, colors = galiaisTextFieldColors(),
-                    textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
-                )
-            }
-            "relay" -> {
-                GaliaisTextField(
-                    value = relayUrl, onValueChange = { relayUrl = it.trim() },
-                    label = { Text("公网中继地址") }, singleLine = true,
-                    shape = D.fieldShape, colors = galiaisTextFieldColors(),
-                    textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
-                )
-                GaliaisTextField(
-                    value = pairId, onValueChange = { pairId = it.trim() },
-                    label = { Text("中继配对 ID，须与电脑端一致") }, singleLine = true,
-                    shape = D.fieldShape, colors = galiaisTextFieldColors(),
-                    textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
-                )
-                GaliaisTextField(
-                    value = relaySecret, onValueChange = { relaySecret = it.trim() },
-                    label = { Text(if (initial?.hasRelaySecret == true) "中继密钥，留空保留原值" else "中继密钥") }, singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.fillMaxWidth(),
-                )
-            }
-            "public" -> {
-                GaliaisTextField(
-                    value = url, onValueChange = { url = it.trim() },
-                    label = { Text("公网代理完整地址") }, singleLine = true,
-                    shape = D.fieldShape, colors = galiaisTextFieldColors(),
-                    textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
-                )
-            }
-            else -> {
-                GaliaisTextField(
-                    value = address, onValueChange = { address = it.trim() },
-                    label = { Text("局域网 IP 或主机名") }, singleLine = true,
-                    shape = D.fieldShape, colors = galiaisTextFieldColors(),
-                    textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
-                )
-            }
-        }
-        if (transport != "relay" && transport != "public") {
-            GaliaisTextField(
-                value = portText, onValueChange = { portText = it.filter { ch -> ch.isDigit() }.take(5) },
-                label = { Text("电脑代理端口，默认 29840") }, singleLine = true,
-                shape = D.fieldShape, colors = galiaisTextFieldColors(),
-                textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
-            )
         }
         GaliaisTextField(
             value = token, onValueChange = { token = it.trim() },
@@ -233,14 +240,14 @@ internal fun PcHostEditorSheet(
             shape = D.fieldShape, colors = galiaisTextFieldColors(),
             textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
         )
-        if (transport == "lan" || transport == "public" || transport == "usb") {
+        AnimatedExpandable(transport == "lan" || transport == "public" || transport == "usb") {
             SettingsToggleRow(
                 title = "启用 HTTPS / TLS 加密",
                 subtitle = "开启 --auto-tls 或公网连接时建议固定证书指纹",
                 checked = tls,
                 onCheckedChange = { tls = it },
             )
-            if (tls) {
+            AnimatedExpandable(tls) {
                 GaliaisTextField(
                     value = tlsFingerprint, onValueChange = { tlsFingerprint = it.trim() },
                     label = { Text("自签名证书 SHA-256 指纹") }, singleLine = true,
@@ -288,7 +295,7 @@ internal fun PcAgentSetupGuideDialog(app: GaliaisApplication, onDismiss: () -> U
         Triple(
             "启用原生版自启动和系统托盘",
             "安装后随系统登录自动后台运行并最小化到托盘，插线自动识别运行 $APP_NAME 的手机",
-            "solbraid-desktop.exe --host 0.0.0.0 --port 29840 --auto-tls --permission operate --install",
+            "galiais-desktop.exe --host 0.0.0.0 --port 29840 --auto-tls --permission operate --install",
         ),
         Triple(
             "Windows 安装脚本",
@@ -298,12 +305,12 @@ internal fun PcAgentSetupGuideDialog(app: GaliaisApplication, onDismiss: () -> U
         Triple(
             "macOS / Linux 安装后台自启守护",
             "注册登录自启动并启用 USB 识别。使用 --uninstall-service 卸载",
-            "./solbraid-desktop --host 0.0.0.0 --port 29840 --auto-tls --install",
+            "./galiais-desktop --host 0.0.0.0 --port 29840 --auto-tls --install",
         ),
         Triple(
             "公网中继",
             "在公网服务器启动中继，在电脑启动代理。两端与手机使用同一中继密钥。",
-            "node pc-agent/solbraid-relay.mjs --port 29845 --secret YOUR_RELAY_SECRET\nsolbraid-desktop --relay https://your-relay --pair-id my-pc --relay-secret YOUR_RELAY_SECRET --install",
+            "node pc-agent/galiais-relay.mjs --port 29845 --secret YOUR_RELAY_SECRET\ngaliais-desktop --relay https://your-relay --pair-id my-pc --relay-secret YOUR_RELAY_SECRET --install",
         ),
     )
     GaliaisSheetScaffold(

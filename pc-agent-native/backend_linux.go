@@ -128,7 +128,7 @@ func hasBin(name string) bool {
 }
 
 func (b *linuxBackend) CaptureScreen(params map[string]any) (*ScreenCaptureResult, error) {
-	tmp := filepath.Join(os.TempDir(), "solbraid-lin-"+randomHex(6)+".png")
+	tmp := filepath.Join(os.TempDir(), "galiais-lin-"+randomHex(6)+".png")
 	defer os.Remove(tmp)
 
 	isWayland := os.Getenv("WAYLAND_DISPLAY") != ""

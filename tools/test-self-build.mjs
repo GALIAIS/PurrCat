@@ -55,13 +55,13 @@ head -c 2048 /dev/zero > "$dir/app.apk"
   }
   const normal = await build("debug");
   assert.ok(normal.includes(":app:testDebugUnitTest"));
-  assert.ok(!normal.includes("-PsolbraidR8=false"));
+  assert.ok(!normal.includes("-PgaliaisR8=false"));
   const props = path.join(home, "local.properties");
   fs.utimesSync(props, 1, 1);
   await kernel.saveSelfBuildConfig({fastDebugBuild: true});
   assert.equal((await new PluginKernel({home}).getSelfBuildConfig()).fastDebugBuild, true);
   const fast = await build("debug");
-  assert.ok(fast.includes("-PsolbraidR8=false"));
+  assert.ok(fast.includes("-PgaliaisR8=false"));
   assert.ok(fast.includes(":app:testDebugUnitTest"));
   assert.ok(fast.includes("-Pkotlin.compiler.execution.strategy=in-process"));
   assert.equal(fs.statSync(props).mtimeMs, 1000);
@@ -69,7 +69,7 @@ head -c 2048 /dev/zero > "$dir/app.apk"
   assert.ok(release.includes(":app:testReleaseUnitTest"));
   assert.ok(release.includes("-Pandroid.onlyEnableUnitTestForTheTestedBuildType=false"));
   assert.ok(!release.includes(":app:testDebugUnitTest"));
-  assert.ok(!release.includes("-PsolbraidR8=false"));
+  assert.ok(!release.includes("-PgaliaisR8=false"));
   const rejected = spawnSync("bash", [script, "build", "--variant", "release", "--fast", "--repo", home], {cwd: home, encoding: "utf8"});
   assert.equal(rejected.status, 1);
   assert.match(rejected.stderr, /快速构建仅适用于 Debug/);

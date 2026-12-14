@@ -51,7 +51,7 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * Solbraid 扩展包 C（Part 1）：AGSL 高阶着色器特效、实时声纹环与生图/粘连视觉原语。
+ * Galiais 扩展包 C（Part 1）：AGSL 高阶着色器特效、实时声纹环与生图/粘连视觉原语。
  * 吸收 Libraries.dev（`Liquid Metal / Gooey / Voice Ring / Image FX`）与 Rare UI（`Fluid Orb / Grid Reveal`）。
  * 约束：全部连续动效经由全局共享 [AmbientAnimationClock] 驱动；API 33+ 启用 AGSL，API 28-32 无缝降级 Canvas。
  */

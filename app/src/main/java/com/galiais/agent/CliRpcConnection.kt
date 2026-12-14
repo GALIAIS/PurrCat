@@ -100,7 +100,7 @@ class CliRpcConnection(private val context: Context, private val event: (JSONObj
                 (android.os.Build.VERSION.SDK_INT == 28 || android.system.Os.sysconf(android.system.OsConstants._SC_PAGESIZE) > 4096)
             val initializeTimeoutMs = if (emulatedGuest) 120_000L else 30_000L
             val result = request("initialize", JSONObject().put("clientInfo", JSONObject()
-                .put("name", "solbraid_android").put("title", "$APP_NAME Android").put("version", BuildConfig.VERSION_NAME))
+                .put("name", "galiais_android").put("title", "$APP_NAME Android").put("version", BuildConfig.VERSION_NAME))
                 .put("capabilities", JSONObject().put("experimentalApi", true))
                 .put("galiaisKeepAlive", (context.applicationContext as GaliaisApplication).settings.state.value.keepRuntimeOnExit), initializeTimeoutMs).get()
             notify("initialized", JSONObject())

@@ -12,8 +12,8 @@ set -eu
 PKG="com.galiais.agent"
 script_dir=$(cd "$(dirname "$0")" && pwd)
 local_dir="/data/local"
-host_dir="$local_dir/solbraid-keepalive"
-base="${SOLBRAID_APP_FILES:-$(dirname "$script_dir")}"
+host_dir="$local_dir/galiais-keepalive"
+base="${GALIAIS_APP_FILES:-$(dirname "$script_dir")}"
 case "$base" in
     /data/user/*/com.galiais.agent/files|/data/data/com.galiais.agent/files) ;;
     *) base=/data/user/0/com.galiais.agent/files ;;
@@ -37,15 +37,15 @@ boot_circuit_file="$base/boot-circuit.stamp"
 hardening_disabled_file="$base/system-hardening.disabled"
 adb_dir="/data/adb"
 boot_dir="$adb_dir/service.d"
-boot_script="$boot_dir/99-solbraid-chroot.sh"
+boot_script="$boot_dir/99-galiais-chroot.sh"
 modules_dir="$adb_dir/modules"
 modules_update_dir="$adb_dir/modules_update"
-sys_mod_dir="$modules_dir/solbraid_systemize"
-sys_mod_update_dir="$modules_update_dir/solbraid_systemize"
-sys_wl_mounted="/system/etc/sysconfig/solbraid-whitelist.xml"
+sys_mod_dir="$modules_dir/galiais_systemize"
+sys_mod_update_dir="$modules_update_dir/galiais_systemize"
+sys_wl_mounted="/system/etc/sysconfig/galiais-whitelist.xml"
 wake_lock_file="/sys/power/wake_lock"
 wake_unlock_file="/sys/power/wake_unlock"
-wlock_name="solbraid_chroot_turn"
+wlock_name="galiais_chroot_turn"
 
 app_uid=$(stat -c %u "$base" 2>/dev/null || echo 0)
 case "$app_uid" in ''|*[!0-9]*) app_uid=0 ;; esac
@@ -813,11 +813,11 @@ run_guard_loop() {
     if [ "$_self_pg" = "$$" ] && [ "$_self_sid" = "$$" ]; then
         _self_excl="1"
     fi
-    if [ -z "${SOLBRAID_GUARD_TOKEN:-}" ]; then
-        SOLBRAID_GUARD_TOKEN="sg-$(date +%s 2>/dev/null || echo 0)-$$"
-        export SOLBRAID_GUARD_TOKEN
+    if [ -z "${GALIAIS_GUARD_TOKEN:-}" ]; then
+        GALIAIS_GUARD_TOKEN="sg-$(date +%s 2>/dev/null || echo 0)-$$"
+        export GALIAIS_GUARD_TOKEN
     fi
-    write_guard_meta "$$" "$_self_pg" "$_self_sid" "$_self_start" "$_self_excl" "$SOLBRAID_GUARD_TOKEN"
+    write_guard_meta "$$" "$_self_pg" "$_self_sid" "$_self_start" "$_self_excl" "$GALIAIS_GUARD_TOKEN"
     _pid_tmp="$guard_pid_file.tmp.$$"
     printf '%s\n' "$$" > "$_pid_tmp"
     chmod 644 "$_pid_tmp" 2>/dev/null || true
@@ -1051,7 +1051,7 @@ stop_guard_process_only() {
         esac
     fi
 
-    # 读取持久化守卫元数据（即便组长先退出形成 PPID=1 孤儿，仍可借持久化独占 PGID + SOLBRAID_GUARD_TOKEN 核验并回收）
+    # 读取持久化守卫元数据（即便组长先退出形成 PPID=1 孤儿，仍可借持久化独占 PGID + GALIAIS_GUARD_TOKEN 核验并回收）
     _meta_pid=""; _meta_pgid=""; _meta_sid=""; _meta_start=""; _meta_excl="0"; _meta_tok=""
     if [ -r "$guard_meta_file" ]; then
         _mline=""
@@ -1112,7 +1112,7 @@ stop_guard_process_only() {
 
     # 单次宽行 ps 快照扫描全部遗留的 --guard-loop 进程、持久化独占组孤儿及其完整后代树：
     # 1) 共享组（如与 RootFsDaemon 同组，PGID != guard PID）绝不执行组杀，仅清理守卫本身及已验证后代；
-    # 2) 组长先死形成的孤儿（PPID=1），通过持久化 meta 的独占 PGID + SOLBRAID_GUARD_TOKEN 核验后精准回收；
+    # 2) 组长先死形成的孤儿（PPID=1），通过持久化 meta 的独占 PGID + GALIAIS_GUARD_TOKEN 核验后精准回收；
     # 3) 后代展开直至不动点（无 6 层上限截断）。
     if command -v ps >/dev/null 2>&1; then
         _ps_guard=$(ps -A -ww -o pid,ppid,pgid,args 2>/dev/null || ps -A -w -o pid,ppid,pgid,args 2>/dev/null || ps -A -o pid,ppid,pgid,args 2>/dev/null || ps -A -o PID,PPID,PGID,ARGS 2>/dev/null || true)
@@ -1167,9 +1167,9 @@ stop_guard_process_only() {
                     continue
                 fi
 
-                # 组长先死形成的孤儿回收：仅对匹配持久化独占 PGID 且 environ 持有本实例 SOLBRAID_GUARD_TOKEN 的成员生效
+                # 组长先死形成的孤儿回收：仅对匹配持久化独占 PGID 且 environ 持有本实例 GALIAIS_GUARD_TOKEN 的成员生效
                 if [ "$_meta_excl" = "1" ] && [ -n "$_meta_pgid" ] && [ -n "$_meta_tok" ] && [ "$_pg" = "$_meta_pgid" ]; then
-                    if proc_has_env_exact "$_p" "SOLBRAID_GUARD_TOKEN=$_meta_tok"; then
+                    if proc_has_env_exact "$_p" "GALIAIS_GUARD_TOKEN=$_meta_tok"; then
                         _record_target_pid "$_p"
                         _record_exclusive_pgid "$_meta_pgid"
                     fi
@@ -1310,9 +1310,9 @@ start_power_guard() {
     rm -f "$guard_pid_file" "$guard_meta_file" "$guard_ver_file" "$guard_state_file" 2>/dev/null || true
     _launch_tok="sg-$(date +%s 2>/dev/null || echo 0)-$$"
     if command -v setsid >/dev/null 2>&1; then
-        SOLBRAID_GUARD_TOKEN="$_launch_tok" setsid /system/bin/sh "$0" --guard-loop </dev/null >/dev/null 2>>"$guard_log_file" &
+        GALIAIS_GUARD_TOKEN="$_launch_tok" setsid /system/bin/sh "$0" --guard-loop </dev/null >/dev/null 2>>"$guard_log_file" &
     else
-        SOLBRAID_GUARD_TOKEN="$_launch_tok" nohup /system/bin/sh "$0" --guard-loop </dev/null >/dev/null 2>>"$guard_log_file" &
+        GALIAIS_GUARD_TOKEN="$_launch_tok" nohup /system/bin/sh "$0" --guard-loop </dev/null >/dev/null 2>>"$guard_log_file" &
     fi
     i=0
     while [ "$i" -lt 25 ]; do
@@ -1603,7 +1603,7 @@ migrate_boot_entries() {
 emit_module_service() {
     cat <<EOF
 #!/system/bin/sh
-export SOLBRAID_APP_FILES="$base"
+export GALIAIS_APP_FILES="$base"
 # PurrCat Systemless 模块开机初始化脚本（在确认 boot_completed=1 后执行开机策略；无法阻止当次挂载）
 MODDIR="\${0%/*}"
 (
@@ -1670,10 +1670,10 @@ install_boot_script() {
         echo '{"ok":false,"error":"开机脚本或宿主目录权限校验失败"}' >&2
         exit 126
     }
-    tmp_boot=$(mktemp "$boot_dir/.solbraid.XXXXXXXX")
+    tmp_boot=$(mktemp "$boot_dir/.galiais.XXXXXXXX")
     cat > "$tmp_boot" <<EOF
 #!/system/bin/sh
-export SOLBRAID_APP_FILES="$base"
+export GALIAIS_APP_FILES="$base"
 # PurrCat Root chroot 开机低耗能预热脚本（含安全模式逃生与二次启动熔断防变砖保护）
 (
     [ "\$(getprop persist.sys.safemode 2>/dev/null)" = "1" ] && exit 0
@@ -1758,16 +1758,16 @@ install_system_module() {
     mkdir -p "$stage/system/etc/sysconfig" || fail_stage "无法创建系统化模块目录"
 
     cat > "$stage/module.prop" <<EOF || fail_stage "无法写入 module.prop"
-id=solbraid_systemize
+id=galiais_systemize
 name=PurrCat System Resident
 version=v1 ($mod_mode)
 versionCode=1
 author=PurrCat
 description=Systemless sysconfig whitelist ($mod_mode) for PurrCat. Reboot required after install, update, or removal.
 EOF
-    printf '%s\n' "$mod_mode" > "$stage/.solbraid-mode" || fail_stage "无法写入模块模式记录"
+    printf '%s\n' "$mod_mode" > "$stage/.galiais-mode" || fail_stage "无法写入模块模式记录"
 
-    cat > "$stage/system/etc/sysconfig/solbraid-whitelist.xml" <<'EOF' || fail_stage "无法写入系统白名单配置"
+    cat > "$stage/system/etc/sysconfig/galiais-whitelist.xml" <<'EOF' || fail_stage "无法写入系统白名单配置"
 <?xml version="1.0" encoding="utf-8"?>
 <config>
     <allow-in-power-save package="com.galiais.agent" />
@@ -1793,8 +1793,8 @@ EOF
             x86*) abi_dir="x86"; zip_abi="x86" ;;
             *) abi_dir="arm64"; zip_abi="arm64-v8a" ;;
         esac
-        mkdir -p "$stage/system/etc/permissions" "$stage/system/priv-app/Solbraid/lib/$abi_dir" || fail_stage "无法创建 priv-app 目录"
-        cat > "$stage/system/etc/permissions/privapp-permissions-solbraid.xml" <<'EOF' || fail_stage "无法写入 privapp 权限配置"
+        mkdir -p "$stage/system/etc/permissions" "$stage/system/priv-app/Galiais/lib/$abi_dir" || fail_stage "无法创建 priv-app 目录"
+        cat > "$stage/system/etc/permissions/privapp-permissions-galiais.xml" <<'EOF' || fail_stage "无法写入 privapp 权限配置"
 <?xml version="1.0" encoding="utf-8"?>
 <permissions>
     <privapp-permissions package="com.galiais.agent">
@@ -1802,10 +1802,10 @@ EOF
     </privapp-permissions>
 </permissions>
 EOF
-        cp -f "$apk_src" "$stage/system/priv-app/Solbraid/Solbraid.apk" || fail_stage "复制 APK 到系统化模块失败"
+        cp -f "$apk_src" "$stage/system/priv-app/Galiais/Galiais.apk" || fail_stage "复制 APK 到系统化模块失败"
 
         # 收集所有原生可执行组件（libproot.so / libbin_*.so 等必须保留 0755 可执行权限）
-        lib_dst="$stage/system/priv-app/Solbraid/lib/$abi_dir"
+        lib_dst="$stage/system/priv-app/Galiais/lib/$abi_dir"
         copied_libs=0
         if [ -z "$custom_apk" ]; then
             apk_dir=$(dirname "$apk_src")
@@ -1832,11 +1832,11 @@ EOF
 
     # 显式统一属主、目录 0755、普通配置/APK 0644、原生 .so 与脚本 0755、SELinux system_file 上下文
     find "$stage" -type d -exec chmod 755 {} + || fail_stage "设置模块目录权限失败"
-    chmod 644 "$stage/module.prop" "$stage/.solbraid-mode" "$stage/system/etc/sysconfig/solbraid-whitelist.xml" || fail_stage "设置模块配置权限失败"
+    chmod 644 "$stage/module.prop" "$stage/.galiais-mode" "$stage/system/etc/sysconfig/galiais-whitelist.xml" || fail_stage "设置模块配置权限失败"
     chmod 755 "$stage/service.sh" || fail_stage "设置 service.sh 权限失败"
     if [ "$mod_mode" = "privapp" ]; then
-        chmod 644 "$stage/system/etc/permissions/privapp-permissions-solbraid.xml" "$stage/system/priv-app/Solbraid/Solbraid.apk" || fail_stage "设置 priv-app 文件权限失败"
-        chmod 755 "$stage/system/priv-app/Solbraid/lib/"*/*.so || fail_stage "设置原生组件可执行权限失败"
+        chmod 644 "$stage/system/etc/permissions/privapp-permissions-galiais.xml" "$stage/system/priv-app/Galiais/Galiais.apk" || fail_stage "设置 priv-app 文件权限失败"
+        chmod 755 "$stage/system/priv-app/Galiais/lib/"*/*.so || fail_stage "设置原生组件可执行权限失败"
     fi
     chown -R 0:0 "$stage" || fail_stage "设置模块 root 属主失败"
     if command -v chcon >/dev/null 2>&1; then
@@ -1849,7 +1849,7 @@ EOF
 
     # 正在挂载生效中的模块不得直接 rm -rf 替换底层文件，改用 Magisk/KernelSU/APatch 原生 modules_update 原子热更通道
     is_live_mounted=0
-    if [ -f "$sys_wl_mounted" ] || [ -d "/system/priv-app/Solbraid" ]; then
+    if [ -f "$sys_wl_mounted" ] || [ -d "/system/priv-app/Galiais" ]; then
         is_live_mounted=1
     fi
     if [ "$is_live_mounted" = "1" ] && [ -d "$sys_mod_dir" ]; then
@@ -1872,7 +1872,7 @@ remove_system_module() {
     verify_zero_brick_invariants
     rm -rf "$sys_mod_update_dir" 2>/dev/null || true
     is_live_mounted=0
-    if [ -f "$sys_wl_mounted" ] || [ -d "/system/priv-app/Solbraid" ]; then
+    if [ -f "$sys_wl_mounted" ] || [ -d "/system/priv-app/Galiais" ]; then
         is_live_mounted=1
     fi
     if [ "$is_live_mounted" = "1" ]; then
@@ -2000,9 +2000,9 @@ print_status() {
     sys_mod_mode="none"
     if [ -d "$sys_mod_update_dir" ]; then
         sys_mod_inst=true
-        if [ -r "$sys_mod_update_dir/.solbraid-mode" ]; then
-            sys_mod_mode=$(tr -d '\r\n ' < "$sys_mod_update_dir/.solbraid-mode" 2>/dev/null || echo "whitelist")
-        elif [ -f "$sys_mod_update_dir/system/priv-app/Solbraid/Solbraid.apk" ]; then
+        if [ -r "$sys_mod_update_dir/.galiais-mode" ]; then
+            sys_mod_mode=$(tr -d '\r\n ' < "$sys_mod_update_dir/.galiais-mode" 2>/dev/null || echo "whitelist")
+        elif [ -f "$sys_mod_update_dir/system/priv-app/Galiais/Galiais.apk" ]; then
             sys_mod_mode="privapp"
         else
             sys_mod_mode="whitelist"
@@ -2012,9 +2012,9 @@ print_status() {
             sys_mod_pending_rm=true
         elif [ ! -f "$sys_mod_dir/disable" ]; then
             sys_mod_inst=true
-            if [ -r "$sys_mod_dir/.solbraid-mode" ]; then
-                sys_mod_mode=$(tr -d '\r\n ' < "$sys_mod_dir/.solbraid-mode" 2>/dev/null || echo "whitelist")
-            elif [ -f "$sys_mod_dir/system/priv-app/Solbraid/Solbraid.apk" ]; then
+            if [ -r "$sys_mod_dir/.galiais-mode" ]; then
+                sys_mod_mode=$(tr -d '\r\n ' < "$sys_mod_dir/.galiais-mode" 2>/dev/null || echo "whitelist")
+            elif [ -f "$sys_mod_dir/system/priv-app/Galiais/Galiais.apk" ]; then
                 sys_mod_mode="privapp"
             else
                 sys_mod_mode="whitelist"
@@ -2077,7 +2077,7 @@ print_status() {
         "$live_count" "$all_escaped" "$(json_escape "$sample_cg")" "$all_oom" "$channels_json"
 }
 
-if [ "${SOLBRAID_KEEPALIVE_LIB_ONLY:-0}" != "1" ]; then
+if [ "${GALIAIS_KEEPALIVE_LIB_ONLY:-0}" != "1" ]; then
     cmd="${1:-}"
     case "$cmd" in
         --harden-host) harden_host_only ;;

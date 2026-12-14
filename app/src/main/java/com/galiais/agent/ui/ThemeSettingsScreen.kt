@@ -93,7 +93,7 @@ private val textureOptions = listOf(
 )
 
 private val backdropArtOptions = listOf(
-    "solbraid_aurora" to "织光极夜",
+    "galiais_aurora" to "织光极夜",
     "kyoto_washi" to "京都和纸",
     "cyber_atelier" to "赛博工坊",
     "alpine_mist" to "雪岭晨雾",
@@ -739,7 +739,7 @@ private fun CustomBackdropControls(
 @Composable
 private fun BuiltinBackdropChoices(selected: String, enabled: Boolean, onSelect: (String) -> Unit) {
     val columns = if (LocalConfiguration.current.screenWidthDp < 340 || LocalDensity.current.fontScale >= SolLayoutSpec.LargeFontScale) 2 else 4
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     Column(Modifier.fillMaxWidth().selectableGroup(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text("背景图片", style = SolTheme.typography.titleSmall, color = G.ink, modifier = Modifier.weight(1f))

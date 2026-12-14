@@ -448,7 +448,7 @@ fun GenerateSshKeyDialog(
 ) {
     var keyName by remember { mutableStateOf("id_ed25519") }
     var keyType by remember { mutableStateOf("ed25519") }
-    var comment by remember { mutableStateOf("solbraid-mobile") }
+    var comment by remember { mutableStateOf("galiais-mobile") }
     var passphrase by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -508,7 +508,7 @@ fun GenerateSshKeyDialog(
                 } else {
                     busy = true
                     scope.launch {
-                        try { onConfirm(clean, keyType, comment.trim().ifBlank { "solbraid-mobile" }, passphrase) }
+                        try { onConfirm(clean, keyType, comment.trim().ifBlank { "galiais-mobile" }, passphrase) }
                         catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
                         catch (e: Exception) { error = e.message ?: "生成失败" }
                         finally { busy = false }

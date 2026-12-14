@@ -9,11 +9,11 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HOME_DIR="${HOME:-/home/agent}"
-SIGNING_PROPERTIES="${SOLBRAID_SIGNING_PROPERTIES:-$HOME_DIR/.galiais/self-build-signing.properties}"
+SIGNING_PROPERTIES="${GALIAIS_SIGNING_PROPERTIES:-$HOME_DIR/.galiais/self-build-signing.properties}"
 HEARTBEAT_FILE="/data/user/0/com.galiais.agent/files/self-update-healthy.json"
-WATCHDOG_WORK_DIR="/data/adb/solbraid-self-update"
+WATCHDOG_WORK_DIR="/data/adb/galiais-self-update"
 WATCHDOG_STATUS_FILE="$WATCHDOG_WORK_DIR/status.json"
-LEGACY_WATCHDOG_WORK_DIR="/data/local/tmp/solbraid-self-update"
+LEGACY_WATCHDOG_WORK_DIR="/data/local/tmp/galiais-self-update"
 
 update_sdk_dir() (
     local properties="$1/local.properties" input=/dev/null tmp
@@ -125,7 +125,7 @@ detect_aapt2() {
     local sdk="$1"
     local cand=""
     # AGP 9 严格校验 android.aapt2FromMavenOverride 的文件名必须为 aapt2
-    for cand in "${SOLBRAID_AAPT2_BIN:-}" "$sdk"/build-tools/*/aapt2 "$sdk/arm64-tools/aapt2" "/usr/bin/aapt2"; do
+    for cand in "${GALIAIS_AAPT2_BIN:-}" "$sdk"/build-tools/*/aapt2 "$sdk/arm64-tools/aapt2" "/usr/bin/aapt2"; do
         if [ -n "$cand" ] && [ -x "$cand" ]; then
             if "$cand" version >/dev/null 2>&1; then
                 echo "$cand"
@@ -137,7 +137,7 @@ detect_aapt2() {
 
 detect_repo_dir() {
     local explicit="${1:-}"
-    for d in "$explicit" "${SOLBRAID_REPO_DIR:-}" "$HOME_DIR/workspace/PurrCat" "$HOME_DIR/workspace/Solbraid" "$HOME_DIR/workspace/GALIAIS" "$PWD"; do
+    for d in "$explicit" "${GALIAIS_REPO_DIR:-}" "$HOME_DIR/workspace/PurrCat" "$HOME_DIR/workspace/Galiais" "$HOME_DIR/workspace/GALIAIS" "$PWD"; do
         if [ -n "$d" ] && [ -f "$d/gradlew" ] && [ -f "$d/app/build.gradle.kts" ]; then
             (cd "$d" && pwd)
             return
@@ -151,7 +151,7 @@ hydrate_offline_assets() {
     local -a requested_abis
     IFS=, read -r -a requested_abis <<< "$requested"
     local native_src="" native_abi d
-    for d in "/opt/galiais-native" "${SOLBRAID_NATIVE_LIB_DIR:-}"; do
+    for d in "/opt/galiais-native" "${GALIAIS_NATIVE_LIB_DIR:-}"; do
         if [ -n "$d" ] && [ -f "$d/libbin_node.so" ]; then
             native_src="$d"
             break
@@ -255,7 +255,7 @@ detect_signing_cert_sha256() {
 }
 
 cmd_init_signing() {
-    local ks="${HOME_DIR}/.galiais/solbraid-signing.keystore"
+    local ks="${HOME_DIR}/.galiais/galiais-signing.keystore"
     local alias_name="androiddebugkey"
     local store_pass="android"
     local key_pass="android"
@@ -335,7 +335,7 @@ cmd_status() {
     if [ "$arch" = "aarch64" ] && [ "$aapt2_ok" != "true" ]; then
         add_missing "arm64-aapt2"
     fi
-    [ "$repo_ok" = "true" ] || add_missing "solbraid-git-repo"
+    [ "$repo_ok" = "true" ] || add_missing "galiais-git-repo"
     [ "$keystore_ok" = "true" ] || add_missing "原版本签名配置"
 
     local ready="true"
@@ -399,7 +399,7 @@ cmd_bootstrap() {
 
     # ARM64 环境自动安装原生 aarch64-glibc aapt2（用于 AGP android.aapt2FromMavenOverride，文件名必须为 aapt2）
     if [ "$(detect_arch)" = "aarch64" ] && [ -z "$(detect_aapt2 "$android_home" || true)" ] && command -v curl >/dev/null 2>&1; then
-        local aapt2_tag="${SOLBRAID_ARM64_BT_TAG:-platform-tools-36.1.0}"
+        local aapt2_tag="${GALIAIS_ARM64_BT_TAG:-platform-tools-36.1.0}"
         local aapt2_direct="https://github.com/Commit451/android-arm-build-tools/releases/download/${aapt2_tag}/aapt2"
         local gh_mirror="" dl_proxy=""
         local net_cfg="$HOME_DIR/.galiais/download-network.json"
@@ -425,7 +425,7 @@ cmd_bootstrap() {
             rm -f "$tmp_aapt2"
         done
         if [ -n "$downloaded_url" ] && [ -f "$tmp_aapt2" ]; then
-            local expected_sha="${SOLBRAID_AAPT2_SHA256:-}"
+            local expected_sha="${GALIAIS_AAPT2_SHA256:-}"
             if [ -z "$expected_sha" ]; then
                 expected_sha="$(curl -fsSL --connect-timeout 15 --max-time 30 "${curl_extra[@]}" "${downloaded_url}.sha256" 2>/dev/null | awk '{print $1}' | tr -d '\r\n' || true)"
             fi
@@ -520,18 +520,18 @@ cmd_build() {
     [ -n "$repo_dir" ] || { echo "ERROR: 未找到 PurrCat 源码仓库，请传入 --repo <path>" >&2; exit 1; }
     local release_signing=""
     if [ "$variant" = "release" ]; then
-        for cand_sig in "${SOLBRAID_RELEASE_SIGNING_PROPERTIES:-}" "$repo_dir/release-signing.properties" "$HOME_DIR/.galiais/release-signing.properties" "$SIGNING_PROPERTIES"; do
+        for cand_sig in "${GALIAIS_RELEASE_SIGNING_PROPERTIES:-}" "$repo_dir/release-signing.properties" "$HOME_DIR/.galiais/release-signing.properties" "$SIGNING_PROPERTIES"; do
             if [ -n "$cand_sig" ] && [ -r "$cand_sig" ]; then
                 release_signing="$cand_sig"
                 break
             fi
         done
-        [ -n "$release_signing" ] || { echo "ERROR: Release 构建缺少签名配置，请提供 release-signing.properties 或设置 SOLBRAID_RELEASE_SIGNING_PROPERTIES" >&2; exit 1; }
+        [ -n "$release_signing" ] || { echo "ERROR: Release 构建缺少签名配置，请提供 release-signing.properties 或设置 GALIAIS_RELEASE_SIGNING_PROPERTIES" >&2; exit 1; }
     else
         [ -r "$SIGNING_PROPERTIES" ] || { echo "ERROR: 请先配置已安装版本的原签名密钥" >&2; exit 1; }
     fi
     if [ "$arch" = "aarch64" ] && [ -z "$aapt2_bin" ]; then
-        echo "ERROR: ARM64 环境缺少原生 aapt2，请安装 apt-get install -y aapt2 或设置 SOLBRAID_AAPT2_BIN" >&2
+        echo "ERROR: ARM64 环境缺少原生 aapt2，请安装 apt-get install -y aapt2 或设置 GALIAIS_AAPT2_BIN" >&2
         exit 1
     fi
 
@@ -547,7 +547,7 @@ cmd_build() {
     export ANDROID_SDK_ROOT="$android_home"
     export PATH="$JAVA_HOME/bin:/opt/galiais-codex/usr/lib/chatgpt/resources:$PATH"
 
-    local heap_mb="${SOLBRAID_GRADLE_HEAP_MB:-4096}"
+    local heap_mb="${GALIAIS_GRADLE_HEAP_MB:-4096}"
     case "$heap_mb" in
         ''|*[!0-9]*) heap_mb=4096 ;;
     esac
@@ -558,19 +558,19 @@ cmd_build() {
         "--max-workers=3"
         "--build-cache"
         "-Pkotlin.compiler.execution.strategy=in-process"
-        "-PsolbraidAbis=$abis"
+        "-PgaliaisAbis=$abis"
         "-Dorg.gradle.jvmargs=-Xmx${heap_mb}m -Dfile.encoding=UTF-8"
     )
     if [ "$fast" = true ]; then
-        gradle_args+=("-PsolbraidR8=false" "-PsolbraidAot=true")
+        gradle_args+=("-PgaliaisR8=false" "-PgaliaisAot=true")
     fi
     if [ -r "$SIGNING_PROPERTIES" ]; then
-        gradle_args+=("-PsolbraidSigningProperties=$SIGNING_PROPERTIES")
+        gradle_args+=("-PgaliaisSigningProperties=$SIGNING_PROPERTIES")
     fi
     if [ "$variant" = "release" ] && [ -n "$release_signing" ]; then
-        gradle_args+=("-PsolbraidReleaseSigningProperties=$release_signing")
+        gradle_args+=("-PgaliaisReleaseSigningProperties=$release_signing")
     fi
-    if [ "${SOLBRAID_GRADLE_NO_DAEMON:-0}" = "1" ] || [ "${SOLBRAID_KEEP_GRADLE_DAEMON:-1}" = "0" ]; then
+    if [ "${GALIAIS_GRADLE_NO_DAEMON:-0}" = "1" ] || [ "${GALIAIS_KEEP_GRADLE_DAEMON:-1}" = "0" ]; then
         gradle_args+=("--no-daemon")
     else
         # 复用当前工具链的守护进程，空闲五分钟后由 Gradle 回收。
@@ -579,9 +579,9 @@ cmd_build() {
     if [ -n "$aapt2_bin" ]; then
         gradle_args+=("-Pandroid.aapt2FromMavenOverride=$aapt2_bin")
     fi
-    if [ -n "${SOLBRAID_EXTRA_GRADLE_ARGS:-}" ]; then
+    if [ -n "${GALIAIS_EXTRA_GRADLE_ARGS:-}" ]; then
         local tok
-        for tok in $SOLBRAID_EXTRA_GRADLE_ARGS; do
+        for tok in $GALIAIS_EXTRA_GRADLE_ARGS; do
             case "$tok" in
                 -[A-Za-z0-9._:=/-]*) gradle_args+=("$tok") ;;
                 *) echo "ERROR: 不允许的附加 Gradle 参数：$tok" >&2; exit 1 ;;
@@ -620,7 +620,7 @@ cmd_build() {
     size="$(stat -c %s "$out_apk" 2>/dev/null || wc -c < "$out_apk")"
     [ "${size:-0}" -gt 1024 ] || { echo "ERROR: APK 大小异常 · ${size:-0} B · $out_apk" >&2; exit 1; }
     sha="$(sha256sum "$out_apk" | awk '{print $1}')"
-    printf 'SOLBRAID_SELF_BUILD_RESULT:{"ok":true,"apkPath":"%s","size":%s,"sha256":"%s","variant":"%s","abis":"%s","elapsedSeconds":%s}\n' \
+    printf 'GALIAIS_SELF_BUILD_RESULT:{"ok":true,"apkPath":"%s","size":%s,"sha256":"%s","variant":"%s","abis":"%s","elapsedSeconds":%s}\n' \
         "$(json_escape "$out_apk")" "$size" "$sha" "$variant" "$abis" "$((SECONDS - started))"
 }
 
@@ -636,7 +636,7 @@ cmd_apply() {
     [ "$confirmed" = "true" ] || { echo "ERROR: 安全护栏：安装并重启 App 必须显式传入 --yes" >&2; exit 1; }
     [ -n "$apk" ] && [ -f "$apk" ] || { echo "ERROR: 无效 APK 路径：$apk" >&2; exit 1; }
 
-    node "$SCRIPT_DIR/solbraid-cli.mjs" self-build apply --apk "$apk" --confirm
+    node "$SCRIPT_DIR/galiais-cli.mjs" self-build apply --apk "$apk" --confirm
 }
 
 cmd_rollback() {
@@ -649,7 +649,7 @@ cmd_rollback() {
     done
     [ "$confirmed" = "true" ] || { echo "ERROR: 安全护栏：回滚并重启 App 必须显式传入 --yes" >&2; exit 1; }
 
-    node "$SCRIPT_DIR/solbraid-cli.mjs" self-build rollback
+    node "$SCRIPT_DIR/galiais-cli.mjs" self-build rollback
 }
 
 sub="${1:-status}"

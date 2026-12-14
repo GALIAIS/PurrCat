@@ -142,7 +142,7 @@ process.stdin.on("data", chunk => {
 `;
 
 async function runTests() {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "solbraid-pi-test-"));
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "galiais-pi-test-"));
   const mockScript = path.join(tmpDir, "mock-pi.mjs");
   await fs.writeFile(mockScript, MOCK_CHILD_SOURCE, "utf8");
 
@@ -162,7 +162,7 @@ async function runTests() {
   });
   const modelsJsonRaw = await fs.readFile(path.join(prepared.overlayDir, "models.json"), "utf8");
   assert.ok(!modelsJsonRaw.includes(secretToken), "models.json must never contain raw gateway token");
-  assert.ok(modelsJsonRaw.includes("SOLBRAID_GATEWAY_TOKEN"), "models.json must reference SOLBRAID_GATEWAY_TOKEN env");
+  assert.ok(modelsJsonRaw.includes("GALIAIS_GATEWAY_TOKEN"), "models.json must reference GALIAIS_GATEWAY_TOKEN env");
   const linkedSettings = await fs.readFile(path.join(prepared.overlayDir, "settings.json"), "utf8");
   assert.equal(linkedSettings, '{"theme":"dark"}');
 

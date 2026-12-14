@@ -98,9 +98,9 @@ const server = net.createServer(socket => {
       control = child.stdio[3];
       control.on("error", () => socket.destroy());
     } else if (hasScript) {
-      ttyDir = fs.mkdtempSync(path.join(tmpdir(), "solbraid-env-tty-"));
-      env.SOLBRAID_TTY_FILE = path.join(ttyDir, "tty");
-      const launch = 'stty cols "$COLUMNS" rows "$LINES"; tty > "$SOLBRAID_TTY_FILE"; exec "$SHELL" -li';
+      ttyDir = fs.mkdtempSync(path.join(tmpdir(), "galiais-env-tty-"));
+      env.GALIAIS_TTY_FILE = path.join(ttyDir, "tty");
+      const launch = 'stty cols "$COLUMNS" rows "$LINES"; tty > "$GALIAIS_TTY_FILE"; exec "$SHELL" -li';
       child = spawn(hasScript, ["-q", "-e", "-f", "-c", launch, "/dev/null"], {
         cwd, env, stdio: ["pipe", "pipe", "pipe"],
       });

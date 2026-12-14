@@ -1,7 +1,7 @@
 package com.galiais.agent
 
 import com.galiais.agent.engine.terminal.PsReadLinePredictor
-import com.galiais.agent.engine.terminal.SolbraidTerminalEngine
+import com.galiais.agent.engine.terminal.GaliaisTerminalEngine
 import com.galiais.agent.engine.terminal.TerminalAnsiUtils
 import com.galiais.agent.engine.terminal.TerminalBoxDrawing
 import com.galiais.agent.engine.terminal.TerminalCursorStyle
@@ -22,11 +22,11 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-class SolbraidTerminalEngineTest {
+class GaliaisTerminalEngineTest {
 
     @Test
     fun parsesTrueColorColonSgrAndCurlyUnderline() {
-        val engine = SolbraidTerminalEngine(40, 10, onSendInput = {})
+        val engine = GaliaisTerminalEngine(40, 10, onSendInput = {})
         engine.writeText("\u001b[1;3;4:3;38;2;255;128;64;48:2::10:20:30mHi\u001b[0m!")
         val snap = engine.captureViewport(0)
         val row = snap.visibleRows[0]
@@ -43,7 +43,7 @@ class SolbraidTerminalEngineTest {
 
     @Test
     fun handlesSplitUtf8WideCjkAndSoftWrapExtraction() {
-        val engine = SolbraidTerminalEngine(10, 5, onSendInput = {})
+        val engine = GaliaisTerminalEngine(10, 5, onSendInput = {})
         val bytes = "你好世界1234".toByteArray(Charsets.UTF_8)
         // 故意按单字节拆包喂入，验证跨 TCP 包流式 UTF-8 解码与宽字符对齐
         for (b in bytes) engine.writeOutput(byteArrayOf(b))
@@ -58,7 +58,7 @@ class SolbraidTerminalEngineTest {
 
     @Test
     fun alternateScreenPreservesPrimaryBufferAndCursor() {
-        val engine = SolbraidTerminalEngine(40, 10, onSendInput = {})
+        val engine = GaliaisTerminalEngine(40, 10, onSendInput = {})
         engine.writeText("primary-line\r\n")
         assertFalse(engine.isAlternateScreen)
         engine.writeText("\u001b[?1049h\u001b[2J\u001b[1;1Hvim-buffer")
@@ -73,7 +73,7 @@ class SolbraidTerminalEngineTest {
     @Test
     fun respondsToDsrCursorQueryAndSupportsOsc133BlocksAndSearch() {
         val responses = mutableListOf<String>()
-        val engine = SolbraidTerminalEngine(
+        val engine = GaliaisTerminalEngine(
             initialCols = 40,
             initialRows = 6,
             onSendInput = { responses += it.toString(Charsets.UTF_8) },
@@ -100,7 +100,7 @@ class SolbraidTerminalEngineTest {
     @Test
     fun encodesSgrMouseBracketedPasteAppCursorAndDecscusr() {
         val sent = mutableListOf<String>()
-        val engine = SolbraidTerminalEngine(80, 24, onSendInput = { sent += it.toString(Charsets.UTF_8) })
+        val engine = GaliaisTerminalEngine(80, 24, onSendInput = { sent += it.toString(Charsets.UTF_8) })
         engine.writeText("\u001b[?1h\u001b[?1000h\u001b[?1006h\u001b[?2004h\u001b[6 q")
 
         assertEquals(TerminalCursorStyle.BAR, engine.captureViewport(0).cursorStyleOverride)
@@ -133,7 +133,7 @@ class SolbraidTerminalEngineTest {
 
     @Test
     fun altScreenShrinkResizeNeverCrashesOutOfBounds() {
-        val engine = SolbraidTerminalEngine(40, 20, onSendInput = {})
+        val engine = GaliaisTerminalEngine(40, 20, onSendInput = {})
         engine.writeText("primary-top\r\n")
         engine.writeText("\u001b[?1049h\u001b[20;35Hbottom-edge")
         assertTrue(engine.isAlternateScreen)
@@ -152,7 +152,7 @@ class SolbraidTerminalEngineTest {
 
     @Test
     fun softWrapReflowPreservesLongLinesAndCursorAcrossResize() {
-        val engine = SolbraidTerminalEngine(20, 6, onSendInput = {})
+        val engine = GaliaisTerminalEngine(20, 6, onSendInput = {})
         engine.writeText("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123")
         assertTrue(engine.captureViewport(0).visibleRows[0].softWrapped)
         // 缩窄至 10 列再扩回 35 列，验证软折行完整无损重排
@@ -167,7 +167,7 @@ class SolbraidTerminalEngineTest {
 
     @Test
     fun invalidUtf8AndSurrogatesNeverCrashExtractionOrRender() {
-        val engine = SolbraidTerminalEngine(40, 6, onSendInput = {})
+        val engine = GaliaisTerminalEngine(40, 6, onSendInput = {})
         // F7 BF BF BF (> 0x10FFFF) + ED A0 80 (UTF-8 surrogate) + 合法 ASCII
         val bad = byteArrayOf(
             0xF7.toByte(), 0xBF.toByte(), 0xBF.toByte(), 0xBF.toByte(),
@@ -181,7 +181,7 @@ class SolbraidTerminalEngineTest {
 
     @Test
     fun cjkSearchUrlAndWordBoundsMapExactTerminalColumns() {
-        val engine = SolbraidTerminalEngine(60, 6, onSendInput = {})
+        val engine = GaliaisTerminalEngine(60, 6, onSendInput = {})
         engine.writeText("中文前缀 https://example.com/ok 尾词")
         val matches = engine.search("example")
         assertEquals(1, matches.size)
@@ -202,7 +202,7 @@ class SolbraidTerminalEngineTest {
     @Test
     fun supportsDecset2026SyncOsc8HyperlinksFocusAndSafePaste() {
         val sent = mutableListOf<String>()
-        val engine = SolbraidTerminalEngine(60, 8, onSendInput = { sent += it.toString(Charsets.UTF_8) })
+        val engine = GaliaisTerminalEngine(60, 8, onSendInput = { sent += it.toString(Charsets.UTF_8) })
         val v0 = engine.frameVersion.value
         engine.writeText("\u001b[?2026hSYNC_FRAME")
         // 同步输出开启期间暂缓推送帧版本，关闭后一次性刷新
@@ -211,8 +211,8 @@ class SolbraidTerminalEngineTest {
         assertTrue(engine.frameVersion.value > v0)
 
         // OSC 8 超链接
-        engine.writeText("\r\n\u001b]8;;https://solbraid.dev\u001b\\Docs\u001b]8;;\u001b\\")
-        assertEquals("https://solbraid.dev", engine.hyperlinkAt(1, 2))
+        engine.writeText("\r\n\u001b]8;;https://galiais.dev\u001b\\Docs\u001b]8;;\u001b\\")
+        assertEquals("https://galiais.dev", engine.hyperlinkAt(1, 2))
 
         // CSI ? 1004 焦点事件
         engine.writeText("\u001b[?1004h")
@@ -229,7 +229,7 @@ class SolbraidTerminalEngineTest {
 
     @Test
     fun deleteLinesDoesNotPolluteScrollbackAndClearResetsBlockId() {
-        val engine = SolbraidTerminalEngine(40, 4, onSendInput = {})
+        val engine = GaliaisTerminalEngine(40, 4, onSendInput = {})
         engine.notifyCommandSubmitted("echo test")
         engine.writeText("row0\r\nrow1\r\nrow2\r\nrow3")
         val sbBefore = engine.scrollbackSize
@@ -243,7 +243,7 @@ class SolbraidTerminalEngineTest {
     @Test
     fun parsesPowerShellOsc94ProgressStatesAndResetsCleanly() {
         val observed = mutableListOf<TerminalProgressState>()
-        val engine = SolbraidTerminalEngine(
+        val engine = GaliaisTerminalEngine(
             initialCols = 40,
             initialRows = 6,
             onSendInput = {},
@@ -273,7 +273,7 @@ class SolbraidTerminalEngineTest {
     @Test
     fun supportsWarpKittyKeyboardProtocolStackAndShiftEnter() {
         val sent = mutableListOf<String>()
-        val engine = SolbraidTerminalEngine(40, 10, onSendInput = { sent += it.toString(Charsets.UTF_8) })
+        val engine = GaliaisTerminalEngine(40, 10, onSendInput = { sent += it.toString(Charsets.UTF_8) })
 
         // 默认查询应答 flags=0
         engine.writeText("\u001b[?u")
@@ -305,7 +305,7 @@ class SolbraidTerminalEngineTest {
 
     @Test
     fun upgradesVs16EmojiToDoubleWidthAndKeepsNarrowSymbolsSingleWidth() {
-        val engine = SolbraidTerminalEngine(30, 6, onSendInput = {})
+        val engine = GaliaisTerminalEngine(30, 6, onSendInput = {})
         // ✓ 与不带 VS16 的 ⚙ 保持单宽，避免提示符与表格错位
         engine.writeText("✓⚙")
         val snap1 = engine.captureViewport(0)
@@ -363,7 +363,7 @@ class SolbraidTerminalEngineTest {
         val titles = mutableListOf<String>()
         val cwds = mutableListOf<String>()
         val notes = mutableListOf<Pair<String?, String>>()
-        val engine = SolbraidTerminalEngine(
+        val engine = GaliaisTerminalEngine(
             initialCols = 80,
             initialRows = 24,
             onSendInput = { sent += it.toString(Charsets.UTF_8) },
@@ -415,7 +415,7 @@ class SolbraidTerminalEngineTest {
 
     @Test
     fun supportsColoredDottedDashedUnderlinesAndBoundedHyperlinkRegistry() {
-        val engine = SolbraidTerminalEngine(40, 6, onSendInput = {})
+        val engine = GaliaisTerminalEngine(40, 6, onSendInput = {})
         engine.writeText("\u001b[4:4;58:2::255:0:128mDot\u001b[4:5;58;5;196mDash\u001b[24;59mPlain")
         val row = engine.captureViewport(0).visibleRows[0]
         assertTrue((row.flags[0] and TerminalStyle.FLAG_DOTTED_UNDERLINE) != 0)
@@ -435,7 +435,7 @@ class SolbraidTerminalEngineTest {
     @Test
     fun decodesIterm2Osc1337AndKittyGraphicsInlineImages() {
         val sent = mutableListOf<String>()
-        val engine = SolbraidTerminalEngine(60, 20, onSendInput = { sent += it.toString(Charsets.UTF_8) })
+        val engine = GaliaisTerminalEngine(60, 20, onSendInput = { sent += it.toString(Charsets.UTF_8) })
         // 最小合法 PNG 头部（64x32）
         val pngHeader = byteArrayOf(
             0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
@@ -464,7 +464,7 @@ class SolbraidTerminalEngineTest {
 
     @Test
     fun supportsRegexCaseWholeWordSearchSemanticWordTripleClickAndFileLinks() {
-        val engine = SolbraidTerminalEngine(60, 8, onSendInput = {})
+        val engine = GaliaisTerminalEngine(60, 8, onSendInput = {})
         engine.writeText("ERR_404 in /home/agent/app/Main.kt:42:7 and err_200\r\n")
         engine.writeText("word world foo(bar_baz)\r\n")
 
@@ -486,7 +486,7 @@ class SolbraidTerminalEngineTest {
         assertEquals(7, fileLink.fileCol)
 
         // 三击逻辑行（自动合并软折行）
-        val narrow = SolbraidTerminalEngine(10, 6, onSendInput = {})
+        val narrow = GaliaisTerminalEngine(10, 6, onSendInput = {})
         narrow.writeText("0123456789ABCDEF")
         assertEquals(0..1, narrow.logicalLineRange(1))
     }
@@ -532,7 +532,7 @@ class SolbraidTerminalEngineTest {
     @Test
     fun decodesSixelGraphicsAndKittyRawRgbZlibWithInPlaceVideoFrameUpdate() {
         val sent = mutableListOf<String>()
-        val engine = SolbraidTerminalEngine(60, 20, onSendInput = { sent += it.toString(Charsets.UTF_8) })
+        val engine = GaliaisTerminalEngine(60, 20, onSendInput = { sent += it.toString(Charsets.UTF_8) })
 
         // 1. DEC Sixel (DCS q ... ST)：定义颜色 #1 亮红，RLE 绘制 12x6 像素色块
         engine.writeText("\u001bPq#1;2;100;0;0#1!12~\u001b\\")
@@ -582,7 +582,7 @@ class SolbraidTerminalEngineTest {
     @Test
     fun supportsBrailleSextantsOsc1338MediaAndPreTopScrollRow() {
         val mediaReqs = mutableListOf<TerminalMediaRequest>()
-        val engine = SolbraidTerminalEngine(40, 5, onSendInput = {}, onMediaRequest = { mediaReqs += it })
+        val engine = GaliaisTerminalEngine(40, 5, onSendInput = {}, onMediaRequest = { mediaReqs += it })
 
         // 1. Braille (2x4 盲文点阵) 与 Sextant (2x3 六分马赛克) 程序化矢量渲染
         assertTrue(TerminalBoxDrawing.isSupported(0x28FF))

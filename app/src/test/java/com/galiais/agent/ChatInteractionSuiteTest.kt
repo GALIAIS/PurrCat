@@ -283,23 +283,23 @@ class ChatInteractionSuiteTest {
 
     @Test
     fun `describeToolCall does not misclassify Antigravity file reads as MCP`() {
-        val readWithKind = describeToolCall("File Solbraid/runtime/agent-hub.mjs", "", kindHint = "read")
+        val readWithKind = describeToolCall("File Galiais/runtime/agent-hub.mjs", "", kindHint = "read")
         assertEquals(ToolCallKind.READ_FILE, readWithKind.kind)
         assertEquals("读取文件", readWithKind.badge)
         assertEquals("agent-hub.mjs", readWithKind.summary)
 
-        val legacyReadWithoutKind = describeToolCall("File Solbraid/app/src/main/java/com/galiais/agent/engine/AppSettings.kt", "")
+        val legacyReadWithoutKind = describeToolCall("File Galiais/app/src/main/java/com/galiais/agent/engine/AppSettings.kt", "")
         assertEquals(ToolCallKind.READ_FILE, legacyReadWithoutKind.kind)
         assertEquals("AppSettings.kt", legacyReadWithoutKind.summary)
 
-        val editWithKind = describeToolCall("File Solbraid/runtime/acp-driver.mjs", "", kindHint = "edit")
+        val editWithKind = describeToolCall("File Galiais/runtime/acp-driver.mjs", "", kindHint = "edit")
         assertEquals(ToolCallKind.EDIT_FILE, editWithKind.kind)
         assertEquals("编辑文件", editWithKind.badge)
 
-        val trueAgyMcp = describeToolCall("Run mcp_solbraid_plugin_ctl_solbraid_self_build", """{"action":"status"}""", kindHint = "other")
+        val trueAgyMcp = describeToolCall("Run mcp_galiais_plugin_ctl_galiais_self_build", """{"action":"status"}""", kindHint = "other")
         assertEquals(ToolCallKind.MCP, trueAgyMcp.kind)
         assertEquals("MCP", trueAgyMcp.badge)
-        assertTrue(trueAgyMcp.summary.contains("solbraid"))
+        assertTrue(trueAgyMcp.summary.contains("galiais"))
 
         val trueClaudeMcp = describeToolCall("mcp__github__search_code", """{"query":"test"}""")
         assertEquals(ToolCallKind.MCP, trueClaudeMcp.kind)
@@ -313,8 +313,8 @@ class ChatInteractionSuiteTest {
         assertEquals("task_boundary", normalizeAcpMetaToolName("Run task_boundary"))
         assertTrue(isAcpMetaToolTitle("Run update_steps"))
         assertTrue(isAcpMetaToolTitle("Run update_focus"))
-        assertFalse(isAcpMetaToolTitle("File Solbraid/runtime/agent-hub.mjs"))
-        assertFalse(isAcpMetaToolTitle("Run mcp_solbraid_plugin_ctl_solbraid_self_build"))
+        assertFalse(isAcpMetaToolTitle("File Galiais/runtime/agent-hub.mjs"))
+        assertFalse(isAcpMetaToolTitle("Run mcp_galiais_plugin_ctl_galiais_self_build"))
     }
 
     @Test

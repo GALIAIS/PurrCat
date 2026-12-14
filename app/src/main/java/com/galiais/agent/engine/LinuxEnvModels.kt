@@ -402,7 +402,7 @@ data class LinuxEnvConfig(
 
     fun normalized(): LinuxEnvConfig {
         requireLinuxLogin(tuning.defaultUser)
-        val cleanId = sanitizeEnvId(id)
+        val cleanId = requireEnvId(id)
         val cleanDistro = distroId.trim().lowercase().ifEmpty { "ubuntu" }
         val musl = isMusl || cleanDistro == "alpine"
         return copy(
@@ -441,10 +441,30 @@ data class LinuxEnvConfig(
         put("createdAt", createdAt)
     }
 
-    /** 导出不含任何敏感凭据的可复现环境配方 JSON，供分享或一键重建同款发行版环境。 */
+    // 分享与导入使用同一白名单，旧配方也不能授权访问宿主目录或运行命令。
+    private fun portableRecipe(): LinuxEnvConfig = copy(
+        isDefault = false, autoStart = false, mounts = emptyList(),
+        sourceRef = when (sourceKind) {
+            "oci" -> sourceRef.takeIf { OCI_REF.matches(it) }.orEmpty()
+            "builtin" -> "$distroId:$distroVersion"
+            else -> ""
+        },
+        devices = LinuxDevicePassthrough(),
+        network = LinuxNetworkConfig(),
+        backup = LinuxBackupPolicy(),
+        tuning = LinuxRuntimeTuning(shmSizeMb = tuning.shmSizeMb, cpuQuotaPercent = tuning.cpuQuotaPercent,
+            memoryMaxMb = tuning.memoryMaxMb, ulimitNoFile = tuning.ulimitNoFile),
+        distroOps = LinuxDistroOpsConfig(
+            mirrorPreset = distroOps.mirrorPreset.takeIf { it in setOf("official", "tuna", "ustc", "aliyun") } ?: "official",
+            envVars = distroOps.envVars.filter { (key, value) ->
+                key in setOf("LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "TZ", "TERM") && LOCALE_VALUE.matches(value)
+            },
+        ),
+    )
+
     fun toRecipeJson(): String = JSONObject().apply {
-        put("schema", "solbraid.linux.recipe.v1")
-        put("env", toJson(redactSecrets = true).apply {
+        put("schema", "galiais.linux.recipe.v1")
+        put("env", portableRecipe().toJson(redactSecrets = true).apply {
             remove("id")
             remove("createdAt")
             put("isDefault", false)
@@ -452,7 +472,14 @@ data class LinuxEnvConfig(
     }.toString(2)
 
     companion object {
+        private val OCI_REF = Regex("[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,250}(@sha256:[0-9a-f]{64})?")
+        private val LOCALE_VALUE = Regex("[a-zA-Z0-9_.+:/-]{1,96}")
+
         fun newShortEnvId(): String = "lx" + UUID.randomUUID().toString().replace("-", "").take(6)
+
+        internal fun requireEnvId(id: String) = id.also {
+            require(SAFE_LINUX_ENV_ID_RE.matches(it)) { "环境编号无效" }
+        }
 
         fun sanitizeEnvId(raw: String): String {
             val s = raw.trim().lowercase()
@@ -476,12 +503,13 @@ data class LinuxEnvConfig(
 
         fun fromJson(obj: JSONObject?): LinuxEnvConfig? {
             if (obj == null) return null
+            if (!SAFE_LINUX_ENV_ID_RE.matches(obj.optString("id"))) return null
             val mounts = buildList {
                 val arr = obj.optJSONArray("mounts")
                 if (arr != null) for (i in 0 until arr.length()) LinuxBindMount.fromJson(arr.optJSONObject(i))?.let(::add)
             }
             return LinuxEnvConfig(
-                id = obj.optString("id").ifBlank { newShortEnvId() },
+                id = obj.getString("id"),
                 name = obj.optString("name"),
                 distroId = obj.optString("distroId", "ubuntu"),
                 distroVersion = obj.optString("distroVersion", "24.04"),
@@ -506,9 +534,13 @@ data class LinuxEnvConfig(
 
         fun fromRecipeJson(raw: String): LinuxEnvConfig {
             val root = JSONObject(raw.trim())
-            val envObj = root.optJSONObject("env") ?: root
-            val parsed = fromJson(envObj) ?: error("无效的 Linux 环境配方 JSON")
-            return parsed.copy(id = newShortEnvId(), isDefault = false, createdAt = System.currentTimeMillis())
+            require(root.getString("schema") in setOf("galiais.linux.recipe.v1", "$PREVIOUS_NAMESPACE.linux.recipe.v1")) { "不支持此配方版本" }
+            val obj = root.getJSONObject("env")
+            require(obj.optString("sourceKind") in setOf("builtin", "oci", "clone", "tar")) { "不支持此镜像来源" }
+            require(obj.optString("backend") in setOf(RUNTIME_MODE_ROOT, RUNTIME_MODE_PROOT)) { "运行模式无效" }
+            require(Regex("[A-Za-z0-9._-]{1,32}").matches(obj.getString("distroVersion"))) { "发行版版本无效" }
+            val parsed = fromJson(obj.put("id", newShortEnvId())) ?: error("环境配方无效")
+            return parsed.portableRecipe().copy(createdAt = System.currentTimeMillis())
         }
     }
 }

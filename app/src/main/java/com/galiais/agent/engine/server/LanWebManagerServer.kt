@@ -216,7 +216,7 @@ class LanWebManagerServer(
     }
     @Synchronized private fun authorize(req: Request): PairedWebDevice {
         val now = System.currentTimeMillis()
-        val key = req.headers["x-solbraid-token"]?.let { digest(it).hex() } ?: run {
+        val key = req.headers["x-galiais-token"]?.let { digest(it).hex() } ?: run {
             if (req.method !in setOf("GET", "HEAD") || req.path !in setOf("/api/fs/download", "/api/fs/read")) null else {
                 val ticket = tickets[req.query["ticket"]]
                 if (ticket == null || ticket.expires <= now || ticket.scope != req.query["scope"] || ticket.path != req.query["path"]) null
@@ -356,7 +356,7 @@ class LanWebManagerServer(
     private fun upload(req: Request, deviceId: String): Reply {
         fun param(key: String): String? {
             val dashed = key.replace(Regex("[A-Z]")) { "-" + it.value.lowercase() }
-            return req.query[key] ?: req.headers["x-solbraid-$dashed"] ?: req.headers["x-$dashed"] ?: req.headers[key.lowercase()]
+            return req.query[key] ?: req.headers["x-galiais-$dashed"] ?: req.headers["x-$dashed"] ?: req.headers[key.lowercase()]
         }
         val scope = requireNotNull(param("scope"))
         val path = child(param("dirPath") ?: "/", requireNotNull(param("fileName")))
@@ -379,7 +379,7 @@ class LanWebManagerServer(
             uploads.getOrPut(deviceId to id) {
                 require(uploads.size < 128)
                 tempDir.mkdirs()
-                Upload(file, total, Files.createTempDirectory(tempDir.toPath(), ".solbraid-stage-").toFile())
+                Upload(file, total, Files.createTempDirectory(tempDir.toPath(), ".galiais-stage-").toFile())
             }.also { it.lastUse = now }
         }
         synchronized(upload) {
@@ -430,7 +430,7 @@ class LanWebManagerServer(
     private fun quickDownload(req: Request): Reply {
         val share = synchronized(this) { pruneShares(); shares[req.path.substringAfterLast('/')] } ?: missing()
         val item = share.item
-        val headers = mapOf("X-Solbraid-Sha256" to item.sha256)
+        val headers = mapOf("X-Galiais-Sha256" to item.sha256)
         if (req.query["download"] != "1") return jsonReply(item.json()).copy(headers = headers)
         return Reply(200, "application/octet-stream", item.size, headers + ("Content-Disposition" to
             "attachment; filename*=UTF-8''${encode(item.name)}")) { out -> share.open().use { copyExactly(it, out, item.size) } }
@@ -449,7 +449,7 @@ class LanWebManagerServer(
             remote.connectTimeout = 10_000
             remote.readTimeout = 30_000
             require(remote.responseCode == 200) { "Quick transfer returned HTTP ${remote.responseCode}" }
-            val hash = remote.getHeaderField("X-Solbraid-Sha256")?.lowercase()
+            val hash = remote.getHeaderField("X-Galiais-Sha256")?.lowercase()
             require(hash != null && hash.matches(Regex("[0-9a-f]{64}"))) { "Missing SHA-256" }
             var size = 0L
             atomicFile(destFile) { tmp ->
@@ -492,7 +492,7 @@ class LanWebManagerServer(
                 val colon = line.indexOf(':')
                 if (colon > 0) headers[line.substring(0, colon).trim().lowercase()] = line.substring(colon + 1).trim()
             }
-            val hash = headers["x-solbraid-sha256"]?.lowercase()
+            val hash = headers["x-galiais-sha256"]?.lowercase()
             require(hash != null && hash.matches(Regex("[0-9a-f]{64}"))) { "Missing SHA-256" }
             val expectedLength = headers["content-length"]?.toLongOrNull() ?: -1L
             var size = 0L

@@ -1,7 +1,7 @@
 {
   "schemaVersion": "2.1.0",
   "package": "com.galiais.agent.ui.ds",
-  "spec": "docs/design/SOLBRAID_UI_SPEC.md",
+  "spec": "docs/design/GALIAIS_UI_SPEC.md",
   "benchmark": "docs/design/UI_ECOSYSTEM_BENCHMARK.md",
   "count": 74,
   "components": [

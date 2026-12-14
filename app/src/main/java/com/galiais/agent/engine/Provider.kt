@@ -200,7 +200,8 @@ data class CustomProvider(
             ProviderProtocol.ANTHROPIC_MESSAGES -> listOf("low", "medium", "high", "xhigh", "max")
             ProviderProtocol.GOOGLE_GEMINI -> listOf("low", "medium", "high")
         }
-        return mergeReasoningEfforts(base, extraCustomEfforts)
+        // A global custom token must not advertise a native Codex preset on every model.
+        return mergeReasoningEfforts(base, extraCustomEfforts.filterNot { it == CODEX_PERSISTENT })
     }
 
     /** 速度档位：显式覆盖优先；OpenAI 协议默认合并 Fast / Ultrafast / Flex 与自定义档位，非 OpenAI 协议默认不误暴露。 */
@@ -546,7 +547,7 @@ fun newProviderId(): String = java.util.UUID.randomUUID().toString().replace("-"
 /** 导出服务商与路由组为便携 JSON（默认不含明文 API Key，确保安全分享与备份）。 */
 fun exportProvidersBundleJson(providers: List<CustomProvider>, groups: List<RoutingGroup>): String =
     JSONObject()
-        .put("schema", "solbraid.providers.v1")
+        .put("schema", "galiais.providers.v1")
         .put("exportedAt", System.currentTimeMillis())
         .put("providers", JSONArray().apply { providers.forEach { put(it.toMetadataJson()) } })
         .put("routingGroups", JSONArray().apply { groups.forEach { put(it.toJson()) } })

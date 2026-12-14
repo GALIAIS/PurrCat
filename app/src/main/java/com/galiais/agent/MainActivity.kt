@@ -1,5 +1,6 @@
 package com.galiais.agent
 
+import com.galiais.agent.engine.PREVIOUS_NAMESPACE
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -52,7 +53,7 @@ class MainActivity : ComponentActivity() {
         runCatching {
             val startTime = File("/proc/self/stat").readText().substringAfterLast(") ")
                 .split(' ')[19].toLong()
-            val txId = explicitTxId ?: intent?.getStringExtra("solbraidUpdateTx")
+            val txId = explicitTxId ?: intent?.getStringExtra("galiaisUpdateTx") ?: intent?.getStringExtra("${PREVIOUS_NAMESPACE}UpdateTx")
             val interactive = runCatching {
                 getSystemService(PowerManager::class.java)?.isInteractive == true
             }.getOrDefault(true)
@@ -175,7 +176,7 @@ class MainActivity : ComponentActivity() {
         shareDelivery = SystemShareDelivery()
         setIntent(intent)
         handleIncomingShareIntent(application as GaliaisApplication, intent)
-        val updateTx = intent.getStringExtra("solbraidUpdateTx")?.takeIf { it.isNotBlank() }
+        val updateTx = (intent.getStringExtra("galiaisUpdateTx") ?: intent.getStringExtra("${PREVIOUS_NAMESPACE}UpdateTx"))?.takeIf { it.isNotBlank() }
         if (updateTx != null) {
             lifecycleScope.launch { writeSelfUpdateHealthHeartbeat(updateTx) }
         }
@@ -198,7 +199,7 @@ class MainActivity : ComponentActivity() {
         }
         if (incoming.action == Intent.ACTION_VIEW || incoming.action == Intent.ACTION_EDIT) {
             val rawUri = incoming.dataString?.trim().orEmpty()
-            if (rawUri.startsWith("solbraid://provider/", true)) {
+            if (rawUri.startsWith("galiais://provider/", true) || rawUri.startsWith("$PREVIOUS_NAMESPACE://provider/", true)) {
                 val draft = com.galiais.agent.engine.parseProviderImportUri(rawUri)
                 if (draft != null) {
                     app.conversations.requestImportProviderDraft(draft)

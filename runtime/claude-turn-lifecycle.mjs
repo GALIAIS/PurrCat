@@ -1,5 +1,26 @@
 import {isDeepStrictEqual} from "node:util";
 
+// setMcpServers also replaces in-process SDK servers. Keep the same instances
+// for delegation and plugin control, and never expose transport errors with secrets.
+export async function reloadClaudeMcp(session, loadServers) {
+  const query = session.query;
+  if (!query || session.closed || !query.setMcpServers) throw new Error("当前 Claude 会话不支持重载 MCP");
+  if (session.busy || session.reloadingMcp) throw new Error("Claude 会话仍在执行任务");
+  session.reloadingMcp = true;
+  try {
+    const servers = await loadServers();
+    if (session.closed || session.busy || query !== session.query) throw new Error("Claude 会话状态已变化");
+    if (session.delegation) servers.galiais = session.delegation.sdkServer;
+    let result;
+    try { result = await query.setMcpServers(servers); }
+    catch { throw new Error("Claude 未能更新 MCP 服务"); }
+    if (session.closed || query !== session.query || !result) throw new Error("无法确认 MCP 重载结果");
+    const errors = Object.keys(result.errors || {});
+    if (errors.length) throw new Error(`MCP 服务未连接 · ${errors.slice(0, 3).join("、")}`);
+    return {servers:Object.keys(servers)};
+  } finally { session.reloadingMcp = false; }
+}
+
 // The SDK includes the selected UUID. Stop before the next human prompt, not a tool result.
 export function claudeForkCheckpoint(messages, target, throughTurn, isPrompt) {
   const start = messages.findIndex(m => m?.uuid === target);

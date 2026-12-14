@@ -101,7 +101,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.URLEncoder
 
-private const val ARTIFACT_HOST = "artifact.solbraid.local"
+private const val ARTIFACT_HOST = "artifact.galiais.local"
 
 /** 聊天时间线中的内联产物卡片（用于 `<antArtifact>`、Widget 与可预览代码块）。 */
 @Composable
@@ -365,12 +365,12 @@ fun ArtifactStudioSheet(
         // Bind the viewer's two-argument console API to this document generation.
         wv.evaluateJavascript(
             """
-            window.SolbraidStudioBridge = {
-                onConsole: (level, message) => SolbraidStudioNative.onConsole(${JSONObject.quote(token)}, level, message),
-                onRendered: seq => SolbraidStudioNative.onRendered(seq),
-                onWidgetAction: (token, type, payload) => SolbraidStudioNative.onWidgetAction(token, type, payload)
+            window.GaliaisStudioBridge = {
+                onConsole: (level, message) => GaliaisStudioNative.onConsole(${JSONObject.quote(token)}, level, message),
+                onRendered: seq => GaliaisStudioNative.onRendered(seq),
+                onWidgetAction: (token, type, payload) => GaliaisStudioNative.onWidgetAction(token, type, payload)
             };
-            window.SolbraidStudio && window.SolbraidStudio.render($safePayload);
+            window.GaliaisStudio && window.GaliaisStudio.render($safePayload);
             """.trimIndent(), null,
         )
     }
@@ -392,7 +392,7 @@ fun ArtifactStudioSheet(
         val wv = webViewHolder.view ?: return@LaunchedEffect
         if (!pageLoaded || webViewHolder.lastViewport == viewport) return@LaunchedEffect
         webViewHolder.lastViewport = viewport
-        wv.evaluateJavascript("window.SolbraidStudio && window.SolbraidStudio.setViewport(${JSONObject.quote(viewport)});", null)
+        wv.evaluateJavascript("window.GaliaisStudio && window.GaliaisStudio.setViewport(${JSONObject.quote(viewport)});", null)
     }
 
     // 同一授权范围内复用 WebView，插件来源改变时重建原生桥。
@@ -643,7 +643,7 @@ fun ArtifactStudioSheet(
                                                     }
                                                 }
                                             },
-                                            "SolbraidStudioNative",
+                                            "GaliaisStudioNative",
                                         )
                                         if (currentPluginId != null) addJavascriptInterface(
                                             object {
@@ -667,11 +667,11 @@ fun ArtifactStudioSheet(
                                                         }
                                                         if (document.pluginFor(token, latestCurrent, latestPluginId) != pid) return@launch
                                                         val args = "${JSONObject.quote(token)}, ${JSONObject.quote(reqId)}, $ok, $payload"
-                                                        evaluateJavascript("window.SolbraidStudio?.resolvePluginRpc($args);", null)
+                                                        evaluateJavascript("window.GaliaisStudio?.resolvePluginRpc($args);", null)
                                                     }
                                                 }
                                             },
-                                            "SolbraidPluginRpcBridge",
+                                            "GaliaisPluginRpcBridge",
                                         )
                                         webViewClient = object : ArtifactWebViewClient({ dead ->
                                             if (webViewHolder.view === dead) {
@@ -740,7 +740,7 @@ fun ArtifactStudioSheet(
                                         pageLoaded = false
                                         contentRendered = false
                                     }
-                                    ArtifactWebViewPool.destroy(wv, "SolbraidStudioNative", "SolbraidPluginRpcBridge")
+                                    ArtifactWebViewPool.destroy(wv, "GaliaisStudioNative", "GaliaisPluginRpcBridge")
                                 },
                                 update = { wv ->
                                     if (webViewHolder.view !== wv) return@AndroidView
@@ -929,7 +929,7 @@ fun ArtifactStudioSheet(
                                             tintOverride = G.accent,
                                             onClick = {
                                                 moreActionsMenu = false
-                                                webViewHolder.view?.evaluateJavascript("window.SolbraidStudio?.toggleDevTools();", null)
+                                                webViewHolder.view?.evaluateJavascript("window.GaliaisStudio?.toggleDevTools();", null)
                                             },
                                         )
                                     }
@@ -939,7 +939,7 @@ fun ArtifactStudioSheet(
                                             icon = GaliaisIcons.FileLines,
                                             onClick = {
                                                 moreActionsMenu = false
-                                                webViewHolder.view?.evaluateJavascript("JSON.stringify(window.SolbraidStudio?.getOutline?.() || [])") { raw ->
+                                                webViewHolder.view?.evaluateJavascript("JSON.stringify(window.GaliaisStudio?.getOutline?.() || [])") { raw ->
                                                     val parsed = runCatching {
                                                         val unquoted = org.json.JSONTokener(raw ?: "\"[]\"").nextValue() as? String ?: "[]"
                                                         val arr = org.json.JSONArray(unquoted)
@@ -1084,7 +1084,7 @@ fun ArtifactStudioSheet(
                                     .clickable {
                                         showOutline = false
                                         webViewHolder.view?.evaluateJavascript(
-                                            "window.SolbraidStudio?.scrollToHeading(${org.json.JSONObject.quote(hid)});",
+                                            "window.GaliaisStudio?.scrollToHeading(${org.json.JSONObject.quote(hid)});",
                                             null,
                                         )
                                     }

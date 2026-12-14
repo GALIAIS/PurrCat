@@ -390,7 +390,7 @@ internal fun SuperAgentTicketCard(
                 Spacer(Modifier.weight(1f))
                 if (ticket.isolated && ticket.branch != null) {
                     Text(
-                        ticket.branch.removePrefix("solbraid/"),
+                        ticket.branch.removePrefix("galiais/"),
                         style = SolTextRole.CodeCaption.style(),
                         color = G.inkSubtle,
                         maxLines = 1,

@@ -1,4 +1,4 @@
-// Solbraid Computer Use 手机端控制中枢（100% 兼容 Root chroot 与免 Root PRoot 双模式，零第三方依赖）。
+// Galiais Computer Use 手机端控制中枢（100% 兼容 Root chroot 与免 Root PRoot 双模式，零第三方依赖）。
 // 支持多台电脑管理（Windows / macOS / Linux）、多传输模式（LAN直连 / USB adb reverse / SSH 端口转发隧道 / 公网中继）、
 // HMAC-SHA256 挑战认证 + 重放防护、三档权限与高危操作拦截、双端急停、Wake-on-LAN 唤醒与完整审计日志。
 import fs from "node:fs/promises";
@@ -155,9 +155,9 @@ export function signPcRequest(token, bodyStr, nowMs = Date.now(), nonce = random
     .update(`${ts}.${nonce}.${bodyHash}`)
     .digest("hex");
   return {
-    "x-solbraid-timestamp": ts,
-    "x-solbraid-nonce": nonce,
-    "x-solbraid-signature": sig,
+    "x-galiais-timestamp": ts,
+    "x-galiais-nonce": nonce,
+    "x-galiais-signature": sig,
   };
 }
 
@@ -425,8 +425,8 @@ async function probeUsbLocalPort(port, timeoutMs = 1200) {
     const res = await probeLoopbackGet(scheme, port, pathname, timeoutMs);
     if (!res || res.status !== 200 || !res.json || res.json.ok !== true) continue;
     const j = res.json;
-    const looksLikeSolbraid = j.magic === "SOLBRAID_USB_V1" || Boolean(j.hostname && (j.engine || j.permissionLevel));
-    if (!looksLikeSolbraid) continue;
+    const looksLikeGaliais = j.magic === "GALIAIS_USB_V1" || Boolean(j.hostname && (j.engine || j.permissionLevel));
+    if (!looksLikeGaliais) continue;
     const tls = scheme === "https" || Boolean(j.tls);
     const tlsFingerprint = String(j.tlsFingerprint || res.peerFp || "").replace(/:/g, "").toUpperCase();
     const hostname = String(j.hostname || j.name || "desktop");
@@ -683,9 +683,9 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
       const rts = String(Date.now());
       const rnonce = randomBytes(12).toString("hex");
       const pid = String(host.pairId || host.id);
-      authHeaders["x-solbraid-relay-ts"] = rts;
-      authHeaders["x-solbraid-relay-nonce"] = rnonce;
-      authHeaders["x-solbraid-relay-auth"] = createHmac("sha256", host.relaySecret).update(`${rts}.${rnonce}.${pid}.rpc`).digest("hex");
+      authHeaders["x-galiais-relay-ts"] = rts;
+      authHeaders["x-galiais-relay-nonce"] = rnonce;
+      authHeaders["x-galiais-relay-auth"] = createHmac("sha256", host.relaySecret).update(`${rts}.${rnonce}.${pid}.rpc`).digest("hex");
     }
     const res = await httpJsonRequest(ep.rpcUrl, {
       method: "POST",
@@ -704,7 +704,7 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
       throw Object.assign(new Error("电脑代理未返回签名响应，请更新电脑代理并检查中继配置"), {rpcPolicyError: true});
     }
     const expected = createHmac("sha256", host.token)
-      .update(`response.${authHeaders["x-solbraid-nonce"]}.${res.status}.${envelope.payload}`, "utf8").digest("hex");
+      .update(`response.${authHeaders["x-galiais-nonce"]}.${res.status}.${envelope.payload}`, "utf8").digest("hex");
     const actual = Buffer.from(envelope.signature, "utf8");
     const signature = Buffer.from(expected, "utf8");
     if (actual.length !== signature.length || !timingSafeEqual(actual, signature)) {
@@ -838,7 +838,7 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
       const permissionLevel = String(params.permissionLevel || prev?.permissionLevel || "operate").toLowerCase();
       if (!VALID_PERMISSIONS.has(permissionLevel)) throw new Error(`不支持的权限档位：${permissionLevel}，可选 observe / operate / admin`);
       const token = String(params.token || prev?.token || "").trim();
-      if (!token) throw new Error("请提供电脑端生成的配对令牌。运行 solbraid-pc-agent.mjs 可查看令牌");
+      if (!token) throw new Error("请提供电脑端生成的配对令牌。运行 galiais-pc-agent.mjs 可查看令牌");
 
       const hostObj = {
         id,

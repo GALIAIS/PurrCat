@@ -386,7 +386,7 @@ fun ConversationListScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Image(
-                        painter = painterResource(R.drawable.ic_solbraid_brand),
+                        painter = painterResource(R.drawable.ic_galiais_brand),
                         contentDescription = null,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.size(24.dp).clip(D.shape(6.dp)).border(0.75.dp, G.border, D.shape(6.dp)),
@@ -1353,7 +1353,7 @@ private fun ConversationRow(
                     }
                 }
                 val isClonedAgent = remember(summary.key.engine.id) { AgentCatalog.isClonedProfile(summary.key.engine.id) }
-                val convLinuxEnvId = remember(summary.key.route) { app.settings.conversationLinuxEnvId(summary.key.route) }
+                val convLinuxEnvId = app.settings.conversationLinuxEnvId(summary.key.route)
                 val nonDefaultEnvName = remember(convLinuxEnvId, linuxEnvs) {
                     if (convLinuxEnvId == com.galiais.agent.engine.DEFAULT_LINUX_ENV_ID) null
                     else linuxEnvs.firstOrNull { it.id == convLinuxEnvId }?.name ?: convLinuxEnvId
@@ -1598,9 +1598,8 @@ private fun NewConversationSheet(
                                         val nextProvider = settings.defaultProviderIdFor(item)
                                         providerId = nextProvider
                                         model = settings.defaultModelFor(item) ?: settings.provider(nextProvider)?.models?.firstOrNull() ?: ""
-                                        settings.agentProfiles.firstOrNull { it.id == item.id }?.let { prof ->
-                                            selectedLinuxEnvId = prof.defaultLinuxEnvId
-                                        }
+                                        selectedLinuxEnvId = settings.agentProfile(item.id)?.defaultLinuxEnvId
+                                            ?: settings.defaultLinuxEnv().id
                                     },
                                 )
                             }
@@ -1693,7 +1692,7 @@ private fun NewConversationSheet(
                 Text("默认 Linux 环境 · 原文件 · $external", style = SolTheme.typography.bodySmall, color = G.inkMuted)
             } else if (settings.linuxEnvs.size > 1) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("运行 Linux 环境", style = SolTheme.typography.labelMedium, color = G.inkMuted)
+                    Text("会话分组与终端环境", style = SolTheme.typography.labelMedium, color = G.inkMuted)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         settings.linuxEnvs.forEach { env ->
                             SelectableChip(

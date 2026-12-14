@@ -197,7 +197,7 @@ class ChatEntryPerfTest {
 
     @Test
     fun draftAttachmentStorePeekCachedHitsInMemoryWithoutDiskIo() {
-        val dir = Files.createTempDirectory("solbraid-draft-peek-").toFile()
+        val dir = Files.createTempDirectory("galiais-draft-peek-").toFile()
         try {
             val store = DraftAttachmentStore(dir)
             val route = "antigravity/peek-test-route"
@@ -286,7 +286,7 @@ class ChatEntryPerfTest {
 
     @Test
     fun buildBaselineDexMetadataExtractsStoredPrimaryProfFromApk() {
-        val dir = Files.createTempDirectory("solbraid-dm-test-").toFile()
+        val dir = Files.createTempDirectory("galiais-dm-test-").toFile()
         try {
             val fakeApk = File(dir, "candidate.apk")
             val profData = byteArrayOf(0x70, 0x72, 0x6f, 0x00, 1, 2, 3, 4)

@@ -124,10 +124,10 @@ internal fun LazyListScope.promptControlTabItems(
                 SettingsToggleRow(
                     title = "添加 Artifact Studio 渲染提示词",
                     subtitle = "关闭后不再自动追加 <antArtifact> 与跨会话读取指令",
-                    checked = draft.includeSolbraidArtifactsPrompt,
-                    onCheckedChange = { onChange(draft.copy(includeSolbraidArtifactsPrompt = it)) },
+                    checked = draft.includeGaliaisArtifactsPrompt,
+                    onCheckedChange = { onChange(draft.copy(includeGaliaisArtifactsPrompt = it)) },
                 )
-                if (draft.includeSolbraidArtifactsPrompt) {
+                if (draft.includeGaliaisArtifactsPrompt) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             "自定义产物提示词，留空使用内置模板",
@@ -140,14 +140,14 @@ internal fun LazyListScope.promptControlTabItems(
                                 text = "载入内置模板",
                                 fg = G.accent,
                                 bg = G.accentContainer,
-                                onClick = { onChange(draft.copy(solbraidArtifactsPromptOverride = defaultArtifactsPrompt)) },
+                                onClick = { onChange(draft.copy(galiaisArtifactsPromptOverride = defaultArtifactsPrompt)) },
                             )
                         }
                     }
                     ControlField(
                         label = "自定义 Artifact 提示词",
-                        value = draft.solbraidArtifactsPromptOverride,
-                        onValueChange = { onChange(draft.copy(solbraidArtifactsPromptOverride = it)) },
+                        value = draft.galiaisArtifactsPromptOverride,
+                        onValueChange = { onChange(draft.copy(galiaisArtifactsPromptOverride = it)) },
                         placeholder = "留空保持默认；填入文本即可完全自定义",
                         minLines = 3,
                         mono = true,

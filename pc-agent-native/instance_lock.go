@@ -10,7 +10,7 @@ import (
 
 const maxLogFileBytes = 2 * 1024 * 1024 // 2 MiB rotation threshold
 
-// InstanceState is persisted to ~/.solbraid-pc-agent/agent.pid for single-instance protection & CLI control.
+// InstanceState is persisted to ~/.galiais-pc-agent/agent.pid for single-instance protection & CLI control.
 type InstanceState struct {
 	PID       int    `json:"pid"`
 	Host      string `json:"host"`

@@ -1143,7 +1143,7 @@ object SolComponentRegistry {
     fun toJsonCatalog(): JSONObject = JSONObject()
         .put("schemaVersion", SCHEMA_VERSION)
         .put("package", PACKAGE_NAME)
-        .put("spec", "docs/design/SOLBRAID_UI_SPEC.md")
+        .put("spec", "docs/design/GALIAIS_UI_SPEC.md")
         .put("benchmark", "docs/design/UI_ECOSYSTEM_BENCHMARK.md")
         .put("count", all.size)
         .put("components", JSONArray(all.map { it.toJson() }))

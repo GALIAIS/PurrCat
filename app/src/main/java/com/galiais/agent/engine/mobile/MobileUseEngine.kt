@@ -1,5 +1,6 @@
 package com.galiais.agent.engine.mobile
 
+import com.galiais.agent.engine.galiaisPreferences
 import com.galiais.agent.BuildConfig.APP_NAME
 import android.app.Application
 import android.content.ClipData
@@ -236,7 +237,7 @@ internal object MobileUseSecurityPolicy {
 /**
  * PurrCat 双模式 Mobile-Use 手机操控引擎（chroot/Root 与 PRoot/无障碍统一接口）：
  * - chroot / Root 模式：复用常驻 `RootFsDaemon`（零重复 fork su），直接驱动 screencap / uiautomator / input / am / dumpsys；
- * - PRoot / 免 Root 模式：复用内置 `SolbraidAccessibilityService`（Android 11+ 无障碍截屏 + 毫秒级 UI 树 + 手势注入 + 原生中文输入）；
+ * - PRoot / 免 Root 模式：复用内置 `GaliaisAccessibilityService`（Android 11+ 无障碍截屏 + 毫秒级 UI 树 + 手势注入 + 原生中文输入）；
  * - 两个模式通过同一套 Agent Hub 反向 RPC 暴露给全部 Agent（Codex / Claude Code / Antigravity / ACP）。
  */
 class MobileUseEngine(
@@ -320,7 +321,7 @@ class MobileUseEngine(
             val cleaned = runCatching {
                 opMutex.withLock {
                     privilegedExec(backend,
-                        "find /data/local/tmp -maxdepth 1 -type f -name 'solbraid-rec-*.mp4' -mmin +60 -exec rm -f {} \\;",
+                        "find /data/local/tmp -maxdepth 1 -type f -name 'galiais-rec-*.mp4' -mmin +60 -exec rm -f {} \\;",
                         timeoutSec = 10)?.exitCode == 0
                 }
             }.getOrDefault(false)
@@ -332,6 +333,7 @@ class MobileUseEngine(
 
     fun refreshStatus(): MobileUseStatus {
         if (!config.enabled || config.allowForeground || emergencyStoppedFlag.get()) closeDisplay()
+        if (!config.enabled || !config.showOverlayPill) guardUi.hideButton()
         if (!config.enabled) activeJob?.cancel(CancellationException("手机操控已关闭"))
         val snap = computeStatus()
         statusFlow.value = snap
@@ -340,11 +342,9 @@ class MobileUseEngine(
     }
 
     private fun isRootEffectivelyAvailable(): Boolean {
-        if (runtime.rootAvailable.value == true) return true
-        if (cachedDaemonRootOk) return true
-        val rtSnap = runtime.snapshot.value
-        if (rtSnap.ready && rtSnap.mode != RUNTIME_MODE_PROOT) return true
-        return false
+        val probed = runtime.rootAvailable.value
+        if (probed == false) cachedDaemonRootOk = false
+        return probed ?: cachedDaemonRootOk
     }
 
     private fun computeStatus(): MobileUseStatus {
@@ -352,10 +352,10 @@ class MobileUseEngine(
         val mode = runtimeMode
         val rootOk = isRootEffectivelyAvailable()
         val shizukuSt = shizuku.refreshStatus()
-        val a11yConn = SolbraidAccessibilityService.instance != null
-        val a11yEnabled = SolbraidAccessibilityService.isEnabledInSystemSettings(app)
-        val notifConn = SolbraidNotificationListenerService.instance != null
-        val notifEnabled = SolbraidNotificationListenerService.isEnabledInSystemSettings(app)
+        val a11yConn = GaliaisAccessibilityService.instance != null
+        val a11yEnabled = GaliaisAccessibilityService.isEnabledInSystemSettings(app)
+        val notifConn = GaliaisNotificationListenerService.instance != null
+        val notifEnabled = GaliaisNotificationListenerService.isEnabledInSystemSettings(app)
         val writeSettingsOk = Settings.System.canWrite(app)
         val overlayOk = Settings.canDrawOverlays(app)
         val backend = MobileUseLogic.resolveBackend(
@@ -426,7 +426,7 @@ class MobileUseEngine(
         val decision = CompletableDeferred<Boolean>()
         approvalDecision = decision
         approvalFlow.value = request
-        guardUi.showActive("等待操作确认，请打开 $APP_NAME", showPill = config.showOverlayPill, autoHideDelayMs = 0L, isApproval = true)
+        guardUi.showActive("等待操作确认，请打开 $APP_NAME", showPill = config.showOverlayPill, mode = MobileStopMode.APPROVAL)
         try {
             val allowed = withTimeoutOrNull(timeoutMs) { decision.await() }
             check(allowed == true) { if (allowed == null) "操作确认已超时" else "用户拒绝了本次操作" }
@@ -491,7 +491,11 @@ class MobileUseEngine(
             params.put("operation", params.optString("operation", defaultOperation).trim().lowercase())
         }
         if (act == "status") {
-            if (!isRootEffectivelyAvailable() && runtime.rootAvailable.value == null) {
+            val cfg = config
+            if (cfg.enabled && !emergencyStoppedFlag.get() &&
+                cfg.preferredBackend != MOBILE_BACKEND_SHIZUKU && cfg.preferredBackend != MOBILE_BACKEND_ACCESSIBILITY &&
+                !isRootEffectivelyAvailable() && runtime.rootAvailable.value == null
+            ) {
                 runtime.probeRoot()
                 cachedDaemonRootOk = runCatching {
                     val res = fileManager.rootDaemon.exec("id -u")
@@ -501,8 +505,6 @@ class MobileUseEngine(
             val st = refreshStatus()
             val (sw, sh) = currentScreenSize()
             return@withContext st.toJson().apply {
-                put("controlMode", if (config.allowForeground) "foreground" else "background")
-                put("displayId", privateDisplay?.id ?: JSONObject.NULL)
                 put("ok", true)
                 put("screenWidth", sw)
                 put("screenHeight", sh)
@@ -545,7 +547,8 @@ class MobileUseEngine(
                 ensureOperationActive()
                 val liveConfig = config
                 check(!operationForeground || !params.has("displayId")) { "副屏请求不能用于当前屏幕" }
-                val backend = resolveActiveBackend(liveConfig, requireUiBackend = requireUiBackend)
+                val hostAccess = if (act == "host") computeStatus().hostShell.requireReady() else null
+                val backend = hostAccess?.backend ?: resolveActiveBackend(liveConfig, requireUiBackend = requireUiBackend)
                 if (!operationForeground) {
                     if (act == "app" && opLower == "close_display") {
                         check(params.optInt("displayId", -1) == privateDisplay?.id) { "副屏已关闭或更换" }
@@ -556,11 +559,8 @@ class MobileUseEngine(
                         activeActionLabel = actionDisplayLabel(act, params)
                         actionCounter.incrementAndGet()
                         refreshStatus()
-                        if (isMutating || act == "screenshot") {
-                            showedGuard = true
-                            guardUi.showActive("副屏 · $activeActionLabel", showPill = liveConfig.showOverlayPill, autoHideDelayMs = 0L)
-                        }
-                        return@withActiveDriver executeOnDisplay(backend, liveConfig, act, params)
+                        showedGuard = isMutating || act == "screenshot"
+                        return@withActiveDriver executeOnDisplay(backend, liveConfig, act, params, showedGuard)
                     }
                     check(act == "files" || (act == "device" && opLower in setOf("", "telemetry", "info")) ||
                         (act == "app" && opLower in setOf("list", "info", "extract_apk"))) {
@@ -587,7 +587,10 @@ class MobileUseEngine(
                         isRoot = backend == MobileBackendKind.ROOT,
                     )
                 } else null
-                if (isHighRiskConfirm && liveConfig.safetyMode != MOBILE_SAFETY_UNRESTRICTED) {
+                if (act == "host" && opLower == "shell") {
+                    MobileUseLogic.hostCommand(params)
+                }
+                if (isHighRiskConfirm && (hostAccess?.approvalRequired ?: (liveConfig.safetyMode != MOBILE_SAFETY_UNRESTRICTED))) {
                     val targetPkg = params.optString("packageName").trim().ifEmpty { app.packageName }
                     val confirmDetails = if (act == "files" && resolvedFilesOp != null) {
                         MobileUseSecurityPolicy.formatFilesApprovalDetails(resolvedFilesOp)
@@ -597,7 +600,7 @@ class MobileUseEngine(
                     requestUserConfirmation(
                         Approval(
                             id = UUID.randomUUID().toString(),
-                            action = actionDisplayLabel(act, params),
+                            action = if (hostAccess != null) "Android 系统命令 · ${hostAccess.identity}" else actionDisplayLabel(act, params),
                             packageName = targetPkg,
                             details = confirmDetails,
                             returnToApp = false,
@@ -662,7 +665,7 @@ class MobileUseEngine(
                 refreshStatus()
                 if (isMutating || act == "screenshot") {
                     showedGuard = true
-                    guardUi.showActive(label, showPill = liveConfig.showOverlayPill, autoHideDelayMs = 0L)
+                    guardUi.showActive(label, showPill = liveConfig.showOverlayPill)
                 }
                 suspend fun verifyReadForeground() {
                     if (isSensitiveRead) {
@@ -696,8 +699,13 @@ class MobileUseEngine(
                     "files" -> MobileUseExtraOps.executeFiles(app, backend, activeLinuxRootDir(), params, resolvedHostOp = resolvedFilesOp) { cmd, timeoutSec ->
                         privilegedExec(backend, cmd, timeoutSec, mutating = opLower in setOf("push", "delete"))
                     }
-                    "host" -> MobileUseExtraOps.executeHost(liveConfig, backend, params) { cmd, timeoutSec ->
-                        privilegedExec(backend, cmd, timeoutSec, mutating = isMutating)
+                    "host" -> {
+                        val approved = checkNotNull(hostAccess)
+                        MobileUseExtraOps.executeHost(approved, params) { cmd, timeoutSec ->
+                            ensureOperationActive()
+                            approved.verifyCurrent(computeStatus().hostShell)
+                            privilegedExec(backend, cmd, timeoutSec, mutating = isMutating)
+                        }
                     }
                     else -> throw IllegalArgumentException("不支持的 Mobile-Use 动作：$act")
                 }.also { verifyReadForeground() }
@@ -707,7 +715,7 @@ class MobileUseEngine(
                 enforceHardDenyOnCurrentOp = false
                 activeActionLabel = null
                 lastActionAtMs = System.currentTimeMillis()
-                if (showedGuard && !emergencyStoppedFlag.get()) guardUi.hideAll()
+                if (showedGuard && !emergencyStoppedFlag.get()) guardUi.hideAll(finishTouch = true)
                 refreshStatus()
             }
         }
@@ -723,7 +731,7 @@ class MobileUseEngine(
             if (rootOk) cachedDaemonRootOk = true
         }
         val shizukuOk = shizuku.refreshStatus().ready
-        val a11yOk = SolbraidAccessibilityService.instance != null
+        val a11yOk = GaliaisAccessibilityService.instance != null
         val backend = MobileUseLogic.resolveBackend(cfg.preferredBackend, runtimeMode, rootOk, a11yOk, shizukuOk, !cfg.allowForeground)
         if (requireUiBackend && backend == MobileBackendKind.NONE) {
             val hint = when {
@@ -760,7 +768,7 @@ class MobileUseEngine(
         "intent" -> "直达 ${params.optString("operation", "open_url")}"
         "notification" -> "通知 ${params.optString("operation", "list")}"
         "files" -> "手机文件 ${params.optString("operation", "list")}"
-        "host" -> "宿主 ${params.optString("operation", "shell")}"
+        "host" -> "Android 系统命令"
         else -> act
     }
 
@@ -802,7 +810,9 @@ class MobileUseEngine(
         lastUiNodes = emptyList()
     }
 
-    private suspend fun executeOnDisplay(backend: MobileBackendKind, cfg: MobileUseConfig, act: String, params: JSONObject): JSONObject {
+    private suspend fun executeOnDisplay(
+        backend: MobileBackendKind, cfg: MobileUseConfig, act: String, params: JSONObject, showGuard: Boolean,
+    ): JSONObject {
         check(MobileDisplaySession.supported(backend)) {
             "独立副屏需要 Android 14 及以上和已授权的 Root 或 Shizuku"
         }
@@ -817,6 +827,8 @@ class MobileUseEngine(
             requestUserConfirmation(Approval(UUID.randomUUID().toString(), actionDisplayLabel(act, params), pkg, "操作独立副屏中的 $pkg", returnToApp = false))
         }
         ensureOperationActive()
+        // Approval owns the guard until its finally block runs.
+        if (showGuard) guardUi.showActive("副屏 · $activeActionLabel", config.showOverlayPill, MobileStopMode.SECONDARY)
         if (launch) {
             val component = app.packageManager.getLaunchIntentForPackage(pkg)?.component ?: error("目标应用缺少启动入口")
             val tasks = privilegedExec(backend, "dumpsys activity activities") ?: error("无法检查目标应用的任务")
@@ -829,8 +841,7 @@ class MobileUseEngine(
             }
             if (displayPackage != null && displayPackage != pkg) closeDisplay()
             if (privateDisplay == null) {
-                val session = MobileDisplaySession.start { name ->
-                    val command = "CLASSPATH=${shQuote(app.applicationInfo.sourceDir)} /system/bin/app_process /system/bin com.galiais.agent.engine.mobile.MobileDisplayHost $name </dev/null >/dev/null 2>&1 &"
+                val session = MobileDisplaySession.start(backend, app.applicationInfo.sourceDir) { command ->
                     check(privilegedExec(backend, command)?.exitCode == 0) { "启动副屏服务失败" }
                 }
                 privateDisplay = session
@@ -868,7 +879,7 @@ class MobileUseEngine(
             }
             "type" -> {
                 val text = params.getString("text")
-                val svc = SolbraidAccessibilityService.instance
+                val svc = GaliaisAccessibilityService.instance
                 if (svc != null) {
                     check(svc.performTextInput(text, params.optBoolean("clearFirst"), params.optBoolean("submit"),
                         ::ensureOperationActive, display.id, pkg)) { "副屏没有可编辑的输入框" }
@@ -1042,7 +1053,7 @@ class MobileUseEngine(
             }
             return focusedAppFallback
         }
-        return SolbraidAccessibilityService.instance?.currentForegroundPackage().orEmpty()
+        return GaliaisAccessibilityService.instance?.currentForegroundPackage().orEmpty()
     }
 
     private suspend fun cleanupRecording(backend: MobileBackendKind, tmp: String) {
@@ -1062,7 +1073,7 @@ class MobileUseEngine(
         if (recordSec > 0) {
             if (!hasPriv) throw IllegalStateException("短录屏功能需要 Root 或 Shizuku 驱动")
             val sec = recordSec.coerceIn(1, 30)
-            val tmpMp4 = "/data/local/tmp/solbraid-rec-${UUID.randomUUID()}.mp4"
+            val tmpMp4 = "/data/local/tmp/galiais-rec-${UUID.randomUUID()}.mp4"
             return withRecordingCleanup({ cleanupRecording(backend, tmpMp4) }) {
                 val res = privilegedExec(backend, "screenrecord --time-limit $sec --size 720x1280 ${shQuote(tmpMp4)}", timeoutSec = sec + 15)
                 check(res?.exitCode == 0) { "录屏失败：${res?.stdout}" }
@@ -1114,7 +1125,7 @@ class MobileUseEngine(
             Triple(bmp, bmp.width, bmp.height)
         } else when (backend) {
             MobileBackendKind.ACCESSIBILITY -> {
-                val svc = SolbraidAccessibilityService.instance ?: throw IllegalStateException("无障碍服务未连接")
+                val svc = GaliaisAccessibilityService.instance ?: throw IllegalStateException("无障碍服务未连接")
                 val bmp = svc.captureScreenshotBitmap()
                 Triple(bmp, bmp.width, bmp.height)
             }
@@ -1249,23 +1260,23 @@ class MobileUseEngine(
         displayTarget: DisplayTarget = DisplayTarget.OPERATION,
     ): Pair<String, List<UiTreeNode>> {
         if (displayTarget.usesPrivateDisplay(operationForeground)) {
-            val service = SolbraidAccessibilityService.instance ?: error("读取副屏控件需要开启 $APP_NAME 无障碍服务")
+            val service = GaliaisAccessibilityService.instance ?: error("读取副屏控件需要开启 $APP_NAME 无障碍服务")
             val dump = service.dumpUiTree(maxNodes, displayId = requireNotNull(privateDisplay).id, targetPackage = displayPackage, windowPackageFilter = windowFilter, expectedWindows = expectedWindows)
             return dump.packageName to dump.nodes
         }
         if (expectedWindows != null || allWindows) {
-            val service = SolbraidAccessibilityService.instance ?: error("读取多窗口界面树需要开启 $APP_NAME 无障碍服务")
+            val service = GaliaisAccessibilityService.instance ?: error("读取多窗口界面树需要开启 $APP_NAME 无障碍服务")
             val dump = service.dumpUiTree(maxNodes, allWindows = allWindows, windowPackageFilter = windowFilter, expectedWindows = expectedWindows)
             return dump.packageName to dump.nodes
         }
         return when (backend) {
             MobileBackendKind.ACCESSIBILITY -> {
-                val svc = SolbraidAccessibilityService.instance ?: throw IllegalStateException("无障碍服务未连接")
+                val svc = GaliaisAccessibilityService.instance ?: throw IllegalStateException("无障碍服务未连接")
                 val dump = svc.dumpUiTree(maxNodes, allWindows = allWindows, windowPackageFilter = windowFilter, expectedWindows = expectedWindows)
                 dump.packageName to dump.nodes
             }
             MobileBackendKind.ROOT, MobileBackendKind.SHIZUKU -> {
-                val tmpXml = "/data/local/tmp/solbraid-ui-${System.currentTimeMillis()}.xml"
+                val tmpXml = "/data/local/tmp/galiais-ui-${System.currentTimeMillis()}.xml"
                 val qXml = shQuote(tmpXml)
                 val res = privilegedExec(
                     backend,
@@ -1274,7 +1285,7 @@ class MobileUseEngine(
                 )
                 if (res == null || res.exitCode != 0 || !res.stdout.contains("<hierarchy")) {
                     // 若系统上同时开了无障碍导致 uiautomator dump 冲突，自动回退无障碍毫秒级读树
-                    val a11y = SolbraidAccessibilityService.instance
+                    val a11y = GaliaisAccessibilityService.instance
                     if (a11y != null) {
                         val dump = a11y.dumpUiTree(maxNodes, allWindows = allWindows, windowPackageFilter = windowFilter, expectedWindows = expectedWindows)
                         return dump.packageName to dump.nodes
@@ -1300,7 +1311,7 @@ class MobileUseEngine(
         val expected = authorizedReadPackages.singleOrNull() ?: error("缺少本次读取的前台应用授权")
         val displayId = if (operationForeground) 0 else requireNotNull(privateDisplay).id
         val polling = waitFor != null || waitGone != null
-        val service = SolbraidAccessibilityService.instance
+        val service = GaliaisAccessibilityService.instance
         if (allWindows) requireNotNull(service) { "多窗口读取需要无障碍服务" }
         suspend fun windowScope(): Set<Pair<Int, String>> {
             if (service != null) return service.windowScope(displayId)
@@ -1424,9 +1435,10 @@ class MobileUseEngine(
             }
         }
 
+        if (operationForeground) guardUi.avoidGesture(intArrayOf(tx, ty, tx, ty))
         val ok = when (backend) {
             MobileBackendKind.ACCESSIBILITY -> {
-                val svc = SolbraidAccessibilityService.instance ?: throw IllegalStateException("无障碍服务未连接")
+                val svc = GaliaisAccessibilityService.instance ?: throw IllegalStateException("无障碍服务未连接")
                 ensureMutationAllowed(backend)
                 when {
                     useNodeAction && matchedNode != null -> svc.performNodeAction(
@@ -1464,7 +1476,7 @@ class MobileUseEngine(
     private suspend fun doSwipe(backend: MobileBackendKind, params: JSONObject): JSONObject {
         // 1. 双指缩放模式（pinch / scale）
         if (params.has("scale") || params.optBoolean("pinch", false)) {
-            val svc = SolbraidAccessibilityService.instance
+            val svc = GaliaisAccessibilityService.instance
                 ?: throw IllegalStateException("双指缩放需要启用 $APP_NAME 无障碍服务")
             val (sw, sh) = currentScreenSize()
             val cx = params.optInt("cx", sw / 2)
@@ -1475,6 +1487,7 @@ class MobileUseEngine(
             val endDist = if (scale >= 1.0) (baseDist * scale.coerceAtMost(2.5)).toInt() else (baseDist * scale).toInt()
             val paths = MobileUseLogic.computePinchCoords(cx, cy, startDist, endDist, sw, sh)
             val dur = params.optLong("durationMs", 380L)
+            guardUi.avoidGesture(paths[0], paths[1])
             ensureMutationAllowed(backend)
             val ok = svc.performPinch(paths[0], paths[1], dur, ::ensureOperationActive)
             return JSONObject().put("ok", ok).put("backend", "accessibility").put("gesture", "pinch").put("scale", scale)
@@ -1543,20 +1556,23 @@ class MobileUseEngine(
         y2: Int,
         durationMs: Long,
         drag: Boolean,
-    ): Boolean = when (backend) {
-        MobileBackendKind.ACCESSIBILITY -> {
-            val svc = SolbraidAccessibilityService.instance ?: throw IllegalStateException("无障碍服务未连接")
-            ensureMutationAllowed(backend)
-            if (drag) svc.performDrag(x1, y1, x2, y2, holdMs = 450L, moveMs = durationMs, beforeAction = ::ensureOperationActive)
-            else svc.performSwipe(x1, y1, x2, y2, durationMs, ::ensureOperationActive)
+    ): Boolean {
+        if (operationForeground) guardUi.avoidGesture(intArrayOf(x1, y1, x2, y2))
+        return when (backend) {
+            MobileBackendKind.ACCESSIBILITY -> {
+                val svc = GaliaisAccessibilityService.instance ?: throw IllegalStateException("无障碍服务未连接")
+                ensureMutationAllowed(backend)
+                if (drag) svc.performDrag(x1, y1, x2, y2, holdMs = 450L, moveMs = durationMs, beforeAction = ::ensureOperationActive)
+                else svc.performSwipe(x1, y1, x2, y2, durationMs, ::ensureOperationActive)
+            }
+            MobileBackendKind.ROOT, MobileBackendKind.SHIZUKU -> {
+                val cmd = if (drag) "${inputCommand()} draganddrop $x1 $y1 $x2 $y2 ${durationMs.coerceAtLeast(500L)}" else "${inputCommand()} swipe $x1 $y1 $x2 $y2 $durationMs"
+                val res = privilegedExec(backend, cmd, timeoutSec = 15, mutating = true)
+                if (res == null || res.exitCode != 0) throw IllegalStateException("${backend.label} 滑动失败：${res?.stdout}")
+                true
+            }
+            MobileBackendKind.NONE -> throw IllegalStateException("手机操控驱动未就绪")
         }
-        MobileBackendKind.ROOT, MobileBackendKind.SHIZUKU -> {
-            val cmd = if (drag) "${inputCommand()} draganddrop $x1 $y1 $x2 $y2 ${durationMs.coerceAtLeast(500L)}" else "${inputCommand()} swipe $x1 $y1 $x2 $y2 $durationMs"
-            val res = privilegedExec(backend, cmd, timeoutSec = 15, mutating = true)
-            if (res == null || res.exitCode != 0) throw IllegalStateException("${backend.label} 滑动失败：${res?.stdout}")
-            true
-        }
-        MobileBackendKind.NONE -> throw IllegalStateException("手机操控驱动未就绪")
     }
 
     private suspend fun doType(backend: MobileBackendKind, params: JSONObject): JSONObject {
@@ -1573,12 +1589,12 @@ class MobileUseEngine(
         ensureMutationAllowed(backend)
         val ok = when (backend) {
             MobileBackendKind.ACCESSIBILITY -> {
-                val svc = SolbraidAccessibilityService.instance ?: throw IllegalStateException("无障碍服务未连接")
+                val svc = GaliaisAccessibilityService.instance ?: throw IllegalStateException("无障碍服务未连接")
                 methodUsed = "accessibility_set_text"
                 svc.performTextInput(text, clearFirst, submit, ::ensureOperationActive)
             }
             MobileBackendKind.ROOT, MobileBackendKind.SHIZUKU -> {
-                val a11y = SolbraidAccessibilityService.instance
+                val a11y = GaliaisAccessibilityService.instance
                 if (a11y != null && !isPureSafeAscii && a11y.performTextInput(text, clearFirst, submit, ::ensureOperationActive)) {
                     methodUsed = "accessibility_unicode_assist"
                     true
@@ -1623,7 +1639,7 @@ class MobileUseEngine(
         val canonical = MobileUseLogic.normalizeKeyName(rawKey)
         val ok = when (backend) {
             MobileBackendKind.ACCESSIBILITY -> {
-                val svc = SolbraidAccessibilityService.instance ?: throw IllegalStateException("无障碍服务未连接")
+                val svc = GaliaisAccessibilityService.instance ?: throw IllegalStateException("无障碍服务未连接")
                 ensureMutationAllowed(backend)
                 val handled = svc.performSystemKey(canonical, ::ensureOperationActive)
                 if (!handled) {
@@ -1790,7 +1806,7 @@ class MobileUseEngine(
                 require(src.isFile && src.canRead()) { "未找到 APK 文件：$apkPath" }
                 val hasPriv = backend == MobileBackendKind.ROOT || backend == MobileBackendKind.SHIZUKU
                 if (hasPriv && params.optBoolean("silent", true)) {
-                    val tmpApk = "/data/local/tmp/solbraid-inst-${System.currentTimeMillis()}.apk"
+                    val tmpApk = "/data/local/tmp/galiais-inst-${System.currentTimeMillis()}.apk"
                     val staged = File(File(app.cacheDir, "self-build-apks").apply { mkdirs() }, "inst-${System.currentTimeMillis()}.apk")
                     src.copyTo(staged, overwrite = true)
                     staged.setReadable(true, false)
@@ -1918,7 +1934,7 @@ class MobileUseEngine(
                 val wd = host.optJSONObject("watchdogStatus") ?: return@launch
                 val notice = formatWatchdogOutcomeNotice(wd, expectedTxId = null) ?: return@launch
                 val txKey = "${wd.optString("txId")}:${wd.optString("phase")}:${wd.optLong("ts")}"
-                val prefs = app.getSharedPreferences("solbraid_watchdog_ui", android.content.Context.MODE_PRIVATE)
+                val prefs = app.galiaisPreferences("galiais_watchdog_ui")
                 if (prefs.getString("last_noticed_tx", null) == txKey) return@launch
                 prefs.edit().putString("last_noticed_tx", txKey).apply()
                 onNotify(notice)
@@ -1941,7 +1957,7 @@ class MobileUseEngine(
                 if (notice != null) {
                     val txKey = "$txId:$phase:${wd.optLong("ts")}"
                     runCatching {
-                        app.getSharedPreferences("solbraid_watchdog_ui", android.content.Context.MODE_PRIVATE)
+                        app.galiaisPreferences("galiais_watchdog_ui")
                             .edit().putString("last_noticed_tx", txKey).apply()
                     }
                     onNotify(notice)
@@ -1994,7 +2010,7 @@ class MobileUseEngine(
         check(src.path.startsWith(root.path + File.separator) && src.isFile) { "未在本地运行环境中找到 APK 文件：$clean" }
         val stageDir = File(app.cacheDir, "self-build-apks").apply { mkdirs() }
         stagedLeases.prune(stageDir)
-        val staged = File(stageDir, "solbraid-${UUID.randomUUID()}.apk")
+        val staged = File(stageDir, "galiais-${UUID.randomUUID()}.apk")
         val stagedDm = File(stageDir, staged.name.removeSuffix(".apk") + ".dm")
         stagedLeases.acquire(staged)
         try {
@@ -2117,20 +2133,20 @@ class MobileUseEngine(
                 if (runtimeMode != RUNTIME_MODE_PROOT) {
                     val verified = verifyStagedSelfBuildApk(staged)
                     val extraEnv = linkedMapOf(
-                        "SOLBRAID_TARGET_VERSION" to verified.candidateVersionCode.toString(),
-                        "SOLBRAID_CURRENT_VERSION" to verified.installedVersionCode.toString(),
-                        "SOLBRAID_CANDIDATE_SHA256" to verified.candidateSha256,
-                        "SOLBRAID_WATCHDOG_ENABLED" to cfg.watchdogEnabled.toString(),
-                        "SOLBRAID_WATCHDOG_TIMEOUT" to cfg.watchdogTimeoutSec.toString(),
+                        "GALIAIS_TARGET_VERSION" to verified.candidateVersionCode.toString(),
+                        "GALIAIS_CURRENT_VERSION" to verified.installedVersionCode.toString(),
+                        "GALIAIS_CANDIDATE_SHA256" to verified.candidateSha256,
+                        "GALIAIS_WATCHDOG_ENABLED" to cfg.watchdogEnabled.toString(),
+                        "GALIAIS_WATCHDOG_TIMEOUT" to cfg.watchdogTimeoutSec.toString(),
                     )
                     app.applicationInfo.sourceDir?.takeIf { it.startsWith("/") && it.endsWith(".apk") }?.let {
-                        extraEnv["SOLBRAID_CURRENT_APK"] = it
+                        extraEnv["GALIAIS_CURRENT_APK"] = it
                     }
                     app.applicationInfo.splitSourceDirs
                         ?.filter { it.startsWith("/") && it.endsWith(".apk") }
                         ?.takeIf { it.isNotEmpty() }
                         ?.let { splits ->
-                            extraEnv["SOLBRAID_CURRENT_SPLIT_APKS"] = splits.joinToString("\n") { "package:$it" }
+                            extraEnv["GALIAIS_CURRENT_SPLIT_APKS"] = splits.joinToString("\n") { "package:$it" }
                         }
                     val command = RuntimeKeepAliveManager.trustedHostScriptCommand(
                         context = app,

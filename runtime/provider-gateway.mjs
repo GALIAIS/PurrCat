@@ -28,7 +28,7 @@ import {prepareProviderRequest, validateRequestOptions} from "./provider-request
 import {keepProviderConnectionAlive, canRetryProviderResponse, startProviderStream, createStreamIdleHeartbeat, providerErrorMessage} from "./provider-connection.mjs";
 import {matchResponseTransport} from "./provider-response-format.mjs";
 import {restoreGeminiRequestSignatures, protectGeminiResponse} from "./gemini-signatures.mjs";
-import {callHostControl} from "./solbraid-ctl-client.mjs";
+import {callHostControl} from "./galiais-ctl-client.mjs";
 import {
   interpolateHeaders, isBothAuthRefused, unwrapBusinessErrorResponse,
   zhipuCodingFallbackUrl, pairedRegionAlternateUrl, maybeFixUnsupportedParamBody,
@@ -348,7 +348,7 @@ function writeSynthesizedAnthropicSse(res, model, translated) {
   return parsed;
 }
 const AUTH_MODES = new Set(["bearer", "x-api-key", "x-goog-api-key", "api-key", "none"]);
-const AUTH_HEADER_KEYS = new Set(["authorization", "x-api-key", "x-goog-api-key", "api-key", "x-solbraid-client"]);
+const AUTH_HEADER_KEYS = new Set(["authorization", "x-api-key", "x-goog-api-key", "api-key", "x-galiais-client"]);
 
 let cachedNetConfig = null;
 let cachedNetConfigAt = 0;
@@ -1323,7 +1323,7 @@ function transportOptsFor(provider, keyMeta = null) {
 export function upstreamSearchParams(params) {
   const clean = new URLSearchParams();
   for (const [key, value] of params) {
-    if (key.toLowerCase() !== "key" && !key.toLowerCase().startsWith("solbraid_")) clean.append(key, value);
+    if (key.toLowerCase() !== "key" && !key.toLowerCase().startsWith("galiais_")) clean.append(key, value);
   }
   return clean;
 }
@@ -2672,7 +2672,7 @@ async function handleHttp(req, res) {
   if (!match || (req.method !== "POST" && req.method !== "GET" && match[1] !== "gemini")) { sendError(res, ingress, 404, "Not found"); return; }
   const route = match[1];
   let targetId = match[2];
-  const urlSessionId = match[3] ? decodeURIComponent(match[3]) : (url.searchParams.get("solbraid_sid") || "");
+  const urlSessionId = match[3] ? decodeURIComponent(match[3]) : (url.searchParams.get("galiais_sid") || "");
   const upstreamQuery = upstreamSearchParams(url.searchParams);
   const profilePath = /^\/profile\/([a-z0-9][a-z0-9_-]{1,63})(\/.*)$/.exec(match[4] || "");
   const routePath = profilePath ? profilePath[2] : (match[4] || "");
@@ -2732,7 +2732,7 @@ async function handleHttp(req, res) {
   const geminiPathModel = route === "gemini" && /^\/(?:(?:v1|v1beta|v1alpha)\/)?models\/(.+):(?:generateContent|streamGenerateContent|countTokens)$/.exec(subPath)?.[1];
   const initialRequestedModel = switchedModel || body.model || (geminiPathModel ? decodeURIComponent(geminiPathModel) : "");
   const trustedSessionId = (route === "openai-responses" && nativeThread) || urlSessionId
-    || String(req.headers["x-solbraid-session-id"] || req.headers["session_id"] || req.headers["session-id"] || "");
+    || String(req.headers["x-galiais-session-id"] || req.headers["session_id"] || req.headers["session-id"] || "");
   const inferredSessionId = trustedSessionId || (typeof body?.prompt_cache_key === "string" ? body.prompt_cache_key : "");
   const candidates = resolveRouteCandidates(targetId, initialRequestedModel, inferredSessionId);
   if (!candidates.length) { sendError(res, ingress, 404, "该服务商或路由组已删除、已停用或未同步，请在服务商设置中检查"); return; }
@@ -2757,7 +2757,8 @@ async function handleHttp(req, res) {
           effectiveBody.service_tier = codexRouteServiceTier;
         }
         // 自定义服务商下，网关路由上的推理强度为权威值（允许绕过 Codex CLI 对非内置自定义强度档位的限制）。
-        if (codexRouteEffort) {
+        // Persistent is local to Codex. Preserve the effort resolved by the CLI for this model.
+        if (codexRouteEffort && codexRouteEffort !== "persistent") {
           effectiveBody.reasoning = {...(effectiveBody.reasoning || {}), effort: codexRouteEffort};
         }
       }

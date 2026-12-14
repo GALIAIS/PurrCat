@@ -216,8 +216,8 @@ private class FileTools(val store: McpAclStore, val host: McpHostBridge) {
     }
     private fun stagedTree(target: File, directory: Boolean, populate: (File) -> Unit) {
         val parent = requireNotNull(target.parentFile).toPath()
-        val stage = (if (directory) Files.createTempDirectory(parent, ".solbraid-stage-")
-            else Files.createTempFile(parent, ".solbraid-stage-", ".tmp")).toFile()
+        val stage = (if (directory) Files.createTempDirectory(parent, ".galiais-stage-")
+            else Files.createTempFile(parent, ".galiais-stage-", ".tmp")).toFile()
         try {
             populate(stage)
             Files.move(stage.toPath(), target.toPath())
@@ -305,7 +305,7 @@ private class Transfer(
         "bytesTransferred" to bytes, "expiresAtMs" to expires)
 }
 
-class SolbraidMcpServer(val aclStore: McpAclStore, host: McpHostBridge) {
+class GaliaisMcpServer(val aclStore: McpAclStore, host: McpHostBridge) {
     private val files = FileTools(aclStore, host)
     private val transfers = ConcurrentHashMap<String, Transfer>()
     private val listener = HttpListener(::handle)
@@ -339,7 +339,7 @@ class SolbraidMcpServer(val aclStore: McpAclStore, host: McpHostBridge) {
             "initialize" -> {
                 val version = params.optString("protocolVersion").takeIf { it in setOf("2025-03-26", "2025-06-18", "2025-11-25") }
                     ?: "2025-06-18"
-                obj("protocolVersion" to version, "serverInfo" to obj("name" to "Solbraid", "title" to APP_NAME, "version" to "1.0"),
+                obj("protocolVersion" to version, "serverInfo" to obj("name" to "Galiais", "title" to APP_NAME, "version" to "1.0"),
                     "capabilities" to obj("tools" to JSONObject()))
             }
             "ping" -> JSONObject()
@@ -422,7 +422,7 @@ class SolbraidMcpServer(val aclStore: McpAclStore, host: McpHostBridge) {
             t.bytes = 0
         }
         if (upload) return receive(req, t, file)
-        return Reply(200, "application/octet-stream", t.size, mapOf("X-Solbraid-Sha256" to t.sha256)) { out ->
+        return Reply(200, "application/octet-stream", t.size, mapOf("X-Galiais-Sha256" to t.sha256)) { out ->
             try {
                 regular(file).inputStream().use {
                     val count = it.copyLimited(out, t.size) { n -> active(t); t.bytes = n }
@@ -436,7 +436,7 @@ class SolbraidMcpServer(val aclStore: McpAclStore, host: McpHostBridge) {
         synchronized(t) { if (t.status == "running") t.status = "ready" }
     }
     private fun receive(req: Request, t: Transfer, file: File): Reply {
-        val tmp = Files.createTempFile(requireNotNull(file.parentFile).toPath(), ".solbraid-stage-", ".tmp").toFile()
+        val tmp = Files.createTempFile(requireNotNull(file.parentFile).toPath(), ".galiais-stage-", ".tmp").toFile()
         try {
             val digest = MessageDigest.getInstance("SHA-256")
             val count = tmp.outputStream().use { out ->

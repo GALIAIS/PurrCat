@@ -37,7 +37,7 @@ class SelfBuildWatchdogHardeningTest {
     fun parseSelfBuildHostStatusExtractsEnrichedDiagnostics() {
         val raw = """
             [notice] diagnostic banner
-            {"status":{"txId":"tx-1","phase":"healthy","ok":true,"rolledBack":false,"dmSubmitted":true,"detail":"ok","ts":1700000000000},"heartbeat":{"versionName":"1.0.4","versionCode":14,"pid":4242},"hasBackup":true,"backupApk":"/data/adb/solbraid-self-update/backup-old/base.apk","backupGeneration":"backup-old","backupVersionCode":13,"backupSizeBytes":600000000,"backupCreatedTs":1699999000000,"active":true,"activePid":9001,"activeTxId":"tx-1","diskFreeMb":24576,"logFile":"/data/adb/solbraid-self-update/watchdog.log","logTail":"[1] ok\n[2] done"}
+            {"status":{"txId":"tx-1","phase":"healthy","ok":true,"rolledBack":false,"dmSubmitted":true,"detail":"ok","ts":1700000000000},"heartbeat":{"versionName":"1.0.4","versionCode":14,"pid":4242},"hasBackup":true,"backupApk":"/data/adb/galiais-self-update/backup-old/base.apk","backupGeneration":"backup-old","backupVersionCode":13,"backupSizeBytes":600000000,"backupCreatedTs":1699999000000,"active":true,"activePid":9001,"activeTxId":"tx-1","diskFreeMb":24576,"logFile":"/data/adb/galiais-self-update/watchdog.log","logTail":"[1] ok\n[2] done"}
         """.trimIndent()
         val parsed = parseSelfBuildHostStatus(raw)
         assertTrue(parsed.optBoolean("hasBackup"))
@@ -102,9 +102,9 @@ class SelfBuildWatchdogHardeningTest {
 
     @Test
     fun streamingSha256AndFrameWaitAndPhaseLabelsMatchSpec() {
-        val f = File(temp.root, "sample.bin").apply { writeText("solbraid-watchdog") }
+        val f = File(temp.root, "sample.bin").apply { writeText("galiais-watchdog") }
         assertEquals(
-            "14206a0b905905be2182113d7def78e2763439c6c8dc42d932ffb6a6dda762d8",
+            "dca4233bc674749ce01ed50967e17564116791e002c69fca67f36fd18e4336bd",
             computeFileSha256Hex(f),
         )
         assertEquals(6_000L, resolveHeartbeatFrameWaitMs(isInteractive = true))

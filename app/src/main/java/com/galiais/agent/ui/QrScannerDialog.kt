@@ -203,7 +203,7 @@ private class Camera2QrController(
             delivered.set(false)
             gen = ++sessionGen
 
-            val bgThread = HandlerThread("solbraid-qr-cam").apply { start() }
+            val bgThread = HandlerThread("galiais-qr-cam").apply { start() }
             thread = bgThread
             bgHandler = Handler(bgThread.looper)
             handler = bgHandler

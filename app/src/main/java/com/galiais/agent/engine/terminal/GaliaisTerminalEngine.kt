@@ -42,12 +42,12 @@ class TerminalRenderSnapshot(
 )
 
 /**
- * Solbraid 100% 纯 Kotlin 自研终端引擎：
+ * Galiais 100% 纯 Kotlin 自研终端引擎：
  * - 零 JNI、零 WebView、零第三方终端库；
  * - 封装 VT500 状态机、双屏环形缓冲、标准 xterm/VT 输入编码、SGR 1006 鼠标协议与括号粘贴；
  * - 向外暴露低开销 `frameVersion` StateFlow 驱动 Compose Canvas 按需重绘。
  */
-class SolbraidTerminalEngine(
+class GaliaisTerminalEngine(
     initialCols: Int = 80,
     initialRows: Int = 24,
     onSendInput: (ByteArray) -> Unit = {},

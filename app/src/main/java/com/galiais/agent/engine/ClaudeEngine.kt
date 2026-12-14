@@ -1777,7 +1777,7 @@ class ClaudeEngine(
         val caps = key?.let { repo.state(it)?.claudeCapabilities }.orEmpty()
         val refuseIfBusy = caps.isEmpty() || "reload_plugins_refuse_if_busy_v1" in caps
         val params = jsonOf("holdOnCacheImpact" to holdOnCacheImpact, "refuseIfBusy" to refuseIfBusy)
-        if (key != null && key.id in connected) params.put("sessionId", key.id)
+        if (key != null) params.put("sessionId", key.id)
         val res = call("session/reloadPlugins", params)
         val impact = res.optJSONObject("cache_impact")
         return PluginReloadResult(
@@ -1791,10 +1791,38 @@ class ClaudeEngine(
         )
     }
 
-    suspend fun reloadSkills(key: ConversationKey? = null) {
+    internal suspend fun reloadTools(key: ConversationKey, expected: Set<String>): String {
+        ensureOpen(key)
+        val plugins = reloadPlugins(key, holdOnCacheImpact = false)
+        check(!plugins.held && plugins.errorCount == 0) { "插件未能全部重载，请检查配置" }
+        val applied = call("mcp/reload", jsonOf("sessionId" to key.id))
+        check(applied.optJSONArray("servers") != null) { "无法确认 MCP 重载结果" }
+        return verifyTools(key, expected + applied.arr("servers").strings())
+    }
+
+    internal suspend fun verifyTools(key: ConversationKey, expected: Set<String>): String {
+        ensureOpen(key)
+        val skills = readReloadedSkills(key)
+        var servers = mcpServers(key)
+        for (attempt in 1..5) {
+            if (servers.none { it.status == "pending" || it.status == "starting" } &&
+                servers.map { it.name }.containsAll(expected)) break
+            kotlinx.coroutines.delay(200L * attempt)
+            servers = mcpServers(key)
+        }
+        check(isConnected(key)) { "会话已断开" }
+        return verifiedMcpSummary(servers, expected) + "、$skills 项技能"
+    }
+
+    private suspend fun readReloadedSkills(key: ConversationKey?): Int {
         val params = jsonOf()
-        if (key != null && key.id in connected) params.put("sessionId", key.id)
-        call("session/reloadSkills", params)
+        if (key != null) params.put("sessionId", key.id)
+        val result = call("session/reloadSkills", params)
+        return result.optJSONArray("skills")?.length() ?: error("未收到 Claude 技能列表")
+    }
+
+    suspend fun reloadSkills(key: ConversationKey? = null) {
+        readReloadedSkills(key)
     }
 
     suspend fun reloadOutputStyles(key: ConversationKey? = null): List<String> {
@@ -1856,8 +1884,10 @@ class ClaudeEngine(
     }
 
     suspend fun mcpServers(key: ConversationKey? = null): List<McpServerSummary> {
-        val params = if (key != null && key.id in connected) jsonOf("sessionId" to key.id) else jsonOf()
-        return call("mcp/list", params).arr("servers").objects().map { s ->
+        val params = if (key != null) jsonOf("sessionId" to key.id) else jsonOf()
+        val result = call("mcp/list", params)
+        check(result.optJSONArray("servers") != null) { "未收到 Claude MCP 列表" }
+        return result.arr("servers").objects().map { s ->
             val tools = s.optJSONArray("tools")?.length() ?: 0
             val status = s.optString("status", "unknown")
             McpServerSummary(
@@ -2721,7 +2751,7 @@ class ClaudeEngine(
             }
             "result" -> {
                 val sawInterruptMarker = if (live) turnSawUserInterruptMarker.remove(key.id) else false
-                val isInterrupted = message.optBoolean("solbraidInterrupted") ||
+                val isInterrupted = message.optBoolean("galiaisInterrupted") ||
                     message.optString("subtype").contains("interrupt", ignoreCase = true) ||
                     message.optString("subtype").contains("cancel", ignoreCase = true) ||
                     (live && (userInterruptedSessions.contains(key.id) || sawInterruptMarker))
@@ -3593,7 +3623,9 @@ class ClaudeEngine(
     fun respondDelegation(id: Any, text: String, success: Boolean) =
         runtime.respond(kind, id, jsonOf("behavior" to if (success) "completed" else "failed", "text" to text))
 
-    override fun reset() {
+    override fun reset() = resetConnection(restarting = false)
+
+    internal fun resetConnection(restarting: Boolean) {
         pendingSubmits.values.forEach { it.requestCancel() }
         networkRetryJobs.values.toList().forEach { it.cancel() }
         networkRetryJobs.clear()
@@ -3601,8 +3633,10 @@ class ClaudeEngine(
         userInterruptedSessions.clear()
         turnSawUserInterruptMarker.clear()
         awaitingFirstResult.clear()
-        newSessions.clear()
-        brandNewLocalSessions.clear()
+        if (!restarting) {
+            newSessions.clear()
+            brandNewLocalSessions.clear()
+        }
         connected.clear(); modelCatalogs.clear(); streaming.clear(); dialogRequests.clear(); commandStartedAt.clear(); sessionCumulativeTokens.clear()
         msgStartedAt.clear(); msgFirstTokenAt.clear(); msgLastTokenAt.clear(); msgTimingById.clear(); turnBilledMsgIds.clear()
         turnTtftSum.clear(); turnTtftCount.clear(); turnGenMsSum.clear()

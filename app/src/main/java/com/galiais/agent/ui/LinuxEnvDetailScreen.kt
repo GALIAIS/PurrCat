@@ -54,10 +54,17 @@ fun LinuxEnvDetailScreen(
     val envStates by app.linuxEnvs.states.collectAsState()
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboard.current
-    val persisted = remember(settings.linuxEnvs, envId) { app.linuxEnvs.getEnv(envId) }
+    val persisted = settings.linuxEnv(envId)
+    if (persisted == null) {
+        androidx.compose.runtime.LaunchedEffect(envId) { onBack() }
+        return
+    }
     val runtimeState = envStates[envId]
 
-    var draft by remember(persisted) { mutableStateOf(persisted) }
+    var draft by remember(envId) { mutableStateOf(persisted) }
+    androidx.compose.runtime.LaunchedEffect(persisted.isDefault) {
+        if (draft.isDefault != persisted.isDefault) draft = draft.copy(isDefault = persisted.isDefault)
+    }
     var tab by remember { mutableIntStateOf(0) }
     var pkgInput by remember { mutableStateOf("") }
     var pkgOutput by remember { mutableStateOf("") }
@@ -68,21 +75,27 @@ fun LinuxEnvDetailScreen(
     var newSvcName by remember { mutableStateOf("") }
     var newSvcCmd by remember { mutableStateOf("") }
     var confirmDelete by remember { mutableStateOf(false) }
-    var customDevText by remember(persisted) { mutableStateOf(persisted.devices.customDevNodes.joinToString("\n")) }
-    var hostsText by remember(persisted) { mutableStateOf(persisted.network.hostsEntries.joinToString("\n")) }
-    var dnsText by remember(persisted) { mutableStateOf(persisted.network.dnsServers.joinToString(", ")) }
-    var envVarsText by remember(persisted) { mutableStateOf(persisted.distroOps.envVars.entries.joinToString("\n") { "${it.key}=${it.value}" }) }
-    var prootArgsText by remember(persisted) { mutableStateOf(persisted.tuning.prootExtraArgs.joinToString("\n")) }
+    var customDevText by remember(envId) { mutableStateOf(persisted.devices.customDevNodes.joinToString("\n")) }
+    var hostsText by remember(envId) { mutableStateOf(persisted.network.hostsEntries.joinToString("\n")) }
+    var dnsText by remember(envId) { mutableStateOf(persisted.network.dnsServers.joinToString(", ")) }
+    var envVarsText by remember(envId) { mutableStateOf(persisted.distroOps.envVars.entries.joinToString("\n") { "${it.key}=${it.value}" }) }
+    var prootArgsText by remember(envId) { mutableStateOf(persisted.tuning.prootExtraArgs.joinToString("\n")) }
 
-    fun saveAll() {
+    fun applyDraft(): Boolean {
         if (!linuxLoginName.matches(draft.tuning.defaultUser)) {
             app.conversations.notify(linuxLoginHint)
-            return
+            return false
         }
         val envMap = linkedMapOf<String, String>()
         envVarsText.lineSequence().forEach { line ->
             val i = line.indexOf('=')
-            if (i > 0) envMap[line.substring(0, i).trim()] = line.substring(i + 1).trim()
+            if (line.isBlank()) return@forEach
+            val key = line.substringBefore('=').trim()
+            if (i <= 0 || !Regex("[A-Za-z_][A-Za-z0-9_]*").matches(key) || key.startsWith("GALIAIS_") || key in envMap) {
+                app.conversations.notify("请检查环境变量名和重复项")
+                return false
+            }
+            envMap[key] = line.substring(i + 1)
         }
         val merged = draft.copy(
             network = draft.network.copy(
@@ -99,9 +112,13 @@ fun LinuxEnvDetailScreen(
         )
         draft = runCatching { app.linuxEnvs.saveEnvConfig(merged) }.getOrElse {
             app.conversations.notify(it.message ?: "保存失败")
-            return
+            return false
         }
-        app.conversations.notify("已保存 ${draft.name}")
+        return true
+    }
+
+    fun saveAll() {
+        if (applyDraft()) app.conversations.notify("已保存 ${draft.name}")
     }
 
     val tabOptions = remember {
@@ -171,7 +188,7 @@ fun LinuxEnvDetailScreen(
                             onNewGuest = { newMountGuest = it },
                             newRo = newMountRo,
                             onNewRo = { newMountRo = it },
-                            onDraftChange = { draft = it; if (linuxLoginName.matches(it.tuning.defaultUser)) runCatching { app.linuxEnvs.saveEnvConfig(it) }.onFailure { e -> app.conversations.notify(e.message ?: "保存失败") } },
+                            onDraftChange = { draft = it },
                         )
                         2 -> LinuxEnvNetworkTab(
                             draft = draft,
@@ -181,8 +198,7 @@ fun LinuxEnvDetailScreen(
                             onHostsText = { hostsText = it },
                             onDraftChange = { draft = it },
                             onApply = {
-                                saveAll()
-                                if (linuxLoginName.matches(draft.tuning.defaultUser)) scope.launch {
+                                if (applyDraft()) scope.launch {
                                     runCatching { app.linuxEnvs.applyNetworkConfig(draft.id) }
                                         .onSuccess { app.conversations.notify("已写入网络配置") }
                                         .onFailure { app.conversations.notify("应用失败：${it.message}") }
@@ -233,7 +249,6 @@ fun LinuxEnvDetailScreen(
                 confirmDelete = false
                 scope.launch {
                     runCatching { app.linuxEnvs.deleteEnv(draft.id) }
-                        .onSuccess { onBack() }
                         .onFailure { app.conversations.notify("删除失败：${it.message}") }
                 }
             },
@@ -256,7 +271,29 @@ private fun LinuxEnvOverviewTab(
     onRequestDelete: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    val snapshots = remember(draft.id) { app.linuxEnvs.listSnapshots(draft.id) }
+    var snapshotRevision by remember(draft.id) { mutableIntStateOf(0) }
+    var snapshots by remember(draft.id) { mutableStateOf(emptyList<java.io.File>()) }
+    var pendingRestore by remember(draft.id) { mutableStateOf<java.io.File?>(null) }
+    val activeTask by app.linuxEnvs.activeTask.collectAsState()
+    androidx.compose.runtime.LaunchedEffect(draft.id, activeTask, snapshotRevision) {
+        if (activeTask == null) snapshots = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            app.linuxEnvs.listSnapshots(draft.id)
+        }
+    }
+    pendingRestore?.let { file ->
+        GaliaisConfirmDialog(
+            title = "恢复快照",
+            message = "将停止 ${draft.name} 并替换当前文件。未备份的改动会丢失。",
+            confirmText = "恢复", danger = true, onDismiss = { pendingRestore = null },
+            onConfirm = {
+                pendingRestore = null
+                scope.launch {
+                    runCatching { app.linuxEnvs.restoreSnapshot(draft.id, file) }
+                        .onFailure { app.conversations.notify(it.message ?: "快照恢复失败") }
+                }
+            },
+        )
+    }
     val backendLabel = if (draft.backend == RUNTIME_MODE_PROOT) "免 Root PRoot" else "Root chroot"
 
     CrispCard {
@@ -373,24 +410,34 @@ private fun LinuxEnvOverviewTab(
     SectionLabel("休眠与自动备份")
     CrispCard {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            GaliaisTextField(
-                value = draft.idleSleepMinutes.toString(),
-                onValueChange = { onDraftChange(draft.copy(idleSleepMinutes = it.toIntOrNull() ?: 0)) },
-                label = { Text("闲置休眠时长") },
-                placeholder = { Text("单位分钟，填 0 保持常驻") },
-                singleLine = true,
-                shape = D.fieldShape,
-                colors = galiaisTextFieldColors(),
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Hairline()
+            if (!draft.isPrimaryDefault) {
+                GaliaisTextField(
+                    value = draft.idleSleepMinutes.toString(),
+                    onValueChange = { onDraftChange(draft.copy(idleSleepMinutes = it.toIntOrNull() ?: 0)) },
+                    label = { Text("闲置休眠时长") },
+                    placeholder = { Text("单位分钟，填 0 保持常驻") },
+                    singleLine = true,
+                    shape = D.fieldShape,
+                    colors = galiaisTextFieldColors(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Hairline()
+            }
             SettingsToggleRow(
                 title = "定时自动快照备份",
-                subtitle = "按周期导出压缩快照，超额时自动淘汰最旧备份",
+                subtitle = "应用运行期间按周期检查，超过保留份数后移除最旧快照",
                 checked = draft.backup.enabled,
                 onCheckedChange = { onDraftChange(draft.copy(backup = draft.backup.copy(enabled = it))) },
             )
             if (draft.backup.enabled) {
+                SettingsToggleRow(
+                    title = "仅充电时备份", subtitle = "未充电时顺延", checked = draft.backup.chargingOnly,
+                    onCheckedChange = { onDraftChange(draft.copy(backup = draft.backup.copy(chargingOnly = it))) },
+                )
+                SettingsToggleRow(
+                    title = "仅连接 Wi-Fi 时备份", subtitle = "未连接时顺延", checked = draft.backup.wifiOnly,
+                    onCheckedChange = { onDraftChange(draft.copy(backup = draft.backup.copy(wifiOnly = it))) },
+                )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     GaliaisTextField(value = draft.backup.intervalHours.toString(), onValueChange = { onDraftChange(draft.copy(backup = draft.backup.copy(intervalHours = it.toIntOrNull() ?: 24))) }, label = { Text("间隔小时") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.weight(1f))
                     GaliaisTextField(value = draft.backup.maxKeep.toString(), onValueChange = { onDraftChange(draft.copy(backup = draft.backup.copy(maxKeep = it.toIntOrNull() ?: 3))) }, label = { Text("保留份数") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.weight(1f))
@@ -400,7 +447,7 @@ private fun LinuxEnvOverviewTab(
                 PrimaryPillButton(
                     text = "导出快照",
                     icon = GaliaisIcons.Download,
-                    onClick = { scope.launch { runCatching { app.linuxEnvs.exportSnapshot(draft.id) }.onFailure { app.conversations.notify("导出失败：${it.message}") } } },
+                    onClick = { scope.launch { runCatching { app.linuxEnvs.exportSnapshot(draft.id) }.onSuccess { snapshotRevision++ }.onFailure { app.conversations.notify("导出失败：${it.message}") } } },
                     modifier = Modifier.weight(1f),
                 )
                 SecondaryPillButton(text = "复制配方", icon = GaliaisIcons.Share, onClick = onCopyRecipe)
@@ -415,7 +462,7 @@ private fun LinuxEnvOverviewTab(
                         }
                         if (!draft.isPrimaryDefault) {
                             CompactActionButton(text = "恢复", tonal = true, onClick = {
-                                scope.launch { runCatching { app.linuxEnvs.restoreSnapshot(draft.id, file) }.onFailure { app.conversations.notify("恢复失败：${it.message}") } }
+                                pendingRestore = file
                             })
                         }
                     }
@@ -600,7 +647,7 @@ private fun LinuxEnvNetworkTab(
             Hairline()
             SettingsToggleRow(
                 title = "独立 SSHD 服务",
-                subtitle = "为该环境分配独立端口，便于桌面 IDE 远程直连",
+                subtitle = "应用后仅监听本机，使用 SSH 公钥登录。请预先配置授权公钥和主机密钥。",
                 checked = draft.network.sshdEnabled,
                 onCheckedChange = { onDraftChange(draft.copy(network = draft.network.copy(sshdEnabled = it))) },
             )
@@ -701,7 +748,7 @@ private fun LinuxEnvKernelTab(
                 Hairline()
                 SettingsToggleRow("关闭 Seccomp 加速", "设置 PROOT_NO_SECCOMP=1 以兼容部分旧内核", draft.tuning.prootNoSeccomp, onCheckedChange = { onDraftChange(draft.copy(tuning = draft.tuning.copy(prootNoSeccomp = it))) })
                 Hairline()
-                GaliaisTextField(value = draft.tuning.prootKernelRelease, onValueChange = { onDraftChange(draft.copy(tuning = draft.tuning.copy(prootKernelRelease = it))) }, label = { Text("内核版本标识") }, placeholder = { Text("如 6.6.0-solbraid，留空沿用宿主") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.fillMaxWidth())
+                GaliaisTextField(value = draft.tuning.prootKernelRelease, onValueChange = { onDraftChange(draft.copy(tuning = draft.tuning.copy(prootKernelRelease = it))) }, label = { Text("内核版本标识") }, placeholder = { Text("如 6.6.0-galiais，留空沿用宿主") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.fillMaxWidth())
                 GaliaisTextField(value = prootArgsText, onValueChange = onProotArgsText, label = { Text("附加命令行参数") }, placeholder = { Text("每行一个 PRoot 参数") }, minLines = 2, maxLines = 5, shape = D.fieldShape, colors = galiaisTextFieldColors(), textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth())
             }
         }
@@ -733,10 +780,7 @@ private fun LinuxEnvDistroOpsTab(
     val pm = LinuxDistroCatalog.pkgManagerFor(draft.distroId)
     fun saveServices(next: LinuxEnvConfig) {
         onDraftChange(next)
-        if (linuxLoginName.matches(next.tuning.defaultUser)) {
-            runCatching { app.linuxEnvs.saveEnvConfig(next) }
-                .onFailure { app.conversations.notify(it.message ?: "保存失败") }
-        }
+        onSave()
     }
 
     SectionHeader(title = "软件源与包管理 · $pm") {
@@ -746,7 +790,8 @@ private fun LinuxEnvDistroOpsTab(
             onClick = {
                 scope.launch {
                     runCatching { app.linuxEnvs.detectDistro(draft.id) }
-                        .onSuccess { info -> app.conversations.notify("当前发行版：${info.optString("prettyName", draft.distroLabel)}") }
+                        .onSuccess { info -> app.conversations.notify("当前发行版 ${info.optString("prettyName", draft.distroLabel)}") }
+                        .onFailure { app.conversations.notify(it.message ?: "检测失败") }
                 }
             },
         )
@@ -783,8 +828,13 @@ private fun LinuxEnvDistroOpsTab(
                             scope.launch {
                                 onPkgOutput("正在执行 $pm $act…")
                                 val pkgs = pkgInput.split(" ", ",").map { it.trim() }.filter { it.isNotEmpty() }
-                                val res = runCatching { app.linuxEnvs.pkgExec(draft.id, act, pkgs) }.getOrNull()
-                                onPkgOutput(res?.let { "${it.optString("stdout")}\n${it.optString("stderr")}".trim() } ?: "执行失败")
+                                runCatching { app.linuxEnvs.pkgExec(draft.id, act, pkgs) }
+                                    .onSuccess { result ->
+                                        val status = if (result.optBoolean("ok")) "执行完成" else "执行失败，退出码 ${result.optInt("code")}"
+                                        val output = "${result.optString("stdout")}\n${result.optString("stderr")}".trim()
+                                        onPkgOutput("$output\n$status".trim())
+                                    }
+                                    .onFailure { onPkgOutput(it.message ?: "软件包操作失败") }
                             }
                         },
                     )
@@ -819,27 +869,55 @@ private fun LinuxEnvDistroOpsTab(
                 text = "添加服务",
                 enabled = newSvcName.isNotBlank() && newSvcCmd.isNotBlank(),
                 onClick = {
-                    val next = draft.copy(distroOps = draft.distroOps.copy(services = draft.distroOps.services + LinuxManagedService(name = newSvcName.trim(), command = newSvcCmd.trim())))
+                    val next = draft.copy(distroOps = draft.distroOps.copy(services = draft.distroOps.services + LinuxManagedService(name = newSvcName.trim(), command = newSvcCmd.trim(), cwd = "/home/${draft.tuning.defaultUser}")))
                     saveServices(next); onNewSvcName(""); onNewSvcCmd("")
                 },
                 modifier = Modifier.fillMaxWidth(),
             )
             draft.distroOps.services.forEach { svc ->
                 Hairline()
+                if (!draft.isPrimaryDefault) {
+                    SettingsToggleRow(
+                        title = "随环境启动 ${svc.name}", subtitle = "下次启动环境时生效", checked = svc.autoStart,
+                        onCheckedChange = { selected ->
+                            val next = draft.distroOps.services.map { if (it.id == svc.id) it.copy(autoStart = selected) else it }
+                            saveServices(draft.copy(distroOps = draft.distroOps.copy(services = next)))
+                        },
+                    )
+                }
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(svc.name, style = SolTheme.typography.titleSmall, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(svc.command, style = SolTheme.typography.bodySmall.copy(fontFamily = Mono), color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     CompactActionButton(text = "启动", tonal = true, onClick = {
-                        scope.launch { runCatching { app.linuxEnvs.startService(draft.id, svc); app.conversations.notify("已启动 ${svc.name}") } }
+                        scope.launch {
+                            runCatching { app.linuxEnvs.startService(draft.id, svc) }
+                                .onSuccess { app.conversations.notify("已启动 ${svc.name}") }
+                                .onFailure { app.conversations.notify(it.message ?: "服务启动失败") }
+                        }
+                    })
+                    CompactActionButton(text = "停止", onClick = {
+                        scope.launch {
+                            runCatching { app.linuxEnvs.stopService(draft.id, svc.id) }
+                                .onSuccess { app.conversations.notify("已停止 ${svc.name}") }
+                                .onFailure { app.conversations.notify(it.message ?: "服务停止失败") }
+                        }
                     })
                     CompactActionButton(text = "日志", onClick = {
-                        scope.launch { onSvcLogText(runCatching { app.linuxEnvs.readServiceLogs(draft.id, svc.id) }.getOrDefault("暂无日志")) }
+                        scope.launch { onSvcLogText(runCatching { app.linuxEnvs.readServiceLogs(draft.id, svc.id) }.getOrElse { it.message ?: "日志读取失败" }.ifBlank { "暂无日志" }) }
                     })
                     IconButton(onClick = {
-                        val next = draft.copy(distroOps = draft.distroOps.copy(services = draft.distroOps.services.filterNot { it.id == svc.id }))
-                        saveServices(next)
+                        scope.launch {
+                            runCatching { app.linuxEnvs.stopService(draft.id, svc.id) }
+                                .onSuccess {
+                                    val latest = app.linuxEnvs.getEnv(draft.id)
+                                    saveServices(draft.copy(distroOps = draft.distroOps.copy(
+                                        services = latest.distroOps.services.filterNot { it.id == svc.id },
+                                    )))
+                                }
+                                .onFailure { app.conversations.notify(it.message ?: "服务停止失败") }
+                        }
                     }, modifier = Modifier.size(34.dp)) {
                         SolIcon(GaliaisIcons.Trash, contentDescription = "删除服务", tint = G.danger, modifier = Modifier.size(17.dp))
                     }

@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // PurrCat 原生宿主控制 CLI（零常驻子进程、毫秒级冷启、无 MCP 3m/60s 超时截断）。
 // 通过受保护 Unix Socket (~/.galiais/run/plugin-ctl.sock) 直连 agent-hub 统一控制总线。
+import {legacyName} from "./agent-migration.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import {fileURLToPath} from "node:url";
-import {callHostControl} from "./solbraid-ctl-client.mjs";
+import {ACTION_TIMEOUT_MS, MOBILE_HOST_USAGE, callHostControl} from "./galiais-ctl-client.mjs";
 import {assertNoSecretInArgv} from "./security-policy.mjs";
 
 const DELEGATE_READ_ACTIONS = new Set(["delegateList", "delegateStatus", "delegateWait"]);
@@ -13,25 +14,29 @@ const DELEGATE_READ_SUBS = new Set(["list", "status", "wait"]);
 const USAGE = `PurrCat 宿主控制命令
 
 用法：
-  solbraid health
-  solbraid delegate <run|start|wait|status|list|cancel> [选项]
+  galiais health
+  galiais actions
+  galiais delegate <run|start|wait|status|list|cancel> [选项]
       --agent <codex|claude|antigravity|inherit>  目标/筛选子代理
       --task <text> | --task-file <path> | --stdin  任务内容
-      --model <id> --effort <low|medium|high|xhigh|max|ultra> --service-tier <priority|ultrafast|flex>
+      --model <id> --effort <low|medium|high|xhigh|max|ultra|persistent> --service-tier <priority|ultrafast|flex>
+      persistent 仅适用于支持该档位的 Codex 模型
       --desc <标题> --resume <sessionId> --cwd <目录>
       --job <jobId> --timeout <秒，0=无上限> --mine --raw
-  solbraid session <list|read> [<solbraid://session/engine/id>] [选项]
+  galiais session <list|read> [<galiais://session/engine/id>] [选项]
       --agent <antigravity|codex|claude|...>  筛选/指定引擎
       --tail <N> | --offset <N> --limit <N>   消息范围，默认 --tail 24
       --max-chars <N> --query <关键词> --include-tools --include-thoughts --raw
-  solbraid self-build <status|build|apply|build-and-apply|rollback|cleanup> [--variant debug|release] [--apk <path>] [--skip-tests]
-  solbraid plugin <list|read|scaffold|validate|apply|reload|test|logs|snapshots|rollback|install-deps|test-sdui|test-driver|studio-override> [--json '{...}'|--json-file <path>|--stdin]
-  solbraid mobile <status|screenshot|ui-tree|tap|swipe|type|key|app|clipboard|device|intent|notification|files|host> [--json '{...}']
-  solbraid pc <hosts|screenshot|ui-tree|window|mouse|keyboard|shell|process|system|files|clipboard|browser|wake> [--json '{...}']
-  solbraid toolchain|deps|compile [--json '{...}']
-  solbraid file <read|edit|create|search|revert> [--json '{...}']
-  solbraid job <start|wait|status|list> [<action>] [--job <jobId>] [--json '{...}'] [--timeout <秒，0=无上限>]
-  solbraid call <action> [--json '{...}' | --json-file <path> | --stdin] [--timeout <秒>] [--raw]
+  galiais self-build <status|build|apply|build-and-apply|rollback|cleanup> [--variant debug|release] [--apk <path>] [--skip-tests]
+  galiais plugin <list|read|scaffold|validate|apply|reload|test|logs|snapshots|rollback|install-deps|test-sdui|test-driver|studio-override> [--json '{...}'|--json-file <path>|--stdin]
+  galiais mobile <status|screenshot|ui-tree|tap|swipe|type|key|app|clipboard|device|intent|notification|files|host> [--json '{...}']
+      ${MOBILE_HOST_USAGE}
+      Root 驱动可直接运行 Android Root 命令。Shizuku 使用授权 UID，Linux 权限独立。
+  galiais pc <hosts|screenshot|ui-tree|window|mouse|keyboard|shell|process|system|files|clipboard|browser|wake> [--json '{...}']
+  galiais toolchain|deps|compile [--json '{...}']
+  galiais file <read|edit|create|search|revert> [--json '{...}']
+  galiais job <start|wait|status|list> [<action>] [--job <jobId>] [--json '{...}'] [--timeout <秒，0=无上限>]
+  galiais call <action> [--json '{...}' | --json-file <path> | --stdin] [--timeout <秒>] [--raw]
 `;
 
 async function readAllStdin() {
@@ -149,7 +154,7 @@ const FILE_SUB_MAP = Object.freeze({
   revert: "fileRevert",
 });
 
-function emitOutput(reply, rawMode) {
+function emitOutput(reply, rawMode, action) {
   if (reply?.ok) {
     if (rawMode && typeof reply.data?.text === "string") {
       process.stdout.write(reply.data.text + (reply.data.text.endsWith("\n") ? "" : "\n"));
@@ -158,14 +163,14 @@ function emitOutput(reply, rawMode) {
     } else {
       process.stdout.write(JSON.stringify(reply.data ?? {ok: true}, null, 2) + "\n");
     }
-    return 0;
+    return action === "mobileHost" && reply.data?.ok === false ? 1 : 0;
   }
   const errObj = {ok: false, error: reply?.error || "执行失败", ...(reply?.data !== undefined ? {details: reply.data} : {})};
   process.stdout.write(JSON.stringify(errObj, null, 2) + "\n");
   return 1;
 }
 
-export async function runSolbraidCli(argv = process.argv.slice(2), env = process.env) {
+export async function runGaliaisCli(argv = process.argv.slice(2), env = process.env) {
   assertNoSecretInArgv(argv);
   const {flags, positional} = parseFlags(argv);
   const group = String(positional[0] || "").trim().toLowerCase();
@@ -184,6 +189,9 @@ export async function runSolbraidCli(argv = process.argv.slice(2), env = process
     stripInlineImage: true,
   };
 
+  if (group === "actions") {
+    return emitOutput({ok: true, data: {actions: Object.keys(ACTION_TIMEOUT_MS).sort()}}, false);
+  }
   if (group === "health") {
     const reply = await callHostControl("hostHealth", {}, callOpts);
     return emitOutput(reply, rawMode);
@@ -197,7 +205,7 @@ export async function runSolbraidCli(argv = process.argv.slice(2), env = process
     }
     if (sub === "status" || sub === "wait") {
       const jobId = String(flags.job || positional[2] || payload.jobId || "").trim();
-      if (!jobId) throw new Error(`用法：solbraid job ${sub} --job <jobId>`);
+      if (!jobId) throw new Error(`用法：galiais job ${sub} --job <jobId>`);
       const params = {...payload, jobId};
       if (sub === "wait" && timeoutSec !== undefined && Number.isFinite(timeoutSec) && timeoutSec >= 0) {
         params.timeoutSec = timeoutSec;
@@ -207,8 +215,8 @@ export async function runSolbraidCli(argv = process.argv.slice(2), env = process
     }
     if (sub === "start") {
       const targetAction = String(positional[2] || flags.action || payload.action || "").trim();
-      if (!targetAction) throw new Error("用法：solbraid job start <action> [--json '{...}']");
-      if (targetAction.startsWith("delegate") && !DELEGATE_READ_ACTIONS.has(targetAction) && env.SOLBRAID_DELEGATE_DISABLED === "1") {
+      if (!targetAction) throw new Error("用法：galiais job start <action> [--json '{...}']");
+      if (targetAction.startsWith("delegate") && !DELEGATE_READ_ACTIONS.has(targetAction) && env.GALIAIS_DELEGATE_DISABLED === "1") {
         return emitOutput({ok: false, error: "当前会话未开启跨 Agent 委派权限"}, rawMode);
       }
       let targetParams;
@@ -218,8 +226,8 @@ export async function runSolbraidCli(argv = process.argv.slice(2), env = process
         targetParams = {...payload};
         delete targetParams.action;
       }
-      if (targetAction.startsWith("delegate") && !targetParams.delegateToken && env.SOLBRAID_DELEGATE_TOKEN) {
-        targetParams.delegateToken = env.SOLBRAID_DELEGATE_TOKEN;
+      if (targetAction.startsWith("delegate") && !targetParams.delegateToken && env.GALIAIS_DELEGATE_TOKEN) {
+        targetParams.delegateToken = env.GALIAIS_DELEGATE_TOKEN;
       }
       return emitOutput(await callHostControl("jobStart", {action: targetAction, params: targetParams}, callOpts), rawMode);
     }
@@ -228,28 +236,28 @@ export async function runSolbraidCli(argv = process.argv.slice(2), env = process
 
   if (group === "call") {
     const action = String(positional[1] || "").trim();
-    if (!action) throw new Error("用法：solbraid call <action> [--json '{...}']");
-    if (action.startsWith("delegate") && !DELEGATE_READ_ACTIONS.has(action) && env.SOLBRAID_DELEGATE_DISABLED === "1") {
+    if (!action) throw new Error("用法：galiais call <action> [--json '{...}']");
+    if (action.startsWith("delegate") && !DELEGATE_READ_ACTIONS.has(action) && env.GALIAIS_DELEGATE_DISABLED === "1") {
       return emitOutput({ok: false, error: "当前会话未开启跨 Agent 委派权限"}, rawMode);
     }
     const payload = await parseJsonPayload(flags);
-    if (action.startsWith("delegate") && !payload.delegateToken && env.SOLBRAID_DELEGATE_TOKEN) {
-      payload.delegateToken = env.SOLBRAID_DELEGATE_TOKEN;
+    if (action.startsWith("delegate") && !payload.delegateToken && env.GALIAIS_DELEGATE_TOKEN) {
+      payload.delegateToken = env.GALIAIS_DELEGATE_TOKEN;
     }
     const reply = await callHostControl(action, payload, callOpts);
-    return emitOutput(reply, rawMode);
+    return emitOutput(reply, rawMode, action);
   }
 
   if (group === "delegate") {
     const sub = String(positional[1] || "run").trim().toLowerCase();
     // 仅拦截发起/变更委派；允许任意会话与子代理跨会话只读查询（list / status / wait）
-    if (!DELEGATE_READ_SUBS.has(sub) && env.SOLBRAID_DELEGATE_DISABLED === "1") {
+    if (!DELEGATE_READ_SUBS.has(sub) && env.GALIAIS_DELEGATE_DISABLED === "1") {
       return emitOutput({ok: false, error: "当前会话未开启跨 Agent 委派权限"}, rawMode);
     }
     const isTaskSub = sub === "start" || sub === "run";
     const basePayload = await parseJsonPayload(flags, {allowStdin: !isTaskSub});
-    if (!basePayload.delegateToken && env.SOLBRAID_DELEGATE_TOKEN) {
-      basePayload.delegateToken = env.SOLBRAID_DELEGATE_TOKEN;
+    if (!basePayload.delegateToken && env.GALIAIS_DELEGATE_TOKEN) {
+      basePayload.delegateToken = env.GALIAIS_DELEGATE_TOKEN;
     }
     if (sub === "list") {
       const listParams = {
@@ -263,7 +271,7 @@ export async function runSolbraidCli(argv = process.argv.slice(2), env = process
     }
     if (sub === "status" || sub === "wait" || sub === "cancel") {
       const jobId = String(flags.job || positional[2] || basePayload.jobId || "").trim();
-      if (!jobId) throw new Error(`用法：solbraid delegate ${sub} --job <jobId>`);
+      if (!jobId) throw new Error(`用法：galiais delegate ${sub} --job <jobId>`);
       const params = {...basePayload, jobId};
       if (sub === "wait" && timeoutSec !== undefined && Number.isFinite(timeoutSec) && timeoutSec >= 0) {
         params.timeoutSec = timeoutSec;
@@ -281,7 +289,7 @@ export async function runSolbraidCli(argv = process.argv.slice(2), env = process
       if (!task && flags.stdin) {
         task = await readAllStdin();
       }
-      if (!task.trim()) throw new Error(`用法：solbraid delegate ${sub} --task <任务描述> [--agent codex|claude|antigravity]`);
+      if (!task.trim()) throw new Error(`用法：galiais delegate ${sub} --task <任务描述> [--agent codex|claude|antigravity]`);
       const params = {
         ...basePayload,
         task,
@@ -304,7 +312,8 @@ export async function runSolbraidCli(argv = process.argv.slice(2), env = process
 
   if (group === "session") {
     const rawSub = String(positional[1] || "list").trim();
-    const isDirectLink = /^solbraid:\/\/session\//i.test(rawSub);
+    const isDirectLink = /^(?:galiais:\/\/session|sb:\/\/s)\//i.test(rawSub) ||
+      rawSub.toLowerCase().startsWith(legacyName + "://session/");
     const sub = isDirectLink ? "read" : rawSub.toLowerCase();
     const payload = await parseJsonPayload(flags);
     if (sub === "list") {
@@ -319,7 +328,7 @@ export async function runSolbraidCli(argv = process.argv.slice(2), env = process
     }
     if (sub === "read") {
       const ref = String(isDirectLink ? rawSub : (flags.ref || flags.link || flags.id || positional[2] || payload.ref || payload.sessionId || "")).trim();
-      if (!ref) throw new Error("用法：solbraid session read <sb://s/agy/id | solbraid://session/engine/id | engine:id | id> [--tail N] [--offset N --limit N] [--query 关键词]");
+      if (!ref) throw new Error("用法：galiais session read <sb://s/agy/id | galiais://session/engine/id | engine:id | id> [--tail N] [--offset N --limit N] [--query 关键词]");
       const readParams = {
         ...payload,
         ref,
@@ -353,7 +362,7 @@ export async function runSolbraidCli(argv = process.argv.slice(2), env = process
       "build-and-apply": "build_and_apply",
       build_and_apply: "build_and_apply",
     };
-    const sbAction = actionMap[sub];
+    const sbAction = Object.hasOwn(actionMap, sub) ? actionMap[sub] : null;
     if (!sbAction) throw new Error(`未知 self-build 子命令：${sub}`);
     const params = {
       ...payload,
@@ -371,7 +380,7 @@ export async function runSolbraidCli(argv = process.argv.slice(2), env = process
 
   if (group === "plugin") {
     const sub = String(positional[1] || "list").trim().toLowerCase();
-    const action = PLUGIN_SUB_MAP[sub];
+    const action = Object.hasOwn(PLUGIN_SUB_MAP, sub) ? PLUGIN_SUB_MAP[sub] : null;
     if (!action) throw new Error(`未知 plugin 子命令：${sub}`);
     const payload = await parseJsonPayload(flags);
     if (flags.id && !payload.pluginId) payload.pluginId = String(flags.id);
@@ -379,37 +388,37 @@ export async function runSolbraidCli(argv = process.argv.slice(2), env = process
     if (flags["dry-run"]) payload.dryRun = true;
     if (flags["restore-builtin"]) payload.restoreBuiltin = true;
     const reply = await callHostControl(action, payload, callOpts);
-    return emitOutput(reply, rawMode);
+    return emitOutput(reply, rawMode, action);
   }
 
   if (group === "mobile") {
     const sub = String(positional[1] || "status").trim().toLowerCase();
-    const action = MOBILE_SUB_MAP[sub];
-    if (!action) throw new Error(`未知 mobile 子命令：${sub}`);
+    const action = Object.hasOwn(MOBILE_SUB_MAP, sub) ? MOBILE_SUB_MAP[sub] : null;
+    if (!action) throw new Error(`未知 mobile 子命令「${sub}」。${MOBILE_HOST_USAGE}运行 galiais --help 查看子命令。`);
     const payload = await parseJsonPayload(flags);
     const reply = await callHostControl(action, payload, callOpts);
-    return emitOutput(reply, rawMode);
+    return emitOutput(reply, rawMode, action);
   }
 
   if (group === "pc") {
     const sub = String(positional[1] || "hosts").trim().toLowerCase();
-    const action = PC_SUB_MAP[sub];
+    const action = Object.hasOwn(PC_SUB_MAP, sub) ? PC_SUB_MAP[sub] : null;
     if (!action) throw new Error(`未知 pc 子命令：${sub}`);
     const payload = await parseJsonPayload(flags);
     const reply = await callHostControl(action, payload, callOpts);
-    return emitOutput(reply, rawMode);
+    return emitOutput(reply, rawMode, action);
   }
 
   if (group === "file") {
     const sub = String(positional[1] || "").trim().toLowerCase();
-    const action = FILE_SUB_MAP[sub];
+    const action = Object.hasOwn(FILE_SUB_MAP, sub) ? FILE_SUB_MAP[sub] : null;
     if (!action) throw new Error(`未知 file 子命令：${sub}，支持 read | edit | create | search | revert`);
     const payload = await parseJsonPayload(flags);
     if (positional[2] && !payload.path) payload.path = String(positional[2]);
     if (flags.path && !payload.path) payload.path = String(flags.path);
     if (!payload.cwd) payload.cwd = process.cwd();
     const reply = await callHostControl(action, payload, callOpts);
-    return emitOutput(reply, rawMode);
+    return emitOutput(reply, rawMode, action);
   }
 
   if (group === "toolchain" || group === "toolchains" || group === "deps" || group === "compile") {
@@ -422,15 +431,15 @@ export async function runSolbraidCli(argv = process.argv.slice(2), env = process
     if (flags.dev) payload.dev = true;
     if (flags.refresh) payload.refresh = true;
     const reply = await callHostControl(action, payload, callOpts);
-    return emitOutput(reply, rawMode);
+    return emitOutput(reply, rawMode, action);
   }
 
-  throw new Error(`未知命令 ${group}，请运行 solbraid --help 查看用法`);
+  throw new Error(`未知命令 ${group}，请运行 galiais --help 查看用法`);
 }
 
 const isDirectMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (isDirectMain) {
-  runSolbraidCli().then(code => process.exit(code)).catch(err => {
+  runGaliaisCli().then(code => process.exit(code)).catch(err => {
     process.stdout.write(JSON.stringify({ok: false, error: err?.message || String(err)}, null, 2) + "\n");
     process.exit(1);
   });

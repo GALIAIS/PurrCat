@@ -35,14 +35,15 @@
         "runtime/components.json", "runtime/cli-*", "runtime/agent-hub.mjs", "runtime/*download*",
         "runtime/*install*", "runtime/*pi-*", "engine/Cli*", "engine/Agent*", "ui/Agent*", "ui/Cli*",
         "ui/SettingsEngine*", "tools/*component*", "tools/*cli*", ".github/scripts/*", "runtime/agent-*",
-        "runtime/solbraid-cli.mjs", "tools/prepare-antigravity.cjs"
+        "runtime/*-cli.mjs", "tools/prepare-antigravity.cjs", "tools/test-agent-config.mjs", "tools/test-agent-control.mjs",
+        "runtime/guest-mux.mjs", "runtime/profile-manager.mjs", "tools/test-agent-cloning-and-linux-envs.mjs"
       ],
       "jvm": [
-        "AgentFeedbackTest", "AgentControlCenterTest", "AgentParityModelTest", "AgentProfileAndLinuxEnvTest",
+        "AgentReloadTest", "AgentFeedbackTest", "AgentControlCenterTest", "AgentParityModelTest", "AgentProfileAndLinuxEnvTest",
         "AgentProtocolAdaptationTest", "PiAndUniversalParityTest", "AuditBatch1M1Test", "AuditBatch1M3Test",
         "AuditBatch1M4Test", "AuditBatch1M5Test", "AuditBatch1M6Test"
       ],
-      "device": ["AgentChooserTest", "OnDemandRuntimeTest", "AgentFeedbackDeviceTest"]
+      "device": ["CloneEnvironmentAcceptanceTest", "AgentReloadAcceptanceTest", "AgentChooserTest", "OnDemandRuntimeTest", "AgentFeedbackDeviceTest"]
     },
     "对话与委派": {
       "paths": [
@@ -60,7 +61,7 @@
       "jvm": [
         "ActivityStatusTest", "AsyncUserQuestionsTest", "ChatAgentsDrawerModelTest", "ChatComposerAndDraftTest",
         "ChatEntryPerfTest", "ChatFileLinksTest", "ChatInteractionSuiteTest", "ChatReadingLayoutTest",
-        "CodexCollaborationTest", "ConversationImagesTest", "ConversationListFilterTest",
+        "CodexCollaborationTest", "CodexGoalTest", "ConversationImagesTest", "ConversationListFilterTest",
         "ConversationRevertRetryEditTest", "DelegationConfigurationTest", "DelegationCoordinatorTest",
         "DelegationLaunchGuardsTest", "EffortLabelAndTimelineListTest", "ExecutionPlanLifecycleTest",
         "MessageImageGalleryMathTest", "PlanProgressTest", "StreamingLifecycleTest", "StreamingOutputTest",
@@ -70,8 +71,8 @@
       ],
       "device": [
         "ActivityRowsAcceptanceTest", "ActivityStatusAcceptanceTest", "AsyncQuestionAcceptanceTest",
-        "ChatAcceptanceTest", "ChatImageAcceptanceTest", "ChatTopEdgeTest", "ConversationForkTest",
-        "DelegationAcceptanceTest", "ReasoningEffortAcceptanceTest", "ToolDetailsAcceptanceTest",
+        "ChatAcceptanceTest", "ChatImageAcceptanceTest", "ChatTopEdgeTest", "CodexGoalTest", "ConversationForkTest",
+        "DelegationAcceptanceTest", "AgentReloadAcceptanceTest", "ProviderSwitchTest", "ReasoningEffortAcceptanceTest", "ToolDetailsAcceptanceTest",
         "ToolImagePreviewTest"
       ]
     },
@@ -114,7 +115,7 @@
       "device": [
         "AdaptiveAppearanceAcceptanceTest", "AtomicComponentsAcceptanceTest", "BackdropImportAcceptanceTest",
         "DesignSystemAcceptanceTest", "DesignV3AcceptanceTest", "GalleryFramesAcceptanceTest",
-        "MotionAcceptanceTest", "SectionSpacingTest", "YarnLauncherAcceptanceTest", "ChatTopEdgeTest"
+        "MotionAcceptanceTest", "PageMotionTest", "SectionSpacingTest", "YarnLauncherAcceptanceTest", "ChatTopEdgeTest"
       ]
     },
     "环境与终端": {
@@ -124,16 +125,16 @@
         "ui/*Environment*", "ui/Sftp*", "runtime/*.sh", "runtime/*vm-*", "runtime/*terminal*",
         "runtime/*toolchain*", "runtime/*ssh*", "LinuxRuntime.kt", "ManagedRootProcess.kt", "RootShell.kt",
         "Runtime*.kt", "VmNetworkBroker.kt", "engine/PortForwardManager.kt", "engine/ssh/*",
-        "engine/terminal/*", "runtime/android-network.c", "runtime/dev-tools-hub.mjs", "runtime/distro-ops.mjs",
-        "runtime/env-pty-*", "runtime/guest-mux.mjs", "runtime/oci-*", "runtime/project-deps-*",
+        "engine/terminal/*", "app/src/test/java/com/galiais/agent/*TerminalEngineTest.kt", "runtime/runtime-migration.sh", "runtime/android-network.c", "runtime/dev-tools-hub.mjs", "runtime/distro-ops.mjs",
+        "tools/test-agent-cloning-and-linux-envs.mjs", "runtime/env-pty-*", "runtime/guest-mux.mjs", "runtime/oci-*", "runtime/project-deps-*",
         "runtime/*-vm.cjs", "app/src/main/jniLibs/*", "tools/TOOLCHAIN_TESTING.md", "tools/qemu-x86_64/*"
       ],
       "jvm": [
-        "RuntimeKeepAliveTest", "NativeSshTerminalTest", "SshAndTerminalUiLogicTest",
-        "TerminalColorAndLayoutTest", "SolbraidTerminalEngineTest", "ToolchainModelTest",
+        "AgentProfileAndLinuxEnvTest", "RuntimeKeepAliveTest", "NativeSshTerminalTest", "SshAndTerminalUiLogicTest",
+        "TerminalColorAndLayoutTest", "GaliaisTerminalEngineTest", "ToolchainModelTest",
         "AuditBatch3M5TermSshTest", "AuditBatch3M1Test"
       ],
-      "device": ["OnDemandRuntimeTest", "LiveRuntimeAcceptanceTest"]
+      "device": ["CloneEnvironmentAcceptanceTest", "OnDemandRuntimeTest", "LiveRuntimeAcceptanceTest"]
     },
     "提供商与用量": {
       "paths": [
@@ -146,7 +147,7 @@
         "ProviderUiComponentsTest", "NetworkResilienceTest", "SettingsAndProviderUiTest",
         "AccountTierAndModelSyncTest"
       ],
-      "device": ["ProviderEditorAcceptanceTest"]
+      "device": ["ProviderEditorAcceptanceTest", "ProviderSwitchTest"]
     },
     "资源库与插件": {
       "paths": [
@@ -161,8 +162,11 @@
         "engine/mobile/*", "engine/*Computer*", "engine/*Remote*", "engine/*Usb*", "ui/*Mobile*",
         "ui/*Computer*", "ui/*Remote*", "pc-agent/*", "pc-agent-native/*", "runtime/*computer*",
         "runtime/*mobile*", "runtime/*ctl*", "tools/test-native-ctl.mjs", "runtime/*ui-tree*",
+        "runtime/galiais-cli.mjs", "runtime/plugin-kernel.mjs", "runtime/plugin-mcp.mjs",
+        "runtime/extension-sync.mjs", "runtime/agent-hub.mjs", "engine/CodexEngine.kt",
         "app/src/main/aidl/*", "engine/server/*", "ui/QrScannerDialog.kt", "runtime/*remote-*",
-        "runtime/security-policy.mjs", "app/src/androidTest/java/com/galiais/agent/displaytest/*"
+        "runtime/security-policy.mjs", "app/src/androidTest/java/com/galiais/agent/displaytest/*",
+        "app/src/androidTest/*/IsolatedTestDisplay.kt"
       ],
       "jvm": [
         "MobileUseAndParityTest", "DesktopParityAndRemoteTest", "ComputerUseModelTest", "MobileServerAndMcpTest"

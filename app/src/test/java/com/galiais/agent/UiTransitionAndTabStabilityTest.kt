@@ -1,10 +1,13 @@
 package com.galiais.agent
 
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.navigationevent.NavigationEvent
 import com.galiais.agent.engine.fs.FileRef
 import com.galiais.agent.engine.fs.FileScope
 import com.galiais.agent.engine.fs.FileTab
+import com.galiais.agent.ui.BackReveal
 import com.galiais.agent.ui.TabChange
 import com.galiais.agent.ui.backDirection
 import com.galiais.agent.ui.ds.computeSlidingIndicatorBoundsPx
@@ -144,6 +147,34 @@ class UiTransitionAndTabStabilityTest {
     }
 
     @Test
+    fun thirdTabKeepsBothVisibleFramesAndCanReturnToEitherOne() = runBlocking {
+        val first = TabChange(0, 1)
+        for (fraction in listOf(0.15f, 0.38f, 0.55f)) {
+            first.progress.snapTo(fraction)
+            val third = first.redirect(1, 2, 1)
+            val trailing = checkNotNull(third.trailing)
+            assertEquals(setOf(0, 1), setOf(third.outgoing, trailing.tab))
+            assertEquals(0f, third.incomingAlpha, 0f)
+            val oldAlpha = if (trailing.tab == 1) first.incomingAlpha else first.outgoingAlpha
+            val oldOffset = if (trailing.tab == 1) first.incomingOffset else first.outgoingOffset
+            assertEquals(oldAlpha, third.trailingAlpha, 0.0001f)
+            assertEquals(oldOffset, third.trailingOffset, 0.0001f)
+            for (frame in 0..10) {
+                third.progress.snapTo(frame / 10f)
+                assertEquals(1f, third.incomingAlpha + third.outgoingAlpha + third.trailingAlpha, 0.0001f)
+                for (target in listOf(third.outgoing, trailing.tab)) {
+                    val reverse = third.redirect(2, target, -1)
+                    val primary = target == third.outgoing
+                    assertEquals(if (primary) third.outgoingAlpha else third.trailingAlpha, reverse.incomingAlpha, 0.0001f)
+                    assertEquals(if (primary) third.outgoingOffset else third.trailingOffset, reverse.incomingOffset, 0.0001f)
+                    assertEquals(1f, reverse.incomingAlpha + reverse.outgoingAlpha + reverse.trailingAlpha, 0.0001f)
+                }
+            }
+            assertEquals(null, first.redirect(1, 2, 1, keepInterrupted = false).trailing)
+        }
+    }
+
+    @Test
     fun motionPrimitivesUseWellDampedSpringAndStableGraphicsLayer() {
         val motion = uiFile("Motion.kt")
         assertFalse(
@@ -265,6 +296,28 @@ class UiTransitionAndTabStabilityTest {
         }
         assertEquals(16f, tabSlotLeft(16f, 80f, 400f, LayoutDirection.Ltr), 0f)
         assertEquals(304f, tabSlotLeft(16f, 80f, 400f, LayoutDirection.Rtl), 0f)
+    }
+
+    @Test
+    fun backRevealClipsOnlyTheExposedStripAfterParallax() {
+        val width = 997
+        val density = Density(2.75f)
+        for (layout in LayoutDirection.entries) {
+            for (direction in listOf(-1, 1)) {
+                for (progress in listOf(0f, 0.001f, 0.3f, 0.999f, 1f)) {
+                    val reveal = BackReveal(width, direction, progress)
+                    val rect = reveal.createOutline(Size(width.toFloat(), 540f), layout, density).rect
+                    val left = if (direction > 0) 0f else width * (1f - progress)
+                    assertEquals(left, rect.left + reveal.translationX, 0.001f)
+                    assertEquals(width * progress, rect.width, 0.001f)
+                    assertEquals(540f, rect.height, 0f)
+                    assertEquals(-direction * width * 0.12f * (1f - progress), reveal.translationX, 0.001f)
+                    val narrow = reveal.createOutline(Size(320f, 240f), layout, density).rect
+                    assertEquals(rect.left.coerceAtMost(320f), narrow.left, 0f)
+                    assertEquals(rect.right.coerceAtMost(320f), narrow.right, 0f)
+                }
+            }
+        }
     }
 
     @Test

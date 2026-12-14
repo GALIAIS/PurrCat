@@ -448,7 +448,7 @@ internal fun HookEditorSheet(
                 })
                 CompactActionButton(text = "编辑后记录变更", tonal = true, onClick = {
                     name = "记录文件改动日志"; event = "PostToolUse"; matcher = "Edit|Write"; description = "在工作区追加修改时间戳"
-                    command = "echo \"[hook \$(date +%H:%M:%S)] file edited\" >> /tmp/solbraid-hook.log"
+                    command = "echo \"[hook \$(date +%H:%M:%S)] file edited\" >> /tmp/galiais-hook.log"
                 })
                 CompactActionButton(text = "完成时检查 Git 状态", tonal = true, onClick = {
                     name = "会话结束汇总 Git"; event = "Stop"; matcher = "*"; description = "本轮结束后输出简洁 git status"
@@ -608,10 +608,10 @@ internal fun PluginPackEditorSheet(
 @Composable
 internal fun ExtensionSyncTargetsDialog(onDismiss: () -> Unit) {
     val rows = listOf(
-        Triple("Codex", "MCP / 指令 / 技能 / 子代理 / 钩子", "~/.codex/config.toml\n~/.codex/AGENTS.md\n~/.agents/skills/solbraid-*\n~/.codex/agents/solbraid-*.toml\n~/.codex/hooks.json"),
-        Triple("Claude Code", "MCP / 指令 / 技能 / 子代理 / 钩子", "SDK 运行时动态注入 mcpServers\n~/.claude/CLAUDE.md\n~/.claude/skills/solbraid-*\n~/.claude/agents/solbraid-*.md\n~/.claude/settings.json"),
-        Triple("Antigravity", "MCP / 指令 / 技能 / 子代理 / 钩子", "~/.gemini/config/mcp_config.json\n~/.gemini/config/GEMINI.md\n~/.gemini/config/skills/solbraid-*\n~/.agents/agents/solbraid-*.md\n~/.gemini/config/hooks.json"),
-        Triple("Pi", "MCP / 指令 / 技能 / 扩展包", "~/.pi/agent/mcp.json\n~/.pi/agent/AGENTS.md\n~/.pi/agent/skills/solbraid-*\n~/.pi/agent/settings.json · packages"),
+        Triple("Codex", "MCP / 指令 / 技能 / 子代理 / 钩子", "~/.codex/config.toml\n~/.codex/AGENTS.md\n~/.agents/skills/galiais-*\n~/.codex/agents/galiais-*.toml\n~/.codex/hooks.json"),
+        Triple("Claude Code", "MCP / 指令 / 技能 / 子代理 / 钩子", "SDK 运行时动态注入 mcpServers\n~/.claude/CLAUDE.md\n~/.claude/skills/galiais-*\n~/.claude/agents/galiais-*.md\n~/.claude/settings.json"),
+        Triple("Antigravity", "MCP / 指令 / 技能 / 子代理 / 钩子", "~/.gemini/config/mcp_config.json\n~/.gemini/config/GEMINI.md\n~/.gemini/config/skills/galiais-*\n~/.agents/agents/galiais-*.md\n~/.gemini/config/hooks.json"),
+        Triple("Pi", "MCP / 指令 / 技能 / 扩展包", "~/.pi/agent/mcp.json\n~/.pi/agent/AGENTS.md\n~/.pi/agent/skills/galiais-*\n~/.pi/agent/settings.json · packages"),
         Triple("本地插件", "本地源码与快照", "~/.galiais/plugins/<plugin-id>/\n~/.galiais/plugin-snapshots/"),
     )
     GaliaisSheetScaffold(

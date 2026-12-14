@@ -167,18 +167,21 @@ internal fun InWindowModalHost(content: @Composable BoxScope.() -> Unit) {
 internal fun InWindowModalOverlay(host: InWindowModalHostState) {
     if (host.entries.isEmpty()) return
     val topEntry = host.entries.last()
-    BackHandler(enabled = true) {
-        if (!topEntry.exiting) topEntry.onDismissRequest()
-    }
     Box(modifier = Modifier.fillMaxSize().zIndex(100f)) {
         host.entries.forEach { entry ->
             key(entry.id) {
-                GaliaisModalLayer(
-                    onDismissRequest = { if (!entry.exiting) entry.onDismissRequest() },
-                    exiting = entry.exiting,
-                    onExited = { host.entries.remove(entry) },
-                    content = { requestDismiss -> entry.content(requestDismiss) },
-                )
+                BackHandler(enabled = entry === topEntry) {
+                    if (!entry.exiting) entry.onDismissRequest()
+                }
+                // The menu owns Back and touch above its card, below any subsequent dialog.
+                InWindowPopoverHost(Modifier.fillMaxSize()) {
+                    GaliaisModalLayer(
+                        onDismissRequest = { if (!entry.exiting) entry.onDismissRequest() },
+                        exiting = entry.exiting,
+                        onExited = { host.entries.remove(entry) },
+                        content = { requestDismiss -> entry.content(requestDismiss) },
+                    )
+                }
             }
         }
     }
@@ -818,8 +821,8 @@ private fun <T : Any> RetainedTabs(
         visited.add(activeTab)
     }
     if (preview != null && previous != null && previous !in pages) pages.add(previous)
-    val change = rememberTabChange(activeTab, index, previewing = preview != null, validTabs = validTabs)
-    PageLayers(pages, activeTab, modifier, previous, preview, change, content)
+    val change = rememberTabChange(activeTab, index, previewing = preview != null, validTabs = validTabs, keepInterrupted = true)
+    PageLayers(pages, activeTab, modifier, previous, preview, change, content = content)
 }
 
 @Composable
@@ -850,8 +853,8 @@ fun <T : Any> AnimatedTabContent(
     label: String = "animatedTabContent",
     content: @Composable (T) -> Unit,
 ) {
-    val change = rememberTabChange(targetState, tabPosition(targetState, tabOrder), label = label)
-    val pages = if (change == null) listOf(targetState) else listOf(change.outgoing, targetState)
+    val change = rememberTabChange(targetState, tabPosition(targetState, tabOrder), keepInterrupted = true, label = label)
+    val pages = if (change == null) listOf(targetState) else listOfNotNull(change.trailing?.tab, change.outgoing, targetState)
     val resized = if (animateSize && !LocalReducedMotion.current) {
         modifier.animateContentSize(tween(SolMotionTokens.TAB_CONTENT_MS, easing = GaliaisMotion.NavEasing))
     } else modifier

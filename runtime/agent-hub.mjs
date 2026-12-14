@@ -1,3 +1,4 @@
+import {legacyName} from "./agent-migration.mjs";
 import fs from "node:fs/promises";
 import {mkdirSync, watch as watchFileSync} from "node:fs";
 import net from "node:net";
@@ -12,9 +13,10 @@ import {agyModelOptions} from "./agent-model-options.mjs";
 import {agyFailureMessage, agyToolDetails, toolInputObject, toolOutputText} from "./tool-details.mjs";
 import {createAgentConfigStore, listAgyGrants, revokeAgyGrant} from "./agent-config.mjs";
 import {
-  DEFAULT_SOLBRAID_ARTIFACTS_PROMPT,
+  DEFAULT_GALIAIS_ARTIFACTS_PROMPT,
   resolveControlBaseEngine,
   readAgentControlProfileSync,
+  readLaunchControlSync,
   computeAgentControlFingerprint,
   writeAgentControlProfile,
   resetAgentControlProfile,
@@ -76,7 +78,7 @@ import * as usageLedger from "./usage-ledger.mjs";
 import {historyWindow, historyResponse, readHistoryChunk} from "./session-history.mjs";
 import {persistSessionImages, promptWithSessionImages, profileSessionDirectory} from "./session-images.mjs";
 import {PluginKernel, startPluginControlServer} from "./plugin-kernel.mjs";
-import {LOCAL_ONLY_ACTIONS, saveScreenshotArtifact} from "./solbraid-ctl-client.mjs";
+import {MOBILE_HOST_REPLY_MS, localOnlyTarget, saveScreenshotArtifact} from "./galiais-ctl-client.mjs";
 import {registerBuiltinHostPlugins} from "./plugin-builtins.mjs";
 import {normalizeDownloadNetwork, saveDownloadNetwork, downloadEnvironment, githubDownloadUrl, redactNetworkText} from "./download-network.mjs";
 import {
@@ -128,7 +130,7 @@ import {
 
 const execFileAsync = promisify(execFile);
 const HOME = process.env.HOME || "/home/agent";
-const agentConfigStore = createAgentConfigStore(HOME);
+const agentConfigStore = createAgentConfigStore(HOME, {loadClaudeManaged:extSync.loadMcpServersForClaude});
 const debugHub = createDebugHub({home: HOME});
 const computerUseHub = createComputerUseHub({
   home: HOME,
@@ -237,7 +239,8 @@ function notify(method, params) {
   output({method, params});
 }
 
-function defaultClientTimeoutMs(method) {
+function defaultClientTimeoutMs(method, params) {
+  if (method === "mobileUse/execute" && params?.action === "host") return MOBILE_HOST_REPLY_MS;
   const m = String(method || "");
   if (m === "toolchains/aptExec" || m === "selfBuild/installApk") return 10 * 60 * 1000;
   // 跨 Agent 委派子任务不设固定墙钟上限（0），生命周期由子任务完成、父会话取消/删除或连接关闭自然控制。
@@ -248,7 +251,7 @@ function defaultClientTimeoutMs(method) {
   return 90 * 1000;
 }
 
-function askClient(method, params, timeoutMs = defaultClientTimeoutMs(method)) {
+function askClient(method, params, timeoutMs = defaultClientTimeoutMs(method, params)) {
   if (pendingClientReqs.size >= 64) throw new Error("待处理审批过多，请先处理已有请求");
   const id = `hub-${++reverseSeq}`;
   return new Promise((resolve, reject) => {
@@ -435,7 +438,7 @@ function baseEnv(manifest, providerInfo, config = networkConfig, userEnv = userG
     env.GEMINI_API_KEY = extraApiKey.trim();
     delete env.GOOGLE_API_KEY;
   }
-  const ctrl = manifest?.id ? readAgentControlProfileSync(manifest.id, {home: HOME}) : null;
+  const ctrl = manifest?.id ? readLaunchControlSync(manifest.id, {home: HOME}) : null;
   if (ctrl?.enabled) {
     if (agyFamily) {
       const inj = ctrl.injections || {};
@@ -571,7 +574,7 @@ function compactRecordDiffsInPlace(record) {
 async function pruneAgyLogs(logDir, keepLatest = 20) {
   try {
     const names = await fs.readdir(logDir);
-    const candidates = names.filter(n => n.endsWith(".log") && /^(?:solbraid-acp-|acp-server-|acp-login-|cli-)/.test(n));
+    const candidates = names.filter(n => n.endsWith(".log") && /^(?:galiais-acp-|acp-server-|acp-login-|cli-)/.test(n));
     if (candidates.length <= keepLatest) return;
     const activeFiles = new Set([...drivers.values()].map(d => d?._agyLogFile).filter(Boolean));
     const stats = await Promise.all(candidates.map(async name => {
@@ -1023,9 +1026,9 @@ async function startAuth(manifest, mode = "oauth") {
   stopAuth(id);
   const cmd = await resolveAuthCommand(id, manifest, mode);
   // 创建临时 $BROWSER / xdg-open 拦截脚本，确保无头环境下可靠捕获 OAuth 授权链接。
-  const shimDir = await fs.mkdtemp("/tmp/solbraid-auth-");
+  const shimDir = await fs.mkdtemp("/tmp/galiais-auth-");
   const shimPath = path.join(shimDir, "xdg-open");
-  const shimScript = "#!/bin/sh\nprintf '\\nSOLBRAID_AUTH_URL:%s\\n' \"$1\"\nexit 0\n";
+  const shimScript = "#!/bin/sh\nprintf '\\nGALIAIS_AUTH_URL:%s\\n' \"$1\"\nexit 0\n";
   await fs.writeFile(shimPath, shimScript, {mode: 0o700});
 
   const env = {
@@ -1055,8 +1058,8 @@ async function startAuth(manifest, mode = "oauth") {
     const clean = stripAnsi(rawLine).trim();
     if (!clean) return;
     let url = null;
-    if (clean.startsWith("SOLBRAID_AUTH_URL:")) {
-      url = clean.slice("SOLBRAID_AUTH_URL:".length).trim();
+    if (clean.startsWith("GALIAIS_AUTH_URL:")) {
+      url = clean.slice("GALIAIS_AUTH_URL:".length).trim();
       notify("agents/authEvent", {agentId: id, line: `已捕获授权链接：${url}`, url, deviceCode: null, needsInput: false, done: false});
       return;
     }
@@ -1082,7 +1085,7 @@ async function startAuth(manifest, mode = "oauth") {
     for (const p of parts) emitLine(p);
     // 无换行的交互提示（如 "Paste the authorization code below: "）立即通知前端弹出输入框。
     const pendingClean = stripAnsi(lineBuf).trim();
-    if (pendingClean && (inputPromptRe.test(pendingClean) || pendingClean.startsWith("SOLBRAID_AUTH_URL:"))) {
+    if (pendingClean && (inputPromptRe.test(pendingClean) || pendingClean.startsWith("GALIAIS_AUTH_URL:"))) {
       emitLine(pendingClean);
       lineBuf = "";
     }
@@ -1392,11 +1395,11 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
     ...(launchOverrides || {}),
     ...(forceHttp1 ? {forceHttp1: true} : {}),
     ...(activeAgyRemote ? {remoteEndpointId: activeAgyRemote.id} : {}),
-    ...(isAgy && process.env.SOLBRAID_AGY_PERSISTENT_STREAM_JSON !== "0" && launchOverrides?.persistentStreamJson !== false
+    ...(isAgy && process.env.GALIAIS_AGY_PERSISTENT_STREAM_JSON !== "0" && launchOverrides?.persistentStreamJson !== false
       ? {persistentStreamJson: true}
       : {}),
   };
-  const ctrl = readAgentControlProfileSync(id, {home: HOME});
+  const ctrl = readLaunchControlSync(id, {home: HOME});
   const controlFingerprint = computeAgentControlFingerprint(ctrl);
   const envKey = JSON.stringify([providerInfo || null, gatewayConfig, manifest.protocol, manifest.launch, userEnv, effectiveKeyHash, launchOpts, controlFingerprint]);
   if (existing && !existing.closed && (existing._envKey === envKey || existing.pending?.size > 0 || existing.activeProcs?.size > 0)) {
@@ -1410,14 +1413,14 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
   const existingRecord = sessions.get(key);
   const disableDelegationByControl = Boolean(ctrl.enabled && (ctrl.tools?.disableDynamicDelegationTools || ctrl.tools?.mode === "none"));
   if (existingRecord?.allowDelegation === false || disableDelegationByControl) {
-    env.SOLBRAID_DELEGATE_DISABLED = "1";
-    delete env.SOLBRAID_DELEGATE_TOKEN;
+    env.GALIAIS_DELEGATE_DISABLED = "1";
+    delete env.GALIAIS_DELEGATE_TOKEN;
   } else {
-    env.SOLBRAID_DELEGATE_TOKEN = ensureSessionDelegateToken(id, sessionId, cwd || existingRecord?.cwd || path.join(HOME, "workspace"));
-    delete env.SOLBRAID_DELEGATE_DISABLED;
+    env.GALIAIS_DELEGATE_TOKEN = ensureSessionDelegateToken(id, sessionId, cwd || existingRecord?.cwd || path.join(HOME, "workspace"));
+    delete env.GALIAIS_DELEGATE_DISABLED;
   }
   if (activeAgyRemote && activeAgyRemote.localOnlyGuard !== false) {
-    env.SOLBRAID_REMOTE_SESSION = "1";
+    env.GALIAIS_REMOTE_SESSION = "1";
   }
   let effectiveManifest = manifest;
   let agyLogFile = null;
@@ -1436,7 +1439,7 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
     await fs.mkdir(logDir, {recursive: true}).catch(() => {});
     void pruneAgyLogs(logDir, 20);
     const safeSid = String(sessionId || "sess").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 16);
-    agyLogFile = path.join(logDir, `solbraid-acp-${safeSid}-${Date.now()}.log`);
+    agyLogFile = path.join(logDir, `galiais-acp-${safeSid}-${Date.now()}.log`);
     const disableTelemetry = !(ctrl.enabled && ctrl.injections?.agyDisableTelemetry === false);
     if (disableTelemetry && !baseArgs.includes("--disable-telemetry")) baseArgs.push("--disable-telemetry");
     if (ctrl.enabled && ctrl.injections?.agyIncludeDefaultCustomizations === false && !baseArgs.includes("--include-default-customizations=false")) {
@@ -1977,12 +1980,15 @@ async function prepareNativeCli(cwd, options) {
     const args = [binary, "-c", "thread_unload_delay_secs=0", "-c", "model_provider=" + JSON.stringify(options.wire)];
     if (options.baseUrl) {
       const url = new URL(options.baseUrl);
-      if (!/^(?:solbraid|galiais_[a-z0-9_-]+)$/i.test(options.wire) || url.protocol !== "http:" ||
+      if ((options.wire !== legacyName && !/^(?:galiais|galiais_[a-z0-9_-]+)$/i.test(options.wire)) || url.protocol !== "http:" ||
           url.hostname !== "127.0.0.1" || !url.port || url.username || url.password || url.search || url.hash ||
           !/^\/openai-responses\/[a-z0-9_-]+\/sid\/[a-f0-9-]+$/i.test(url.pathname)) throw new Error("Codex 会话网关地址无效");
       args.push("-c", "model_providers." + options.wire + ".base_url=" + JSON.stringify(url.href));
     }
     if (options.approvalPolicy) args.push("--ask-for-approval", options.approvalPolicy);
+    if (typeof options.effort === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,47}$/.test(options.effort)) {
+      args.push("-c", "model_reasoning_effort=" + JSON.stringify(options.effort));
+    }
     if (model) args.push("--model", model);
     args.push("resume", sessionId);
     return {argv: args, env};
@@ -2051,7 +2057,7 @@ async function syncProfileRouter(id, needControl) {
   if (!router) {
     const dirs = profileMgr.resolveProfilePaths(id, {baseHome: HOME});
     router = new AgyHiddenModelRouter({home: dirs.home, controlHome: HOME, agentId: id,
-      geminiDir: dirs.geminiDir, dataDir: path.join(dirs.root, ".solbraid")});
+      geminiDir: dirs.geminiDir, dataDir: path.join(dirs.root, ".galiais")});
     router.configPath = agyHiddenRouter.configPath;
     profileRouters.set(id, router);
   }
@@ -2645,7 +2651,7 @@ async function mcpServersForSession(agentId, sessionId, cwd, allowDelegation) {
     return list;
   }
   const tok = ensureSessionDelegateToken(agentId, sessionId, cwd);
-  // 原生模式下不向 ACP 注入 stdio `galiais` 子进程（直接由原生 `solbraid delegate` CLI 走统一控制总线，无 3m0s MCP 超时）；
+  // 原生模式下不向 ACP 注入 stdio `galiais` 子进程（直接由原生 `galiais delegate` CLI 走统一控制总线，无 3m0s MCP 超时）；
   // 仅 compat 兼容模式按需挂载重构后的 delegate-mcp.mjs（含异步 start/wait/status/list）。
   if (builtinMode !== "compat") return list;
   const sock = await ensureHubDelegateServer();
@@ -2735,7 +2741,7 @@ async function attachAcpSession(driver, record, options = {}) {
   const servers = await mcpServersForSession(record.agentId, record.id, record.cwd, record.allowDelegation === true);
   const extraDirs = Array.isArray(record.additionalDirectories) ? record.additionalDirectories : [];
   const agySessionMeta = isAgyEngine(record.agentId)
-    ? buildAgySessionMeta(readAgentControlProfileSync(record.agentId, {home: HOME}), HOME)
+    ? buildAgySessionMeta(readLaunchControlSync(record.agentId, {home: HOME}), HOME)
     : null;
   let meta = null;
   let createdFresh = false;
@@ -3092,7 +3098,7 @@ function resolveAgyConcreteModel(modelId, effort, knownModels = null, fallbackGr
 /** 为每个自定义服务商会话生成独立隔离 settings 文件，消除多并发会话竞争同一文件，且不污染用户 settings.json。 */
 async function writeAgyCustomSettings(providerInfo, model, sessionId = "default", targetHome = HOME) {
   if (!providerInfo?.id) return null;
-  const dir = path.join(targetHome || HOME, ".gemini", "antigravity-cli", "solbraid-sessions");
+  const dir = path.join(targetHome || HOME, ".gemini", "antigravity-cli", "galiais-sessions");
   await fs.mkdir(dir, {recursive: true, mode: 0o700});
   const safeSid = String(sessionId || "default").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64) || "default";
   const settingsPath = path.join(dir, `settings-${safeSid}.json`);
@@ -3188,7 +3194,7 @@ function agyConversationArgs({model, effort, mode, remoteSessionId, availableMod
     if (clean && path.isAbsolute(clean)) args.push("--add-dir", clean);
   }
   const ctrl = typeof readAgentControlProfileSync === "function"
-    ? readAgentControlProfileSync(agentId || "antigravity", {home: HOME})
+    ? readLaunchControlSync(agentId || "antigravity", {home: HOME})
     : {enabled: false};
   if (ctrl.enabled) {
     const inj = ctrl.injections || {};
@@ -3298,7 +3304,7 @@ class AgyStreamJsonDriver {
       this.launchOpts?.agentName || "",
       extraDirs,
       (typeof readAgentControlProfileSync === "function" && typeof computeAgentControlFingerprint === "function")
-        ? computeAgentControlFingerprint(readAgentControlProfileSync(this.agentId, {home: HOME}))
+        ? computeAgentControlFingerprint(readLaunchControlSync(this.agentId, {home: HOME}))
         : "off",
     ]);
     const canReuse = Boolean(this.persistent
@@ -3579,7 +3585,7 @@ class AgyStreamJsonDriver {
           }
         },
         onProcessExit: (codeOrErr, signal, stderrTail, initReceived) => {
-          if (this.closed || generation !== this.cancelGeneration || state.child?.solbraidCancelled || signal === "SIGTERM" || signal === "SIGINT") {
+          if (this.closed || generation !== this.cancelGeneration || state.child?.galiaisCancelled || signal === "SIGTERM" || signal === "SIGINT") {
             const ctxUsed = stepContextTokensOf(lastStepUsage || usage, true);
             finish(true, {text: fullText, stopReason: "cancelled", remoteSessionId: convId, usage, contextUsage: ctxUsed > 0 ? {used: ctxUsed, size: ctxWindowSize} : null});
             return;
@@ -3617,7 +3623,7 @@ class AgyStreamJsonDriver {
     const generation = this.cancelGeneration;
     this.lastActivity = Date.now();
     const ctrl = typeof readAgentControlProfileSync === "function"
-      ? readAgentControlProfileSync(this.agentId, {home: HOME})
+      ? readLaunchControlSync(this.agentId, {home: HOME})
       : {enabled: false};
     const {args: sessionArgs, effectiveModel} = agyConversationArgs(
       {model, effort, mode, remoteSessionId, availableModels, additionalDirectories, launchOpts: this.launchOpts, agentId: this.agentId}, this.providerInfo);
@@ -3627,20 +3633,18 @@ class AgyStreamJsonDriver {
     const env = modelOptions.env;
     delete env.GALIAIS_DELEGATE_TOKEN;
     delete env.GALIAIS_DELEGATE_SOCKET;
-    delete env.SOLBRAID_DELEGATE_TOKEN;
-    delete env.SOLBRAID_DELEGATE_DISABLED;
+    delete env.GALIAIS_DELEGATE_DISABLED;
     const delegationBlocked = Boolean(ctrl.enabled && (ctrl.tools?.disableDynamicDelegationTools || ctrl.tools?.mode === "none"));
     if (allowDelegation && !delegationBlocked) {
       const builtinMode = await extSync.readBuiltinMcpMode().catch(() => "native");
       const tok = ensureSessionDelegateToken(this.agentId, sessionId, cwd);
-      env.SOLBRAID_DELEGATE_TOKEN = tok;
+      env.GALIAIS_DELEGATE_TOKEN = tok;
       if (builtinMode === "compat") {
         await extSync.ensureAgyDelegateServer(process.execPath, DELEGATE_MCP_SCRIPT);
         env.GALIAIS_DELEGATE_SOCKET = await ensureHubDelegateServer();
-        env.GALIAIS_DELEGATE_TOKEN = tok;
       }
     } else {
-      env.SOLBRAID_DELEGATE_DISABLED = "1";
+      env.GALIAIS_DELEGATE_DISABLED = "1";
     }
     if (this.closed || generation !== this.cancelGeneration) {
       return {text: "", stopReason: "cancelled", remoteSessionId: remoteSessionId || null};
@@ -3885,7 +3889,7 @@ class AgyStreamJsonDriver {
         }
         const ctxUsed = stepContextTokensOf(lastStepUsage || usage, true);
         const contextUsage = ctxUsed > 0 ? {used: ctxUsed, size: ctxWindowSize} : null;
-        if (child.solbraidCancelled || exitSignal === "SIGTERM" || exitSignal === "SIGINT") {
+        if (child.galiaisCancelled || exitSignal === "SIGTERM" || exitSignal === "SIGINT") {
           resolve({text: fullText, stopReason: "cancelled", remoteSessionId: convId, usage, contextUsage});
         } else if (exitCode === 0 && !cliError && resultStatus === "SUCCESS") {
           resolve({text: fullText, stopReason: "end_turn", remoteSessionId: convId, usage, contextUsage});
@@ -3910,10 +3914,10 @@ class AgyStreamJsonDriver {
 
   async cancel() {
     this.cancelGeneration++;
-    if (this.persistent?.child) this.persistent.child.solbraidCancelled = true;
+    if (this.persistent?.child) this.persistent.child.galiaisCancelled = true;
     this._killPersistent();
     for (const child of this.activeProcs) {
-      child.solbraidCancelled = true;
+      child.galiaisCancelled = true;
       try {
         if (process.platform !== "win32" && child.pid) process.kill(-child.pid, "SIGTERM");
         else child.kill("SIGTERM");
@@ -4033,7 +4037,7 @@ async function handleAgyPlugins(params = {}) {
 
 async function resolveClaudeCliBin(env) {
   const candidates = [
-    process.env.SOLBRAID_CLAUDE_BIN,
+    process.env.GALIAIS_CLAUDE_BIN,
     "/opt/galiais-codex/usr/lib/chatgpt/resources/claude",
     "claude",
   ].filter(Boolean);
@@ -5189,7 +5193,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
     if (!pluginControlServer) {
       try {
         const ctlOpts = {
-          ...(process.env.SOLBRAID_PLUGIN_CTL_SOCKET ? {socketPath: process.env.SOLBRAID_PLUGIN_CTL_SOCKET} : {}),
+          ...(process.env.GALIAIS_PLUGIN_CTL_SOCKET ? {socketPath: process.env.GALIAIS_PLUGIN_CTL_SOCKET} : {}),
           onMobileUse: (action, actionParams = {}) => askClient("mobileUse/execute", {action, params: actionParams}),
           onComputerUse: (action, actionParams = {}) => computerUseHub.execute(action, actionParams, {origin: "mcp"}),
           onToolchain: async (action, p = {}) => {
@@ -5247,6 +5251,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
   if (!initialized) throw new Error("Agent Hub 尚未初始化");
 
   switch (method) {
+    case "agentConfig/revision": return await agentConfigStore.revision(params);
     case "agentConfig/list": return await agentConfigStore.list(params);
     case "agentConfig/read": return await agentConfigStore.read(params);
     case "agentConfig/validate": return await agentConfigStore.validate(params);
@@ -5257,7 +5262,10 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       const targetId = String(params.agentId || "").trim();
       const baseId = resolveControlBaseEngine(targetId);
       if (baseId !== "antigravity" && baseId !== "pi") throw new Error("请使用原生引擎重载入口");
-      if ([...activeTurns.keys()].some(key => key.startsWith(`${targetId}:`))) throw new Error("当前 Agent 正在执行任务，请结束本轮后重新加载");
+      validateAgentId(targetId);
+      if ([...activeTurns.keys(), ...busySessions.keys()].some(key => key.startsWith(`${targetId}:`))) {
+        return {ok: false, busy: true};
+      }
       stopDriver(targetId);
       return {ok: true};
     }
@@ -5281,7 +5289,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         profile,
         fingerprint,
         capture: readCapturedWireSnapshot(targetId, {home: HOME}),
-        defaultArtifactsPrompt: DEFAULT_SOLBRAID_ARTIFACTS_PROMPT,
+        defaultArtifactsPrompt: DEFAULT_GALIAIS_ARTIFACTS_PROMPT,
       };
     }
     case "agentControl/write": {
@@ -5295,7 +5303,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         profile: saved,
         fingerprint,
         capture: readCapturedWireSnapshot(targetId, {home: HOME}),
-        defaultArtifactsPrompt: DEFAULT_SOLBRAID_ARTIFACTS_PROMPT,
+        defaultArtifactsPrompt: DEFAULT_GALIAIS_ARTIFACTS_PROMPT,
       };
     }
     case "agentControl/reset": {
@@ -5309,7 +5317,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         profile: reset,
         fingerprint,
         capture: readCapturedWireSnapshot(targetId, {home: HOME}),
-        defaultArtifactsPrompt: DEFAULT_SOLBRAID_ARTIFACTS_PROMPT,
+        defaultArtifactsPrompt: DEFAULT_GALIAIS_ARTIFACTS_PROMPT,
       };
     }
     case "agentControl/clearCapture": {
@@ -6094,7 +6102,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
               const checklist = plan.artifactType === "task" ? parsePlanChecklist(plan.markdown) : null;
               if (checklist !== null) {
                 turn.planSteps = checklist;
-                turn.planExplanation = checklist.length ? "执行步骤" : null;
+                turn.planExplanation = null;
               }
               upsertTurnPlan(turn, {
                 id: plan.id,
@@ -6155,7 +6163,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
             }
             const linkedSessions = extractSessionLinks(text);
             if (linkedSessions.length) {
-              const linkHint = linkedSessions.map(l => `\`solbraid session read "${l.shortLink || l.sessionLink}"\``).join("、");
+              const linkHint = linkedSessions.map(l => `\`galiais session read "${l.shortLink || l.sessionLink}"\``).join("、");
               promptTextForDriver = `${promptTextForDriver}\n\n用户引用了其他会话。可运行 ${linkHint} 读取上下文。支持 --tail N / --offset N --limit N / --query 关键词 / --include-tools。`;
             }
             const beforeHook = await pluginKernel.runBeforePromptHooks({
@@ -7263,7 +7271,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         const agentHome = homeForAgent(agentId);
         const safeSid = String(params.sessionId || "").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
         if (safeSid) {
-          await fs.rm(path.join(agentHome, ".gemini", "antigravity-cli", "solbraid-sessions", `settings-${safeSid}.json`), {force: true}).catch(() => {});
+          await fs.rm(path.join(agentHome, ".gemini", "antigravity-cli", "galiais-sessions", `settings-${safeSid}.json`), {force: true}).catch(() => {});
         }
         const remoteId = String(existingRec?.remoteSessionId || "").trim();
         if (/^[a-zA-Z0-9_-]{8,128}$/.test(remoteId)) {
@@ -8259,19 +8267,36 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       return await debugHub.systemInfo();
 
     case "profiles/clone":
-      return await profileMgr.cloneAgentProfile({...params, baseHome: HOME});
+      return await profileMgr.cloneAgentProfile({...params, profilesRoot: undefined, baseHome: HOME});
     case "profiles/delete":
+      if ([...activeTurns.keys(), ...busySessions.keys()].some(key => key.startsWith(`${params.profileId}:`))) {
+        throw new Error("分身仍有任务运行，请先结束任务");
+      }
+      if (/^(pi|ag)_[a-z0-9_-]{1,29}$/.test(params.profileId)) stopDriver(params.profileId);
       if (isAgyCloneId(params.profileId) && profileRouters.has(params.profileId)) {
         await profileRouters.get(params.profileId).stop();
         profileRouters.delete(params.profileId);
       }
-      return await profileMgr.deleteAgentProfile(params || {});
+      {
+        const removed = await profileMgr.deleteAgentProfile({profileId:params.profileId});
+        for (const key of sessions.keys()) if (key.startsWith(`${removed.profileId}:`)) sessions.delete(key);
+        await resetAgentControlProfile(removed.profileId, {home:HOME, inherit:true});
+        await clearCapturedWireSnapshot(removed.profileId,{home:HOME});
+        return removed;
+      }
     case "profiles/readFile":
       return await profileMgr.readProfileConfigFile(params.baseEngineId, params.profileId, params.relFile || params.relPath, {baseHome: HOME});
     case "profiles/writeFile":
       return await profileMgr.writeProfileConfigFile(params.baseEngineId, params.profileId, params.relFile || params.relPath, params.content, {baseHome: HOME});
     case "profiles/copySession":
-      return await profileMgr.copySessionAcrossProfiles({...params, includeImages: params.includeImages !== false, baseHome: HOME});
+      for (const id of [params.sourceProfileId || params.sourceEngineId, params.targetProfileId || params.targetEngineId]) {
+        const profile = profileMgr.resolveProfilePaths(id,{baseHome:HOME});
+        if (!profile.isBase) {
+          const info = await fs.lstat(path.join(profile.root,"profile.meta.json"));
+          if (!info.isFile()) throw new Error("分身已删除或不存在");
+        }
+      }
+      return await profileMgr.copySessionAcrossProfiles({...params, profilesRoot: undefined, includeImages: params.includeImages !== false, baseHome: HOME});
     case "profiles/syncExtensions": {
       const paths = profileMgr.resolveProfilePaths(params.profileId, {baseHome: HOME});
       return await extSync.syncProfileExtensions({
@@ -8323,8 +8348,8 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       return {ok: true, pkgManager: distro.pkgManager, stdout, stderr};
     }
     case "linux/services": {
-      if (!globalThis.__solbraidSvcSupervisor) globalThis.__solbraidSvcSupervisor = distroOps.createServiceSupervisor();
-      const sup = globalThis.__solbraidSvcSupervisor;
+      if (!globalThis.__galiaisSvcSupervisor) globalThis.__galiaisSvcSupervisor = distroOps.createServiceSupervisor();
+      const sup = globalThis.__galiaisSvcSupervisor;
       const act = String(params?.action || "list");
       if (act === "start") return await sup.startService(params.service, process.env);
       if (act === "stop") return await sup.stopService(params.id);
@@ -8363,14 +8388,16 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
     case "hostControl/call": {
       if (!pluginControlServer?.dispatch) throw new Error("宿主控制总线未初始化");
       const action = String(params?.action || "").trim();
-      if (!action) throw new Error("缺少控制动作名 action");
-      const callerEngine = String(params?.engine || "").trim().toLowerCase();
-      if (callerEngine === "codex" && LOCAL_ONLY_ACTIONS.has(action)) {
-        const snap = await remoteEndpointStore.list({includeSecrets: false}).catch(() => null);
-        const activeId = snap?.verified ? String(snap.activeByEngine?.codex || "").trim() : "";
-        const ep = activeId ? (snap.endpoints || []).find(e => e.id === activeId) : null;
-        if (ep && ep.localOnlyGuard !== false) {
-          throw new Error(`远端 Codex 会话已启用 localOnly 隔离，禁止调用仅限本机动作：${action}`);
+      if (!action) throw new Error("缺少 action。用 mobileStatus 检查手机权限，运行 galiais actions 查看全部动作。");
+      const callerEngine = resolveControlBaseEngine(String(params?.engine || "").trim().toLowerCase());
+      const target = localOnlyTarget(action, params?.params);
+      if (callerEngine === "codex" && target) {
+        const snap = await remoteEndpointStore.list({includeSecrets: false});
+        const activeId = String(process.env.GALIAIS_CODEX_REMOTE_ENDPOINT || "").trim()
+          || (snap.verified ? String(snap.activeByEngine?.codex || "").trim() : "");
+        const ep = activeId ? (snap.endpoints || []).find(e => e.id === activeId && e.engine === "codex") : null;
+        if (activeId && ep?.localOnlyGuard !== false) {
+          throw new Error(`远端 Codex 会话已启用 localOnly 隔离，禁止调用仅限本机动作：${target}`);
         }
       }
       const actionParams = params?.params && typeof params.params === "object" ? params.params : {};

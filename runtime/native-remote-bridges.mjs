@@ -1,5 +1,6 @@
 // 三大桌面端原生远连传输桥接层（Codex / Claude / Antigravity）：
 // 严格遵循三家各自公开/官方的本地、SSH、WebSocket 与 CCR 协议，不做任何签名/认证伪造。
+import {statePath} from "./agent-migration.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -21,7 +22,10 @@ import {
 } from "./remote-desktop-discovery.mjs";
 
 const HOME = process.env.HOME || os.homedir() || "/home/agent";
-const DEFAULT_ENDPOINTS_FILE = path.join(HOME, ".solbraid", "remote-endpoints.json");
+function defaultEndpointsFile() {
+  statePath(HOME, "remote-endpoints.json.key");
+  return statePath(HOME, "remote-endpoints.json");
+}
 
 function resolveClaudeCcrAuth(endpoint) {
   const url = new URL(String(endpoint.url || "https://api.anthropic.com"));
@@ -151,7 +155,7 @@ export function computeDesktopHostShortFingerprint(publicKeyPemOrSpki) {
 
 /** 远端端点 HMAC 防篡改存储。 */
 export class RemoteEndpointStore {
-  constructor(filePath = DEFAULT_ENDPOINTS_FILE, opts = {}) {
+  constructor(filePath = defaultEndpointsFile(), opts = {}) {
     this.store = new HmacPolicyStore(filePath, opts);
     this._writeQueue = Promise.resolve();
   }

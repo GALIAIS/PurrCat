@@ -104,7 +104,7 @@ class SubagentInspectorAllAgentsTest {
                 title = "Runtime & Shell Auditor",
                 role = "Runtime & Shell Auditor",
                 agentType = "research",
-                promptPreview = "Perform a deep security audit of ALL uncommitted changes in Solbraid/runtime/.",
+                promptPreview = "Perform a deep security audit of ALL uncommitted changes in Galiais/runtime/.",
                 remoteId = "4c3b5f4f-cce0-49f1-b6a6-a4676e6802ac",
             ),
             SubagentDescriptor(
@@ -119,7 +119,7 @@ class SubagentInspectorAllAgentsTest {
         val callRuntime = TimelineItem.ToolCall(
             id = "call_94835582943",
             name = "invoke_subagent",
-            input = """{"Role":"Runtime & Shell Auditor","TypeName":"research","Prompt":"Perform a deep security audit of ALL uncommitted changes in Solbraid/runtime/."}""",
+            input = """{"Role":"Runtime & Shell Auditor","TypeName":"research","Prompt":"Perform a deep security audit of ALL uncommitted changes in Galiais/runtime/."}""",
             result = "",
             status = ItemStatus.COMPLETED,
         )

@@ -1,18 +1,19 @@
-// PurrCat 插件与宿主自进化运维 MCP 服务器 v2.0（零第三方依赖；基于统一 solbraid-ctl-client.mjs）。
+// PurrCat 插件与宿主自进化运维 MCP 服务器 v2.0（零第三方依赖；基于统一 galiais-ctl-client.mjs）。
 // 支持作为轻量兼容 stdio MCP 运行，亦导出 createPluginControlMcpHandler() 供 Claude SDK 进程内零子进程挂载。
 import path from "node:path";
 import {fileURLToPath} from "node:url";
-import {callHostControl} from "./solbraid-ctl-client.mjs";
+import {legacyName} from "./agent-migration.mjs";
+import {callHostControl} from "./galiais-ctl-client.mjs";
 
 export const PLUGIN_MCP_TOOLS = [
   {
-    name: "solbraid_plugin_list",
+    name: "galiais_plugin_list",
     description: "列出核心、内置、本地和社区插件，返回运行代际、状态、授权、命令、面板、输入栏槽位、覆盖标记和快照数。",
     inputSchema: {type: "object", properties: {}, additionalProperties: false},
   },
   {
-    name: "solbraid_plugin_read",
-    description: "读取指定本地/社区/覆写插件的 solbraid-plugin.json 清单与全部源码文件；核心内核插件禁止覆写。",
+    name: "galiais_plugin_read",
+    description: "读取指定本地/社区/覆写插件的 galiais-plugin.json 清单与全部源码文件；核心内核插件禁止覆写。",
     inputSchema: {
       type: "object",
       properties: {pluginId: {type: "string", description: "目标插件 ID，例如 local.hello.kit"}},
@@ -21,7 +22,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_plugin_scaffold",
+    name: "galiais_plugin_scaffold",
     description: "创建本地插件模板并立即激活。",
     inputSchema: {
       type: "object",
@@ -35,13 +36,13 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_plugin_validate",
+    name: "galiais_plugin_validate",
     description: "只读预检插件清单和源码。校验核心插件保护、Manifest、路径和静态安全规则，并用 node --check 检查语法。",
     inputSchema: {
       type: "object",
       properties: {
         pluginId: {type: "string", description: "目标插件 ID"},
-        manifest: {type: "object", description: "完整 solbraid-plugin.json 对象"},
+        manifest: {type: "object", description: "完整 galiais-plugin.json 对象"},
         files: {type: "object", description: "相对路径到文本源码的映射，如 {\"index.mjs\": \"export async function activate(ctx){...}\"}"},
       },
       required: ["pluginId", "manifest", "files"],
@@ -49,13 +50,13 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_plugin_apply",
+    name: "galiais_plugin_apply",
     description: "预检插件语法和安全规则，保存旧版快照后原子写入并重载插件。激活失败时自动回滚并返回错误堆栈。",
     inputSchema: {
       type: "object",
       properties: {
         pluginId: {type: "string", description: "目标插件 ID，允许更新本地、社区和非 core 内置插件"},
-        manifest: {type: "object", description: "完整 solbraid-plugin.json 对象"},
+        manifest: {type: "object", description: "完整 galiais-plugin.json 对象"},
         files: {type: "object", description: "相对路径到源码文本的映射，须包含 entrypoint 指定的入口文件"},
         note: {type: "string", description: "写入快照元数据的变更说明"},
         dryRun: {type: "boolean", description: "为 true 时仅执行预检不落盘"},
@@ -65,7 +66,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_plugin_reload",
+    name: "galiais_plugin_reload",
     description: "传入 pluginId 重载指定插件，省略时重载全部插件，无需重启应用。",
     inputSchema: {
       type: "object",
@@ -74,7 +75,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_plugin_test",
+    name: "galiais_plugin_test",
     description: "测试已激活插件的 command 命令、panel 面板或 rpc 接口，返回耗时、输出和最近日志。",
     inputSchema: {
       type: "object",
@@ -91,7 +92,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_plugin_logs",
+    name: "galiais_plugin_logs",
     description: "获取指定插件最近运行日志、当前状态、激活错误与授权能力明细。",
     inputSchema: {
       type: "object",
@@ -101,7 +102,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_plugin_snapshots",
+    name: "galiais_plugin_snapshots",
     description: "按时间从新到旧列出指定插件的源码快照，供回滚时选择。",
     inputSchema: {
       type: "object",
@@ -111,7 +112,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_plugin_rollback",
+    name: "galiais_plugin_rollback",
     description: "回滚到指定快照，默认使用最近一次快照。已覆盖的内置插件可恢复到 APK 原版。",
     inputSchema: {
       type: "object",
@@ -125,7 +126,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_plugin_install_deps",
+    name: "galiais_plugin_install_deps",
     description: "为本地插件安装 npm 依赖。插件须声明 deps.npm。使用已配置的镜像和代理，强制启用 --ignore-scripts 禁止安装脚本。",
     inputSchema: {
       type: "object",
@@ -139,7 +140,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_plugin_test_sdui",
+    name: "galiais_plugin_test_sdui",
     description: "渲染并校验通过 ctx.ui.registerSurface 注册的 Compose SDUI 页面，返回节点数、AST 校验结果和完整结构。",
     inputSchema: {
       type: "object",
@@ -154,7 +155,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_studio_override",
+    name: "galiais_studio_override",
     description: "管理 ~/.galiais/studio-overrides/ 中允许替换的离线渲染器。支持列出、读取、语法校验、备份后替换、回滚和恢复 APK 原版。安全模式下禁用替换。",
     inputSchema: {
       type: "object",
@@ -169,7 +170,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_plugin_test_driver",
+    name: "galiais_plugin_test_driver",
     description: "使用 kind=driver 测试 Agent 驱动，使用 kind=translator 测试协议转换器。返回流式输出或转换后的协议数据。",
     inputSchema: {
       type: "object",
@@ -186,7 +187,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_self_build",
+    name: "galiais_self_build",
     description: "在「设置 → 本机构建 APK」中启用并授权后，可构建 ARM64 APK。status 检查工具链和心跳，build 仅编译，apply 安装指定 APK。build_and_apply 运行单测、编译并校验签名，按设置在回复结束后自动安装、弹窗确认或保留 APK 供手动安装。",
     inputSchema: {
       type: "object",
@@ -202,8 +203,8 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_file_read",
-    description: "按行分页读取文件。识别 UTF-8、BOM、GB18030、GBK、UTF-16 和 CRLF、LF 换行。检查文件前 8 KB，拒绝二进制、ELF 和 SQLite 文件。大文件按需流式读取，返回的 sha256 可用于 solbraid_file_edit 并发校验。",
+    name: "galiais_file_read",
+    description: "按行分页读取文件。识别 UTF-8、BOM、GB18030、GBK、UTF-16 和 CRLF、LF 换行。检查文件前 8 KB，拒绝二进制、ELF 和 SQLite 文件。大文件按需流式读取，返回的 sha256 可用于 galiais_file_edit 并发校验。",
     inputSchema: {
       type: "object",
       properties: {
@@ -219,7 +220,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_file_edit",
+    name: "galiais_file_edit",
     description: "用 edits[] 或 oldText 和 newText 原子替换文本，也可用 startLine 到 endLine 流式编辑大文件。expectedSha256 用于防止覆盖并发修改。保留原编码、BOM、换行、POSIX 权限和符号链接。写入前保存检查点，返回 Myers 差异。",
     inputSchema: {
       type: "object",
@@ -245,7 +246,7 @@ export const PLUGIN_MCP_TOOLS = [
         },
         startLine: {type: "integer", description: "起始行号从 1 开始，与 endLine 和 newText 配合进行流式替换"},
         endLine: {type: "integer", description: "结束行号从 1 开始，包含该行"},
-        expectedSha256: {type: "string", description: "solbraid_file_read 返回的 sha256，校验不一致时中止写入"},
+        expectedSha256: {type: "string", description: "galiais_file_read 返回的 sha256，校验不一致时中止写入"},
         sessionId: {type: "string", description: "可选会话 ID，用于归档写前检查点"},
       },
       required: ["path"],
@@ -253,7 +254,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_file_create",
+    name: "galiais_file_create",
     description: "默认用 O_EXCL 独占创建文件，保留已有文件并自动创建父目录。.sh 或含 Shebang 的脚本默认权限为 0755。可指定编码和换行，写入前保留检查点以便撤回。",
     inputSchema: {
       type: "object",
@@ -272,7 +273,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_file_search",
+    name: "galiais_file_search",
     description: "PurrCat 超大文件零 OOM 流式单文件检索：支持子串或正则、自动识别 GBK/UTF-16 与二进制拦截，返回命中行号与预览片段。",
     inputSchema: {
       type: "object",
@@ -289,7 +290,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_file_revert",
+    name: "galiais_file_revert",
     description: "将文件恢复到最近一次修改前的状态。回滚前备份当前内容，新建文件会被删除。",
     inputSchema: {
       type: "object",
@@ -304,12 +305,12 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_mobile_status",
-    description: "查询手机操控状态，包括 Root chroot 或免 Root PRoot 环境、Root、Shizuku 或无障碍驱动、通知监听、系统命令权限、分辨率和急停状态。",
+    name: "galiais_mobile_status",
+    description: "查询手机驱动、通知监听、屏幕与急停状态。hostShell 显示 Android 命令权限、UID、审批要求和不可用原因。linuxRuntime 只描述 Linux 控制服务。",
     inputSchema: {type: "object", properties: {}, additionalProperties: false},
   },
   {
-    name: "solbraid_mobile_screenshot",
+    name: "galiais_mobile_screenshot",
     description: "截取手机屏幕。Root 和 Shizuku 使用 screencap，无障碍截屏需要 Android 11 或更高版本。annotate=true 返回可用于 nodeIndex 的编号。支持 crop 裁剪、Root 亮屏和 recordSec 录屏。默认返回图片并保存到 ~/.galiais/mobile-shots/。",
     inputSchema: {
       type: "object",
@@ -327,8 +328,8 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_mobile_ui_tree",
-    description: "读取前台或全部交互窗口的界面节点，支持 waitFor 和 waitGone。缓存的节点索引可用于 solbraid_mobile_tap 的 nodeIndex 参数。",
+    name: "galiais_mobile_ui_tree",
+    description: "读取前台或全部交互窗口的界面节点，支持 waitFor 和 waitGone。缓存的节点索引可用于 galiais_mobile_tap 的 nodeIndex 参数。",
     inputSchema: {
       type: "object",
       properties: {
@@ -344,7 +345,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_mobile_tap",
+    name: "galiais_mobile_tap",
     description: "单击、双击或长按。使用像素坐标 x 和 y、界面树或截图编号 nodeIndex、text、contentDesc 或 resourceId 定位。useNodeAction 可触发无障碍节点操作。",
     inputSchema: {
       type: "object",
@@ -367,7 +368,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_mobile_swipe",
+    name: "galiais_mobile_swipe",
     description: "滑动或翻页。drag=true 可长按拖动，scale 和 pinch 用于双指缩放，scrollUntilText 用于滚动查找文本。",
     inputSchema: {
       type: "object",
@@ -392,7 +393,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_mobile_type",
+    name: "galiais_mobile_type",
     description: "在当前输入框中输入中文、英文、表情或标点。可先清空内容或在输入后自动提交。",
     inputSchema: {
       type: "object",
@@ -407,7 +408,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_mobile_key",
+    name: "galiais_mobile_key",
     description: "发送系统导航、媒体或硬件按键事件，支持 back、home、recents、notifications、quick_settings、enter、delete、volume_up、volume_down、power、wakeup、sleep、media_play_pause、screenshot 等。",
     inputSchema: {
       type: "object",
@@ -420,7 +421,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_mobile_app",
+    name: "galiais_mobile_app",
     description: "list 列出应用，foreground 查前台，launch 启动，info 查版本和权限，open_settings 打开详情，extract_apk 提取 APK 到容器。install 通过 Root 或 Shizuku 静默安装，PRoot 可调用系统安装器。uninstall 卸载，stop 强制停止，clear_data 清除数据，freeze 和 unfreeze 冻结或解冻，grant 和 revoke 授予或撤销权限。",
     inputSchema: {
       type: "object",
@@ -444,7 +445,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_mobile_clipboard",
+    name: "galiais_mobile_clipboard",
     description: "在 Root chroot 或免 Root PRoot 中读写手机剪贴板。",
     inputSchema: {
       type: "object",
@@ -457,7 +458,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_mobile_device",
+    name: "galiais_mobile_device",
     description: "支持 telemetry 查询电量、温度、网络、内存、存储和音量，volume 调音量或静音，torch 控制手电筒，vibrate 振动，media 控制播放。brightness、auto_rotate 和 screen_timeout 需 Root、Shizuku 或 WRITE_SETTINGS。wifi、data、bluetooth、airplane、nfc、dark_mode、dnd、wake、sleep、wm_size 和 wm_density 需 Root 或 Shizuku。权限不足时可打开相应设置面板。",
     inputSchema: {
       type: "object",
@@ -485,7 +486,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_mobile_intent",
+    name: "galiais_mobile_intent",
     description: "在 PRoot 或 chroot 中打开网址、深层链接、系统设置、拨号界面、短信或邮件草稿。支持设置闹钟和倒计时、分享或打开容器文件、启动组件和发送广播。",
     inputSchema: {
       type: "object",
@@ -521,7 +522,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_mobile_notification",
+    name: "galiais_mobile_notification",
     description: "在 chroot 或 PRoot 中使用 list 读取通知，otp 提取近期验证码，reply 直接回复，action 点击按钮，dismiss 清除通知。auto_grant 自动授权通知监听，需要 Root 或 Shizuku。",
     inputSchema: {
       type: "object",
@@ -540,7 +541,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_mobile_files",
+    name: "galiais_mobile_files",
     description: "在手机与 Linux 容器间传输文件。list 列出目录，pull 下载到容器，push 推送到手机并刷新媒体库，delete 删除文件，media_scan 扫描媒体库。免 Root 模式可访问 /sdcard 共享存储。Root 模式仍受路径安全策略限制。",
     inputSchema: {
       type: "object",
@@ -556,8 +557,8 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_mobile_host",
-    description: "执行 Android 系统命令。需要 Root 或 Shizuku，且用户须在「设置 → 手机操控」中开启「允许执行系统命令」。支持 shell、logcat、settings_get、settings_put、getprop、setprop、dumpsys 和 ps。",
+    name: "galiais_mobile_host",
+    description: "在当前屏幕模式下执行 Android 系统命令。先查 mobileStatus 的 hostShell。Root 驱动可直接执行 Root 命令，Shizuku 以授权 UID 执行。Linux 权限独立。用户须开启「允许执行系统命令」。支持 shell、logcat、settings_get、settings_put、getprop、setprop、dumpsys 和 ps。",
     inputSchema: {
       type: "object",
       properties: {
@@ -580,7 +581,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_pc_hosts",
+    name: "galiais_pc_hosts",
     description: "查看已配对电脑、用 discover_lan 发现主机、用 build_status 查看构建状态、用 ping 测速、启停 SSH 隧道、开启急停和查看审计日志。增删或修改主机、修改权限、SSH 部署和解除急停须由用户在应用内操作。",
     inputSchema: {
       type: "object",
@@ -595,7 +596,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_pc_screenshot",
+    name: "galiais_pc_screenshot",
     description: "截取电脑全屏、指定显示器、指定窗口或局部区域画面，自动压缩缩放并以原生多模态图像返回，同时返回真实屏幕分辨率与缩放坐标映射信息。",
     inputSchema: {
       type: "object",
@@ -615,7 +616,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_pc_ui_tree",
+    name: "galiais_pc_ui_tree",
     description: "通过 Windows UIA、macOS AX 或 Linux AT-SPI2 读取控件树，返回按钮、输入框和菜单的文本与坐标。可按名称点击控件。",
     inputSchema: {
       type: "object",
@@ -631,7 +632,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_pc_window",
+    name: "galiais_pc_window",
     description: "列出可见窗口的标题、进程、PID 和坐标。可置顶、最小化、最大化、还原、移动、缩放或关闭窗口。",
     inputSchema: {
       type: "object",
@@ -648,7 +649,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_pc_mouse",
+    name: "galiais_pc_mouse",
     description: "移动鼠标、单击、双击、右击、中击、拖动或滚动。默认使用物理坐标，normalized=true 时将 0 至 1000 的坐标映射到屏幕分辨率。",
     inputSchema: {
       type: "object",
@@ -671,7 +672,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_pc_keyboard",
+    name: "galiais_pc_keyboard",
     description: "输入 Unicode 文本，发送单键或组合键，如 Ctrl+Shift+Esc、Win+R、Alt+Tab 和 Cmd+Space。",
     inputSchema: {
       type: "object",
@@ -688,7 +689,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_pc_shell",
+    name: "galiais_pc_shell",
     description: "在电脑上运行 PowerShell、cmd、bash 或 zsh 命令。可指定工作目录和超时。高风险或破坏性命令需要 admin 权限和用户在应用内审批。",
     inputSchema: {
       type: "object",
@@ -705,7 +706,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_pc_process",
+    name: "galiais_pc_process",
     description: "列出高负载进程、按关键词查找进程、启动程序、打开文件或网址。kill 结束进程属于高风险操作，需用户审批。",
     inputSchema: {
       type: "object",
@@ -724,7 +725,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_pc_system",
+    name: "galiais_pc_system",
     description: "查询硬件、内存、磁盘、显示器和网络信息，调整音量或静音。锁屏、休眠、重启和关机等电源操作需 admin 权限和用户在应用内审批。",
     inputSchema: {
       type: "object",
@@ -739,7 +740,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_pc_files",
+    name: "galiais_pc_files",
     description: "列出目录、读写文本、按名称或内容搜索。删除属于高风险操作，需用户审批。pull 下载到手机工作区，push 推送到电脑。",
     inputSchema: {
       type: "object",
@@ -757,7 +758,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_pc_clipboard",
+    name: "galiais_pc_clipboard",
     description: "读取或写入远程电脑剪贴板，便于手机与电脑间快速同步文本与代码片段。",
     inputSchema: {
       type: "object",
@@ -771,7 +772,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_pc_browser",
+    name: "galiais_pc_browser",
     description: "通过 CDP 操控 Chrome 或 Edge。支持管理标签页、导航并等待页面加载、用 snapshot 和 ref 定位元素、执行 click、type、press 和 scroll、用 wait_for 等待条件、发现和调用 WebMCP 工具及网页截屏。",
     inputSchema: {
       type: "object",
@@ -807,7 +808,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_pc_wake",
+    name: "galiais_pc_wake",
     description: "通过局域网发送 WoL 唤醒包，唤醒支持远程开机的电脑。",
     inputSchema: {
       type: "object",
@@ -821,7 +822,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_toolchains",
+    name: "galiais_toolchains",
     description: "管理 Go、Zig、Rust、C/C++、Python 和 uv、Node、pnpm、Bun、OpenJDK、Android SDK、Gradle、Kotlin、Maven、.NET、Dart 和 WASI SDK。可查询历史版本、校验 SHA-256 或 SHA-512、切换或卸载版本、停止任务、更换镜像和清理缓存。",
     inputSchema: {
       type: "object",
@@ -841,7 +842,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_deps",
+    name: "galiais_deps",
     description: "扫描 Node、Go、Rust、Python、Gradle、Maven、Dart、.NET、CMake 和 Zig 项目清单与版本约束。支持安装、添加、移除和检查依赖更新，以及搜索、更新、安装和卸载 Ubuntu APT 软件包。",
     inputSchema: {
       type: "object",
@@ -858,7 +859,7 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_compile",
+    name: "galiais_compile",
     description: "在手机上编译或测试工程和单个文件。支持 Go、Zig、Rust 交叉编译及 C/C++、Java、Kotlin、Dart、.NET、Gradle、Maven、Node 和 WASI 构建。",
     inputSchema: {
       type: "object",
@@ -876,17 +877,17 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
-    name: "solbraid_host_health",
+    name: "galiais_host_health",
     description: "检查 PurrCat 统一宿主控制总线状态、当前活跃插件数量、正在执行的委派任务数与当前工具通道模式。",
     inputSchema: {type: "object", properties: {}, additionalProperties: false},
   },
   {
-    name: "solbraid_ctl",
-    description: "调用 PurrCat 宿主操作，如 list、sessionList、sessionRead、selfBuild、mobileScreenshot、pcHosts、toolchains、compile 或 delegateStart。",
+    name: "galiais_ctl",
+    description: "调用 PurrCat 宿主操作，如 list、sessionList、sessionRead、selfBuild、mobileScreenshot、pcHosts、toolchains、compile 或 delegateStart。用 mobileStatus 查看 hostShell，再用 mobileHost 执行 Android 系统命令。Root 与 Shizuku 权限独立于 Linux。",
     inputSchema: {
       type: "object",
       properties: {
-        action: {type: "string", description: "宿主控制总线动作名，例如 list、sessionList、sessionRead、selfBuild、mobileStatus、pcHosts、toolchains、compile、hostHealth"},
+        action: {type: "string", description: "宿主控制总线动作名，例如 list、sessionList、sessionRead、selfBuild、mobileStatus、mobileHost、pcHosts、toolchains、compile、hostHealth"},
         params: {type: "object", description: "操作参数对象"},
         inlineImage: {type: "boolean", description: "默认内嵌 Base64 截图。传 false 仅返回文件路径 imagePath"},
       },
@@ -897,57 +898,57 @@ export const PLUGIN_MCP_TOOLS = [
 ];
 
 export const TOOL_ACTION_MAP = Object.freeze({
-  solbraid_host_health: "hostHealth",
-  solbraid_plugin_list: "list",
-  solbraid_plugin_read: "read",
-  solbraid_plugin_scaffold: "scaffold",
-  solbraid_plugin_validate: "validate",
-  solbraid_plugin_apply: "apply",
-  solbraid_plugin_reload: "reload",
-  solbraid_plugin_test: "test",
-  solbraid_plugin_logs: "logs",
-  solbraid_plugin_snapshots: "snapshots",
-  solbraid_plugin_rollback: "rollback",
-  solbraid_plugin_install_deps: "installDeps",
-  solbraid_plugin_test_sdui: "testSdui",
-  solbraid_studio_override: "studioOverride",
-  solbraid_plugin_test_driver: "testDriver",
-  solbraid_self_build: "selfBuild",
-  solbraid_file_read: "fileRead",
-  solbraid_file_edit: "fileEdit",
-  solbraid_file_create: "fileCreate",
-  solbraid_file_search: "fileSearch",
-  solbraid_file_revert: "fileRevert",
-  solbraid_mobile_status: "mobileStatus",
-  solbraid_mobile_screenshot: "mobileScreenshot",
-  solbraid_mobile_ui_tree: "mobileUiTree",
-  solbraid_mobile_tap: "mobileTap",
-  solbraid_mobile_swipe: "mobileSwipe",
-  solbraid_mobile_type: "mobileType",
-  solbraid_mobile_key: "mobileKey",
-  solbraid_mobile_app: "mobileApp",
-  solbraid_mobile_clipboard: "mobileClipboard",
-  solbraid_mobile_device: "mobileDevice",
-  solbraid_mobile_intent: "mobileIntent",
-  solbraid_mobile_notification: "mobileNotification",
-  solbraid_mobile_files: "mobileFiles",
-  solbraid_mobile_host: "mobileHost",
-  solbraid_pc_hosts: "pcHosts",
-  solbraid_pc_screenshot: "pcScreenshot",
-  solbraid_pc_ui_tree: "pcUiTree",
-  solbraid_pc_window: "pcWindow",
-  solbraid_pc_mouse: "pcMouse",
-  solbraid_pc_keyboard: "pcKeyboard",
-  solbraid_pc_shell: "pcShell",
-  solbraid_pc_process: "pcProcess",
-  solbraid_pc_system: "pcSystem",
-  solbraid_pc_files: "pcFiles",
-  solbraid_pc_clipboard: "pcClipboard",
-  solbraid_pc_browser: "pcBrowser",
-  solbraid_pc_wake: "pcWake",
-  solbraid_toolchains: "toolchains",
-  solbraid_deps: "deps",
-  solbraid_compile: "compile",
+  galiais_host_health: "hostHealth",
+  galiais_plugin_list: "list",
+  galiais_plugin_read: "read",
+  galiais_plugin_scaffold: "scaffold",
+  galiais_plugin_validate: "validate",
+  galiais_plugin_apply: "apply",
+  galiais_plugin_reload: "reload",
+  galiais_plugin_test: "test",
+  galiais_plugin_logs: "logs",
+  galiais_plugin_snapshots: "snapshots",
+  galiais_plugin_rollback: "rollback",
+  galiais_plugin_install_deps: "installDeps",
+  galiais_plugin_test_sdui: "testSdui",
+  galiais_studio_override: "studioOverride",
+  galiais_plugin_test_driver: "testDriver",
+  galiais_self_build: "selfBuild",
+  galiais_file_read: "fileRead",
+  galiais_file_edit: "fileEdit",
+  galiais_file_create: "fileCreate",
+  galiais_file_search: "fileSearch",
+  galiais_file_revert: "fileRevert",
+  galiais_mobile_status: "mobileStatus",
+  galiais_mobile_screenshot: "mobileScreenshot",
+  galiais_mobile_ui_tree: "mobileUiTree",
+  galiais_mobile_tap: "mobileTap",
+  galiais_mobile_swipe: "mobileSwipe",
+  galiais_mobile_type: "mobileType",
+  galiais_mobile_key: "mobileKey",
+  galiais_mobile_app: "mobileApp",
+  galiais_mobile_clipboard: "mobileClipboard",
+  galiais_mobile_device: "mobileDevice",
+  galiais_mobile_intent: "mobileIntent",
+  galiais_mobile_notification: "mobileNotification",
+  galiais_mobile_files: "mobileFiles",
+  galiais_mobile_host: "mobileHost",
+  galiais_pc_hosts: "pcHosts",
+  galiais_pc_screenshot: "pcScreenshot",
+  galiais_pc_ui_tree: "pcUiTree",
+  galiais_pc_window: "pcWindow",
+  galiais_pc_mouse: "pcMouse",
+  galiais_pc_keyboard: "pcKeyboard",
+  galiais_pc_shell: "pcShell",
+  galiais_pc_process: "pcProcess",
+  galiais_pc_system: "pcSystem",
+  galiais_pc_files: "pcFiles",
+  galiais_pc_clipboard: "pcClipboard",
+  galiais_pc_browser: "pcBrowser",
+  galiais_pc_wake: "pcWake",
+  galiais_toolchains: "toolchains",
+  galiais_deps: "deps",
+  galiais_compile: "compile",
 });
 
 /**
@@ -959,7 +960,7 @@ export function createPluginControlMcpHandler(opts = {}) {
   const env = opts.env || process.env;
   const serverVersion = opts.serverVersion || "2.0.0";
   const exposedTools = compact
-    ? PLUGIN_MCP_TOOLS.filter(t => t.name === "solbraid_ctl" || t.name === "solbraid_host_health")
+    ? PLUGIN_MCP_TOOLS.filter(t => t.name === "galiais_ctl" || t.name === "galiais_host_health")
     : PLUGIN_MCP_TOOLS;
   const inFlightControllers = new Map();
 
@@ -983,26 +984,35 @@ export function createPluginControlMcpHandler(opts = {}) {
           result: {
             protocolVersion: params?.protocolVersion ?? "2025-06-18",
             capabilities: {tools: {}},
-            serverInfo: {name: "solbraid-plugin-ctl", title: "PurrCat", version: serverVersion},
+            serverInfo: {name: "galiais-plugin-ctl", title: "PurrCat", version: serverVersion},
           },
         };
       }
       if (method === "ping") return {jsonrpc: "2.0", id, result: {}};
       if (method === "tools/list") return {jsonrpc: "2.0", id, result: {tools: exposedTools}};
       if (method === "tools/call") {
-        const name = String(params?.name || "");
-        const args = params?.arguments && typeof params.arguments === "object" ? params.arguments : {};
+        const rawName = typeof params?.name === "string" ? params.name : "";
+        const name = rawName.startsWith(legacyName + "_") ? "galiais" + rawName.slice(legacyName.length) : rawName;
+        const args = params?.arguments ?? {};
+        if (typeof args !== "object" || Array.isArray(args)) {
+          throw Object.assign(new Error("工具参数必须是对象"), {code: -32602});
+        }
         let action;
         let actionParams;
         let inlineImage = true;
-        if (name === "solbraid_ctl") {
-          action = String(args.action || "").trim();
-          if (!action) throw Object.assign(new Error("solbraid_ctl 缺少 action 参数"), {code: -32602});
-          actionParams = args.params && typeof args.params === "object" ? args.params : {};
+        if (name === "galiais_ctl") {
+          action = typeof args.action === "string" ? args.action.trim() : "";
+          if (!action) throw Object.assign(new Error("galiais_ctl 需要 action，如 mobileStatus。运行 galiais actions 查看全部动作。"), {code: -32602});
+          if (args.params !== undefined && (!args.params || typeof args.params !== "object" || Array.isArray(args.params))) {
+            throw Object.assign(new Error("galiais_ctl 的 params 必须是对象"), {code: -32602});
+          }
+          actionParams = args.params ?? {};
           if (args.inlineImage === false) inlineImage = false;
         } else {
+          if (!Object.hasOwn(TOOL_ACTION_MAP, name)) {
+            throw Object.assign(new Error(`未知工具「${rawName}」。请用 galiais_ctl，运行 galiais actions 查看动作。`), {code: -32602});
+          }
           action = TOOL_ACTION_MAP[name];
-          if (!action) throw Object.assign(new Error(`未知插件运维工具：${name}`), {code: -32602});
           actionParams = args;
         }
         const reply = await callHostControl(action, actionParams, {
@@ -1011,7 +1021,7 @@ export function createPluginControlMcpHandler(opts = {}) {
           saveScreenshotsToFile: true,
           stripInlineImage: !inlineImage,
         });
-        const isErr = reply?.ok !== true;
+        const isErr = reply?.ok !== true || (action === "mobileHost" && reply.data?.ok === false);
         const content = [];
         let payload = reply?.ok ? reply.data : {error: reply?.error || "操作失败", details: reply?.data};
         if (!isErr && payload && typeof payload === "object" && typeof payload._mcpImageBase64 === "string" && payload._mcpImageBase64.length > 0) {
@@ -1044,7 +1054,7 @@ if (isDirectMain) {
   }
 
   const handler = createPluginControlMcpHandler({
-    compact: process.env.SOLBRAID_MCP_COMPACT === "1",
+    compact: process.env.GALIAIS_MCP_COMPACT === "1",
     env: process.env,
   });
   process.stdout.on("error", err => { if (err?.code === "EPIPE" || err?.code === "ERR_STREAM_DESTROYED") process.exit(0); });

@@ -250,6 +250,9 @@ private fun AgentConfigurationEditor(app: GaliaisApplication, agentId: String, o
     val runtime by app.runtime.snapshot.collectAsState()
     val coroutineScope = rememberCoroutineScope()
     var scope by remember { mutableStateOf("global") }
+    val reloads by app.conversations.cliUpdates.reloads.collectAsState()
+    val reload = reloads[agentId]
+    val queued = reload?.phase == com.galiais.agent.engine.ReloadPhase.Waiting
     var cwd by remember { mutableStateOf("/home/agent/workspace") }
     var cwdDraft by remember { mutableStateOf(cwd) }
     var files by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
@@ -404,7 +407,7 @@ private fun AgentConfigurationEditor(app: GaliaisApplication, agentId: String, o
                         solid = true,
                         enabled = !busy && (dirty || !doc.optBoolean("exists")),
                         onClick = {
-                            run { accept(app.runtime.hubRequest("agentConfig/write", params())); message = "已保存并备份旧版，新会话生效。" }
+                            run { accept(app.runtime.hubRequest("agentConfig/write", params())); message = "已保存并备份旧版。" }
                         },
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -437,18 +440,11 @@ private fun AgentConfigurationEditor(app: GaliaisApplication, agentId: String, o
                         )
                     }
                     SecondaryPillButton(
-                        text = "重新加载 Agent 使配置生效",
-                        enabled = !busy && !dirty,
+                        text = if (queued) "取消排队" else if (reload?.pending == true) "重启中" else "重启 Agent",
+                        enabled = queued || !busy && !dirty && runtime.ready && reload?.pending != true,
                         onClick = {
-                            val base = resolveControlBaseEngine(agentId)
-                            when {
-                                base == "antigravity" || base == "pi" -> run {
-                                    app.runtime.hubRequest("agentConfig/reload", jsonOf("agentId" to agentId))
-                                    message = "已释放旧进程，下次发送消息读取新配置"
-                                }
-                                agentId == "codex" || agentId == "claude" -> app.conversations.cliUpdates.reloadEngine(agentId)
-                                else -> message = "配置已保存，新建或重开会话即可生效"
-                            }
+                            if (queued) app.conversations.cliUpdates.cancelReload(agentId)
+                            else app.conversations.cliUpdates.reloadEngine(agentId, cwd.takeIf { scope == "project" })
                         },
                         modifier = Modifier.fillMaxWidth(),
                     )

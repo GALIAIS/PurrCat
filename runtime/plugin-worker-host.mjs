@@ -1,4 +1,4 @@
-// Solbraid 隔离工作线程插件宿主（基于 Node.js worker_threads）。
+// Galiais 隔离工作线程插件宿主（基于 Node.js worker_threads）。
 // 为声明 executionTier: "worker-isolated" 的插件提供独立线程与硬超时强杀（worker.terminate()），
 // 防止插件同步死循环（如 while(true){}）或重度 CPU 运算卡死 agent-hub 主事件循环。
 import {Worker, isMainThread, parentPort, workerData} from "node:worker_threads";
@@ -12,7 +12,7 @@ if (isMainThread) {
   runWorkerRuntime(workerData);
 }
 
-/** 在独立 Worker 线程内运行插件入口并代理全部 Solbraid Plugin SDK 能力。 */
+/** 在独立 Worker 线程内运行插件入口并代理全部 Galiais Plugin SDK 能力。 */
 function runWorkerRuntime(init) {
   const {pluginId, entryUrl, hostInfo, grantedCapabilities, settings: initialSettings} = init;
   const granted = new Set(grantedCapabilities || []);

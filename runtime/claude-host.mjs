@@ -5,23 +5,24 @@ import path from "node:path";
 import {randomUUID} from "node:crypto";
 import {execFile} from "node:child_process";
 import {promisify} from "node:util";
+import {claudeSessionMcp} from "./agent-config.mjs";
 import {loadMcpServersForClaude} from "./extension-sync.mjs";
 import {loadEffectiveUserEnv} from "./env-ssh-hub.mjs";
 import {applyClaudeProviderEnv, resolveCliInstallation, bundledCliInstallation} from "./cli-components.mjs";
 import {readDownloadNetwork, downloadEnvironment} from "./download-network.mjs";
 import {captureFileCheckpoint, resolveSafeHomePath} from "./safe-file-io.mjs";
 import {historyWindow, historyResponse, readHistoryChunk} from "./session-history.mjs";
-import {claudeAttachmentMap, claudeAttachmentPrompts, claudeForkCheckpoint, interruptClaudeTurn} from "./claude-turn-lifecycle.mjs";
+import {claudeAttachmentMap, claudeAttachmentPrompts, claudeForkCheckpoint, interruptClaudeTurn, reloadClaudeMcp} from "./claude-turn-lifecycle.mjs";
 import {ClaudeRemoteTransport, NativeRemoteControlDaemonManager, RemoteEndpointStore} from "./native-remote-bridges.mjs";
 import {stripLocalOnlyToolsForRemote} from "./security-policy.mjs";
 import {createDelegateMcpHandler} from "./delegate-mcp.mjs";
 import {createPluginControlMcpHandler} from "./plugin-mcp.mjs";
-import {callHostControl} from "./solbraid-ctl-client.mjs";
+import {callHostControl} from "./galiais-ctl-client.mjs";
 import {listClaudeSubagentsMerged, getClaudeSubagentMessagesMerged} from "./claude-subagents.mjs";
 import {isSyntheticNonUserMessageText, isUserInitiatedInterruptMarkerText} from "./acp-driver.mjs";
 import {
-  DEFAULT_SOLBRAID_ARTIFACTS_PROMPT,
-  readAgentControlProfileSync,
+  DEFAULT_GALIAIS_ARTIFACTS_PROMPT,
+  readLaunchControlSync,
   computeAgentControlFingerprint,
   resolveCustomSystemPromptTextSync,
   applyRuntimeEnvOverrides,
@@ -93,7 +94,7 @@ function createInProcessSdkMcpServer(name, handler, {alwaysLoad = false, timeout
     },
   };
 }
-const ARTIFACTS_APPEND_PROMPT = DEFAULT_SOLBRAID_ARTIFACTS_PROMPT;
+const ARTIFACTS_APPEND_PROMPT = DEFAULT_GALIAIS_ARTIFACTS_PROMPT;
 
 function parseExtraCliArgsToRecord(argList) {
   const out = {};
@@ -754,8 +755,8 @@ async function openSession(params) {
   if (params.fastMode !== undefined && params.fastMode !== null && typeof params.fastMode !== "boolean") throw new Error("Invalid fast mode setting");
 
   const homeDir = process.env.HOME || "/home/agent";
-  const controlAgentId = String(env.SOLBRAID_PROFILE_ID || process.env.SOLBRAID_PROFILE_ID || "claude").trim() || "claude";
-  const control = readAgentControlProfileSync(controlAgentId, {home: homeDir});
+  const controlAgentId = String(process.env.GALIAIS_PROFILE_ID || "claude").trim() || "claude";
+  const control = readLaunchControlSync(controlAgentId, {home: homeDir});
   const controlInj = control.enabled ? (control.injections || {}) : {};
   const controlTools = control.enabled ? (control.tools || {}) : {};
   const controlPrompt = control.enabled ? (control.prompt || {}) : {};
@@ -781,7 +782,7 @@ async function openSession(params) {
       }
     }
   }
-  if (params.customProvider === true && controlAgentId.startsWith("cc_") && env.ANTHROPIC_BASE_URL) {
+  if (params.customProvider === true && /^(cc|cl)_/.test(controlAgentId) && env.ANTHROPIC_BASE_URL) {
     env.ANTHROPIC_BASE_URL = env.ANTHROPIC_BASE_URL.replace(
       /^(http:\/\/127\.0\.0\.1:\d+\/anthropic\/[a-z0-9_-]+(?:\/sid\/[^/]+)?)(?=\/effort\/|$)/i,
       (_, base) => base + "/profile/" + encodeURIComponent(controlAgentId));
@@ -827,32 +828,37 @@ async function openSession(params) {
     session.inProcessSdkServers = [];
     // 统一放宽 MCP 工具超时，避免用户配置的长耗时外部 MCP 在默认短超时下中断
     if (!env.MCP_TOOL_TIMEOUT) env.MCP_TOOL_TIMEOUT = String(2 * 60 * 60 * 1000);
-    try {
-      const loadedMcps = await loadMcpServersForClaude(cwd);
-      // 按名称字典序注入 MCP，避免不同启动次序造成 Claude toolSchemas 哈希漂移触发 tools_changed 缓存失效；
-      // 若兼容模式下包含内置 solbraid_plugin_ctl，则自动升级为进程内 SDK 服务器（零额外 Node 子进程）
-      for (const name of Object.keys(loadedMcps || {}).sort()) {
-        if (name === "solbraid_plugin_ctl") {
-          const pluginHandler = createPluginControlMcpHandler({env});
-          const sdkSrv = createInProcessSdkMcpServer(name, pluginHandler, {timeout: 15 * 60 * 1000});
-          session.inProcessSdkServers.push(sdkSrv);
-          mcpServers[name] = sdkSrv;
-        } else {
-          mcpServers[name] = loadedMcps[name];
+    session.loadMcpServers = async () => {
+      const {servers} = await claudeSessionMcp({
+        home:homeDir, agentId:controlAgentId, cwd, control, loadManaged:loadMcpServersForClaude,
+      });
+      if (servers.galiais_plugin_ctl) {
+        if (!session.inProcessSdkServers.length) {
+          const handler = createPluginControlMcpHandler({env});
+          session.inProcessSdkServers.push(createInProcessSdkMcpServer("galiais_plugin_ctl", handler, {timeout:15 * 60 * 1000}));
         }
+        servers.galiais_plugin_ctl = session.inProcessSdkServers[0];
       }
-    } catch (mcpErr) {
-      appendStderrTail(session, `loadMcpServersForClaude warning: ${mcpErr?.message || mcpErr}\n`);
+      return Object.fromEntries(Object.keys(servers).sort().map(name => [name, servers[name]]));
+    };
+    // External servers must first be registered via setMcpServers so removing
+    // them on the next reload disconnects them too.
+    let initialServers = {};
+    try {
+      initialServers = await session.loadMcpServers();
+      if (initialServers.galiais_plugin_ctl) mcpServers.galiais_plugin_ctl = initialServers.galiais_plugin_ctl;
+    } catch {
+      appendStderrTail(session, "无法读取 Claude 的 MCP 配置\n");
     }
     if (params.allowDelegation === true && !(control.enabled && (controlTools.disableDynamicDelegationTools || controlTools.mode === "none"))) {
       session.delegation = createSessionDelegationController(session);
       mcpServers.galiais = session.delegation.sdkServer;
     } else {
-      env.SOLBRAID_DELEGATE_DISABLED = "1";
+      env.GALIAIS_DELEGATE_DISABLED = "1";
     }
-    const includeArtifacts = params.artifactsEnabled !== false && (!control.enabled || controlPrompt.includeSolbraidArtifactsPrompt !== false);
+    const includeArtifacts = params.artifactsEnabled !== false && (!control.enabled || controlPrompt.includeGaliaisArtifactsPrompt !== false);
     const artifactsPromptText = includeArtifacts
-      ? ((control.enabled && controlPrompt.solbraidArtifactsPromptOverride?.trim()) || ARTIFACTS_APPEND_PROMPT)
+      ? ((control.enabled && controlPrompt.galiaisArtifactsPromptOverride?.trim()) || ARTIFACTS_APPEND_PROMPT)
       : "";
     let systemPrompt = includeArtifacts
       ? {type: "preset", preset: "claude_code", append: artifactsPromptText}
@@ -1001,10 +1007,10 @@ async function openSession(params) {
       supportedDialogKinds:["refusal_fallback_prompt"],
     };
     // Only claim a prewarmed spare when its options are compatible (claim() accepts ClaimOptions only, not host callbacks/MCP).
-    // Because Solbraid sessions require host callbacks (canUseTool/onElicitation/onUserDialog/mcpServers) bound at startup,
+    // Because Galiais sessions require host callbacks (canUseTool/onElicitation/onUserDialog/mcpServers) bound at startup,
     // use sdk.startup() directly unless the spare was prewarmed with matching host callbacks.
     const spare = (!params.resume && !params.customProvider && !control.enabled) ? takePrewarmedSpare(cwd) : null;
-    if (spare && typeof spare.claim === "function" && spare._solbraidHasCallbacks === true) {
+    if (spare && typeof spare.claim === "function" && spare._galiaisHasCallbacks === true) {
       try {
         const claimOptions = {
           cwd,
@@ -1047,7 +1053,7 @@ async function openSession(params) {
             session.finishTurn?.();
           }
           event("claude/message",{sessionId:id,message: message.type === "result" && session.interruptedTurn
-            ? {...message, solbraidInterrupted: true} : message});
+            ? {...message, galiaisInterrupted: true} : message});
         }
         if (!session.closed) event("claude/sessionClosed",{sessionId:id,reason:withStderrContext("Claude Code exited; no task was replayed", session.stderrTail)});
       } catch(error) {if (!session.closed) event("claude/sessionError",{sessionId:id,message:withStderrContext(error?.message || String(error), session.stderrTail)});}
@@ -1057,6 +1063,10 @@ async function openSession(params) {
     if (initialization?.settings_applied === false) throw new Error("Claude Code 未应用会话设置，请检查 CLI 和 SDK 版本");
     if (initialization && initialization.mcp_servers_applied === false && Object.keys(mcpServers).length > 0) {
       appendStderrTail(session, "warning: initialization.mcp_servers_applied=false (managed policy or older CLI)\n");
+    }
+    if (Object.values(initialServers).some(server => server.type !== "sdk")) {
+      try { await reloadClaudeMcp(session, () => initialServers); }
+      catch (error) { appendStderrTail(session, error.message + "\n"); }
     }
     // 统一在首轮前应用 thinkingDisplay（默认 summarized，避免 Claude 2.1.341 新模型默认 omitted 隐藏思考过程）；
     // 若所选 highlights 不被当前端点/模型支持，自动回退为 summarized 而不是静默丢弃思考。
@@ -1699,6 +1709,10 @@ async function dispatch(method, params) {
       await target.query.reconnectMcpServer(name);
       return {};
     }
+    case "mcp/reload": {
+      const target = getSession(params);
+      return await reloadClaudeMcp(target, target.loadMcpServers);
+    }
     case "mcp/setServers": {
       const target = params.sessionId ? getSession(params) : [...sessions.values()].find(s => !s.closed && s.query);
       if (!target?.query) throw new Error("No active local Claude Code session");
@@ -1739,6 +1753,7 @@ async function dispatch(method, params) {
     }
     case "turn/start": {
       const session=getSession(params);
+      if (session.reloadingMcp) throw new Error("正在重载 MCP，请稍后重试");
       if (session.busy) throw new Error("A Claude Code turn is already running; interrupt it before sending another prompt");
       const content=params.content;
       if (typeof content === "string") string(content,"prompt",maximumFrame);

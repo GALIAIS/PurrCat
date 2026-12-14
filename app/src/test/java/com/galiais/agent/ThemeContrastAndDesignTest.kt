@@ -272,7 +272,7 @@ class ThemeContrastAndDesignTest {
         assertEquals(RoundedCornerShape(11.dp), tonalSoft.buttonShape)
         assertEquals(
             "0.174.0 · Ubuntu 24.4.0 · aarch64",
-            com.galiais.agent.ui.formatCodexRuntimeDetail("solbraid_android/0.174.0 (Ubuntu 24.4.0; aarch64)\nunknown (solbraid_android; 1.0.1)"),
+            com.galiais.agent.ui.formatCodexRuntimeDetail("galiais_android/0.174.0 (Ubuntu 24.4.0; aarch64)\nunknown (galiais_android; 1.0.1)"),
         )
     }
 

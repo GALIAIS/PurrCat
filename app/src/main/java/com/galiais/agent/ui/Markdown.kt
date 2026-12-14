@@ -89,7 +89,7 @@ private val parser: Parser get() = markdownParsers.get()!!
 /** Local Markdown links are routed by the chat screen to the file browser. */
 val LocalFileLinkHandler = staticCompositionLocalOf<((path: String, lineSpec: String?) -> Unit)?> { null }
 
-/** Solbraid session links (`sb://s/<eng>/<id>` or `solbraid://session/<engine>/<id>`) are routed in-app to the target conversation. */
+/** Galiais session links (`sb://s/<eng>/<id>` or `galiais://session/<engine>/<id>`) are routed in-app to the target conversation. */
 val LocalSessionLinkHandler = staticCompositionLocalOf<((ConversationKey) -> Unit)?> { null }
 /** Optional lookup from a session key (including short prefix keys) to its display title for compact inline chips. */
 val LocalSessionTitleResolver = staticCompositionLocalOf<((ConversationKey) -> String?)?> { null }
@@ -169,13 +169,16 @@ internal fun parseMarkdownCached(markdown: String, renderMath: Boolean, streamin
     return parsed
 }
 
+// Hosts with a message menu can handle long presses and offer text selection separately.
+internal val LocalMarkdownSelectionEnabled = staticCompositionLocalOf { true }
+
 @Composable
 private fun OptionalSelectionContainer(
     enabled: Boolean,
     modifier: Modifier = Modifier,
     content: @Composable () -> Unit,
 ) {
-    if (enabled) SelectionContainer(modifier = modifier, content = content) else content()
+    if (enabled && LocalMarkdownSelectionEnabled.current) SelectionContainer(modifier = modifier, content = content) else content()
 }
 
 /** Compose 原生 Markdown 渲染：支持块级增量冻结、流式未闭合语法修复、6 种流式输出动效、标题、列表、Callout 引用、语法高亮代码块、表格、Diff、可排序 CSV、行内/块级数学公式及离线交互可视化组件。 */
@@ -768,7 +771,7 @@ private fun Block(
                         "math", "katex" -> ArtifactKind.MATH
                         "latex", "tex" -> ArtifactKind.LATEX
                         "jsx", "tsx" -> if (code.length >= 50) ArtifactKind.REACT else null
-                        "sdui", "solbraid-sdui", "solbraid-ui", "ui-json" -> ArtifactKind.SDUI
+                        "sdui", "galiais-sdui", "galiais-ui", "ui-json" -> ArtifactKind.SDUI
                         else -> null
                     }
                 }
@@ -1644,6 +1647,14 @@ fun CodeBlock(
             }
         }
     }
+}
+
+@Composable
+internal fun questionInline(text: String): AnnotatedString {
+    if (text.none { it in "`*_[~" }) return remember(text) { AnnotatedString(text) }
+    val math = RPrefs.renderMathFormulas
+    val (node, context) = remember(text, math) { parseInlineMarkdownFragment(text, math) }
+    return inline(node, mathContext = context)
 }
 
 @Composable

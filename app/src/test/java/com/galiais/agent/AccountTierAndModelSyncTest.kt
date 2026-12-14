@@ -143,7 +143,7 @@ class AccountTierAndModelSyncTest {
         val mobile = File(repo, "app/src/main/java/com/galiais/agent/engine/mobile/MobileUseEngine.kt").readText()
         assertTrue(mobile.contains("RuntimeKeepAliveManager.trustedHostScriptCommand"))
         assertTrue(mobile.contains("mFocusedApp="))
-        assertFalse(mobile.contains("SolbraidAccessibilityService.instance!!.dumpUiTree"))
+        assertFalse(mobile.contains("GaliaisAccessibilityService.instance!!.dumpUiTree"))
 
         val mainActivity = File(repo, "app/src/main/java/com/galiais/agent/MainActivity.kt").readText()
         val onNewIntentSection = mainActivity.substringAfter("override fun onNewIntent").substringBefore("private fun handleIncomingShareIntent")

@@ -13,7 +13,7 @@ for architecture in "${architectures[@]}"; do
     esac
     work=$(mktemp -d "$project/.agent-notes/installer-tools-$architecture.XXXXXX")
     mkdir -p "$work/state/lists/partial" "$work/cache/archives/partial" "$work/log" "$work/payload" "$work/sourceparts"
-    base_archive="${SOLBRAID_BASE_ROOTFS_OVERRIDE:-$project/downloads/offline/$abi/libpayload_rootfs.so}"
+    base_archive="${GALIAIS_BASE_ROOTFS_OVERRIDE:-$project/downloads/offline/$abi/libpayload_rootfs.so}"
     tar -xOf "$base_archive" ./var/lib/dpkg/status > "$work/status" 2>/dev/null || tar -xOf "$base_archive" var/lib/dpkg/status > "$work/status"
     # 使用目标根系统的包状态及签名源，只下载依赖，不修改构建主机的系统包。
     apt_options=(

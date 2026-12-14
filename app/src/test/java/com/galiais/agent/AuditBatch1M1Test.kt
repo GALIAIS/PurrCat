@@ -47,7 +47,7 @@ class AuditBatch1M1Test {
         """.trimIndent()
         fun checkLaunch(user: String, uid: String, expectedOutput: String) {
             val builder = ProcessBuilder("sh", "-c", script).redirectErrorStream(true)
-            builder.environment()["SOLBRAID_TARGET_USER"] = user
+            builder.environment()["GALIAIS_TARGET_USER"] = user
             builder.environment()["GALIAIS_ENV_UID"] = uid
             val proc = builder.start()
             val output = proc.inputStream.bufferedReader().use { it.readText().trim() }

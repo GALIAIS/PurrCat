@@ -153,7 +153,7 @@ test -s "$LOCK_DIR/owner"
 release_update_lock
 test ! -f "$LOCK_DIR/owner"
 acquire_update_lock
-SOLBRAID_HANDOFF="$LOCK_TX" bash "$1" "$WORK_DIR" &
+GALIAIS_HANDOFF="$LOCK_TX" bash "$1" "$WORK_DIR" &
 worker=$!
 await_worker "$worker"
 read -r b p s t < "$LOCK_DIR/owner"

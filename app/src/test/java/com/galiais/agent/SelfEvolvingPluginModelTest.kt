@@ -31,7 +31,7 @@ class SelfEvolvingPluginModelTest {
                 "composerActions",
                 JSONArray().put(
                     JSONObject()
-                        .put("pluginId", "solbraid.builtin.workspace-inspector")
+                        .put("pluginId", "galiais.builtin.workspace-inspector")
                         .put("id", "workspace-inspect")
                         .put("label", "工作区体检看板")
                         .put("description", "打开插件看板")
@@ -43,7 +43,7 @@ class SelfEvolvingPluginModelTest {
                 JSONArray()
                     .put(
                         JSONObject()
-                            .put("id", "solbraid.core.agent-runtime")
+                            .put("id", "galiais.core.agent-runtime")
                             .put("name", "Agent 运行时内核")
                             .put("version", "1.0.0")
                             .put("kind", "core")
@@ -52,7 +52,7 @@ class SelfEvolvingPluginModelTest {
                     )
                     .put(
                         JSONObject()
-                            .put("id", "solbraid.builtin.workspace-inspector")
+                            .put("id", "galiais.builtin.workspace-inspector")
                             .put("name", "工作区体检（Agent 升级版）")
                             .put("version", "2.0.0")
                             .put("kind", "local")
@@ -85,7 +85,7 @@ class SelfEvolvingPluginModelTest {
         assertTrue(ext.overriddenBuiltin)
         assertEquals(3, ext.snapshotCount)
         assertFalse(ext.isRemovable) // 已覆写的内置插件走“恢复原版”，不走“卸载”
-        assertEquals("solbraid.builtin.workspace-inspector", ext.composerActions.first().pluginId)
+        assertEquals("galiais.builtin.workspace-inspector", ext.composerActions.first().pluginId)
     }
 
     @Test

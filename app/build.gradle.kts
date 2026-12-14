@@ -31,7 +31,7 @@ abstract class RuntimeAssetsTask : DefaultTask() {
 }
 
 /** 将离线 Ubuntu 24.04 根系统与共享工具 按 ABI 打包进分包 APK 的 jniLibs。 */
-val requestedAbis = (findProperty("solbraidAbis") as? String)
+val requestedAbis = (findProperty("galiaisAbis") as? String)
     ?.split(",")
     ?.map { it.trim() }
     ?.filter { it.isNotEmpty() }
@@ -125,10 +125,10 @@ val prepareOfflineBundle by tasks.registering(OfflineBundleTask::class) {
     outputDirectory.set(layout.buildDirectory.dir("generated/offlineJniLibs"))
 }
 
-val deviceAcceptance = providers.gradleProperty("solbraidDeviceAcceptance").orNull == "true"
-val designTools = deviceAcceptance || providers.gradleProperty("solbraidDesignTools").orNull == "true"
-val debuggable = providers.gradleProperty("solbraidDebuggable").orNull == "true"
-val debugR8 = providers.gradleProperty("solbraidR8").orNull?.toBooleanStrictOrNull()
+val deviceAcceptance = providers.gradleProperty("galiaisDeviceAcceptance").orNull == "true"
+val designTools = deviceAcceptance || providers.gradleProperty("galiaisDesignTools").orNull == "true"
+val debuggable = providers.gradleProperty("galiaisDebuggable").orNull == "true"
+val debugR8 = providers.gradleProperty("galiaisR8").orNull?.toBooleanStrictOrNull()
     ?: (!designTools && !debuggable)
 
 android {
@@ -197,8 +197,8 @@ android {
                 applicationIdSuffix = ".design"
             }
             // 普通安装包按实际调用裁剪。开发调试和设备验收默认保留完整代码。
-            val selfBuildAot = providers.gradleProperty("solbraidAot").orNull?.toBooleanStrictOrNull()
-                ?: (providers.gradleProperty("solbraidSigningProperties").orNull?.isNotBlank() == true && !debuggable)
+            val selfBuildAot = providers.gradleProperty("galiaisAot").orNull?.toBooleanStrictOrNull()
+                ?: (providers.gradleProperty("galiaisSigningProperties").orNull?.isNotBlank() == true && !debuggable)
             if (selfBuildAot || debugR8) isDebuggable = false
             if (debugR8) {
                 isMinifyEnabled = true
@@ -226,7 +226,7 @@ android {
     }
     // Debug 与正式 Release 签名解耦：
     // - Debug 继续使用 signing.properties（与现有开发测试环境非破坏兼容）；
-    // - Release 强制要求独立高强度正式证书（release-signing.properties / SOLBRAID_RELEASE_SIGNING_PROPERTIES），严禁使用 androiddebugkey 或默认密码 android。
+    // - Release 强制要求独立高强度正式证书（release-signing.properties / GALIAIS_RELEASE_SIGNING_PROPERTIES），严禁使用 androiddebugkey 或默认密码 android。
     fun loadSigningSpec(signingFile: File, rejectDebugKey: Boolean): Map<String, Any> {
         val values = Properties().apply { signingFile.reader(Charsets.UTF_8).use { load(it) } }
         fun requiredValue(name: String): String = values.getProperty(name)?.takeIf { it.isNotBlank() }
@@ -252,20 +252,20 @@ android {
         return mapOf("storeFile" to keyFile, "storePassword" to storePass, "keyAlias" to alias, "keyPassword" to keyPass)
     }
 
-    val explicitSigningProp = providers.gradleProperty("solbraidSigningProperties").orNull?.takeIf { it.isNotBlank() }
+    val explicitSigningProp = providers.gradleProperty("galiaisSigningProperties").orNull?.takeIf { it.isNotBlank() }
     val resolvedDebugSigningFile: File? = when {
         explicitSigningProp != null -> rootProject.file(explicitSigningProp).also {
             require(it.isFile) { "未找到自构建签名配置文件：$explicitSigningProp" }
         }
         else -> listOfNotNull(
-            System.getenv("SOLBRAID_SIGNING_PROPERTIES")?.takeIf { it.isNotBlank() }?.let(::File),
+            System.getenv("GALIAIS_SIGNING_PROPERTIES")?.takeIf { it.isNotBlank() }?.let(::File),
             rootProject.file("signing.properties"),
             File(System.getProperty("user.home"), ".galiais/self-build-signing.properties"),
         ).firstOrNull { it.isFile }
     }
     resolvedDebugSigningFile?.let { signingFile ->
         val spec = loadSigningSpec(signingFile, rejectDebugKey = false)
-        val debugSign = signingConfigs.create("solbraidDebug") {
+        val debugSign = signingConfigs.create("galiaisDebug") {
             storeFile = spec["storeFile"] as File
             storePassword = spec["storePassword"] as String
             keyAlias = spec["keyAlias"] as String
@@ -274,13 +274,13 @@ android {
         buildTypes.getByName("debug").signingConfig = debugSign
     }
 
-    val explicitReleaseProp = providers.gradleProperty("solbraidReleaseSigningProperties").orNull?.takeIf { it.isNotBlank() }
+    val explicitReleaseProp = providers.gradleProperty("galiaisReleaseSigningProperties").orNull?.takeIf { it.isNotBlank() }
     val dedicatedReleaseSigningFile: File? = when {
         explicitReleaseProp != null -> rootProject.file(explicitReleaseProp).also {
             require(it.isFile) { "未找到正式发布签名配置文件：$explicitReleaseProp" }
         }
         else -> listOfNotNull(
-            System.getenv("SOLBRAID_RELEASE_SIGNING_PROPERTIES")?.takeIf { it.isNotBlank() }?.let(::File),
+            System.getenv("GALIAIS_RELEASE_SIGNING_PROPERTIES")?.takeIf { it.isNotBlank() }?.let(::File),
             rootProject.file("release-signing.properties"),
             File(System.getProperty("user.home"), ".galiais/release-signing.properties"),
         ).firstOrNull { it.isFile }
@@ -290,7 +290,7 @@ android {
         ?: if (buildingRelease) explicitSigningProp?.let { rootProject.file(it) }?.takeIf { it.isFile } else null
     if (resolvedReleaseSigningFile != null) {
         val spec = loadSigningSpec(resolvedReleaseSigningFile, rejectDebugKey = true)
-        val releaseSign = signingConfigs.create("solbraidRelease") {
+        val releaseSign = signingConfigs.create("galiaisRelease") {
             storeFile = spec["storeFile"] as File
             storePassword = spec["storePassword"] as String
             keyAlias = spec["keyAlias"] as String
@@ -298,7 +298,7 @@ android {
         }
         buildTypes.getByName("release").signingConfig = releaseSign
     } else if (buildingRelease) {
-        error("正式 Release 构建缺少独立签名配置 release-signing.properties（或环境变量 SOLBRAID_RELEASE_SIGNING_PROPERTIES）")
+        error("正式 Release 构建缺少独立签名配置 release-signing.properties（或环境变量 GALIAIS_RELEASE_SIGNING_PROPERTIES）")
     }
     testOptions {
         unitTests.isReturnDefaultValues = true
@@ -324,7 +324,7 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
         rootProject.file("runtime/self-update-watchdog.sh"),
         rootProject.file("tools/verify-runtime-package.cjs"),
         rootProject.file("docs/design/component-registry.json"),
-        rootProject.file("docs/design/SOLBRAID_UI_SPEC.md"),
+        rootProject.file("docs/design/GALIAIS_UI_SPEC.md"),
         rootProject.file("docs/design/UI_ECOSYSTEM_BENCHMARK.md"),
         fileTree("src") {
             include("main/java/**/*.kt", "androidTest/java/**/*.kt")

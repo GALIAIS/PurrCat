@@ -28,17 +28,24 @@ internal object LinuxEnvOps {
         if (env.isPrimaryDefault) {
             File(context.filesDir, if (env.backend == RUNTIME_MODE_PROOT) "linux-proot" else "linux")
         } else {
-            File(context.filesDir, "lx/${env.id}")
+            File(context.filesDir, "lx/${LinuxEnvConfig.requireEnvId(env.id)}")
         }
 
     fun sharedVolumeDir(context: Context): File = File(context.filesDir, "lx-shared").apply { mkdirs() }
-    fun backupsDir(context: Context, envId: String): File = File(context.filesDir, "lx-backups/$envId").apply { mkdirs() }
+    fun backupsDir(context: Context, envId: String): File {
+        val folder = File(context.filesDir, "lx-backups/${LinuxEnvConfig.requireEnvId(envId)}")
+        com.galiais.agent.checkedLocalChild(context.filesDir, folder)
+        check(!java.nio.file.Files.isSymbolicLink(folder.toPath())) { "快照目录无效" }
+        check(folder.isDirectory || folder.mkdirs() || folder.isDirectory) { "无法创建快照目录" }
+        return folder
+    }
     fun glibcLayerDir(context: Context): File = File(context.filesDir, "lx-glibc")
     fun stageBaseDir(context: Context): File = File(context.filesDir, "lx-stage").apply { mkdirs() }
     fun stageDir(context: Context, name: String): File = File(stageBaseDir(context), name)
 
     /** 写入该环境专属的自定义环境变量文件，供 run-linux.sh / run-proot.sh 安全注入容器。 */
     fun writeUserEnvFile(context: Context, env: LinuxEnvConfig): File? {
+        LinuxEnvConfig.requireEnvId(env.id)
         val file = File(context.filesDir, "lx-env-${env.id}.env")
         val lines = buildList {
             for ((k, v) in env.distroOps.envVars) {
@@ -49,10 +56,14 @@ internal object LinuxEnvOps {
             }
         }
         if (lines.isEmpty()) {
-            file.delete()
+            check(!file.exists() || file.delete()) { "清除环境变量失败" }
             return null
         }
-        file.writeText(lines.joinToString("\n") + "\n", Charsets.UTF_8)
+        val pending = File.createTempFile("env-", ".tmp", context.filesDir)
+        try {
+            pending.writeText(lines.joinToString("\n") + "\n")
+            android.system.Os.rename(pending.absolutePath, file.absolutePath)
+        } finally { pending.delete() }
         return file
     }
 
@@ -61,7 +72,24 @@ internal object LinuxEnvOps {
         require(env.backend != RUNTIME_MODE_PROOT || env.mounts.none { it.enabled && it.readOnly }) {
             "PRoot 不支持内核级只读挂载，请切换为读写或 Root 模式"
         }
-        require(env.mounts.none { it.enabled && (it.hostPath + it.guestPath).any { c -> c in "|\n\r" } }) { "挂载路径包含非法分隔符" }
+        LinuxEnvConfig.requireEnvId(env.id)
+        val destinations = mutableSetOf<String>()
+        require(env.devices.customDevNodes.all { node ->
+            node.startsWith("/dev/") && node.split('/').drop(2).all { it.matches(Regex("[a-zA-Z0-9_-][a-zA-Z0-9._-]*")) }
+        }) { "设备节点路径无效" }
+        for (m in env.mounts.filter { it.enabled }) {
+            require(m.kind in setOf("custom", "shared", "sdcard")) { "挂载类型无效" }
+            val guest = m.guestPath.trim()
+            val paths = if (m.kind == "custom") listOf(m.hostPath.trim(), guest) else listOf(guest)
+            require(paths.all { path ->
+                path.startsWith('/') && path.none { it in "|:\n\r\u0000" } &&
+                    path.drop(1).split('/').none { it.isEmpty() || it == "." || it == ".." }
+            }) { "挂载路径必须是规范的绝对路径" }
+            require(guest.drop(1).substringBefore('/') !in
+                setOf("proc", "sys", "dev", "opt", "bin", "sbin", "lib", "lib64", "etc", "usr", "var", "tmp")) { "不能覆盖系统目录" }
+            require(destinations.none { it == guest || it.startsWith("$guest/") || guest.startsWith("$it/") }) { "挂载目标重复或嵌套" }
+            destinations += guest
+        }
     }
 
     fun writeExtraMountsFile(context: Context, env: LinuxEnvConfig): File {
@@ -206,11 +234,21 @@ internal object LinuxEnvOps {
         env: LinuxEnvConfig,
         commandArgs: List<String>,
         timeoutSeconds: Long = 120,
+        administration: Boolean = false,
     ): LinuxExecResult = withContext(Dispatchers.IO) {
         val scriptName = if (env.backend == RUNTIME_MODE_PROOT) "run-proot.sh" else "run-linux.sh"
         val script = File(context.filesDir, "vm-runtime/$scriptName")
         check(script.isFile) { "缺少启动脚本 $scriptName，请先初始化主运行环境" }
-        val envMap = buildEnvVars(context, env)
+        val envMap = buildEnvVars(context, env).toMutableMap()
+        if (administration) {
+            envMap["GALIAIS_RUN_USER"] = "root"
+            envMap["GALIAIS_ENV_UID"] = "0"
+            envMap["GALIAIS_PACKAGE_ADMIN"] = "1"
+            envMap["GALIAIS_SYS_MODE"] = "off"
+            envMap.keys.removeAll { it.startsWith("GALIAIS_DEV_") || it in setOf(
+                "GALIAIS_USER_ENV_FILE", "GALIAIS_CUSTOM_DEVS", "GALIAIS_EXTRA_MOUNTS_FILE", "GALIAIS_PROOT_EXTRA_ARGS",
+            ) }
+        }
         val started = System.nanoTime()
         val managed = launchPlatformProcess(context, env.backend, script, commandArgs, envMap)
         runDrained(managed.process, started, timeoutSeconds, managed::acknowledge,
@@ -223,7 +261,8 @@ internal object LinuxEnvOps {
      * 2. 按路径深度倒序 `umount` 该目录下所有挂载点；
      * 3. 删除前硬校验 `/proc/mounts` 仍有挂载则强制返回非零退出码（保护 `/sdcard` 与 `/shared`）。
      */
-    fun buildSafeUnmountAndDeleteScript(targetRoot: File, deleteAfterUnmount: Boolean): String {
+    fun buildSafeUnmountAndDeleteScript(targetRoot: File, deleteAfterUnmount: Boolean, idleOnly: Boolean = false): String {
+        require(!idleOnly || !deleteAfterUnmount)
         val abs = targetRoot.absolutePath
         val alt = abs.replace(Regex("^/data/user/0/"), "/data/data/")
         val qAbs = quote(abs)
@@ -244,6 +283,7 @@ internal object LinuxEnvOps {
             for p in /proc/[0-9]*; do
               r=${'$'}(readlink "${'$'}p/root" 2>/dev/null || true)
               if [ "${'$'}r" = "${'$'}TARGET" ] || [ "${'$'}r" = "${'$'}TARGET_ALT" ]; then
+                ${if (idleOnly) "exit 43" else ":"}
                 kill -TERM "${'$'}{p#/proc/}" 2>/dev/null || true
               fi
             done
@@ -251,6 +291,7 @@ internal object LinuxEnvOps {
             for p in /proc/[0-9]*; do
               r=${'$'}(readlink "${'$'}p/root" 2>/dev/null || true)
               if [ "${'$'}r" = "${'$'}TARGET" ] || [ "${'$'}r" = "${'$'}TARGET_ALT" ]; then
+                ${if (idleOnly) "exit 43" else ":"}
                 kill -KILL "${'$'}{p#/proc/}" 2>/dev/null || true
               fi
             done
@@ -263,35 +304,52 @@ internal object LinuxEnvOps {
     }
 
     /** 跳过挂载点、仅统计真实属于该环境 rootfs 的磁盘占用（杜绝把 /sdcard 或 /shared 误算进去）。 */
-    fun computeSafeDiskStats(context: Context, env: LinuxEnvConfig): Triple<Long, Long, Long> {
+    fun excludedTrees(env: LinuxEnvConfig): Set<String> = buildSet {
+        addAll(listOf("opt/$PREVIOUS_NAMESPACE-profiles", "opt/$PREVIOUS_NAMESPACE-oci-stage"))
+        addAll(listOf("proc", "sys", "dev", "sdcard", "shared", "opt/galiais-profiles",
+            "opt/galiais-oci-stage", "opt/galiais-codex", "opt/galiais-native", "opt/galiais-glibc"))
+        env.mounts.filter { it.enabled }.forEach { add(it.guestPath.trim().trim('/')) }
+    }
+
+    fun computeSafeDiskStats(context: Context, env: LinuxEnvConfig, checkpoint: () -> Unit = {}): Triple<Long, Long, Long> {
         val root = resolveEnvRoot(context, env)
-        if (!root.isDirectory) return Triple(0L, 0L, 0L)
-        val rootDev = runCatching { android.system.Os.lstat(root.absolutePath).st_dev }.getOrNull() ?: return Triple(0L, 0L, 0L)
-        fun dirBytes(dir: File): Long {
-            if (!dir.isDirectory) return 0L
-            var total = 0L
-            val stack = ArrayDeque<File>()
-            stack.addLast(dir)
-            while (stack.isNotEmpty()) {
-                val cur = stack.removeLast()
-                val st = runCatching { android.system.Os.lstat(cur.absolutePath) }.getOrNull() ?: continue
-                if (st.st_dev != rootDev) continue
-                cur.listFiles()?.forEach { child ->
-                    val cst = runCatching { android.system.Os.lstat(child.absolutePath) }.getOrNull() ?: return@forEach
-                    if (cst.st_dev != rootDev) return@forEach
-                    if (android.system.OsConstants.S_ISDIR(cst.st_mode)) {
-                        stack.addLast(child)
-                    } else if (android.system.OsConstants.S_ISREG(cst.st_mode)) {
-                        total += cst.st_blocks * 512L
-                    }
+        val rootStat = runCatching { android.system.Os.lstat(root.absolutePath) }.getOrNull()
+        if (rootStat == null || !android.system.OsConstants.S_ISDIR(rootStat.st_mode)) return Triple(0L, 0L, 0L)
+        val skip = excludedTrees(env).mapTo(mutableSetOf()) { File(root, it) }
+        if (env.isPrimaryDefault) {
+            val mounts = File(context.filesDir, "workspace-mounts.list")
+            if (mounts.canRead()) runCatching {
+                mounts.forEachLine { skip.add(File(root, it.substringAfter('|', "").trim().trimStart('/'))) }
+            }
+        }
+        val workspace = File(root, "home/${env.tuning.defaultUser}/workspace")
+        val caches = setOf(File(root, "var/cache"), File(root, "tmp"))
+        var total = 0L
+        var ws = 0L
+        var cache = 0L
+        val stack = ArrayDeque<Pair<File, Int>>()
+        stack.addLast(root to 0)
+        while (stack.isNotEmpty()) {
+            checkpoint()
+            val (dir, group) = stack.removeLast()
+            for (child in dir.listFiles().orEmpty()) {
+                if (child in skip) continue
+                val st = runCatching { android.system.Os.lstat(child.absolutePath) }.getOrNull() ?: continue
+                if (st.st_dev != rootStat.st_dev) continue
+                if (android.system.OsConstants.S_ISDIR(st.st_mode)) {
+                    stack.addLast(child to when (child) {
+                        workspace -> 1
+                        in caches -> 2
+                        else -> group
+                    })
+                } else if (android.system.OsConstants.S_ISREG(st.st_mode)) {
+                    val bytes = st.st_blocks * 512L
+                    total += bytes
+                    if (group == 1) ws += bytes
+                    if (group == 2) cache += bytes
                 }
             }
-            return total
         }
-        val total = dirBytes(root)
-        val ws = dirBytes(File(root, "home/${env.tuning.defaultUser}/workspace"))
-        val cache = listOf("var/cache/apt", "var/cache/apk", "var/cache/pacman", "var/cache/dnf", "tmp")
-            .sumOf { dirBytes(File(root, it)) }
         return Triple(total, ws, cache)
     }
 

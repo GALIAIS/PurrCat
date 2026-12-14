@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Solbraid 独立 Root 启动看门狗与原子自更新回滚脚本
+# Galiais 独立 Root 启动看门狗与原子自更新回滚脚本
 # 脱离 com.galiais.agent 进程树运行：清理孤儿事务 → 空间/完整性预检 → 备份当前已安装的完整 APK 集合 →
 # 通过匿名管道流式安装候选包（避免 /data/adb SELinux adb_data_file 跨 Binder 拒写）→ 启动 MainActivity →
 # 检测首帧健康心跳（self-update-healthy.json）与存活稳定性；若崩溃或未就绪则自动回滚旧版 APK 并拉起。
@@ -13,13 +13,13 @@ export PATH
 
 PKG="com.galiais.agent"
 ACTIVITY="com.galiais.agent/.MainActivity"
-WORK_DIR="/data/adb/solbraid-self-update"
+WORK_DIR="/data/adb/galiais-self-update"
 BACKUP_APK="$WORK_DIR/last-known-good.apk"
 STATUS_FILE="$WORK_DIR/status.json"
 LOG_FILE="$WORK_DIR/watchdog.log"
-HEARTBEAT_FILE="${SOLBRAID_APP_FILES:-/data/user/0/$PKG/files}/self-update-healthy.json"
+HEARTBEAT_FILE="${GALIAIS_APP_FILES:-/data/user/0/$PKG/files}/self-update-healthy.json"
 LOCK_DIR="$WORK_DIR/update.lock"
-TIMEOUT_SEC="${SOLBRAID_WATCHDOG_TIMEOUT:-20}"
+TIMEOUT_SEC="${GALIAIS_WATCHDOG_TIMEOUT:-20}"
 case "$TIMEOUT_SEC" in
     ''|*[!0-9]*) TIMEOUT_SEC=20 ;;
 esac
@@ -70,7 +70,7 @@ begin_transaction() {
     mkdir "$TX_DIR" || exit 1
     CANDIDATE_APK="$TX_DIR/candidate.apk"
     CANDIDATE_DM="$TX_DIR/candidate.dm"
-    TARGET_VERSION=${SOLBRAID_TARGET_VERSION:-0}
+    TARGET_VERSION=${GALIAIS_TARGET_VERSION:-0}
     BACKUP_STAGE="$TX_DIR/backup"
     GENERATION="$WORK_DIR/backup-$LOCK_TX"
     case "$TARGET_VERSION" in ''|*[!0-9]*) exit 1 ;; esac
@@ -136,8 +136,8 @@ release_update_lock() {
 }
 
 worker_lock() {
-    if [ -z "${SOLBRAID_HANDOFF:-}" ]; then acquire_update_lock; return; fi
-    LOCK_TX=$SOLBRAID_HANDOFF
+    if [ -z "${GALIAIS_HANDOFF:-}" ]; then acquire_update_lock; return; fi
+    LOCK_TX=$GALIAIS_HANDOFF
     # The worker inherits the parent's locked open file description.
     [ "$WORK_DIR" -ef /proc/self/fd/9 ] && flock -nx 9 9<&9 &&
         read -r boot pid start tx < "$LOCK_DIR/owner" && [ "$tx" = "$LOCK_TX" ] || return 1
@@ -222,13 +222,13 @@ backup_current_apk() {
             esac
             ;;
     esac
-    if [ -z "$paths_out" ] && [ -n "${SOLBRAID_CURRENT_APK:-}" ]; then
-        case "$SOLBRAID_CURRENT_APK" in
+    if [ -z "$paths_out" ] && [ -n "${GALIAIS_CURRENT_APK:-}" ]; then
+        case "$GALIAIS_CURRENT_APK" in
             /data/app/*.apk|/system/*.apk|/product/*.apk|/vendor/*.apk)
-                if [ -f "$SOLBRAID_CURRENT_APK" ] && [ ! -L "$SOLBRAID_CURRENT_APK" ]; then
-                    paths_out="package:$SOLBRAID_CURRENT_APK"
-                    if [ -n "${SOLBRAID_CURRENT_SPLIT_APKS:-}" ]; then
-                        paths_out=$(printf '%s\n%s\n' "$paths_out" "$SOLBRAID_CURRENT_SPLIT_APKS")
+                if [ -f "$GALIAIS_CURRENT_APK" ] && [ ! -L "$GALIAIS_CURRENT_APK" ]; then
+                    paths_out="package:$GALIAIS_CURRENT_APK"
+                    if [ -n "${GALIAIS_CURRENT_SPLIT_APKS:-}" ]; then
+                        paths_out=$(printf '%s\n%s\n' "$paths_out" "$GALIAIS_CURRENT_SPLIT_APKS")
                     fi
                 fi
                 ;;
@@ -271,7 +271,7 @@ backup_current_apk() {
         LAST_ERR="计算旧版本备份 SHA-256 清单失败"
         return 1
     fi
-    cur_ver="${SOLBRAID_CURRENT_VERSION:-0}"
+    cur_ver="${GALIAIS_CURRENT_VERSION:-0}"
     case "$cur_ver" in ''|*[!0-9]*) cur_ver=0 ;; esac
     if [ "$cur_ver" = "0" ] && command -v dumpsys >/dev/null 2>&1; then
         det_ver=$({ dumpsys package "$PKG" </dev/null 2>&1; } 9<&- | sed -n 's/.*versionCode=\([0-9][0-9]*\).*/\1/p' | head -n 1 || true)
@@ -444,7 +444,7 @@ launch_and_verify() {
     while [ "$am_attempt" -lt 3 ]; do
         am_attempt=$((am_attempt + 1))
         am_ok=1
-        am_out=$({ am start -S -n "$ACTIVITY" --es solbraidUpdateTx "$TX_ID" </dev/null 2>&1; } 9<&-) || am_ok=0
+        am_out=$({ am start -S -n "$ACTIVITY" --es galiaisUpdateTx "$TX_ID" </dev/null 2>&1; } 9<&-) || am_ok=0
         case "$am_out" in *Error*|*Exception*|*SecurityException*|*Failure*) am_ok=0 ;; esac
         if [ -n "$am_out" ] && [ -n "${LOG_FILE:-}" ]; then
             printf '%s\n' "$am_out" >>"$LOG_FILE" 2>/dev/null || true
@@ -580,11 +580,11 @@ verify_candidate_apk() {
         LAST_ERR="候选 APK 文件头非 ZIP/APK 格式"
         return 1
     fi
-    if [ -n "${SOLBRAID_CANDIDATE_SHA256:-}" ]; then
-        case "$SOLBRAID_CANDIDATE_SHA256" in
+    if [ -n "${GALIAIS_CANDIDATE_SHA256:-}" ]; then
+        case "$GALIAIS_CANDIDATE_SHA256" in
             *[!0-9a-fA-F]*) LAST_ERR="预期 SHA-256 参数格式无效"; return 1 ;;
         esac
-        _exp=$(printf '%s' "$SOLBRAID_CANDIDATE_SHA256" | tr 'A-F' 'a-f')
+        _exp=$(printf '%s' "$GALIAIS_CANDIDATE_SHA256" | tr 'A-F' 'a-f')
         _act=$(sha256sum "$_apk" 2>/dev/null | awk '{print $1}' | tr 'A-F' 'a-f' || true)
         if [ -z "$_act" ] || [ "$_act" != "$_exp" ]; then
             LAST_ERR="候选 APK SHA-256 校验不一致"
@@ -839,15 +839,15 @@ case "$cmd" in
         fi
         acquire_update_lock || exit 1
         trap release_update_lock EXIT
-        export SOLBRAID_HANDOFF="$LOCK_TX"
+        export GALIAIS_HANDOFF="$LOCK_TX"
         sub_flag="--apply"
-        if [ "${SOLBRAID_WATCHDOG_ENABLED:-true}" = "false" ]; then
+        if [ "${GALIAIS_WATCHDOG_ENABLED:-true}" = "false" ]; then
             sub_flag="--install-direct"
         fi
         if command -v setsid >/dev/null 2>&1; then
-            SOLBRAID_WATCHDOG_TIMEOUT="$TIMEOUT_SEC" setsid /system/bin/sh "$0" "$sub_flag" "$apk" </dev/null >>"$LOG_FILE" 2>&1 9<&9 &
+            GALIAIS_WATCHDOG_TIMEOUT="$TIMEOUT_SEC" setsid /system/bin/sh "$0" "$sub_flag" "$apk" </dev/null >>"$LOG_FILE" 2>&1 9<&9 &
         else
-            SOLBRAID_WATCHDOG_TIMEOUT="$TIMEOUT_SEC" nohup /system/bin/sh "$0" "$sub_flag" "$apk" </dev/null >>"$LOG_FILE" 2>&1 9<&9 &
+            GALIAIS_WATCHDOG_TIMEOUT="$TIMEOUT_SEC" nohup /system/bin/sh "$0" "$sub_flag" "$apk" </dev/null >>"$LOG_FILE" 2>&1 9<&9 &
         fi
         await_worker "$!" || exit 1
         printf '{"ok":true,"spawned":true,"txId":"%s","watchdogEnabled":%s,"timeoutSec":%s,"apk":"%s","statusFile":"%s","logFile":"%s"}\n' \
@@ -873,7 +873,7 @@ case "$cmd" in
         fi
         acquire_update_lock || exit 1
         trap release_update_lock EXIT
-        export SOLBRAID_HANDOFF="$LOCK_TX"
+        export GALIAIS_HANDOFF="$LOCK_TX"
         if command -v setsid >/dev/null 2>&1; then
             setsid /system/bin/sh "$0" --rollback </dev/null >>"$LOG_FILE" 2>&1 9<&9 &
         else

@@ -5,11 +5,11 @@ import path from "node:path";
 import {fileURLToPath} from "node:url";
 
 import {createComputerUseHub} from "../runtime/computer-use-hub.mjs";
-import {createPcAgentApp} from "../pc-agent/solbraid-pc-agent.mjs";
+import {createPcAgentApp} from "../pc-agent/galiais-pc-agent.mjs";
 import {parseAdbTrackPayload} from "../pc-agent/usb-watcher.mjs";
 
 export async function testPcUsbAutodetect() {
-  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "solbraid-pc-usb-test-"));
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "galiais-pc-usb-test-"));
   try {
     // 1. ADB host:track-devices parser
     const parsedAdb = parseAdbTrackPayload("SER123\tdevice\r\nEMU01\toffline\nBADLINE\n");
@@ -37,7 +37,7 @@ export async function testPcUsbAutodetect() {
       const helloText = await helloRes.text();
       assert.equal(helloText.includes(usbToken), false, "/usb-hello must NEVER leak token");
       const helloJson = JSON.parse(helloText);
-      assert.equal(helloJson.magic, "SOLBRAID_USB_V1");
+      assert.equal(helloJson.magic, "GALIAIS_USB_V1");
       assert.equal(helloJson.pairId, "usb-pair-test-1");
       assert.equal(helloJson.port, startedUsb.port);
 

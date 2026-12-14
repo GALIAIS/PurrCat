@@ -68,8 +68,8 @@ func isProtectedAgentConfigPath(p string, writeOp bool) bool {
 		return false
 	}
 	canonTarget := resolveCanonicalPath(p)
-	agentDir := resolveCanonicalPath(filepath.Join(home, ".solbraid-pc-agent"))
-	if !isWithinDir(canonTarget, agentDir) {
+	agentDir := resolveCanonicalPath(filepath.Join(home, desktopDir))
+	if !isWithinDir(canonTarget, agentDir) && !isWithinDir(canonTarget, resolveCanonicalPath(filepath.Join(home, previousDesktop))) {
 		return false
 	}
 	if writeOp {
@@ -100,7 +100,7 @@ func handleFilesAction(params map[string]any) (map[string]any, error) {
 	}
 	isWriteAct := act == "write" || act == "write_base64" || act == "write_chunk" || act == "mkdir" || act == "move" || act == "delete"
 	if isProtectedAgentConfigPath(target, isWriteAct) {
-		return nil, fmt.Errorf("文件接口禁止访问电脑代理的配置目录 ~/.solbraid-pc-agent")
+		return nil, fmt.Errorf("文件接口禁止访问电脑代理的配置目录 ~/.galiais-pc-agent")
 	}
 
 	switch act {
@@ -316,7 +316,7 @@ func handleFilesAction(params map[string]any) (map[string]any, error) {
 			return nil, fmt.Errorf("move 需提供 dest")
 		}
 		if isProtectedAgentConfigPath(dst, true) {
-			return nil, fmt.Errorf("禁止将文件移入电脑代理的配置目录 ~/.solbraid-pc-agent")
+			return nil, fmt.Errorf("禁止将文件移入电脑代理的配置目录 ~/.galiais-pc-agent")
 		}
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return nil, err

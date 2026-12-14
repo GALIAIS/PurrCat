@@ -979,7 +979,7 @@ private fun MaintenanceDialog(
     }
 }
 
-/** 将原始多行 Codex userAgent（如 solbraid_android/0.174.0 (Ubuntu 24.4.0; aarch64)\nunknown (...)）规整为单行摘要。 */
+/** 将原始多行 Codex userAgent（如 galiais_android/0.174.0 (Ubuntu 24.4.0; aarch64)\nunknown (...)）规整为单行摘要。 */
 internal fun formatCodexRuntimeDetail(rawUserAgent: String?): String? {
     val clean = rawUserAgent?.trim().orEmpty()
     if (clean.isEmpty()) return null

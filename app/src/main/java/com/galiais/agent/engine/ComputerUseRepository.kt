@@ -116,7 +116,7 @@ data class PcHostInfo(
     }
 }
 
-/** 新增或编辑远程电脑主机的表单模型，支持直接解析 solbraid-pc-agent.mjs 输出的配对 JSON。 */
+/** 新增或编辑远程电脑主机的表单模型，支持直接解析 galiais-pc-agent.mjs 输出的配对 JSON。 */
 @Immutable
 data class PcHostDraft(
     val id: String = "",
@@ -174,7 +174,7 @@ data class PcHostDraft(
             token = "", setDefault = h.isDefault,
         )
 
-        /** 解析电脑端 `solbraid-pc-agent.mjs` 启动横幅打印的 JSON 配对串。 */
+        /** 解析电脑端 `galiais-pc-agent.mjs` 启动横幅打印的 JSON 配对串。 */
         fun parsePairingJson(raw: String): PcHostDraft {
             val trimmed = raw.trim()
             val start = trimmed.indexOf('{')

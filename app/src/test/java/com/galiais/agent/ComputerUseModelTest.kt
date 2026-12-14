@@ -62,14 +62,14 @@ class ComputerUseModelTest {
         val win = PcWindowItem.fromJson(
             JSONObject()
                 .put("hwnd", "12345")
-                .put("title", "Solbraid IDE")
+                .put("title", "Galiais IDE")
                 .put("process", "Code")
                 .put("pid", 888)
                 .put("active", true)
                 .put("width", 1920)
                 .put("height", 1080),
         )
-        assertEquals("Solbraid IDE", win.title)
+        assertEquals("Galiais IDE", win.title)
         assertTrue(win.active)
 
         val blocked = PcAuditEntry.fromJson(
@@ -122,7 +122,7 @@ class ComputerUseModelTest {
                 .put("sourceHash", "abc123def456")
                 .put("targets", JSONArray().put(
                     JSONObject().put("os", "windows").put("arch", "amd64").put("label", "Windows x64")
-                        .put("filename", "solbraid-desktop-windows-amd64.exe").put("built", true).put("size", 7_600_000L).put("upToDate", true),
+                        .put("filename", "galiais-desktop-windows-amd64.exe").put("built", true).put("size", 7_600_000L).put("upToDate", true),
                 )),
         )
         assertTrue(bs.toolchainInstalled)

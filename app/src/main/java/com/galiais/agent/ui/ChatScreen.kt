@@ -16,9 +16,6 @@ import kotlinx.coroutines.currentCoroutineContext
 import com.galiais.agent.engine.numberArtifactVersions
 import com.galiais.agent.engine.ArtifactHistoryCache
 import android.content.ClipData
-import android.os.Build
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -73,6 +70,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyItemScope
@@ -109,9 +107,9 @@ import kotlinx.coroutines.flow.collectLatest
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -155,6 +153,7 @@ import com.galiais.agent.engine.AgentCatalog
 import com.galiais.agent.engine.ArtifactKind
 import com.galiais.agent.engine.ChatArtifact
 import com.galiais.agent.engine.ConversationKey
+import com.galiais.agent.engine.CodexGoalState
 import com.galiais.agent.engine.PendingRequest
 import com.galiais.agent.engine.ItemStatus
 import com.galiais.agent.engine.delegationDefaults
@@ -267,7 +266,6 @@ private class ChatUiOverlayState {
     var showContextSheet by mutableStateOf(false)
     var showDiagnosticsSheet by mutableStateOf(false)
     var showQueueTasksSheet by mutableStateOf(false)
-    var showMemoryGoalSheet by mutableStateOf(false)
     var showClaudeReloadSheet by mutableStateOf(false)
     var showAddDirDialog by mutableStateOf(false)
     var showReviewDialog by mutableStateOf(false)
@@ -279,6 +277,8 @@ private class ChatUiOverlayState {
 /** 聚合按会话 `key` 生命周期重置的聊天页交互状态（20 个字段收敛为单一 @Stable 引用）。 */
 @Stable
 private class ChatSessionUiState {
+    var showMemory by mutableStateOf(false)
+    var goalArgument by mutableStateOf<String?>(null)
     var showDelegations by mutableStateOf(false)
     var showDelegationConfig by mutableStateOf(false)
     var configureDelegation by mutableStateOf<PendingRequest.Delegation?>(null)
@@ -287,6 +287,7 @@ private class ChatSessionUiState {
     var activeSearchMatchIdx by mutableIntStateOf(0)
     var searchNavigationRevision by mutableIntStateOf(0)
     var switchingProvider by mutableStateOf(false)
+    var providerSwitchError by mutableStateOf<String?>(null)
     var revertTarget by mutableStateOf<TimelineItem.UserMessage?>(null)
     var pendingEditConfirm by mutableStateOf<PendingEditResend?>(null)
     var editRewindClaudeFiles by mutableStateOf(false)
@@ -388,6 +389,7 @@ fun ChatScreen(
     onReplaceConversation: (ConversationKey) -> Unit = onOpenConversation,
     onOpenDirectory: (String) -> Unit = {},
     onRevealFile: (FileRevealRequest) -> Unit = {},
+    onOpenEnvTerminal: ((String) -> Unit)? = null,
     onOpenNativeTui: (cwd: String, onClosed: () -> Unit) -> Unit = { _, _ -> },
     onOpenSuperAgentSettings: (() -> Unit)? = null,
     navTransitionSettled: Boolean = true,
@@ -836,6 +838,11 @@ fun ChatScreen(
         onDispose { app.conversations.clearActiveConversation(key) }
     }
     LaunchedEffect(key, runtime.ready) { if (runtime.ready) app.conversations.open(key) }
+    LaunchedEffect(key, runtime.ready, state?.loaded) {
+        if (runtime.ready && state?.loaded == true && key.engine.isCodexFamily) {
+            app.conversations.codexFor(key.engine).refreshGoal(key)
+        }
+    }
     LaunchedEffect(key, runtime.ready, state?.loaded, state?.providerId, activeProvider, ui.showModelPopover, ui.showModelSheet, accountVersion) {
         if (!runtime.ready || state?.loaded != true || (state.providerId != null && activeProvider?.enabled != true)) {
             models = emptyList()
@@ -995,7 +1002,7 @@ fun ChatScreen(
     val latestLoadingEarlier by rememberUpdatedState(isLoadingEarlier)
 
     val pullDensity = LocalDensity.current
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val pull = remember(pullDensity) { ChatPullMetrics(pullDensity) }
     val isPreparingEarlier = isLoadingEarlier || (timelineUi.waitingAtTopForHistory && !turnBlocksUpToDate)
     val latestPreparingEarlier by rememberUpdatedState(isPreparingEarlier)
@@ -1985,9 +1992,22 @@ fun ChatScreen(
         }
     }
 
+    fun openGoalCommand(): Boolean {
+        if (editingId != null) return false
+        val argument = codexGoalArgument(key.engine, composer.value.text) ?: return false
+        if (attachments.isNotEmpty() || composer.document != null) {
+            app.conversations.notify("持续模式只接受文字目标，请单独发送附件")
+            return true
+        }
+        sessionUi.goalArgument = argument
+        if (argument.isEmpty()) replaceDraft("")
+        return true
+    }
+
     fun submitSteer() {
         if (!composerState.canSendPrimary || composerState.primaryAction != ComposerPrimaryAction.STEER || draftUi.sendingMessage) return
         haptics.confirm()
+        if (openGoalCommand()) return
         val expectedTurnId = state?.activeTurnId ?: if (key.engine.isCodexFamily) return else "active"
         sendComposerDraft(steerTurnId = expectedTurnId)
     }
@@ -1996,6 +2016,7 @@ fun ChatScreen(
         val queuedText = composer.value.text.trim()
         if (queuedText.isEmpty() || attachments.isNotEmpty() || composer.document != null || !composerState.canQueue) return
         haptics.confirm()
+        if (openGoalCommand()) return
         replaceDraft("")
         app.settings.setConversationDraft(key.route, "")
         app.conversations.enqueue(key, queuedText)
@@ -2029,6 +2050,13 @@ fun ChatScreen(
         }
     }
     fun runSlashCommand(cmd: SlashCommand) {
+        if (cmd.localAction == "goal") {
+            if (!openGoalCommand()) {
+                if (composer.value.text.startsWith("/") && !composer.value.text.any { it.isWhitespace() }) replaceDraft("")
+                sessionUi.goalArgument = ""
+            }
+            return
+        }
         replaceDraft("")
         when (cmd.localAction) {
             "usage" -> ui.showUsageSheet = true
@@ -2036,10 +2064,15 @@ fun ChatScreen(
             "compact" -> app.conversations.compact(key)
             "fork" -> forkConversation()
             "queue", "tasks" -> ui.showQueueTasksSheet = true
-            "memory" -> ui.showMemoryGoalSheet = true
+            "memory" -> sessionUi.showMemory = true
             "agents" -> {
                 sessionUi.subagentInitialTarget = null
                 sessionUi.showSubagentsSheet = true
+            }
+            "reload-tools" -> {
+                app.conversations.cliUpdates.schedule(com.galiais.agent.engine.ReloadRequest(
+                    key.engine.id, com.galiais.agent.engine.ReloadAction.Tools, key, cwd,
+                ))
             }
             "reload" -> ui.showClaudeReloadSheet = true
             "fast" -> {
@@ -2163,6 +2196,7 @@ fun ChatScreen(
             }
             return
         }
+        if (openGoalCommand()) return
         if (pics.isEmpty() && composer.document == null && text.startsWith("/") && !text.contains('\n')) {
             val parts = text.removePrefix("/").trim().split(Regex("\\s+"), limit = 2)
             val cmdName = parts.firstOrNull().orEmpty().lowercase()
@@ -2207,7 +2241,7 @@ fun ChatScreen(
                     val windowWidth = LocalWindowInfo.current.containerSize.width
                     val headerWidth = with(LocalDensity.current) { windowWidth.toDp() / fontScale.coerceAtLeast(1f) }
                     Row(
-                        modifier = Modifier.fillMaxWidth().height(54.dp).padding(start = 4.dp, end = 6.dp),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp).padding(start = 4.dp, end = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
@@ -2215,7 +2249,9 @@ fun ChatScreen(
                             SolIcon(GaliaisIcons.ArrowBack, contentDescription = "返回", tint = G.ink, modifier = Modifier.size(20.dp))
                         }
                         Column(
-                            Modifier.weight(1f).clip(D.shape(8.dp)).clickable { ui.showInfo = true }.padding(vertical = 2.dp),
+                            Modifier.weight(1f).clip(D.shape(8.dp))
+                                .clickable(role = Role.Button, onClickLabel = "查看会话详情") { ui.showInfo = true }
+                                .padding(vertical = 3.dp),
                             verticalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
                             Text(
@@ -2302,6 +2338,7 @@ fun ChatScreen(
                     }
                     val readingHistory = state == null || (!state.loaded && state.historyError == null)
                     HeaderProgressSlot(runtime.ready && (readingHistory || state.reverting || sessionUi.editSubmitting))
+                    ChatAgentReloadNotice(app, key, cwd, runtime.ready && !readingHistory, state?.running == true) { ui.showInfo = true }
                     val arenaSiblings = state?.arenaGroupId?.let { arenaGroups[it] }.orEmpty()
                     if (arenaSiblings.size > 1) {
                         Row(
@@ -2624,7 +2661,7 @@ fun ChatScreen(
                     if (msg.isNotBlank()) app.conversations.notify(msg)
                 }
             }
-            // 单容器浮层架构：消息列表延伸至底部透明输入框后方，并通过 ChatTimelineViewport 隔离 draftValue，打字零重组消息列表。
+            // 列表按完整窗口计算滚动锚点，实际绘制与触控止于输入区上沿。
             // 会话内容区挂接无冲突左滑手势，支持随时跟手拉出右侧「委派与子代理」边栏。
             BoxWithConstraints(
                 Modifier
@@ -2633,21 +2670,15 @@ fun ChatScreen(
                     .chatRightDrawerOpenGesture(agentsDrawerState),
             ) {
                 val readingSidePad = computeChatReadingHorizontalPaddingDp(maxWidth.value).dp
-                val timelineCaptureLayer = androidx.compose.ui.graphics.rememberGraphicsLayer()
-                val progressiveGlassEnabled = settings.progressiveGlassChrome && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                 val isTurnRunning = state?.running == true
                 LaunchedEffect(state?.items, isTurnRunning) {
                     if (isTurnRunning) {
                         SmartRefreshRateController.notifyStreamingBurst(SmartRefreshRateController.CONTENT_ACTIVITY_COOLDOWN_MS)
                     }
                 }
-                val hasBottomGlassOverlap by remember(list) { derivedStateOf { list.canScrollForward } }
                 val listScrolling by remember(list) { derivedStateOf { list.isScrollInProgress } }
                 val pullMotionActive by remember(timelineUi.pullOffsetState) { derivedStateOf { timelineUi.pullOffsetState.floatValue > 0.5f } }
                 KeepHighRefreshWhile(listScrolling || pullMotionActive)
-                // 只有悬浮输入区需要采样消息。贴底时直接绘制列表，转场和流式静止时使用渐变。
-                val liveGlassBlurActive = timelineUi.initialPositioned && navTransitionSettled && progressiveGlassEnabled &&
-                    hasBottomGlassOverlap && (!isTurnRunning || listScrolling)
                 CompositionLocalProvider(
                     LocalChatReadingHorizontalPadding provides readingSidePad,
                     LocalFileLinkHandler provides openFileLink,
@@ -2674,14 +2705,11 @@ fun ChatScreen(
                     Box(
                         Modifier
                             .fillMaxSize()
-                            .drawWithContent {
-                                if (liveGlassBlurActive && !isEmptyConv) {
-                                    timelineCaptureLayer.record { this@drawWithContent.drawContent() }
-                                    drawLayer(timelineCaptureLayer)
-                                } else {
-                                    drawContent()
-                                }
-                            },
+                            .padding(bottom = composerBottomPadDp)
+                            .clipToBounds()
+                            // Keep LazyColumn's original height and content padding for scroll anchoring.
+                            .wrapContentHeight(align = Alignment.Top, unbounded = true)
+                            .height(maxHeight),
                     ) {
                         ChatTimelineViewport(
                             conversationKey = key,
@@ -2758,34 +2786,27 @@ fun ChatScreen(
                         onClick = { loadEarlier(false) },
                     )
                 }
-                if (hasBottomGlassOverlap) {
-                    ChatComposerGlassOverlay(
-                        captureLayer = timelineCaptureLayer,
-                        enabled = liveGlassBlurActive,
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .fillMaxWidth()
-                            .height((composerBottomPadDp + 18.dp).coerceIn(72.dp, 190.dp)),
-                    )
+                val canSteer = composerState.canSendPrimary && composerState.primaryAction == ComposerPrimaryAction.STEER
+                val showDeliveryBar = canSteer || composerState.canQueue
+                val showLatest = showScrollDown || timelineUi.showPositionRetry
+                val scrollToLatest: () -> Unit = {
+                    clearAnchor()
+                    sessionUi.followLatest = true
+                    scope.launch {
+                        scrollToTrueBottom(list)
+                        timelineUi.showPositionRetry = false
+                    }
                 }
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = showScrollDown || timelineUi.showPositionRetry,
-                    enter = GaliaisMotion.fabEnter,
-                    exit = GaliaisMotion.fabExit,
-                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = composerBottomPadDp + 10.dp),
-                ) {
-                    ScrollToBottomFab(
-                        running = state?.running == true,
-                        onClick = {
-                            haptics.threshold()
-                            clearAnchor()
-                            sessionUi.followLatest = true
-                            scope.launch {
-                                scrollToTrueBottom(list)
-                                timelineUi.showPositionRetry = false
-                            }
-                        },
-                    )
+                if (!showDeliveryBar) {
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = showLatest,
+                        enter = GaliaisMotion.fabEnter,
+                        exit = GaliaisMotion.fabExit,
+                        modifier = Modifier.align(Alignment.BottomCenter)
+                            .padding(bottom = composerBottomPadDp + 10.dp),
+                    ) {
+                        ScrollToBottomFab(running = isTurnRunning, onClick = scrollToLatest)
+                    }
                 }
 
                 // 底部透明浮层区：/ 与 @ 悬浮窗、实时预览条悬浮于输入框正上方且不触发 LazyColumn 尺寸重测；输入框后方完全透明。
@@ -2958,7 +2979,7 @@ fun ChatScreen(
                                 )
                             }
 
-                            // 浮层输入框（透明外框容器，四周圆角与底部导航安全区透出画布与滚动消息）
+                            // 输入区的透明间隙只透出背景。
                             val composerColors = G
                             val composerVisualTransformation = remember(
                                 settings.plainTextEditor,
@@ -3104,7 +3125,6 @@ fun ChatScreen(
                                 }
                                 // 活跃目标 / Claude 后台任务与 Ctrl+B / 下一条提示词预测快捷栏
                                 val queuedSubmissions = state?.queuedSubmissions.orEmpty()
-                                val canSteer = composerState.canSendPrimary && composerState.primaryAction == ComposerPrimaryAction.STEER
                                 val activeClaudeBgCount = if (key.engine.isClaudeFamily) {
                                     state?.backgroundTasks?.count { it.status == "running" || it.status == "in_progress" } ?: 0
                                 } else 0
@@ -3116,11 +3136,11 @@ fun ChatScreen(
                                     )
                                 val prediction = if (draft.isBlank() && state?.running != true) state?.nextPromptPrediction else null
                                 ChatComposerShortcutStrip(
-                                    activeGoal = state?.activeGoal,
+                                    goalState = state?.codexGoal,
                                     activeClaudeBgCount = activeClaudeBgCount,
                                     showClaudeBg = showClaudeBg,
                                     prediction = prediction,
-                                    onOpenGoal = { ui.showMemoryGoalSheet = true },
+                                    onOpenGoal = { sessionUi.goalArgument = "" },
                                     onOpenQueueTasks = { ui.showQueueTasksSheet = true },
                                     onBackgroundClaudeTasks = {
                                         scope.launch {
@@ -3145,6 +3165,7 @@ fun ChatScreen(
                                     canQueue = composerState.canQueue,
                                     onQueue = ::submitQueue,
                                     onSteer = ::submitSteer,
+                                    onScrollToLatest = scrollToLatest.takeIf { showLatest },
                                     onRecallQueued = { item ->
                                         if (item.editable && draft.isBlank() && attachments.isEmpty() && composer.document == null) {
                                             scope.launch {
@@ -3182,14 +3203,8 @@ fun ChatScreen(
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .background(
-                                        Brush.verticalGradient(
-                                            0.0f to Color.Transparent,
-                                            0.48f to Color.Transparent,
-                                            0.84f to G.canvas.copy(alpha = 0.82f),
-                                            1.0f to G.canvas,
-                                        ),
-                                    )
+                                    // Keep the card's shadow inside the composer, away from the last line.
+                                    .clipToBounds()
                                     .padding(start = 10.dp, end = 10.dp, top = 2.dp, bottom = 6.dp),
                             ) {
                     val fieldEnabled = composerState.canEditDraft
@@ -3411,9 +3426,9 @@ fun ChatScreen(
                                     Text(
                                         when {
                                             pluginDriverMissing -> "插件未加载，仅可查看历史记录"
-                                            isEditingMode -> "修改消息内容后点击重发…"
-                                            canSteerMode -> "补充指令，调整当前任务…"
-                                            isRunning -> "${key.engine.label} 正在工作…"
+                                            isEditingMode -> "修改后重新发送"
+                                            canSteerMode -> "补充当前任务的指令"
+                                            isRunning -> if (fieldEnabled) "输入下一条消息" else "${key.engine.label} 正在运行"
                                             else -> "和 ${key.engine.label} 一起工作"
                                         },
                                         style = SolTheme.typography.bodyLarge,
@@ -3454,14 +3469,14 @@ fun ChatScreen(
                                 )
                             }
 
-                            Spacer(Modifier.height(10.dp))
-                            // 极简无框单行底栏（对标 ChatGPT App）：左 `+` + 权限纯图标，右纯文字「模型 档位」+ 无框上下文环，有输入/运行时弹出唯一实心 ↑/■ 主钮
+                            Spacer(Modifier.height(6.dp))
+                            // Keep the primary action reachable when the model label is long.
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(36.dp),
+                                    .heightIn(min = 40.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -3501,6 +3516,14 @@ fun ChatScreen(
                                                         subtitle = "输入 @ 模糊搜索项目文件",
                                                         icon = GaliaisIcons.AtSign,
                                                         onClick = { ui.attachMenu = false; ui.showMentions = true },
+                                                    )
+                                                }
+                                                if (key.engine.isCodexFamily) {
+                                                    GaliaisMenuRow(
+                                                        title = "持续模式",
+                                                        subtitle = state?.codexGoal?.label.orEmpty().ifBlank { "设置目标与预算" },
+                                                        icon = GaliaisIcons.Refresh,
+                                                        onClick = { ui.attachMenu = false; sessionUi.goalArgument = "" },
                                                     )
                                                 }
                                                 if (idle) {
@@ -3957,8 +3980,7 @@ fun ChatScreen(
                                         val effortShort = listOfNotNull(state?.effort?.let { effortLabel(it) }, tierShort)
                                             .joinToString(" · ")
                                             .ifBlank { null }
-                                        val fastTierActive = (key.engine.isCodexFamily && state?.serviceTier?.lowercase() in setOf("priority", "fast", "ultrafast")) ||
-                                            (key.engine.isClaudeFamily && state?.fastMode == true)
+                                        val fastTierActive = key.engine.isClaudeFamily && state?.fastMode == true
                                         Box(Modifier.weight(1f, fill = false)) {
                                             ComposerModelTextTrigger(
                                                 modelLabel = modelShort,
@@ -4150,6 +4172,7 @@ fun ChatScreen(
                     catch (e: Exception) { app.conversations.notify("导出失败：${e.message}") }
                 }
             },
+            onOpenEnvTerminal = onOpenEnvTerminal,
             onOpenDirectory = cwd?.let { dir -> { onOpenDirectory(dir) } },
             onDelete = { ui.deleting = true },
             onDismiss = { ui.showInfo = false },
@@ -4175,7 +4198,14 @@ fun ChatScreen(
             providers = settings.allSelectableProviders(),
             activeProvider = activeProvider,
             currentProviderId = state?.providerId,
-            switchingProvider = sessionUi.switchingProvider,
+            providerSwitchBlocked = when {
+                sessionUi.switchingProvider -> "正在切换服务商"
+                requests.isNotEmpty() -> "请先处理待办请求再切换服务商"
+                isRunning -> "本轮结束后可切换服务商"
+                state?.reverting == true -> "会话回退完成后可切换服务商"
+                else -> null
+            },
+            providerSwitchError = sessionUi.providerSwitchError,
             models = effectiveModels,
             currentModel = state?.model,
             supportsAutoMode = currentModelOption?.supportsAutoMode == true,
@@ -4183,8 +4213,10 @@ fun ChatScreen(
             permissionMode = state?.permissionMode ?: "default",
             codexApprovalPolicy = state?.approvalPolicy ?: settings.approvalPolicy,
             codexApprovalsReviewer = state?.approvalsReviewer ?: settings.approvalsReviewer,
-            onSelectProvider = { pid, m ->
+            onSelectProvider = select@{ pid, m ->
+                if (sessionUi.switchingProvider) return@select
                 sessionUi.switchingProvider = true
+                sessionUi.providerSwitchError = null
                 app.conversations.setProvider(
                     key = key,
                     providerId = pid,
@@ -4204,6 +4236,10 @@ fun ChatScreen(
                             }
                         }
                     },
+                    onFailure = { message ->
+                        if (ui.showModelSheet) sessionUi.providerSwitchError = message
+                        else app.conversations.notify(message)
+                    },
                     onFinished = { sessionUi.switchingProvider = false },
                 )
             },
@@ -4211,7 +4247,10 @@ fun ChatScreen(
             onManualModel = { ui.customModelDialog = true },
             onSelectPermissionMode = { m -> app.conversations.setPermissionMode(key, m) },
             onSelectCodexApproval = { pol, rev -> app.conversations.setCodexApproval(key, pol, rev) },
-            onDismiss = { ui.showModelSheet = false },
+            onDismiss = {
+                ui.showModelSheet = false
+                sessionUi.providerSwitchError = null
+            },
         )
     }
 
@@ -4580,6 +4619,7 @@ fun ChatScreen(
         app = app,
         key = key,
         state = state,
+        currentModelOption = currentModelOption,
         settings = settings,
         ui = ui,
         sessionUi = sessionUi,
@@ -4612,6 +4652,7 @@ private fun ChatScreenSecondarySheets(
     app: GaliaisApplication,
     key: ConversationKey,
     state: com.galiais.agent.engine.ConversationState?,
+    currentModelOption: ModelOption?,
     settings: com.galiais.agent.engine.SettingsState,
     ui: ChatUiOverlayState,
     sessionUi: ChatSessionUiState,
@@ -4744,12 +4785,25 @@ private fun ChatScreenSecondarySheets(
             onDismiss = { ui.showQueueTasksSheet = false },
         )
     }
-    if (ui.showMemoryGoalSheet) {
-        MemoryAndGoalSheet(
-            app = app,
-            key = key,
-            currentGoal = state?.activeGoal,
-            onDismiss = { ui.showMemoryGoalSheet = false },
+    if (sessionUi.showMemory) {
+        CodexMemorySheet(
+            app = app, key = key,
+            onOpenGoal = { sessionUi.showMemory = false; sessionUi.goalArgument = "" },
+            onDismiss = { sessionUi.showMemory = false },
+        )
+    }
+    sessionUi.goalArgument?.let { argument ->
+        if (state != null && key.engine.isCodexFamily) CodexGoalSheet(
+            repo = app.conversations, key = key, state = state.codexGoal, argument = argument,
+            model = currentModelOption, effort = state.effort,
+            onSubmitted = {
+                if (argument.isNotBlank() && codexGoalArgument(key.engine, composer.value.text) == argument) {
+                    onReplaceDraft("")
+                    app.settings.setConversationDraft(key.route, "")
+                }
+                sessionUi.goalArgument = null
+            },
+            onDismiss = { sessionUi.goalArgument = null },
         )
     }
     sessionUi.configureDelegation?.let { request ->
@@ -5505,7 +5559,7 @@ internal fun hasBackgroundableClaudeForegroundTask(
 /** 输入框上方任务上下文快捷胶囊栏（活跃目标、后台任务、预测提示词；排队列表已独立停靠在 ChatQueueAndSteerDock）。 */
 @Composable
 private fun ChatComposerShortcutStrip(
-    activeGoal: String?,
+    goalState: CodexGoalState?,
     activeClaudeBgCount: Int,
     showClaudeBg: Boolean,
     prediction: String?,
@@ -5514,9 +5568,9 @@ private fun ChatComposerShortcutStrip(
     onBackgroundClaudeTasks: () -> Unit,
     onApplyPrediction: (String) -> Unit,
 ) {
-    val hasGoal = !activeGoal.isNullOrBlank()
+    val goal = goalState?.goal
     val hasPred = !prediction.isNullOrBlank()
-    if (!hasGoal && activeClaudeBgCount <= 0 && !showClaudeBg && !hasPred) {
+    if (goal == null && activeClaudeBgCount <= 0 && !showClaudeBg && !hasPred) {
         return
     }
     Row(
@@ -5527,8 +5581,12 @@ private fun ChatComposerShortcutStrip(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (hasGoal) {
-            CompactActionButton(text = "目标：${activeGoal.orEmpty().take(24)}", tonal = true, onClick = onOpenGoal)
+        if (goal != null) {
+            val preview = goal.objective.take(22).substringBefore('\n')
+            CompactActionButton(
+                text = "${goalState.label} · $preview", tonal = true, onClick = onOpenGoal,
+                modifier = Modifier.testTag("codex-goal-status"),
+            )
         }
         if (activeClaudeBgCount > 0) {
             TagPill(

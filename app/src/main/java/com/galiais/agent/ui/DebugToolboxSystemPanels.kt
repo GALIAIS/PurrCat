@@ -590,7 +590,7 @@ internal fun DebugInternalsPanel(
                     )
                     Hairline()
                     SettingsToggleRow(
-                        title = "输入区背景模糊",
+                        title = "输入框阴影",
                         subtitle = "排查渲染性能或耗电时可临时关闭对比",
                         checked = settings.progressiveGlassChrome,
                         onCheckedChange = app.settings::setProgressiveGlassChrome,

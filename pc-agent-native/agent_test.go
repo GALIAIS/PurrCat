@@ -168,7 +168,6 @@ func TestHMACAuthPermissionsStopAndTLS(t *testing.T) {
 	}
 }
 
-
 func TestDesktopAppTierAndWebMcpPolicy(t *testing.T) {
 	if err := checkDesktopAppTier("pc/keyboard", map[string]any{"appName": "1Password"}); err == nil {
 		t.Fatalf("expected 1Password to be hard-denied")
@@ -190,7 +189,7 @@ func TestDesktopAppTierAndWebMcpPolicy(t *testing.T) {
 	if polCall.Tier != "operate" {
 		t.Fatalf("expected webmcp_call tier=operate, got %s", polCall.Tier)
 	}
-	js := buildWebMcpCallJS("search_docs", map[string]any{"q": "solbraid"})
+	js := buildWebMcpCallJS("search_docs", map[string]any{"q": "galiais"})
 	if !strings.Contains(js, "navigator.modelContext") || !strings.Contains(js, "search_docs") {
 		t.Fatalf("unexpected webmcp call js: %s", js)
 	}
@@ -358,7 +357,7 @@ func TestPipeBrowserRoutingEvalExceptionAndResizeRGBA(t *testing.T) {
 
 	const pipePort = 19988
 	tmpHome := t.TempDir()
-	profile := filepath.Join(tmpHome, ".solbraid-pc-agent", fmt.Sprintf("cdp-profile-%d", pipePort))
+	profile := filepath.Join(tmpHome, ".galiais-pc-agent", fmt.Sprintf("cdp-profile-%d", pipePort))
 	sess := &cdpPipeSession{
 		toApp:    toAppWrite,
 		fromApp:  fromAppRead,
@@ -495,7 +494,7 @@ func TestUsbHelloLoopbackAutostartAndInstanceLock(t *testing.T) {
 	if err := json.Unmarshal([]byte(rawBody), &usbPayload); err != nil {
 		t.Fatalf("invalid json from /usb-hello: %v", err)
 	}
-	if usbPayload["magic"] != "SOLBRAID_USB_V1" || usbPayload["pairId"] != "desk-usb-1" {
+	if usbPayload["magic"] != "GALIAIS_USB_V1" || usbPayload["pairId"] != "desk-usb-1" {
 		t.Fatalf("unexpected /usb-hello payload: %#v", usbPayload)
 	}
 
@@ -542,7 +541,7 @@ func TestUsbHelloLoopbackAutostartAndInstanceLock(t *testing.T) {
 	if strings.Contains(joinedWin, cfg.Token) || strings.Contains(joinedWin, cfg.RelaySecret) {
 		t.Fatalf("autostart args must never expose secrets: %v", winArgs)
 	}
-	taskXML := buildWindowsTaskXML(`C:\Program Files\Solbraid\solbraid-desktop.exe`, winArgs)
+	taskXML := buildWindowsTaskXML(`C:\Program Files\Galiais\galiais-desktop.exe`, winArgs)
 	if !strings.Contains(taskXML, "<Hidden>true</Hidden>") || !strings.Contains(taskXML, "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>") {
 		t.Fatalf("unexpected Windows task XML: %s", taskXML)
 	}
@@ -560,5 +559,36 @@ func TestUsbHelloLoopbackAutostartAndInstanceLock(t *testing.T) {
 	lock.Release()
 	if _, err := os.Stat(pidFilePath(tmp)); !os.IsNotExist(err) {
 		t.Fatalf("expected pid file removed after Release, err=%v", err)
+	}
+}
+
+func TestUpgradeDesktopState(t *testing.T) {
+	home := t.TempDir()
+	old := filepath.Join(home, ".solbraid-pc-agent")
+	current := filepath.Join(home, ".galiais-pc-agent")
+	if err := os.MkdirAll(filepath.Join(old, "tls"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"STOP", "tls/server.crt", "tls/server.key", "config.json", "agent.pid"} {
+		if err := os.WriteFile(filepath.Join(old, name), []byte("sample"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := importDesktopState(home); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(old, "config.json"), []byte("changed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := importDesktopState(home); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"STOP", "tls/server.crt", "tls/server.key", "config.json"} {
+		if data, err := os.ReadFile(filepath.Join(current, name)); err != nil || string(data) != "sample" {
+			t.Fatal(name, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(current, "agent.pid")); !os.IsNotExist(err) {
+		t.Fatal("copied PID")
 	}
 }

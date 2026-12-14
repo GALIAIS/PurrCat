@@ -56,7 +56,7 @@ import com.galiais.agent.ui.D
 import com.galiais.agent.ui.G
 import com.galiais.agent.ui.LocalFlatCardContext
 import com.galiais.agent.ui.LocalReducedMotion
-import com.galiais.agent.ui.rememberSolbraidHaptics
+import com.galiais.agent.ui.rememberGaliaisHaptics
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -195,7 +195,7 @@ fun SolHoldActionButton(
 ) {
     val d = D
     val reducedMotion = LocalReducedMotion.current
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val latestOnHold by rememberUpdatedState(onHoldComplete)
     val latestOnTap by rememberUpdatedState(onTap)
     val latestOnProgress by rememberUpdatedState(onProgressChange)

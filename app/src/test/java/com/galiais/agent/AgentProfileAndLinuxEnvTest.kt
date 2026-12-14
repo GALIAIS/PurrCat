@@ -1,6 +1,24 @@
 package com.galiais.agent
 
+import com.galiais.agent.engine.ConversationKey
+import com.galiais.agent.engine.ThemeConfig
 import com.galiais.agent.engine.AgentCatalog
+import com.galiais.agent.engine.awaitGuestStartLine
+import com.galiais.agent.engine.startBootServices
+import com.galiais.agent.engine.LinuxManagedService
+import kotlinx.coroutines.runBlocking
+import com.galiais.agent.engine.SettingsState
+import com.galiais.agent.engine.CreateOptions
+import com.galiais.agent.engine.LinuxBackupPolicy
+import com.galiais.agent.engine.checkedPackages
+import com.galiais.agent.engine.isNumericDnsAddress
+import com.galiais.agent.engine.due
+import com.galiais.agent.engine.sshService
+import com.galiais.agent.engine.withProfileDefaults
+import com.galiais.agent.engine.ownsProfilePreference
+import com.galiais.agent.engine.decodeSettingsEntries
+import com.galiais.agent.engine.normalizeEnvironments
+import com.galiais.agent.engine.validateGuestRoot
 import com.galiais.agent.engine.AgentProfile
 import com.galiais.agent.engine.AgentProfileCloneOptions
 import com.galiais.agent.engine.DEFAULT_LINUX_ENV_ID
@@ -9,6 +27,7 @@ import com.galiais.agent.engine.LinuxBindMount
 import com.galiais.agent.engine.LinuxDevicePassthrough
 import com.galiais.agent.engine.LinuxDistroCatalog
 import com.galiais.agent.engine.LinuxDistroOpsConfig
+import com.galiais.agent.engine.LinuxEnvOps
 import com.galiais.agent.engine.LinuxEnvConfig
 import com.galiais.agent.engine.LinuxNetworkConfig
 import com.galiais.agent.engine.LinuxRuntimeTuning
@@ -26,6 +45,183 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AgentProfileAndLinuxEnvTest {
+
+    @Test
+    fun legacyDataReadsUseCurrentIdentifiersOnExport() {
+        val key = requireNotNull(ConversationKey.parseSessionLink("solbraid://session/codex/ab%20cd"))
+        assertEquals("galiais://session/codex/ab%20cd", key.sessionLink)
+        assertEquals(key, ConversationKey.parseSessionLink(key.sessionLink))
+        assertEquals(key, ConversationKey.parseSessionLink(key.shortSessionLink))
+        assertNull(ConversationKey.parseSessionLink("unknown://session/codex/thread"))
+        val config = ThemeConfig.fromJson(JSONObject().put("backdropArt", "solbraid_aurora").toString())
+        assertEquals("galiais_aurora", config.backdropArt)
+        val env = LinuxEnvConfig(id = "lxdemo", name = "demo")
+        val old = JSONObject(env.toRecipeJson()).put("schema", "solbraid.linux.recipe.v1")
+        val exported = LinuxEnvConfig.fromRecipeJson(old.toString()).toRecipeJson()
+        assertEquals("galiais.linux.recipe.v1", JSONObject(exported).getString("schema"))
+        assertTrue(LinuxEnvOps.excludedTrees(env).containsAll(listOf("opt/solbraid-profiles", "opt/galiais-profiles")))
+    }
+
+    @Test
+    fun failedBootStopsOnlyServicesLaunchedByThisAttempt() = runBlocking {
+        val services = listOf("existing", "manual", "first", "second", "failure").map { id ->
+            LinuxManagedService(id = id, name = id, command = "test", autoStart = id != "manual")
+        }
+        val active = mutableSetOf("existing")
+        val stopped = mutableListOf<String>()
+        val error = runCatching {
+            startBootServices(services, running = active::contains, start = {
+                active.add(it.id)
+                if (it.id == "failure") error("failed")
+            }, stop = {
+                stopped.add(it)
+                active.remove(it)
+                if (it == "second") error("cleanup")
+            })
+        }.exceptionOrNull()
+        assertEquals("failed", error?.message)
+        assertEquals("cleanup", error?.suppressed?.single()?.message)
+        assertEquals(listOf("failure", "second", "first"), stopped)
+        assertEquals(setOf("existing"), active)
+    }
+
+    @Test
+    fun guestHandshakeRejectsPartialOrUnboundedReplies() = runBlocking {
+        val child = ProcessBuilder("sh", "-c", "printf 'READY 1234\\npartial'; exec sleep 10").start()
+        try {
+            val reader = child.inputStream.bufferedReader()
+            assertEquals("READY 1234", awaitGuestStartLine(reader, child, 2000))
+            val failure = runCatching { awaitGuestStartLine(reader, child, 150) }.exceptionOrNull()
+            assertTrue(failure?.message.orEmpty().contains("超时"))
+            assertTrue(child.isAlive)
+            val huge = "x".repeat(129).reader().buffered()
+            assertTrue(runCatching { awaitGuestStartLine(huge, child, 1000) }.isFailure)
+        } finally { child.destroyForcibly().waitFor() }
+    }
+
+    @Test
+    fun profileDefaultsRespectExplicitRoutingAndIsolatedHome() {
+        val profile = AgentProfile(id = "cx_test", baseEngineId = "codex", name = "test", model = "m",
+            effort = "high", providerId = "p", permissionMode = "on-request",
+            extraEnv = mapOf("HOME" to "invalid", "CODEX_HOME" to "invalid", "A" to "1")).normalized()
+        assertEquals(mapOf("A" to "1"), profile.extraEnv)
+        val defaults = CreateOptions().withProfileDefaults(profile)
+        assertEquals("m", defaults.model)
+        assertEquals("high", defaults.effort)
+        assertEquals("on-request", defaults.permissionMode)
+        val official = CreateOptions(providerId = "").withProfileDefaults(profile)
+        assertEquals("", official.providerId)
+        assertNull(official.model)
+        assertNull(official.effort)
+        val override = CreateOptions(inheritConfiguration = true)
+        assertEquals(override, override.withProfileDefaults(profile))
+        assertNull(CreateOptions(model = "alt").withProfileDefaults(profile).effort)
+    }
+
+    @Test
+    fun packageActionsAndBackupConditionsFailClosed() {
+        for (pkgs in listOf(emptyList(), listOf("-y"), listOf("bash:amd64"), listOf("libc6"), listOf("valid","")))
+            assertTrue(runCatching { checkedPackages("apt", "remove", pkgs) }.isFailure)
+        assertTrue(runCatching { checkedPackages("apt", "install", listOf("libc6-")) }.isFailure)
+        assertEquals(listOf("g++"), checkedPackages("apt", "install", listOf("g++")))
+        assertNull(LinuxNetworkConfig().sshService())
+        assertTrue(runCatching { LinuxNetworkConfig(sshdEnabled = true, sshdPort = 65536).sshService() }.isFailure)
+        val ssh = requireNotNull(LinuxNetworkConfig(sshdEnabled = true).sshService())
+        assertTrue(ssh.command.contains("ListenAddress=127.0.0.1"))
+        assertTrue(ssh.command.contains("AuthenticationMethods=publickey"))
+        assertTrue(isNumericDnsAddress("2001:db8::1"))
+        assertFalse(isNumericDnsAddress("256.1.1.1"))
+        assertFalse(isNumericDnsAddress("user.example"))
+        val policy = LinuxBackupPolicy(enabled = true, intervalHours = 2, chargingOnly = true, wifiOnly = true)
+        assertFalse(policy.due(7_199_999, 0, true, true))
+        assertFalse(policy.due(7_200_000, 0, false, true))
+        assertFalse(policy.due(7_200_000, 0, true, false))
+        assertTrue(policy.due(7_200_000, 0, true, true))
+        assertFalse(policy.copy(enabled = false).due(7_200_000, 0, true, true))
+    }
+
+    @Test
+    fun staleEnvironmentNeverResolvesToPrimaryAndCleanupIsExact() {
+        val primary = LinuxEnvConfig.defaultPrimary()
+        val child = primary.copy(id = "lxother", name = "other", isDefault = true)
+        val raw = org.json.JSONArray().put(child.toJson()).put(primary.toJson().put("id", "../default"))
+            .put(primary.toJson()).put(child.toJson()).toString()
+        val envs = normalizeEnvironments(decodeSettingsEntries(raw, LinuxEnvConfig::fromJson), RUNTIME_MODE_PROOT)
+        assertEquals(listOf("default", "lxother"), envs.map { it.id })
+        assertEquals(RUNTIME_MODE_PROOT, envs.first().backend)
+        assertEquals("lxother", envs.single { it.isDefault }.id)
+        val state = SettingsState(linuxEnvs = envs)
+        assertTrue(runCatching { state.requireLinuxEnv("lxgone") }.isFailure)
+        assertEquals(child, state.requireLinuxEnv(child.id))
+        assertTrue(ownsProfilePreference("profile.ext.cx_a","cx_a"))
+        assertTrue(ownsProfilePreference("conversation.options.root.cx_a.sid","cx_a"))
+        assertFalse(ownsProfilePreference("profile.ext.cx_ab","cx_a"))
+        assertFalse(ownsProfilePreference("conversation.options.root.cx_b.cx_a.sid","cx_a"))
+    }
+
+    @Test
+    fun incompleteAndExternalRootFilesCannotBePublished() {
+        val tmp = java.nio.file.Files.createTempDirectory("linux-guest").toFile()
+        try {
+            val guest = tmp.resolve("guest")
+            guest.resolve("etc").mkdirs()
+            guest.resolve("bin").mkdirs()
+            assertTrue(runCatching { validateGuestRoot(guest) }.isFailure)
+            val shell = guest.resolve("bin/sh")
+            java.nio.file.Files.createSymbolicLink(shell.toPath(), tmp.resolve("outside").apply { writeText("external") }.toPath())
+            assertTrue(runCatching { validateGuestRoot(guest) }.isFailure)
+            java.nio.file.Files.delete(shell.toPath())
+            shell.writeText("shell")
+            validateGuestRoot(guest)
+            val cfg = LinuxEnvConfig(id = "lxother", name = "other", mounts = listOf(
+                LinuxBindMount(hostPath = "/sdcard/data", guestPath = "/mnt/files"),
+            ))
+            assertTrue(LinuxEnvOps.excludedTrees(cfg).containsAll(listOf("mnt/files", "shared", "opt/galiais-profiles")))
+        } finally { tmp.deleteRecursively() }
+    }
+
+    @Test
+    fun persistedIdsNeverChangeOwnerOrBecomePrimary() {
+        val valid = AgentProfile(id = "cx_test", name = "test", baseEngineId = "codex")
+        for (id in listOf("cc_test", "../cx_test", "codex", "pi", "cx_")) {
+            assertNull(AgentProfile.fromJson(valid.toJson().put("id", id)))
+        }
+        for (id in listOf("", "../default", "lx /bad", "a".repeat(20))) {
+            assertNull(LinuxEnvConfig.fromJson(LinuxEnvConfig.defaultPrimary().toJson().put("id", id)))
+        }
+    }
+
+    @Test
+    fun mountsRejectAliasesAndRuntimeOverlays() {
+        fun validate(vararg paths: String) = LinuxEnvOps.validateMounts(LinuxEnvConfig(
+            id = "lxtest1", name = "test",
+            mounts = paths.map { LinuxBindMount(hostPath = "/sdcard/Projects", guestPath = it) },
+        ))
+        validate("/mnt/src", "/mnt/dist")
+        for (path in listOf("/", "relative", "/mnt/../etc", "/opt/galiais-profiles", "/mnt/a:b", "/mnt//src", "/proc")) {
+            assertTrue(path, runCatching { validate(path) }.isFailure)
+        }
+        assertTrue(runCatching { validate("/mnt/src", "/mnt/src") }.isFailure)
+    }
+
+    @Test
+    fun recipesNeverReplayHostAccessOrCommands() {
+        val env = LinuxEnvConfig(id = "lxrecipe", name = "test", autoStart = true,
+            mounts = listOf(LinuxBindMount(hostPath = "/private", guestPath = "/mnt/src")),
+            devices = LinuxDevicePassthrough(usb = true),
+            distroOps = LinuxDistroOpsConfig(preStartHook = "secret-command", customMirrorUrl = "https://secret-user@domain",
+                envVars = mapOf("LANG" to "C", "DATABASE_URL" to "https://secret-user@domain")))
+        val raw = env.toRecipeJson()
+        assertFalse(raw.contains("secret-"))
+        val wrapper = JSONObject(raw).put("env", env.toJson())
+        val parsed = LinuxEnvConfig.fromRecipeJson(wrapper.toString())
+        assertFalse(parsed.autoStart)
+        assertFalse(parsed.devices.usb)
+        assertTrue(parsed.mounts.isEmpty())
+        assertTrue(parsed.distroOps.preStartHook.isEmpty())
+        assertEquals(mapOf("LANG" to "C"), parsed.distroOps.envVars)
+        assertTrue(runCatching { LinuxEnvConfig.fromRecipeJson(wrapper.put("schema", "future").toString()) }.isFailure)
+    }
 
     @Test
     fun agentProfileJsonRoundTripAndBaseProtection() {

@@ -130,7 +130,7 @@ internal fun SolComponentGallery(config: ThemeConfig, onBack: () -> Unit, handle
             }
         }
     }
-    LocalPageStack(detail?.id.orEmpty(), parent, back) { page ->
+    LocalPageStack(detail?.id.orEmpty(), parent, back, depth = detailPath.size) { page ->
         val spec = SolComponentRegistry.find(page)
         if (spec != null) {
             details.SaveableStateProvider(spec.id) {

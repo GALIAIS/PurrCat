@@ -2,6 +2,7 @@
 // 1) Antigravity: Node 22 内置 node:sqlite 只读查询 conversation_summaries.db FTS5 索引（无表时安全降级 LIKE）
 // 2) Claude Code: 对齐 Claude Desktop transcript-search-worker 的 64 KiB -> 512 KiB 两阶段流式读取 + O_NOFOLLOW 防符号链接劫持
 // 3) Codex: 遍历 ~/.codex/sessions/**/*.jsonl 流式检索并按匹配度与最近更新时间综合排序
+import {legacyName} from "./agent-migration.mjs";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
@@ -475,7 +476,11 @@ export async function searchAllEnginesHistory({
   return {ok: true, query: trimmed, totalMatched: merged.length, truncated, scannedFiles, totalFiles, counts, results};
 }
 
-const SESSION_LINK_RE = /(?:solbraid:\/\/session|sb:\/\/s)\/([a-zA-Z0-9_-]{1,48})\/([^\s\]\)"'<>`「」『』【】（）《》，。；：！？、]+)/gi;
+const legacySessionPrefix = new RegExp(legacyName + "://session/", "gi");
+function canonicalSessionLinks(text) {
+  return text.replace(legacySessionPrefix, "galiais://session/");
+}
+const SESSION_LINK_RE = /(?:galiais:\/\/session|sb:\/\/s)\/([a-zA-Z0-9_-]{1,48})\/([^\s\]\)"'<>`「」『』【】（）《》，。；：！？、]+)/gi;
 const SAFE_ENGINE_RE = /^[a-z0-9_-]{1,48}$/i;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const LEADING_WRAP_RE = /^["'`(<[「『【（《]+/;
@@ -493,7 +498,7 @@ export function buildSessionLink(engine, sessionId) {
   const e = normalizeSessionEngine(engine);
   const id = String(sessionId || "").trim();
   if (!e || !id) return "";
-  return `solbraid://session/${encodeURIComponent(e)}/${encodeURIComponent(id)}`;
+  return `galiais://session/${encodeURIComponent(e)}/${encodeURIComponent(id)}`;
 }
 
 /** 精简会话短链：`sb://s/agy/df39370c`（UUID 自动取前 8 位，非 UUID 保留完整编码，比长链缩短约 70%）。 */
@@ -512,7 +517,7 @@ export function parseSessionRef(rawRef, fallbackEngine = "") {
   if (!cleaned) return null;
   let engine = fallback;
   let sessionId = cleaned;
-  const linkMatch = cleaned.match(/^(?:solbraid:\/\/session|sb:\/\/s)\/([a-zA-Z0-9_-]{1,48})\/(.+)$/i);
+  const linkMatch = canonicalSessionLinks(cleaned).match(/^(?:galiais:\/\/session|sb:\/\/s)\/([a-zA-Z0-9_-]{1,48})\/(.+)$/i);
   if (linkMatch) {
     engine = normalizeSessionEngine(linkMatch[1]);
     try { sessionId = decodeURIComponent(linkMatch[2]); } catch { sessionId = linkMatch[2]; }
@@ -542,7 +547,7 @@ export function parseSessionRef(rawRef, fallbackEngine = "") {
 export function extractSessionLinks(text) {
   const seen = new Set();
   const out = [];
-  const raw = String(text || "");
+  const raw = canonicalSessionLinks(String(text || ""));
   SESSION_LINK_RE.lastIndex = 0;
   let m;
   while ((m = SESSION_LINK_RE.exec(raw)) !== null) {
@@ -1664,7 +1669,7 @@ export async function readCrossEngineSession({
 } = {}) {
   const parsed = parseSessionRef(ref || sessionId, engine);
   if (!parsed) {
-    return {ok: false, error: "会话引用无效，请输入 solbraid://session/<engine>/<id>、engine:id 或会话 ID"};
+    return {ok: false, error: "会话引用无效，请输入 galiais://session/<engine>/<id>、engine:id 或会话 ID"};
   }
   const targetEngine = parsed.engine;
   const targetId = parsed.sessionId;
@@ -1798,7 +1803,7 @@ export async function readCrossEngineSession({
   if (!resolved) {
     return {
       ok: false,
-      error: `未找到会话 ${parsed.sessionLink || targetId}。请运行 solbraid session list 查看会话链接`,
+      error: `未找到会话 ${parsed.sessionLink || targetId}。请运行 galiais session list 查看会话链接`,
     };
   }
 

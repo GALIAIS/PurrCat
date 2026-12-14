@@ -61,7 +61,7 @@ internal data class IslandActivityVisibility(
 }
 
 /**
- * Solbraid 灵动岛统一协调器：
+ * Galiais 灵动岛统一协调器：
  * - 订阅会话运行态、待审批/提问队列、设置变更与前后台切换；
  * - 智能节流系统通知频率（状态切换零延迟，流式内容 ~750ms 合并防系统限流）；
  * - 按设备能力自动路由 Android 16 Live Updates / 小米超级岛 / Flyme 实况胶囊 / 悬浮灵动岛。

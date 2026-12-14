@@ -9,7 +9,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalView
 
 /**
- * Solbraid 语义化分级触觉反馈体系（对标 Android 14+ 原生线性马达语义常量）：
+ * Galiais 语义化分级触觉反馈体系（对标 Android 14+ 原生线性马达语义常量）：
  * - [confirm]: 发送消息、批准操作、复制/保存成功等正向确认；
  * - [reject]: 中断生成、拒绝审批、错误拦截等反向拒止；
  * - [segmentTick]: 模型/档位/权限模式/标签页切换等精密刻度；
@@ -17,7 +17,7 @@ import androidx.compose.ui.platform.LocalView
  * - [clockTick]: 引用、编辑、重生成、折叠展开等轻触微反馈。
  */
 @Immutable
-class SolbraidHaptics(private val view: View) {
+class GaliaisHaptics(private val view: View) {
     fun confirm() {
         val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             HapticFeedbackConstants.CONFIRM
@@ -70,7 +70,7 @@ class SolbraidHaptics(private val view: View) {
 }
 
 @Composable
-fun rememberSolbraidHaptics(): SolbraidHaptics {
+fun rememberGaliaisHaptics(): GaliaisHaptics {
     val view = LocalView.current
-    return remember(view) { SolbraidHaptics(view) }
+    return remember(view) { GaliaisHaptics(view) }
 }

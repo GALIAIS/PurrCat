@@ -853,7 +853,7 @@ fun <T> SegmentedPillBar(
 ) {
     if (options.isEmpty()) return
     val reducedMotion = LocalReducedMotion.current
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val outer = D.segmentedShape
     val inner = D.segmentedInnerShape
     val innerRadius = D.segmentedInnerRadius
@@ -1073,7 +1073,7 @@ fun <T> GaliaisScrollableTabBar(
 ) {
     if (options.isEmpty()) return
     val reducedMotion = LocalReducedMotion.current
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val selectedIndex = remember(options, selected) { options.indexOfFirst { it.first == selected } }
     val animatedIndexState = rememberTabIndicator(selectedIndex, options.size, reducedMotion)
     val geometry = remember { SolVariableTabGeometry() }
@@ -1349,7 +1349,7 @@ fun GaliaisProgressBar(
 fun PrimaryFab(text: String, icon: ImageVector, onClick: () -> Unit, modifier: Modifier = Modifier) {
     val g = G
     val d = D
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val interaction = remember { MutableInteractionSource() }
     val useContainer = d.buttonStyle == "tonal_soft"
     val container = if (useContainer) g.accentContainer else g.accent
@@ -1495,7 +1495,7 @@ fun SubPageScaffold(
     val showTopDivider by remember(scrollable) { derivedStateOf { scrollable && scrollState.value > 0 } }
     Scaffold(
         containerColor = Color.Transparent,
-        modifier = Modifier.fillMaxSize().galiaisCanvasBackground(),
+        modifier = Modifier.fillMaxSize().subPageCanvas(),
         snackbarHost = { snackbar?.let { GaliaisSnackbarHost(it) } },
         floatingActionButton = floatingActionButton,
         topBar = {
@@ -1565,7 +1565,7 @@ fun SearchBar(
 /** Scroll to the latest message; running turns show animated dots and idle turns show a down arrow with tactile press feedback. */
 @Composable
 fun ScrollToBottomFab(onClick: () -> Unit, modifier: Modifier = Modifier, running: Boolean = false) {
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val interaction = remember { MutableInteractionSource() }
     Surface(
         onClick = {
@@ -1599,7 +1599,7 @@ fun ScrollToBottomFab(onClick: () -> Unit, modifier: Modifier = Modifier, runnin
 
 
 /**
- * 统一主题适配的下拉/上下文悬浮菜单（遵循 Solbraid Design System v2.0 Popover 规范）：
+ * 统一主题适配的下拉/上下文悬浮菜单（遵循 Galiais Design System v2.0 Popover 规范）：
  * - 普通上下文菜单（`matchAnchorWidth = false`）按内容自然宽度紧凑包裹（`164..248dp` + `IntrinsicSize.Max`），
  *   零全屏灰罩、自动右缘对齐触发按钮、严格同心圆角（`popupRadius` / `menuRowRadius`）与克制物理影；
  * - 表单下拉选择器（`matchAnchorWidth = true`）严格对齐触发框宽度。
@@ -2204,7 +2204,7 @@ fun GaliaisMenuRow(
 ) {
     val g = G
     val d = D
-    val haptics = rememberSolbraidHaptics()
+    val haptics = rememberGaliaisHaptics()
     val reducedMotion = LocalReducedMotion.current
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()

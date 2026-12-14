@@ -1,3 +1,4 @@
+import {upgradeMarkers} from "./agent-migration.mjs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import {randomUUID, createHash} from "node:crypto";
@@ -20,15 +21,15 @@ const SSH_HOSTS_FILE = path.join(SSH_STATE_ROOT, "hosts.json");
 const SSH_PASSWORDS_FILE = path.join(SSH_STATE_ROOT, "passwords.json");
 const SSH_KEY_PASSPHRASES_FILE = path.join(SSH_STATE_ROOT, "key-passphrases.json");
 
-const ENV_BLOCK_START = "# >>> solbraid-env-start >>>";
-const ENV_BLOCK_END = "# <<< solbraid-env-end <<<";
-const SSH_BLOCK_START = "# >>> solbraid-managed-ssh-start >>>";
-const SSH_BLOCK_END = "# <<< solbraid-managed-ssh-end <<<";
+const ENV_BLOCK_START = "# >>> galiais-env-start >>>";
+const ENV_BLOCK_END = "# <<< galiais-env-end <<<";
+const SSH_BLOCK_START = "# >>> galiais-managed-ssh-start >>>";
+const SSH_BLOCK_END = "# <<< galiais-managed-ssh-end <<<";
 
 const VALID_ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const VALID_ALIAS = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const VALID_KEY_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$/;
-const PROTECTED_ENV_KEYS = new Set(["HOME", "USER", "LOGNAME", "SHELL", "PWD", "SHLVL", "GALIAIS_DELEGATE_SOCKET", "GALIAIS_DELEGATE_TOKEN", "SOLBRAID_PLUGIN_CTL_SOCKET", "SOLBRAID_PLUGIN_CTL_TOKEN"]);
+const PROTECTED_ENV_KEYS = new Set(["HOME", "USER", "LOGNAME", "SHELL", "PWD", "SHLVL", "GALIAIS_DELEGATE_SOCKET", "GALIAIS_DELEGATE_TOKEN", "GALIAIS_PLUGIN_CTL_SOCKET", "GALIAIS_PLUGIN_CTL_TOKEN"]);
 const SENSITIVE_KEY_RE = /(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|CREDENTIAL|AUTH)/i;
 const MAX_DOTENV_BYTES = 1024 * 1024;
 const mutations = new Map();
@@ -83,6 +84,7 @@ async function upsertManagedBlock(filePath, startMark, endMark, blockBody, mode 
   let existing = "";
   try { existing = await fs.readFile(filePath, "utf8"); }
   catch (error) { if (error.code !== "ENOENT") throw error; }
+  existing = upgradeMarkers(existing, startMark, endMark);
   if (existing.includes(startMark) !== existing.includes(endMark)) throw new Error(`配置托管段不完整：${path.basename(filePath)}`);
   const re = new RegExp(`${startMark.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[\\s\\S]*?${endMark.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\n?`, "g");
   const stripped = existing.replace(re, "").trimEnd();
@@ -133,8 +135,8 @@ async function syncEnvironmentNow({config = {}, secrets = {}}) {
   // 生成 POSIX 兼容 profile.sh 供终端、Codex 及所有登录 Shell 自动加载（仅写入非密钥变量，同一 Shell PID 内幂等防重入）
   const lines = [
     "# Managed by PurrCat Environment Hub",
-    `if [ "\${_SOLBRAID_PROFILE_PID:-}" = "$$" ]; then return 0 2>/dev/null || true; fi`,
-    `_SOLBRAID_PROFILE_PID="$$"`,
+    `if [ "\${_GALIAIS_PROFILE_PID:-}" = "$$" ]; then return 0 2>/dev/null || true; fi`,
+    `_GALIAIS_PROFILE_PID="$$"`,
     `[ -f "${path.join(HOME, ".galiais", "env", "toolchain-profile.sh")}" ] && . "${path.join(HOME, ".galiais", "env", "toolchain-profile.sh")}"`,
   ];
   for (const v of persistedVars) {
@@ -162,7 +164,7 @@ async function syncEnvironmentNow({config = {}, secrets = {}}) {
   }
   await atomicWrite(ENV_PROFILE_FILE, lines.join("\n") + "\n", 0o600);
 
-  const sourceLine = `[ "\${_SOLBRAID_PROFILE_PID:-}" != "$$" ] && [ -f "${ENV_PROFILE_FILE}" ] && . "${ENV_PROFILE_FILE}"`;
+  const sourceLine = `[ "\${_GALIAIS_PROFILE_PID:-}" != "$$" ] && [ -f "${ENV_PROFILE_FILE}" ] && . "${ENV_PROFILE_FILE}"`;
   await upsertManagedBlock(path.join(HOME, ".bashrc"), ENV_BLOCK_START, ENV_BLOCK_END, sourceLine, 0o644);
   await upsertManagedBlock(path.join(HOME, ".profile"), ENV_BLOCK_START, ENV_BLOCK_END, sourceLine, 0o644);
 
@@ -413,7 +415,7 @@ export function generateSshKey(params = {}) {
   return serializeMutation("keys", () => generateSshKeyNow(params));
 }
 
-async function generateSshKeyNow({name = "id_ed25519", type = "ed25519", comment = "solbraid-mobile", passphrase = ""}) {
+async function generateSshKeyNow({name = "id_ed25519", type = "ed25519", comment = "galiais-mobile", passphrase = ""}) {
   const safeName = validateKeyName(name);
   if (!["rsa", "ed25519"].includes(type)) throw new Error("不支持的 SSH 密钥类型");
   if (typeof passphrase !== "string" || /[\r\n\0]/.test(passphrase) || Buffer.byteLength(passphrase) > 4096) throw new Error("密钥口令无效");
@@ -433,7 +435,7 @@ async function generateSshKeyNow({name = "id_ed25519", type = "ed25519", comment
       try {
         const pyScript = [
           "import os, pty, select, subprocess, sys",
-          "pw = os.environ.get('SOLBRAID_KEY_PASS', '').encode('utf-8') + b'\\n'",
+          "pw = os.environ.get('GALIAIS_KEY_PASS', '').encode('utf-8') + b'\\n'",
           "m, s = pty.openpty()",
           "p = subprocess.Popen(['/usr/bin/ssh-keygen', '-p', '-f', sys.argv[1]], stdin=s, stdout=s, stderr=s, close_fds=True)",
           "os.close(s)",
@@ -453,7 +455,7 @@ async function generateSshKeyNow({name = "id_ed25519", type = "ed25519", comment
         ].join("\n");
         await execFileAsync("/usr/bin/python3", ["-c", pyScript, stagedKey], {
           timeout: 25_000,
-          env: {...process.env, SOLBRAID_KEY_PASS: passphrase, LC_ALL: "C"},
+          env: {...process.env, GALIAIS_KEY_PASS: passphrase, LC_ALL: "C"},
         });
         encryptedViaPty = true;
       } catch {}
@@ -497,7 +499,7 @@ async function withKeyPassphrase(passphrase, action) {
   const askpass = path.join(stage, "askpass");
   try {
     await fs.writeFile(askpass, "#!/bin/sh\nprintf '%s\\n' " + shellQuote(passphrase) + "\n", {mode: 0o700});
-    return await action({...process.env, SSH_ASKPASS: askpass, SSH_ASKPASS_REQUIRE: "force", DISPLAY: "solbraid:0"});
+    return await action({...process.env, SSH_ASKPASS: askpass, SSH_ASKPASS_REQUIRE: "force", DISPLAY: "galiais:0"});
   } finally { await fs.rm(stage, {recursive: true, force: true}); }
 }
 
@@ -740,7 +742,7 @@ async function prepareSshAuth(host, password, baseEnvObj, interactive = false) {
     }
     lines.push("*) exit 1;;", "esac");
     await fs.writeFile(askpassPath, lines.join("\n") + "\n", {mode: 0o700});
-    return {env: {...baseEnvObj, LC_ALL: "C", SSH_ASKPASS: askpassPath, SSH_ASKPASS_REQUIRE: "force", DISPLAY: "solbraid:0"},
+    return {env: {...baseEnvObj, LC_ALL: "C", SSH_ASKPASS: askpassPath, SSH_ASKPASS_REQUIRE: "force", DISPLAY: "galiais:0"},
       cleanup: () => fs.rm(stage, {recursive: true, force: true})};
   } catch (error) { await fs.rm(stage, {recursive: true, force: true}); throw error; }
 }
@@ -805,12 +807,12 @@ export async function deploySshKey({hostId, alias, keyName = "id_ed25519", env: 
     `KEY=${shellQuote(pubKey)}`,
     'touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys',
     'grep -qxF "$KEY" ~/.ssh/authorized_keys || printf "%s\\n" "$KEY" >> ~/.ssh/authorized_keys',
-    'echo "SOLBRAID_KEY_DEPLOYED"',
+    'echo "GALIAIS_KEY_DEPLOYED"',
   ].join(" && ");
   return await withSshAuthEnv(host, password, baseEnvObj, async ({env}) => {
     const args = [...commonSshArgs(host, {batch: true}), host.alias, remoteScript];
     const {stdout} = await execFileAsync("/usr/bin/ssh", args, {timeout: 22_000, env});
-    if (!stdout.includes("SOLBRAID_KEY_DEPLOYED")) throw new Error("远端未确认公钥写入");
+    if (!stdout.includes("GALIAIS_KEY_DEPLOYED")) throw new Error("远端未确认公钥写入");
     return {ok: true, keyName: safeKey};
   });
 }
@@ -921,7 +923,7 @@ async function startSshTunnelNow({id, hostId, alias, nativeKeys, mode = "local",
       : ["-D", "127.0.0.1:" + lp];
   return withSshAuthEnv(host, resolvedPassword, baseEnvObj, async ({env}) => {
     // 控制套接字只会在认证完成后建立，转发请求成功后才能报告运行中。
-    const controlDir = await fs.mkdtemp("/tmp/solbraid-ssh-");
+    const controlDir = await fs.mkdtemp("/tmp/galiais-ssh-");
     const controlPath = path.join(controlDir, "ctl");
     const keepAlive = Math.max(10, Math.min(300, Number(host.keepAliveSec) || 30));
     const args = ["-N", "-M", "-S", controlPath, ...commonSshArgs(host, {batch: true}),

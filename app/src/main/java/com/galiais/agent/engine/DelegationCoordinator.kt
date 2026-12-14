@@ -53,7 +53,8 @@ data class DelegationOverride(
         agentId = agentId?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != "inherit" && it != "self" },
         providerId = providerId,
         model = cleanDelegationText(model, 120),
-        effort = normalizeDelegationEffort(effort, customEfforts),
+        effort = if (effort == CODEX_PERSISTENT && (agentId == null || EngineKind.of(agentId).isCodexFamily)) effort
+            else normalizeDelegationEffort(effort, customEfforts),
         serviceTier = normalizeDelegationServiceTier(serviceTier, customTiers),
     )
 }
@@ -117,6 +118,11 @@ internal data class DelegationApprovalSnapshot(
 }
 
 internal fun delegationItemId(engine: EngineKind, requestId: Any): String = "delegation-${engine.id}-$requestId"
+
+private fun EngineKind.delegationEfforts(custom: List<String>, customProvider: Boolean): List<String> {
+    val extras = if (customProvider) custom.filterNot { it == CODEX_PERSISTENT } else emptyList()
+    return if (isCodexFamily) extras + CODEX_PERSISTENT else extras
+}
 
 internal fun normalizeDelegationEffort(raw: String?, customAllowed: Collection<String> = emptyList()): String? {
     val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() && !it.equals("inherit", ignoreCase = true) } ?: return null
@@ -277,10 +283,10 @@ internal fun resolveDelegationLaunchConfig(
     val model = cleanDelegationText(explicitModel, 120) ?: configuredModel
     val matchesParentModel = sameProvider && model == parentState.model
     val isCustomProvider = !provider.isNullOrEmpty()
-    val allowedCustomEfforts = if (isCustomProvider) settings.customReasoningEfforts else emptyList()
+    val allowedCustomEfforts = target.delegationEfforts(settings.customReasoningEfforts, isCustomProvider)
     val allowedCustomTiers = if (isCustomProvider) settings.customServiceTiers else emptyList()
     val defaultEffort = applicable.effort.takeIf {
-        provider == defaultProvider && model == configuredModel
+        provider == defaultProvider && model == configuredModel && (it != CODEX_PERSISTENT || target.isCodexFamily)
     }
     val defaultTier = applicable.serviceTier.takeIf {
         provider == defaultProvider && model == configuredModel
@@ -693,7 +699,7 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
             rawEffort = effort,
             resumeSessionId = cleanResume,
             rawServiceTier = serviceTier,
-            customEfforts = if (allowCustomOpts) settingsState.customReasoningEfforts else emptyList(),
+            customEfforts = resolvedTarget.delegationEfforts(settingsState.customReasoningEfforts, allowCustomOpts),
             customServiceTiers = if (allowCustomOpts) settingsState.customServiceTiers else emptyList(),
         )
         val providerError = validateDelegationProvider(settingsState, resolvedTarget, launchConfig.providerId)
@@ -816,7 +822,7 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
             repo.state(parent)?.summary?.let { it.parent != null && it.parentKind != ConversationParentKind.FORK } == true, isTargetAvailable(launchConfig.target),
             request.task, activeCount, request.effort, request.resumeSessionId,
             rawServiceTier = request.serviceTier,
-            customEfforts = if (allowCustomOpts) settings.customReasoningEfforts else emptyList(),
+            customEfforts = launchConfig.target.delegationEfforts(settings.customReasoningEfforts, allowCustomOpts),
             customServiceTiers = if (allowCustomOpts) settings.customServiceTiers else emptyList(),
         )
         val provider = launchConfig.providerId?.takeIf { it.isNotEmpty() }

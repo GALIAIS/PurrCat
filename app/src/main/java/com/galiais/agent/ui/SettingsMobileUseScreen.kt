@@ -40,10 +40,9 @@ import com.galiais.agent.engine.mobile.MOBILE_BACKEND_SHIZUKU
 import com.galiais.agent.engine.mobile.MOBILE_SAFETY_BALANCED
 import com.galiais.agent.engine.mobile.MOBILE_SAFETY_STRICT
 import com.galiais.agent.engine.mobile.MOBILE_SAFETY_UNRESTRICTED
-import com.galiais.agent.engine.mobile.MobileBackendKind
 import com.galiais.agent.engine.mobile.MobileUseConfig
-import com.galiais.agent.engine.mobile.SolbraidAccessibilityService
-import com.galiais.agent.engine.mobile.SolbraidNotificationListenerService
+import com.galiais.agent.engine.mobile.GaliaisAccessibilityService
+import com.galiais.agent.engine.mobile.GaliaisNotificationListenerService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -58,8 +57,8 @@ fun MobileUseSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
     val stopping by app.mobileUse.stopping.collectAsState()
     val status by app.mobileUse.status.collectAsState()
     val rootAvail by app.runtime.rootAvailable.collectAsState()
-    val a11yConn by SolbraidAccessibilityService.connected.collectAsState()
-    val notifConn by SolbraidNotificationListenerService.connected.collectAsState()
+    val a11yConn by GaliaisAccessibilityService.connected.collectAsState()
+    val notifConn by GaliaisNotificationListenerService.connected.collectAsState()
     val shizukuSt by app.mobileUse.shizuku.status.collectAsState()
     var dhizukuStatus by remember { mutableStateOf(com.galiais.agent.engine.mobile.DhizukuBridge.queryStatus(context)) }
     val scope = rememberCoroutineScope()
@@ -116,7 +115,8 @@ fun MobileUseSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
         }
 
         // 2. 总开关与当前生效双后端卡片
-        val ready = cfg.enabled && !status.emergencyStopped && status.activeBackend != MobileBackendKind.NONE && (cfg.allowForeground || status.displaySupported)
+        val ready = status.ready
+        val shell = status.hostShell
         val modeLabel = if (settings.effectiveRuntimeMode == RUNTIME_MODE_PROOT) "PRoot" else "Root"
         CrispCard(
             background = if (ready) G.accentContainer.copy(alpha = 0.22f) else G.surface,
@@ -137,8 +137,14 @@ fun MobileUseSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                         fg = if (ready) G.success else G.warning,
                         bg = if (ready) G.successTint else G.warningTint,
                     )
-                    TagPill(text = "运行模式：$modeLabel", fg = G.accent, bg = G.accentContainer)
+                    TagPill(text = "Linux · $modeLabel", fg = G.accent, bg = G.accentContainer)
                 }
+                Text(
+                    text = shell.reason?.let { "Android 命令 · $it" }
+                        ?: "Android 命令 · ${shell.identity} · ${if (shell.approvalRequired) "执行前确认" else "可执行"}",
+                    style = SolTheme.typography.bodySmall,
+                    color = if (shell.ready) G.ink else G.inkMuted,
+                )
                 SettingsToggleRow(
                     title = "允许 AI 操控手机",
                     subtitle = "按授权权限读取屏幕、操作应用与剪贴板",
@@ -157,15 +163,15 @@ fun MobileUseSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 val items = listOf(
                     Triple(
-                        "Root 驱动",
+                        "Android Root",
                         status.rootAvailable,
-                        if (status.rootAvailable) "已获得 Root 权限" else "未获得 Root 权限",
+                        if (status.rootAvailable) "已授权" else if (rootAvail == null) "正在检查" else "权限未确认",
                     ),
                     Triple(
                         "Shizuku",
                         status.shizukuAlive && status.shizukuGranted,
                         when {
-                            status.shizukuAlive && status.shizukuGranted -> "已授权 · UID ${status.shizukuUid}"
+                            status.shizukuAlive && status.shizukuGranted -> if (status.shizukuUid >= 0) "已授权 · UID ${status.shizukuUid}" else "已授权"
                             status.shizukuAlive -> "服务已启动，等待授权"
                             status.shizukuInstalled -> "已安装，请打开 Shizuku 启动服务"
                             else -> "未安装"
@@ -196,13 +202,14 @@ fun MobileUseSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                     ),
                     Triple(
                         "悬浮急停与系统设置",
-                        status.accessibilityConnected || status.overlayPermissionGranted,
+                        cfg.showOverlayPill && (status.accessibilityConnected || status.overlayPermissionGranted),
                         buildString {
                             append(
                                 when {
-                                    status.accessibilityConnected -> "无障碍悬浮胶囊已就绪"
-                                    status.overlayPermissionGranted -> "悬浮窗胶囊已就绪"
-                                    else -> "通知栏急停常驻"
+                                    !cfg.showOverlayPill -> "悬浮急停已关闭"
+                                    status.accessibilityConnected -> "无障碍急停按钮已就绪"
+                                    status.overlayPermissionGranted -> "悬浮急停按钮已就绪"
+                                    else -> "可从通知栏急停"
                                 },
                             )
                             append(" · 系统设置写入：")
@@ -345,7 +352,7 @@ fun MobileUseSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                     onSelect = { updateCfg(cfg.copy(preferredBackend = it)) },
                 )
                 Text(
-                    "自动选择可用驱动；副屏需 Root 或 Shizuku。",
+                    "副屏需要 Root 或 Shizuku。",
                     style = SolTheme.typography.labelSmall,
                     color = G.inkMuted,
                 )
@@ -379,14 +386,14 @@ fun MobileUseSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                 Hairline()
                 SettingsToggleRow(
                     title = "允许执行系统命令",
-                    subtitle = "需 Root/Shizuku，可读写日志、系统设置与 Shell",
+                    subtitle = "仅限当前屏幕。使用 Android Root 或 Shizuku，权限与 Linux 独立",
                     checked = cfg.allowHostShell,
                     onCheckedChange = { updateCfg(cfg.copy(allowHostShell = it)) },
                 )
                 Hairline()
                 SettingsToggleRow(
                     title = "显示悬浮急停按钮",
-                    subtitle = "操作时右上角显示急停胶囊，通知栏常驻停止按钮",
+                    subtitle = "点按立即停止，拖动可换边。按钮会避开主屏手势",
                     checked = cfg.showOverlayPill,
                     onCheckedChange = { updateCfg(cfg.copy(showOverlayPill = it)) },
                 )

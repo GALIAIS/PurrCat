@@ -346,7 +346,7 @@ internal fun MessageImagePreview(images: List<MessageImage>, initialIndex: Int =
         SyncFullscreenDialogWindow(Color.Black)
         val pagerState = rememberPagerState(initialPage = clampedInitial, pageCount = { images.size })
         val scope = rememberCoroutineScope()
-        val haptics = rememberSolbraidHaptics()
+        val haptics = rememberGaliaisHaptics()
         val density = androidx.compose.ui.platform.LocalDensity.current
         val dismissThresholdPx = with(density) { 128.dp.toPx() }
         val currentIndex = pagerState.currentPage.coerceIn(images.indices)

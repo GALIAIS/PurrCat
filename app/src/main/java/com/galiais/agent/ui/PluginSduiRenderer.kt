@@ -137,7 +137,7 @@ internal fun parsePluginNavigateTarget(action: JSONObject, fallbackPluginId: Str
 }
 
 /**
- * Solbraid 声明式原生 Jetpack Compose SDUI 渲染器：
+ * Galiais 声明式原生 Jetpack Compose SDUI 渲染器：
  * 直接将插件通过 `ctx.ui.registerSurface / registerSlot` 返回的安全 JSON AST 渲染为原生 Compose 界面，
  * 零 WebView 开销、完全跟随宿主配色与圆角规范，并支持 RPC/命令/面板/页面/剪贴板双向交互。
  */

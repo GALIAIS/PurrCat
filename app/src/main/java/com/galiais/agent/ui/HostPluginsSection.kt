@@ -290,7 +290,7 @@ fun HostPluginsSection(
                                         })
                                         GaliaisMenuRow("编辑插件清单", onClick = {
                                             menuOpen = false
-                                            onOpenSourceEditor(FileRef(dirScope, "${plugin.dirPath.trimEnd('/')}/solbraid-plugin.json"), plugin.id)
+                                            onOpenSourceEditor(FileRef(dirScope, "${plugin.dirPath.trimEnd('/')}/galiais-plugin.json"), plugin.id)
                                         })
                                     }
                                     if (plugin.isRemovable) {
@@ -299,7 +299,7 @@ fun HostPluginsSection(
                                             scope.launch {
                                                 try {
                                                     val bundle = app.extensions.exportLocalHostPluginBundle(plugin.id)
-                                                    clipboard.setClipEntry(ClipData.newPlainText("solbraid-plugin", bundle.toString(2)).toClipEntry())
+                                                    clipboard.setClipEntry(ClipData.newPlainText("galiais-plugin", bundle.toString(2)).toClipEntry())
                                                     app.conversations.notify("已导出插件 JSON 到剪贴板：${plugin.name}")
                                                 } catch (e: Exception) {
                                                     app.conversations.notify("导出失败：${e.message}")

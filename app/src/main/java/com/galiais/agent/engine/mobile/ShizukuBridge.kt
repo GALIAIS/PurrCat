@@ -41,12 +41,12 @@ internal class ShizukuBridge(private val app: Application) {
     val status: StateFlow<ShizukuStatus> = statusFlow.asStateFlow()
 
     private val bindMutex = Mutex()
-    @Volatile private var service: ISolbraidShizukuService? = null
-    @Volatile private var pendingBind: CompletableDeferred<ISolbraidShizukuService>? = null
+    @Volatile private var service: IGaliaisShizukuService? = null
+    @Volatile private var pendingBind: CompletableDeferred<IGaliaisShizukuService>? = null
     private var listenersRegistered = false
 
     private val userServiceArgs: Shizuku.UserServiceArgs by lazy {
-        Shizuku.UserServiceArgs(ComponentName(app.packageName, SolbraidShizukuUserService::class.java.name))
+        Shizuku.UserServiceArgs(ComponentName(app.packageName, GaliaisShizukuUserService::class.java.name))
             .daemon(false)
             .processNameSuffix("shizuku_shell")
             .debuggable(BuildConfig.DEBUG)
@@ -55,7 +55,7 @@ internal class ShizukuBridge(private val app: Application) {
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
-            val svc = if (binder != null && binder.pingBinder()) ISolbraidShizukuService.Stub.asInterface(binder) else null
+            val svc = if (binder != null && binder.pingBinder()) IGaliaisShizukuService.Stub.asInterface(binder) else null
             service = svc
             if (svc != null) {
                 pendingBind?.complete(svc)
@@ -142,7 +142,7 @@ internal class ShizukuBridge(private val app: Application) {
         }.getOrDefault(false)
     }
 
-    private suspend fun ensureService(): ISolbraidShizukuService = bindMutex.withLock {
+    private suspend fun ensureService(): IGaliaisShizukuService = bindMutex.withLock {
         val existing = service
         if (existing != null && runCatching { existing.asBinder().pingBinder() }.getOrDefault(false)) {
             return existing
@@ -150,7 +150,7 @@ internal class ShizukuBridge(private val app: Application) {
         val st = refreshStatus()
         check(st.binderAlive) { "Shizuku 服务未运行，请先打开 Shizuku 并通过无线调试启动" }
         check(st.permissionGranted) { "尚未向 $APP_NAME 授予 Shizuku 权限，请在「设置 → 手机操控」中点击授权 Shizuku" }
-        val deferred = CompletableDeferred<ISolbraidShizukuService>()
+        val deferred = CompletableDeferred<IGaliaisShizukuService>()
         pendingBind = deferred
         withContext(Dispatchers.Main) {
             Shizuku.bindUserService(userServiceArgs, serviceConnection)

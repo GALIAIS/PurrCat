@@ -143,7 +143,7 @@ class RuntimeKeepAliveTest {
 
     @Test
     fun parseShizukuSentinelExitCodeHandlesValidAndNoiseLines() {
-        val marker = "__SOLBRAID_SHIZUKU_END_abc123__"
+        val marker = "__GALIAIS_SHIZUKU_END_abc123__"
         assertEquals(0, parseShizukuSentinelExitCode("$marker:0", marker))
         assertEquals(127, parseShizukuSentinelExitCode("$marker:127  ", marker))
         assertEquals(1, parseShizukuSentinelExitCode("$marker:bad", marker))
@@ -263,6 +263,30 @@ class RuntimeKeepAliveTest {
         assertTrue(geom.layerWidth - geom.shadowRight >= spreadPx)
         assertTrue(geom.shadowTop >= spreadPx)
         assertTrue(geom.layerHeight - geom.shadowBottom >= spreadPx)
+    }
+
+    private fun chatScreenSource(): String {
+        val root = listOf(File("."), File("..")).first { File(it, "app/src/main/java").isDirectory }
+        return File(root, "app/src/main/java/com/galiais/agent/ui/ChatScreen.kt").readText()
+    }
+
+    @Test
+    fun scrollingChatNeverRecordsOrOverlaysTheTimelineForComposerEffects() {
+        val screen = chatScreenSource()
+        assertFalse(screen.contains("ChatComposerGlassOverlay("))
+        assertFalse(screen.contains("timelineCaptureLayer"))
+        assertFalse(screen.contains("rememberGraphicsLayer()"))
+        val viewport = screen.substringBefore("ChatTimelineViewport(").substringAfterLast(".padding(bottom = composerBottomPadDp)")
+        assertTrue(viewport.contains(".clipToBounds()"))
+        assertFalse(viewport.contains(".drawWithContent"))
+    }
+
+    @Test
+    fun scrollControlIsCenteredAboveTheMeasuredComposer() {
+        val placement = chatScreenSource().substringBefore("ScrollToBottomFab(").substringAfterLast("modifier = Modifier.align(")
+        assertTrue(placement.startsWith("Alignment.BottomCenter)"))
+        assertTrue(placement.contains(".padding(bottom = composerBottomPadDp"))
+        assertFalse(placement.contains("end ="))
     }
 
     @Test

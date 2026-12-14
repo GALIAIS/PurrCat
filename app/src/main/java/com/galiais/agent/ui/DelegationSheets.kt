@@ -224,55 +224,52 @@ fun DelegationNavigationBar(
     onManage: () -> Unit,
 ) {
     val awaiting = parent == null && runs.any { it.awaitingApproval }
-    val stripBg = if (awaiting) G.warningTint else G.surfaceSubtle
-    Column(Modifier.fillMaxWidth()) {
-        Surface(color = stripBg, modifier = Modifier.fillMaxWidth()) {
-            Row(
-                Modifier.fillMaxWidth().heightIn(min = 38.dp)
-                    .clickable(role = Role.Button) { if (parent != null) onOpenParent(parent) else onManage() }
-                    .padding(horizontal = 14.dp, vertical = 7.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (parent == null) {
-                    if (awaiting) {
-                        SolIcon(GaliaisIcons.AlertTriangle, contentDescription = null, tint = G.warning, modifier = Modifier.size(13.5.dp))
-                    } else if (runs.isNotEmpty()) {
-                        PulsingDot(G.accent, size = 6.dp)
-                    }
+    val label = when {
+        parent != null -> "返回父会话"
+        awaiting -> "子代理 · ${runs.size} 个"
+        else -> "子代理 · ${runs.size} 运行中"
+    }
+    val detail = when {
+        parent != null -> parent.engine.label
+        awaiting -> "${runs.count { it.awaitingApproval }} 个待确认"
+        else -> summary
+    }
+    val tint = if (awaiting) G.warning else G.accent
+    Surface(
+        color = if (awaiting) G.warningTint else G.surfaceSubtle,
+        shape = D.shape(12.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 40.dp)
+                .clickable(role = Role.Button, onClickLabel = if (parent != null) label else "管理子代理") {
+                    if (parent != null) onOpenParent(parent) else onManage()
                 }
-                Text(
-                    text = when {
-                        parent != null -> "← 返回父会话"
-                        else -> "子代理${if (runs.isNotEmpty()) " · ${runs.size} 运行中" else ""}"
-                    },
-                    modifier = Modifier.weight(1f),
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    style = SolTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (awaiting) G.warning else G.accent,
-                )
-                val trailingText = when {
-                    parent != null -> parent.engine.label
-                    awaiting -> "有子代理等待确认 →"
-                    else -> summary
-                }
-                if (trailingText.isNotBlank()) {
-                    Text(
-                        text = trailingText,
-                        modifier = Modifier.widthIn(max = 180.dp),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        textAlign = TextAlign.End,
-                        style = SolTheme.typography.labelSmall,
-                        fontWeight = if (awaiting) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (awaiting) G.warning else G.inkMuted,
-                    )
-                }
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SolIcon(
+                when {
+                    parent != null -> GaliaisIcons.ArrowBack
+                    awaiting -> GaliaisIcons.Clock
+                    else -> GaliaisIcons.GitBranch
+                },
+                contentDescription = null, tint = tint, modifier = Modifier.size(16.dp),
+            )
+            Text(label, modifier = Modifier.weight(1.4f), maxLines = 2, overflow = TextOverflow.Ellipsis,
+                style = SolTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = tint)
+            if (detail.isNotBlank()) {
+                Text(detail, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.End, style = SolTheme.typography.labelSmall,
+                    color = if (awaiting) G.warning else G.inkMuted)
+            }
+            if (parent == null) {
+                SolIcon(GaliaisIcons.ChevronRight, contentDescription = null, tint = tint, modifier = Modifier.size(12.dp))
             }
         }
-        Hairline()
     }
 }
 

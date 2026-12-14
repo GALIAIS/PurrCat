@@ -1,6 +1,7 @@
-// Solbraid 零信任安全策略模块：
+// Galiais 零信任安全策略模块：
 // 对齐 Antigravity appTiers / appPolicyStore（HMAC-SHA256 防篡改）、Claude validateSocketSecurity 四重校验
 // 与 Antigravity remoteWindowSecurity localOnly 远端降权边界。
+import {legacyName} from "./agent-migration.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -17,7 +18,7 @@ export const HARD_DENY_DESKTOP_APPS = Object.freeze([
   "securityagent", "coreautha", "localauthentication", "polkit", "uac", "consent.exe",
   "system preferences", "system settings", "com.apple.systempreferences",
   // 宿主机自保护
-  "solbraid", "com.galiais.agent",
+  "galiais", legacyName, "purrcat", "com.galiais.agent",
 ]);
 
 export const CONFIRM_REQUIRED_DESKTOP_APPS = Object.freeze([
@@ -39,18 +40,18 @@ export const HARD_DENY_MOBILE_PACKAGES = Object.freeze([
 ]);
 
 export const LOCAL_ONLY_TOOL_PREFIXES = Object.freeze([
-  "solbraid_mobile_",
-  "solbraid_pc_",
-  "solbraid_self_build",
-  "solbraid_plugin_apply",
-  "solbraid_plugin_rollback",
-  "solbraid_studio_override",
+  "galiais_mobile_",
+  "galiais_pc_",
+  "galiais_self_build",
+  "galiais_plugin_apply",
+  "galiais_plugin_rollback",
+  "galiais_studio_override",
 ]);
 
 export const LOCAL_ONLY_MCP_SERVERS = Object.freeze([
-  "solbraid_plugin_ctl",
-  "solbraid-mobile",
-  "solbraid-pc",
+  "galiais_plugin_ctl",
+  "galiais-mobile",
+  "galiais-pc",
 ]);
 
 /**
@@ -164,11 +165,16 @@ export function assertNoSecretInArgv(args = []) {
 }
 
 /** 远端 SSH/云端会话降权过滤：移除仅限本机的危险工具与 MCP 服务器（对齐 Antigravity localOnly 隔离）。 */
+function currentToolName(value) {
+  const name = String(value || "").trim().toLowerCase();
+  return name.replace(legacyName + "_", "galiais_").replace(legacyName + "-", "galiais-");
+}
+
 export function stripLocalOnlyToolsForRemote(mcpServers = {}) {
   if (!mcpServers || typeof mcpServers !== "object" || Array.isArray(mcpServers)) return {};
   const out = {};
   for (const [name, cfg] of Object.entries(mcpServers)) {
-    const low = String(name || "").toLowerCase();
+    const low = currentToolName(name);
     if (LOCAL_ONLY_MCP_SERVERS.includes(low)) continue;
     if (LOCAL_ONLY_TOOL_PREFIXES.some(p => low.startsWith(p))) continue;
     out[name] = cfg;
@@ -177,7 +183,7 @@ export function stripLocalOnlyToolsForRemote(mcpServers = {}) {
 }
 
 export function isLocalOnlyToolName(toolName = "") {
-  const low = String(toolName || "").trim().toLowerCase();
+  const low = currentToolName(toolName);
   if (!low) return false;
   return LOCAL_ONLY_TOOL_PREFIXES.some(p => low.startsWith(p))
     || LOCAL_ONLY_MCP_SERVERS.some(s => low.startsWith(`mcp__${s}__`));
@@ -192,7 +198,7 @@ export class HmacPolicyStore {
   constructor(filePath, {keyPath = null, secretHex = null} = {}) {
     this.filePath = path.resolve(filePath);
     this.keyPath = keyPath ? path.resolve(keyPath) : `${this.filePath}.key`;
-    this.secretHex = secretHex || process.env.SOLBRAID_POLICY_HMAC_KEY || null;
+    this.secretHex = secretHex || process.env.GALIAIS_POLICY_HMAC_KEY || null;
     this._writeQueue = Promise.resolve();
   }
 
@@ -247,7 +253,7 @@ export class HmacPolicyStore {
     try { parsed = JSON.parse(raw); } catch {
       return {data: fallback, verified: false, tampered: true, reason: "策略文件 JSON 损坏"};
     }
-    if (!parsed || typeof parsed !== "object" || parsed.format !== "solbraid-hmac-v1" || typeof parsed.payload !== "string" || typeof parsed.hmac !== "string") {
+    if (!parsed || typeof parsed !== "object" || !["galiais-hmac-v1", legacyName + "-hmac-v1"].includes(parsed.format) || typeof parsed.payload !== "string" || typeof parsed.hmac !== "string") {
       return {data: fallback, verified: false, tampered: true, reason: "策略文件缺少 HMAC 封装头"};
     }
     let key;
@@ -275,7 +281,7 @@ export class HmacPolicyStore {
       const key = await this._ensureKey();
       const payload = JSON.stringify(data);
       const envelope = {
-        format: "solbraid-hmac-v1",
+        format: "galiais-hmac-v1",
         updatedAt: Date.now(),
         hmac: this._sign(key, payload),
         payload,

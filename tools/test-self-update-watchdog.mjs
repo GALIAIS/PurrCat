@@ -11,7 +11,7 @@ const watchdogPath = path.join(repoRoot, "runtime/self-update-watchdog.sh");
 const buildScriptPath = path.join(repoRoot, "runtime/self-build-apk.sh");
 const wdSrc = fs.readFileSync(watchdogPath, "utf8");
 const buildSrc = fs.readFileSync(buildScriptPath, "utf8");
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "solbraid-watchdog-test-"));
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "galiais-watchdog-test-"));
 
 function section(source, begin, end) {
   const i = source.indexOf(begin);
@@ -45,7 +45,7 @@ function testSyntaxAndStaticContracts() {
   assert.doesNotMatch(wdSrc, /pm install[^|\n]*< "\$/);
   assert.doesNotMatch(wdSrc, /am start[^\n]*>>"\$LOG_FILE"/);
   assert.doesNotMatch(wdSrc, /cmd package compile[^\n]*>>"\$LOG_FILE"/);
-  assert.match(buildSrc, /WATCHDOG_WORK_DIR="\/data\/adb\/solbraid-self-update"/);
+  assert.match(buildSrc, /WATCHDOG_WORK_DIR="\/data\/adb\/galiais-self-update"/);
 }
 
 function testBinderFdIsolationAtRuntime() {
@@ -192,7 +192,7 @@ function testBackupFallbackAndStalePublish() {
       fi
       return 1
     }
-    SOLBRAID_CURRENT_VERSION=14
+    GALIAIS_CURRENT_VERSION=14
     backup_current_apk
     publish_backup
     test "$(cat "$WORK_DIR/current")" = "backup-new"
@@ -231,12 +231,12 @@ function testCandidateVerificationDiskSpaceAndCleanup() {
     test "$(stat -c %s "$LOG_FILE")" -le 300000
 
     # Candidate APK checks
-    SOLBRAID_CANDIDATE_SHA256="${sha.toUpperCase()}"
+    GALIAIS_CANDIDATE_SHA256="${sha.toUpperCase()}"
     verify_candidate_apk "${candPath}"
-    SOLBRAID_CANDIDATE_SHA256="0000000000000000000000000000000000000000000000000000000000000000"
+    GALIAIS_CANDIDATE_SHA256="0000000000000000000000000000000000000000000000000000000000000000"
     if verify_candidate_apk "${candPath}"; then exit 1; fi
     case "$LAST_ERR" in *"SHA-256"*) ;; *) exit 1 ;; esac
-    unset SOLBRAID_CANDIDATE_SHA256
+    unset GALIAIS_CANDIDATE_SHA256
     printf 'NOTZIP' > "$PWD/bad.apk"
     head -c 2048 /dev/zero | tr '\\000' 'B' >> "$PWD/bad.apk"
     if verify_candidate_apk "$PWD/bad.apk"; then exit 1; fi

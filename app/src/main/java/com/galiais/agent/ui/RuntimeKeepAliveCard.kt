@@ -44,8 +44,8 @@ import com.galiais.agent.RuntimeKeepAliveManager
 import com.galiais.agent.engine.RUNTIME_MODE_PROOT
 import com.galiais.agent.engine.RUNTIME_MODE_ROOT
 import com.galiais.agent.engine.SettingsState
-import com.galiais.agent.engine.mobile.SolbraidAccessibilityService
-import com.galiais.agent.engine.mobile.SolbraidNotificationListenerService
+import com.galiais.agent.engine.mobile.GaliaisAccessibilityService
+import com.galiais.agent.engine.mobile.GaliaisNotificationListenerService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -65,8 +65,8 @@ internal fun RuntimeKeepAliveSection(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val diag by app.runtime.keepAlive.collectAsState()
-    val notifBound by SolbraidNotificationListenerService.connected.collectAsState()
-    val a11yBound by SolbraidAccessibilityService.connected.collectAsState()
+    val notifBound by GaliaisNotificationListenerService.connected.collectAsState()
+    val a11yBound by GaliaisAccessibilityService.connected.collectAsState()
     val isProot = activeMode == RUNTIME_MODE_PROOT
     var busyLabel by remember { mutableStateOf<String?>(null) }
     var showDetails by remember { mutableStateOf(false) }
@@ -75,7 +75,7 @@ internal fun RuntimeKeepAliveSection(
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
             busyLabel = "正在校验并暂存新版 APK 到系统模块…"
-            val stagedFile = java.io.File(context.cacheDir, "solbraid-sysmod-update.apk")
+            val stagedFile = java.io.File(context.cacheDir, "galiais-sysmod-update.apk")
             try {
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                     context.contentResolver.openInputStream(uri)?.use { input ->
@@ -306,7 +306,7 @@ internal fun RuntimeKeepAliveSection(
                 SettingsToggleRow(
                     title = if (diag.bootDirAvailable) "开机自启脚本 · service.d" else "开机自动恢复",
                     subtitle = if (diag.bootDirAvailable) {
-                        if (diag.bootScriptInstalled) "已安装 /data/adb/service.d/99-solbraid-chroot.sh"
+                        if (diag.bootScriptInstalled) "已安装 /data/adb/service.d/99-galiais-chroot.sh"
                         else "安装 service.d 开机脚本，重启后自动初始化运行环境"
                     } else {
                         "重启手机后自动恢复保活策略并尝试拉起环境"
@@ -675,7 +675,7 @@ internal fun RuntimeKeepAliveSection(
             },
         ) {
             Text(
-                "将在 /data/adb/modules/solbraid_systemize 创建模块。已挂载的模块会写入 modules_update。重启后加载 Doze 白名单和权限配置，并将当前 APK 和原生组件挂载到 /system/priv-app/Solbraid。",
+                "将在 /data/adb/modules/galiais_systemize 创建模块。已挂载的模块会写入 modules_update。重启后加载 Doze 白名单和权限配置，并将当前 APK 和原生组件挂载到 /system/priv-app/Galiais。",
                 style = SolTheme.typography.bodySmall,
                 color = G.ink,
             )

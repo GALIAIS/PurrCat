@@ -13,7 +13,7 @@ import {parsePlanSteps} from "../runtime/plan-progress.mjs";
 
 export async function testStreamCompletion() {
   if (process.platform === "win32") return;
-  const home = await fs.mkdtemp(path.join(os.tmpdir(), "solbraid-stream-completion-"));
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "galiais-stream-completion-"));
   let driver;
   try {
     const source = await fs.readFile(new URL("../runtime/agent-hub.mjs", import.meta.url), "utf8");

@@ -56,6 +56,50 @@ class ChatAcceptanceTest {
     @Test fun claudeApprovalAndPlan() = verify(EngineKind.CLAUDE)
     @Test fun antigravityApprovalAndPlan() = verify(EngineKind.of("antigravity"))
 
+    @Test fun restoredCodexControlCallsReachTheSameHubExactlyOnce() {
+        app = compose.activity.application as GaliaisApplication
+        key = ConversationKey(EngineKind.CODEX, "device-control-compat")
+        compose.runOnUiThread {
+            fixture = ProtocolFixture(app, ready = true)
+            app.conversations.update(key) { it.copy(loaded = true, running = true, activeTurnId = "compat") }
+        }
+        val method = "hostControl/call"
+        val tools = listOf("${PREVIOUS_NAMESPACE}_ctl", GALIAIS_CTL_TOOL)
+        for ((index, tool) in tools.withIndex()) {
+            val id = "control-$index"
+            val args = JSONObject().put("action", "hostHealth")
+            val packet = JSONObject().put("id", id).put("method", "item/tool/call").put("params",
+                JSONObject().put("threadId", key.id).put("tool", tool).put("arguments", args))
+            compose.runOnUiThread { fixture.emit(key.engine, packet) }
+            compose.waitUntil(5000) { fixture.sent(method).size > index }
+            val request = fixture.sent(method)[index]
+            assertEquals("hostHealth", request.getJSONObject("params").getString("action"))
+            assertEquals("codex", request.getJSONObject("params").getString("engine"))
+            fixture.complete(request, JSONObject("""{"ok":true,"data":{"protocol":"fixture"}}"""))
+            compose.waitUntil(5000) { fixture.reply(id) != null }
+            val result = fixture.reply(id)!!.getJSONObject("result")
+            assertTrue(result.getBoolean("success"))
+            assertTrue(result.getJSONArray("contentItems").getJSONObject(0).getString("text").contains("fixture"))
+        }
+        assertEquals(tools.size, fixture.sent(method).size)
+    }
+
+    @Test fun composerUsageDistinguishesZeroUnknownAndMissingReadings() {
+        val sample = androidx.compose.runtime.mutableStateOf<Pair<Boolean, Float?>>(true to 0f)
+        compose.setContent {
+            GaliaisTheme(dark = true) {
+                com.galiais.agent.ui.ComposerBorderlessContextRing(sample.value.second, sample.value.first, false, {})
+            }
+        }
+        compose.onNodeWithContentDescription("上下文用量 0%").assertHasClickAction().assertIsDisplayed()
+        compose.runOnIdle { sample.value = true to 0.5f }
+        compose.onNodeWithContentDescription("上下文用量 50%").assertIsDisplayed()
+        compose.runOnIdle { sample.value = true to null }
+        compose.onNodeWithContentDescription("已统计用量，上限未知").assertIsDisplayed()
+        compose.runOnIdle { sample.value = false to null }
+        compose.onNodeWithContentDescription("尚无上下文用量数据").assertIsDisplayed()
+    }
+
     @Test fun codexModeSelectionAndNativePlanReview() {
         app = compose.activity.application as GaliaisApplication
         key = ConversationKey(EngineKind.CODEX, "device-codex-plan")
@@ -208,6 +252,10 @@ class ChatAcceptanceTest {
 
         updatePlan(listOf("completed", "in_progress", "pending"))
         compose.onNodeWithTag("plan-step-0").assert(state("已完成"))
+        compose.onNodeWithText("${kind.label} 执行步骤").assertDoesNotExist()
+        compose.onNodeWithTag("plan-progress").assertIsDisplayed().assertRangeInfoEquals(
+            androidx.compose.ui.semantics.ProgressBarRangeInfo(1f / 3f, 0f..1f),
+        )
         compose.onNodeWithTag("plan-step-1").assert(state("执行中"))
         assertAnimation("plan-step-0", moving = false)
         assertAnimation("plan-step-1", moving = true)
@@ -456,8 +504,8 @@ internal class ProtocolFixture(private val app: GaliaisApplication, private val 
         val method = request.optString("method")
         val connection = when {
             method.startsWith("providers/") -> connections.last()
-            method.startsWith("session/") -> connections[1]
-            method.startsWith("sessions/") -> connections[2]
+            method.startsWith("session/") || method.startsWith("mcp/") -> connections[1]
+            method.startsWith("hostControl/") || method.startsWith("sessions/") || method.startsWith("maintenance/") || method.startsWith("agentConfig/") -> connections[2]
             else -> connections.first()
         }
         CliRpcConnection::class.java.getDeclaredMethod("receive", JSONObject::class.java).apply { isAccessible = true }

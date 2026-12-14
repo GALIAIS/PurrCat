@@ -65,7 +65,7 @@ func (a *DesktopAgent) usbReadyCount() int {
 	if a.usbWatcher == nil {
 		return 0
 	}
-	return a.usbWatcher.ReadySolbraidCount()
+	return a.usbWatcher.ReadyGaliaisCount()
 }
 
 func (a *DesktopAgent) logAudit(entry map[string]any) {
@@ -250,7 +250,7 @@ func (a *DesktopAgent) handleSignedRPC(headers map[string]string, rawBody []byte
 		if req.ResponseAuth != 1 {
 			return status, payload
 		}
-		signature := computeHMAC(a.cfg.Token, fmt.Sprintf("response.%s.%d.%s", strings.TrimSpace(headers["x-solbraid-nonce"]), status, payload))
+		signature := computeHMAC(a.cfg.Token, fmt.Sprintf("response.%s.%d.%s", strings.TrimSpace(headers["x-galiais-nonce"]), status, payload))
 		envelope, _ := json.Marshal(map[string]string{"payload": string(payload), "signature": signature})
 		return status, envelope
 	}
@@ -318,7 +318,7 @@ func (a *DesktopAgent) handleMJPEGStream(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
-	w.Header().Set("Content-Type", "multipart/x-mixed-replace; boundary=solbraidframe")
+	w.Header().Set("Content-Type", "multipart/x-mixed-replace; boundary=galiaisframe")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 
@@ -336,7 +336,7 @@ func (a *DesktopAgent) handleMJPEGStream(w http.ResponseWriter, r *http.Request)
 		}
 		frame, err := a.backend.CaptureScreen(capParams)
 		if err == nil && len(frame.JPEG) > 0 {
-			header := fmt.Sprintf("--solbraidframe\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\nX-Screen-Width: %d\r\nX-Screen-Height: %d\r\n\r\n",
+			header := fmt.Sprintf("--galiaisframe\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\nX-Screen-Width: %d\r\nX-Screen-Height: %d\r\n\r\n",
 				len(frame.JPEG), frame.ScreenWidth, frame.ScreenHeight)
 			if _, wErr := io.WriteString(w, header); wErr != nil {
 				return
@@ -414,7 +414,11 @@ func loadOrInitConfig(cfgDir string, cli map[string]any, ephemeral bool) (*Agent
 		DiscoveryPort:   29841,
 	}
 	if raw, err := os.ReadFile(cfgFile); err == nil {
-		_ = json.Unmarshal(raw, cfg)
+		if err := json.Unmarshal(raw, cfg); err != nil {
+			return nil, fmt.Errorf("电脑端配置格式无效: %w", err)
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
 	}
 	if v, ok := cli["host"].(string); ok && v != "" {
 		cfg.Host = v
@@ -475,7 +479,7 @@ func loadOrInitConfig(cfgDir string, cli map[string]any, ephemeral bool) (*Agent
 
 func main() {
 	home, _ := os.UserHomeDir()
-	defaultCfgDir := filepath.Join(home, ".solbraid-pc-agent")
+	defaultCfgDir := filepath.Join(home, desktopDir)
 
 	hostFlag := flag.String("host", "", "监听地址，例如 127.0.0.1 或 0.0.0.0")
 	portFlag := flag.Int("port", -1, "监听端口")
@@ -513,8 +517,14 @@ func main() {
 	}
 
 	if *versionFlag {
-		fmt.Printf("solbraid-desktop %s · %s/%s\n", agentVersion, runtime.GOOS, runtime.GOARCH)
+		fmt.Printf("galiais-desktop %s · %s/%s\n", agentVersion, runtime.GOOS, runtime.GOARCH)
 		return
+	}
+	if *cfgDirFlag == defaultCfgDir && !*ephemeralFlag {
+		if err := importDesktopState(home); err != nil {
+			fmt.Fprintln(os.Stderr, "迁移电脑端配置失败", err)
+			os.Exit(1)
+		}
 	}
 	if *statusFlag {
 		st, err := readInstanceState(*cfgDirFlag)
@@ -565,7 +575,7 @@ func main() {
 			tokVal = strings.TrimSpace(lines[0])
 		}
 	} else if tokVal == "" {
-		if envTok := strings.TrimSpace(os.Getenv("SOLBRAID_TOKEN")); envTok != "" {
+		if envTok := strings.TrimSpace(os.Getenv("GALIAIS_TOKEN")); envTok != "" {
 			tokVal = envTok
 		}
 	}
@@ -789,7 +799,7 @@ func main() {
 					label = newlyDetected.Serial
 				}
 				stateDesc := "已自动建立 USB 直连通道"
-				if newlyDetected.SolbraidRunning {
+				if newlyDetected.GaliaisRunning {
 					stateDesc = "检测到正在运行 PurrCat，已自动建立 USB 直连并唤醒识别"
 				}
 				fmt.Printf("[USB] 已识别手机 %s · %s：%s · 127.0.0.1:%d\n", label, newlyDetected.Serial, stateDesc, cfg.Port)

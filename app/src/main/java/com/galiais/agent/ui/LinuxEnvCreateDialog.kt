@@ -60,7 +60,7 @@ fun LinuxEnvCreateDialog(
     val resolvedPreset = remember(selectedFamily, effectiveVersion, mirrorPreset) {
         LinuxDistroCatalog.resolveCustomVersion(selectedFamily, effectiveVersion, mirrorPreset)
     }
-    val autoNameHint = when (sourceTab) {
+    fun autoNameHint(source: Int) = when (source) {
         0 -> resolvedPreset.label
         1 -> ociRef.trim().substringAfterLast('/').ifBlank { "OCI 镜像" }
         2 -> selectedTarUri?.lastPathSegment?.substringBeforeLast('.') ?: "本地 RootFS"
@@ -93,14 +93,20 @@ fun LinuxEnvCreateDialog(
                                     val uri = selectedTarUri ?: error("请先选择本地 RootFS 归档文件")
                                     app.linuxEnvs.createFromLocalTar(envName, uri, backend, tarDistroHint.ifBlank { "custom" })
                                 }
-                                else -> app.linuxEnvs.importRecipeJson(recipeJson)
+                                else -> app.linuxEnvs.importRecipeJson(recipeJson, backend)
                             }
                             if (alsoCloneSuite && sourceTab != 3) {
-                                app.agentProfiles.createSuiteClone(
-                                    groupName = created.name,
-                                    options = AgentProfileCloneOptions(),
-                                    defaultLinuxEnvId = created.id,
-                                )
+                                try {
+                                    app.agentProfiles.createSuiteClone(
+                                        groupName = created.name,
+                                        options = AgentProfileCloneOptions(),
+                                        defaultLinuxEnvId = created.id,
+                                    )
+                                } catch (cancel: kotlinx.coroutines.CancellationException) {
+                                    throw cancel
+                                } catch (error: Exception) {
+                                    app.conversations.notify("环境已创建，分身套装创建失败 ${error.message.orEmpty()}")
+                                }
                             }
                             created.id
                         }.onSuccess { id ->
@@ -122,183 +128,192 @@ fun LinuxEnvCreateDialog(
             enabled = !busy,
         )
 
-        if (sourceTab != 3) {
-            GaliaisTextField(
-                value = envName,
-                onValueChange = { envName = it },
-                label = { Text("环境名称") },
-                placeholder = { Text("留空自动命名为 $autoNameHint") },
-                singleLine = true,
-                shape = D.fieldShape,
-                colors = galiaisTextFieldColors(),
-                modifier = Modifier.fillMaxWidth(),
-            )
-            SectionLabel("运行后端")
-            SegmentedPillBar(
-                options = listOf(RUNTIME_MODE_ROOT to "Root chroot", RUNTIME_MODE_PROOT to "免 Root PRoot"),
-                selected = backend,
-                onSelect = { backend = it },
-                enabled = !busy,
-            )
-        }
-
-        when (sourceTab) {
-            0 -> {
-                SectionLabel("选择发行版")
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    LinuxDistroCatalog.FAMILIES.forEach { family ->
-                        SelectableChip(
-                            text = family.name,
-                            selected = selectedFamily.distroId == family.distroId,
-                            onClick = { selectedFamily = family },
-                        )
-                    }
-                }
-
-                CrispCard(background = G.surfaceSubtle, padding = PaddingValues(12.dp)) {
-                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Text(resolvedPreset.label, style = SolTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = G.ink)
-                            Text("~${resolvedPreset.approxSizeMb} MB · ${selectedFamily.pkgManager}", style = SolTheme.typography.labelSmall, color = G.inkMuted)
-                        }
-                        Text(selectedFamily.summary, style = SolTheme.typography.bodySmall, color = G.inkMuted)
-                    }
-                }
-
-                SectionHeader(title = "选择版本号") {
-                    CompactActionButton(
-                        text = if (loadingOnlineVersions) "查询中…" else "刷新在线版本",
-                        ghost = true,
-                        enabled = !loadingOnlineVersions && !busy,
-                        onClick = {
-                            loadingOnlineVersions = true
-                            onlineVersionStatus = ""
-                            errorText = null
-                            scope.launch {
-                                runCatching { app.linuxEnvs.listOnlineVersions(selectedFamily.lxcDistroKey, mirrorPreset) }
-                                    .onSuccess { list ->
-                                        onlineVersions = list
-                                        onlineVersionStatus = if (list.isEmpty()) "镜像站未返回额外版本" else "已同步镜像站 ${list.size} 个在线版本"
-                                        loadingOnlineVersions = false
-                                    }
-                                    .onFailure { err ->
-                                        loadingOnlineVersions = false
-                                        errorText = err.message ?: "获取在线版本列表失败"
-                                    }
-                            }
-                        },
+        AnimatedTabContent(sourceTab, Modifier.fillMaxWidth(), label = "linuxSource") { source ->
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(D.space(10.dp))) {
+                if (source != 3) {
+                    GaliaisTextField(
+                        value = envName,
+                        onValueChange = { envName = it },
+                        label = { Text("环境名称") },
+                        placeholder = { Text("留空自动命名为 ${autoNameHint(source)}") },
+                        singleLine = true,
+                        shape = D.fieldShape,
+                        colors = galiaisTextFieldColors(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    SectionLabel("运行后端")
+                    SegmentedPillBar(
+                        options = listOf(RUNTIME_MODE_ROOT to "Root chroot", RUNTIME_MODE_PROOT to "免 Root PRoot"),
+                        selected = backend,
+                        onSelect = { backend = it },
+                        enabled = !busy,
                     )
                 }
 
-                val presetVersions = selectedFamily.versions
-                val extraOnline = remember(presetVersions, onlineVersions) {
-                    val known = presetVersions.flatMap { listOf(it.version.lowercase(), it.lxcRelease.lowercase()) }.toSet()
-                    onlineVersions.filterNot { it.lowercase() in known }.take(16)
-                }
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    presetVersions.forEach { ver ->
-                        SelectableChip(
-                            text = ver.label,
-                            selected = customVersion.isBlank() && selectedVersion == ver.version,
-                            onClick = {
-                                selectedVersion = ver.version
-                                customVersion = ""
-                            },
+                when (source) {
+                    0 -> {
+                        SectionLabel("选择发行版")
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            LinuxDistroCatalog.FAMILIES.forEach { family ->
+                                SelectableChip(
+                                    text = family.name,
+                                    selected = selectedFamily.distroId == family.distroId,
+                                    onClick = { selectedFamily = family },
+                                )
+                            }
+                        }
+
+                        CrispCard(background = G.surfaceSubtle, padding = PaddingValues(12.dp)) {
+                            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                    Text(resolvedPreset.label, style = SolTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = G.ink)
+                                    Text("~${resolvedPreset.approxSizeMb} MB · ${selectedFamily.pkgManager}", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+                                }
+                                Text(selectedFamily.summary, style = SolTheme.typography.bodySmall, color = G.inkMuted)
+                            }
+                        }
+
+                        SectionHeader(title = "选择版本号") {
+                            CompactActionButton(
+                                text = if (loadingOnlineVersions) "查询中…" else "刷新在线版本",
+                                ghost = true,
+                                enabled = !loadingOnlineVersions && !busy,
+                                onClick = {
+                                    loadingOnlineVersions = true
+                                    onlineVersionStatus = ""
+                                    errorText = null
+                                    scope.launch {
+                                        runCatching { app.linuxEnvs.listOnlineVersions(selectedFamily.lxcDistroKey, mirrorPreset) }
+                                            .onSuccess { list ->
+                                                onlineVersions = list
+                                                onlineVersionStatus = if (list.isEmpty()) "镜像站未返回额外版本" else "已同步镜像站 ${list.size} 个在线版本"
+                                                loadingOnlineVersions = false
+                                            }
+                                            .onFailure { err ->
+                                                loadingOnlineVersions = false
+                                                errorText = err.message ?: "获取在线版本列表失败"
+                                            }
+                                    }
+                                },
+                            )
+                        }
+
+                        val presetVersions = selectedFamily.versions
+                        val extraOnline = remember(presetVersions, onlineVersions) {
+                            val known = presetVersions.flatMap { listOf(it.version.lowercase(), it.lxcRelease.lowercase()) }.toSet()
+                            onlineVersions.filterNot { it.lowercase() in known }.take(16)
+                        }
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            presetVersions.forEach { ver ->
+                                SelectableChip(
+                                    text = ver.label,
+                                    selected = customVersion.isBlank() && selectedVersion == ver.version,
+                                    onClick = {
+                                        selectedVersion = ver.version
+                                        customVersion = ""
+                                    },
+                                )
+                            }
+                            extraOnline.forEach { verStr ->
+                                SelectableChip(
+                                    text = verStr,
+                                    selected = customVersion.isBlank() && selectedVersion == verStr,
+                                    onClick = {
+                                        selectedVersion = verStr
+                                        customVersion = ""
+                                    },
+                                )
+                            }
+                        }
+                        if (onlineVersionStatus.isNotBlank()) {
+                            Text(onlineVersionStatus, style = SolTheme.typography.labelSmall, color = G.inkMuted)
+                        }
+
+                        GaliaisTextField(
+                            value = customVersion,
+                            onValueChange = { customVersion = it },
+                            label = { Text("自定义版本号") },
+                            placeholder = { Text("留空使用上方所选版本，或输入任意版本如 25.04、3.19、40、sid") },
+                            singleLine = true,
+                            shape = D.fieldShape,
+                            colors = galiaisTextFieldColors(),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+
+                        SectionLabel("初始软件源")
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf("tuna" to "清华 TUNA", "ustc" to "中科大", "aliyun" to "阿里云", "official" to "官方源").forEach { (id, label) ->
+                                SelectableChip(text = label, selected = mirrorPreset == id, onClick = { mirrorPreset = id })
+                            }
+                        }
+                    }
+                    1 -> {
+                        GaliaisTextField(
+                            value = ociRef,
+                            onValueChange = { ociRef = it },
+                            label = { Text("镜像名称与标签") },
+                            placeholder = { Text("如：python:3.12-slim、ubuntu:24.04、alpine:3.21") },
+                            singleLine = true,
+                            shape = D.fieldShape,
+                            colors = galiaisTextFieldColors(),
+                            textStyle = SolTheme.typography.bodyMedium.copy(fontFamily = Mono),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Text(
+                            "按当前设备架构拉取 OCI v2 镜像层并解包为独立 RootFS，无需额外守护进程。",
+                            style = SolTheme.typography.bodySmall,
+                            color = G.inkMuted,
                         )
                     }
-                    extraOnline.forEach { verStr ->
-                        SelectableChip(
-                            text = verStr,
-                            selected = customVersion.isBlank() && selectedVersion == verStr,
-                            onClick = {
-                                selectedVersion = verStr
-                                customVersion = ""
-                            },
+                    2 -> {
+                        SecondaryPillButton(
+                            text = selectedTarUri?.lastPathSegment ?: "选择本地 RootFS 归档文件",
+                            icon = GaliaisIcons.Folder,
+                            onClick = { tarPicker.launch(arrayOf("*/*")) },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        GaliaisTextField(
+                            value = tarDistroHint,
+                            onValueChange = { tarDistroHint = it },
+                            label = { Text("发行版标识") },
+                            placeholder = { Text("留空自动识别，或填写 alpine / debian / arch") },
+                            singleLine = true,
+                            shape = D.fieldShape,
+                            colors = galiaisTextFieldColors(),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    3 -> {
+                        Text("配方将重新下载并安装镜像。挂载、凭据、服务和启动脚本需手动配置。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+                        SegmentedPillBar(
+                            options = listOf(RUNTIME_MODE_ROOT to "Root chroot", RUNTIME_MODE_PROOT to "免 Root PRoot"),
+                            selected = backend, onSelect = { backend = it }, enabled = !busy,
+                        )
+                        GaliaisTextField(
+                            value = recipeJson,
+                            onValueChange = { recipeJson = it },
+                            label = { Text("环境配方 JSON") },
+                            placeholder = { Text("粘贴从其他设备导出的配方 JSON") },
+                            minLines = 6,
+                            maxLines = 12,
+                            shape = D.fieldShape,
+                            colors = galiaisTextFieldColors(),
+                            textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono),
+                            modifier = Modifier.fillMaxWidth(),
                         )
                     }
                 }
-                if (onlineVersionStatus.isNotBlank()) {
-                    Text(onlineVersionStatus, style = SolTheme.typography.labelSmall, color = G.inkMuted)
-                }
 
-                GaliaisTextField(
-                    value = customVersion,
-                    onValueChange = { customVersion = it },
-                    label = { Text("自定义版本号") },
-                    placeholder = { Text("留空使用上方所选版本，或输入任意版本如 25.04、3.19、40、sid") },
-                    singleLine = true,
-                    shape = D.fieldShape,
-                    colors = galiaisTextFieldColors(),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                SectionLabel("初始软件源")
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf("tuna" to "清华 TUNA", "ustc" to "中科大", "aliyun" to "阿里云", "official" to "官方源").forEach { (id, label) ->
-                        SelectableChip(text = label, selected = mirrorPreset == id, onClick = { mirrorPreset = id })
+                if (source != 3) {
+                    CrispCard(padding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)) {
+                        SettingsToggleRow(
+                            title = "同步创建分身套装",
+                            subtitle = "自动生成绑定到此 Linux 环境的独立 Codex、Claude 与 Antigravity 分身",
+                            checked = alsoCloneSuite,
+                            onCheckedChange = { alsoCloneSuite = it },
+                        )
                     }
                 }
-            }
-            1 -> {
-                GaliaisTextField(
-                    value = ociRef,
-                    onValueChange = { ociRef = it },
-                    label = { Text("镜像名称与标签") },
-                    placeholder = { Text("如：python:3.12-slim、ubuntu:24.04、alpine:3.21") },
-                    singleLine = true,
-                    shape = D.fieldShape,
-                    colors = galiaisTextFieldColors(),
-                    textStyle = SolTheme.typography.bodyMedium.copy(fontFamily = Mono),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Text(
-                    "按当前设备架构拉取 OCI v2 镜像层并解包为独立 RootFS，无需额外守护进程。",
-                    style = SolTheme.typography.bodySmall,
-                    color = G.inkMuted,
-                )
-            }
-            2 -> {
-                SecondaryPillButton(
-                    text = selectedTarUri?.lastPathSegment ?: "选择本地 RootFS 归档文件",
-                    icon = GaliaisIcons.Folder,
-                    onClick = { tarPicker.launch(arrayOf("*/*")) },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                GaliaisTextField(
-                    value = tarDistroHint,
-                    onValueChange = { tarDistroHint = it },
-                    label = { Text("发行版标识") },
-                    placeholder = { Text("留空自动识别，或填写 alpine / debian / arch") },
-                    singleLine = true,
-                    shape = D.fieldShape,
-                    colors = galiaisTextFieldColors(),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-            3 -> {
-                GaliaisTextField(
-                    value = recipeJson,
-                    onValueChange = { recipeJson = it },
-                    label = { Text("环境配方 JSON") },
-                    placeholder = { Text("粘贴从其他设备导出的配方 JSON") },
-                    minLines = 6,
-                    maxLines = 12,
-                    shape = D.fieldShape,
-                    colors = galiaisTextFieldColors(),
-                    textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-        }
-
-        if (sourceTab != 3) {
-            CrispCard(padding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)) {
-                SettingsToggleRow(
-                    title = "同步创建三 Agent 克隆套装",
-                    subtitle = "自动生成绑定到此 Linux 环境的独立 Codex、Claude 与 Antigravity 分身",
-                    checked = alsoCloneSuite,
-                    onCheckedChange = { alsoCloneSuite = it },
-                )
             }
         }
 

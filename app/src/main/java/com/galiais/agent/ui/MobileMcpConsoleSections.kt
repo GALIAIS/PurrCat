@@ -128,7 +128,7 @@ internal fun MobileMcpTabSection(
                                 val mcpJson = JSONObject().put(
                                     "mcpServers",
                                     JSONObject().put(
-                                        "solbraid-mobile",
+                                        "galiais-mobile",
                                         JSONObject()
                                             .put("type", "http")
                                             .put("url", primaryUrl)

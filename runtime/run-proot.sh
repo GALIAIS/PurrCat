@@ -5,6 +5,8 @@ base="${GALIAIS_APP_FILES:-/data/user/0/com.galiais.agent/files}"
 cache="${GALIAIS_APP_CACHE:-/data/user/0/com.galiais.agent/cache}"
 nlib="${GALIAIS_NATIVE_LIB:?missing GALIAIS_NATIVE_LIB}"
 env_id="${GALIAIS_ENV_ID:-default}"
+case "$env_id" in *[!a-z0-9]*|?|??|???) echo "环境编号无效" >&2; exit 126 ;; esac
+test "${#env_id}" -le 12 || exit 126
 root="${GALIAIS_ENV_ROOT:-$base/linux-proot}"
 mode_root=0
 if test "${1:-}" = --root; then
@@ -18,13 +20,30 @@ test "$#" -gt 0
 test -x "$nlib/libproot.so"
 test -x "$nlib/libproot-loader.so"
 test -f "$nlib/libbin_node.so"
-test -f "$root/.galiais-ready"
+if test "$env_id" != default; then
+    test "$root" = "$base/lx/$env_id" && test ! -L "$base/lx" || exit 126
+fi
+test ! -L "$root" && test ! -L "$root/.galiais-ready" && test -f "$root/.galiais-ready" || exit 126
 
 run_user="${GALIAIS_RUN_USER:-${GALIAIS_ENV_USER:-agent}}"
 case "$run_user" in
     ''|root|*/*|.*|*[!A-Za-z0-9._-]*) run_user="agent" ;;
 esac
-mkdir -p "$cache/proot-tmp" "$base/ap" "$root/opt/galiais-native" "$root/opt/solbraid-profiles" "$root/home/$run_user/workspace"
+# 镜像中的路径不能把宿主启动文件写到环境外。
+for _rel in opt opt/galiais-native opt/galiais-glibc opt/galiais-codex opt/galiais-profiles opt/galiais-oci-stage \
+    home "home/$run_user" "home/$run_user/workspace" proc dev tmp; do
+    test ! -L "$root/$_rel" || { echo "环境目录包含符号链接" >&2; exit 126; }
+done
+if test "$env_id" != default; then
+    for _rel in android usr usr/lib usr/lib/chatgpt usr/lib/chatgpt/resources; do
+        test ! -L "$root/opt/galiais-codex/$_rel" || { echo "运行时目录包含符号链接" >&2; exit 126; }
+    done
+    for _entry in node rg galiais; do
+        _file="$root/opt/galiais-codex/usr/lib/chatgpt/resources/$_entry"
+        test ! -L "$_file" && { test ! -e "$_file" || test -f "$_file"; } || exit 126
+    done
+fi
+mkdir -p "$cache/proot-tmp" "$root/opt/galiais-native" "$root/opt/galiais-profiles" "$root/home/$run_user/workspace"
 
 resources="$root/opt/galiais-codex/usr/lib/chatgpt/resources"
 mkdir -p "$resources"
@@ -50,11 +69,11 @@ if test "$env_id" != "default"; then
     mkdir -p "$root/opt/galiais-codex/android"
     write_musl_aware_wrapper "$resources/node" "/opt/galiais-native/libbin_node.so"
     test -f "$nlib/libbin_rg.so" && write_musl_aware_wrapper "$resources/rg" "/opt/galiais-native/libbin_rg.so"
-    cat > "$resources/solbraid" <<'EOF'
+    cat > "$resources/galiais" <<'EOF'
 #!/bin/sh
-exec /opt/galiais-codex/usr/lib/chatgpt/resources/node /opt/galiais-codex/android/solbraid-cli.mjs "$@"
+exec /opt/galiais-codex/usr/lib/chatgpt/resources/node /opt/galiais-codex/android/galiais-cli.mjs "$@"
 EOF
-    chmod 755 "$resources/solbraid"
+    chmod 755 "$resources/galiais"
 fi
 
 export LD_LIBRARY_PATH="$nlib"
@@ -96,12 +115,15 @@ else
     set -- -i 60000:60000 "$@"
 fi
 
-# 挂载统一托管的克隆 Agent 分身目录、OCI 暂存目录、运行脚本及可选 musl glibc 兼容层与用户自定义挂载
-test ! -L "$base/ap" && test -w "$base/ap" || { echo "应用分身目录不可写，请先修复目录权限" >&2; exit 126; }
-chmod 0700 "$base/ap"
-set -- -b "$base/ap:/opt/solbraid-profiles" "$@"
+# 仅主运行环境自动挂载分身。
+if test "$env_id" = default && test "${GALIAIS_PACKAGE_ADMIN:-0}" != 1; then
+    mkdir -p "$base/ap"
+    test ! -L "$base/ap" && test -w "$base/ap" || { echo "应用分身目录不可写，请先修复目录权限" >&2; exit 126; }
+    chmod 0700 "$base/ap"
+    set -- -b "$base/ap:/opt/galiais-profiles" "$@"
+fi
 if test "$env_id" = "default"; then
-    if test -s "$base/workspace-mounts.list"; then
+    if test "${GALIAIS_PACKAGE_ADMIN:-0}" != 1 && test -s "$base/workspace-mounts.list"; then
         while IFS='|' read -r src dst; do
             case "$src" in *:*|*'|'*|*'\'*|*/../*|*/..|*//*|*/./*|*/.|*/) continue ;; esac
             printf '%s\n' "$src" | grep -Eq '^/storage/(emulated/[0-9]+|[0-9a-fA-F]{4}-[0-9a-fA-F]{4}|[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})/.+' || continue
@@ -112,9 +134,9 @@ if test "$env_id" = "default"; then
             set -- -b "$src:$dst" "$@"
         done < "$base/workspace-mounts.list"
     fi
-    mkdir -p "$base/lx-stage" "$root/opt/solbraid-oci-stage" "$root/opt/galiais-codex/vm-runtime"
+    mkdir -p "$base/lx-stage" "$root/opt/galiais-oci-stage" "$root/opt/galiais-codex/vm-runtime"
     test -d "$base/proot-archives" && test ! -L "$base/proot-archives" || { echo "PRoot 离线资源目录无效" >&2; exit 1; }
-    set -- -b "$base/lx-stage:/opt/solbraid-oci-stage" -b "$base/proot-archives:/opt/galiais-codex/vm-runtime" "$@"
+    set -- -b "$base/lx-stage:/opt/galiais-oci-stage" -b "$base/proot-archives:/opt/galiais-codex/vm-runtime" "$@"
 else
     test -d "$base/proot-guest" && test ! -L "$base/proot-guest" || { echo "PRoot CLI 资源目录无效" >&2; exit 1; }
     set -- -b "$base/proot-guest:/opt/galiais-codex/android" "$@"
@@ -123,15 +145,27 @@ if test -d "$base/lx-glibc/lib" && { test "${GALIAIS_IS_MUSL:-0}" = "1" || ls "$
     mkdir -p "$root/opt/galiais-glibc"
     set -- -b "$base/lx-glibc:/opt/galiais-glibc" "$@"
 fi
-if test -z "${GALIAIS_EXTRA_MOUNTS_FILE:-}" && test -f "$base/lx-mounts-${env_id}.list"; then
+if test "${GALIAIS_PACKAGE_ADMIN:-0}" = 1; then
+    unset GALIAIS_EXTRA_MOUNTS_FILE
+elif test -z "${GALIAIS_EXTRA_MOUNTS_FILE:-}" && test -f "$base/lx-mounts-${env_id}.list"; then
     GALIAIS_EXTRA_MOUNTS_FILE="$base/lx-mounts-${env_id}.list"
 fi
 if test -n "${GALIAIS_EXTRA_MOUNTS_FILE:-}"; then
     test -f "$GALIAIS_EXTRA_MOUNTS_FILE" || exit 1
+    test ! -L "$GALIAIS_EXTRA_MOUNTS_FILE" || exit 126
     while IFS='|' read -r _m_src _m_dst _m_mode || test -n "${_m_src:-}"; do
+        case "$_m_src" in /*) ;; *) exit 126 ;; esac
+        case "$_m_dst" in /*) ;; *) exit 126 ;; esac
+        for _path in "$_m_src" "$_m_dst"; do
+            case "$_path/" in *//*|*/../*|*/./*|*:*) echo "挂载路径无效" >&2; exit 126 ;; esac
+        done
+        case "$_m_dst/" in
+            /opt/*|/sys/*|/proc/*|/dev/*|/bin/*|/sbin/*|/lib/*|/lib64/*|/usr/*|/etc/*|/var/*|/tmp/*)
+                echo "不能覆盖系统目录" >&2; exit 126 ;;
+        esac
+        test -e "$_m_src" || { echo "挂载源不存在" >&2; exit 1; }
         test "${_m_mode:-rw}" != ro || { echo "PRoot 不支持内核级只读挂载，请切换为读写或 Root 模式" >&2; exit 1; }
         test "$_m_mode" = rw || { echo "挂载模式无效" >&2; exit 1; }
-        test -n "${_m_src:-}" && test -n "${_m_dst:-}" && test -e "$_m_src" || continue
         set -- -b "${_m_src}:${_m_dst}" "$@"
     done < "$GALIAIS_EXTRA_MOUNTS_FILE"
 fi

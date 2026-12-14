@@ -48,16 +48,16 @@ func SignRequestHeaders(token string, rawBody []byte) map[string]string {
 	bh := sha256.Sum256(rawBody)
 	sig := computeHMAC(token, fmt.Sprintf("%s.%s.%s", ts, nonce, hex.EncodeToString(bh[:])))
 	return map[string]string{
-		"x-solbraid-timestamp": ts,
-		"x-solbraid-nonce":     nonce,
-		"x-solbraid-signature": sig,
+		"x-galiais-timestamp": ts,
+		"x-galiais-nonce":     nonce,
+		"x-galiais-signature": sig,
 	}
 }
 
 func (v *AuthVerifier) Verify(headers map[string]string, rawBody []byte) (int, string) {
-	tsRaw := strings.TrimSpace(headers["x-solbraid-timestamp"])
-	nonce := strings.TrimSpace(headers["x-solbraid-nonce"])
-	sig := strings.ToLower(strings.TrimSpace(headers["x-solbraid-signature"]))
+	tsRaw := strings.TrimSpace(headers["x-galiais-timestamp"])
+	nonce := strings.TrimSpace(headers["x-galiais-nonce"])
+	sig := strings.ToLower(strings.TrimSpace(headers["x-galiais-signature"]))
 	if tsRaw == "" || nonce == "" || sig == "" {
 		return http.StatusUnauthorized, "缺少 PurrCat HMAC 认证头"
 	}
@@ -103,7 +103,7 @@ func (v *AuthVerifier) Verify(headers map[string]string, rawBody []byte) (int, s
 
 func extractLowerHeaders(h http.Header) map[string]string {
 	out := make(map[string]string, 4)
-	for _, k := range []string{"x-solbraid-timestamp", "x-solbraid-nonce", "x-solbraid-signature"} {
+	for _, k := range []string{"x-galiais-timestamp", "x-galiais-nonce", "x-galiais-signature"} {
 		if val := h.Get(k); val != "" {
 			out[k] = val
 		}
@@ -197,7 +197,7 @@ var hardDenyDesktopAppTokens = []string{
 	"1password", "bitwarden", "keepass", "keepassxc", "lastpass", "dashlane", "enpass",
 	"keychain access", "com.apple.keychainaccess", "credential manager",
 	"securityagent", "coreautha", "localauthentication", "consent.exe", "polkit",
-	"solbraid",
+	"galiais", previousName, "purrcat",
 }
 
 func requiresDesktopSecurity(method string) bool {
