@@ -70,6 +70,7 @@ import com.galiais.agent.engine.fs.batchRename
 import com.galiais.agent.engine.fs.formatFileSize
 import com.galiais.agent.engine.fs.saveFileToDownloads
 import com.galiais.agent.ui.CrispCard
+import com.galiais.agent.ui.HeaderProgressSlot
 import com.galiais.agent.ui.ds.SolLinearProgress
 import com.galiais.agent.ui.AnimatedTabContent
 import com.galiais.agent.ui.D
@@ -570,7 +571,7 @@ fun DiskUsageAnalyzerSheet(
         ) {
             Text("磁盘空间分析 · ${path.substringAfterLast('/').ifEmpty { "/" }}", style = SolTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = G.ink)
             Text("共占用约 ${formatFileSize(items.sumOf { it.bytes })}，按大小降序排列", style = SolTheme.typography.bodySmall, color = G.inkMuted)
-            if (loading) SolLinearProgress(modifier = Modifier.fillMaxWidth(), height = 3.dp)
+            HeaderProgressSlot(loading)
             error?.let { Text(it, color = G.danger, style = SolTheme.typography.bodySmall) }
             items.take(40).forEach { entry ->
                 val ratio = (entry.bytes.toFloat() / total.toFloat()).coerceIn(0.01f, 1f)
@@ -710,7 +711,7 @@ fun TwoFileDiffSheet(
                 }
             }
             Text("- ${first.name}   /   + ${second.name}", style = SolTextRole.Code.style(), color = G.inkMuted)
-            if (loading) SolLinearProgress(modifier = Modifier.fillMaxWidth(), height = 3.dp)
+            HeaderProgressSlot(loading)
             error?.let { Text(it, color = G.danger, style = SolTheme.typography.bodySmall) }
             LinePairDiffBox(
                 lines = diffLines,

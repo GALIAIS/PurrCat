@@ -582,22 +582,35 @@ class UnifiedFileRepository(
 
     // ── 核心目录枚举与元数据（自动透明提权，永不误报无权限） ────────────────
 
+    private val appStorageRoots by lazy {
+        (app.getExternalFilesDirs(null) + app.externalCacheDirs).filterNotNull().map { it.absolutePath }
+    }
+
+    internal fun isAppStorageDirectory(path: String): Boolean {
+        val directory = normalizeVfsPath(path)
+        return appStorageRoots.any { directory == it || directory.startsWith("$it/") }
+    }
+
     suspend fun list(scope: FileScope, path: String, includeHidden: Boolean = false): List<FileNode> = withContext(Dispatchers.IO) {
         val norm = normalizeVfsPath(path)
         if (scope == FileScope.ANDROID_STORAGE && norm.startsWith("saf://")) {
             return@withContext listSafPath(norm, includeHidden)
         }
         val phys = physicalPathFor(scope, path)
+        // Scoped storage can hide public entries. A successful empty read inside our own
+        // files or cache directory is conclusive and needs neither root nor a wider grant.
+        val restrictedStorage = scope == FileScope.ANDROID_STORAGE &&
+            !LocalFsHelper.hasAllFilesAccess(app) && !isAppStorageDirectory(phys)
         val rawNodes = when {
             usesRootBackend(scope) -> rootDaemon.listDirectory(phys, scope, norm, linuxDomainRoot(scope, norm))
-            scope == FileScope.ANDROID_STORAGE && !LocalFsHelper.hasAllFilesAccess(app) && hasRoot ->
+            restrictedStorage && hasRoot ->
                 rootDaemon.listDirectory(phys, scope, norm, linuxDomainRoot(scope, norm))
             else -> {
                 val local = LocalFsHelper.listLocalDirectoryOrNull(File(phys), scope, norm) { File(physicalPathFor(scope, it)) }
                 when {
-                    local != null && !(scope == FileScope.ANDROID_STORAGE && !LocalFsHelper.hasAllFilesAccess(app) && local.isEmpty()) -> local
+                    local != null && (!restrictedStorage || local.isNotEmpty()) -> local
                     hasRoot -> rootDaemon.listDirectory(phys, scope, norm, linuxDomainRoot(scope, norm))
-                    scope == FileScope.ANDROID_STORAGE && !LocalFsHelper.hasAllFilesAccess(app) ->
+                    restrictedStorage ->
                         throw IllegalStateException("尚未授予「所有文件访问权限」，请点击上方按钮授权或挂载外部 SAF 目录")
                     else -> throw IllegalStateException("无权访问目录或目录不存在：$norm")
                 }

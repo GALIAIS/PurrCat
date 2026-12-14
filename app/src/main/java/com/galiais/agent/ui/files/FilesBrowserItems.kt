@@ -5,6 +5,7 @@ import com.galiais.agent.ui.SolTheme
 import com.galiais.agent.ui.Surface
 import com.galiais.agent.ui.Text
 import com.galiais.agent.ui.SolIcon
+import com.galiais.agent.ui.AnimatedExpandable
 import com.galiais.agent.ui.LocalReducedMotion
 import com.galiais.agent.ui.ds.SolActionStrip
 import com.galiais.agent.ui.ds.SolIconButton
@@ -22,13 +23,9 @@ import com.galiais.agent.ui.CompactActionButton
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
-import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -183,11 +180,7 @@ internal fun ScopeSegmentedHeader(
             onSelect = onSwitchScope,
             compact = true,
         )
-        AnimatedVisibility(
-            visible = tabs.size > 1,
-            enter = expandVertically() + fadeIn(),
-            exit = shrinkVertically() + fadeOut(),
-        ) {
+        AnimatedExpandable(tabs.size > 1) {
             Row(
                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -296,8 +289,13 @@ internal fun PathAndUtilityBar(
 ) {
     val segments = remember(path, safTrees) { buildPathBreadcrumbs(path, safTrees) }
     val breadcrumbScroll = rememberScrollState()
-    LaunchedEffect(path) {
-        breadcrumbScroll.scrollTo(breadcrumbScroll.maxValue)
+    val reduced = LocalReducedMotion.current
+    var positioned by remember { mutableStateOf(false) }
+    LaunchedEffect(segments, reduced) {
+        val end = breadcrumbScroll.maxValue
+        if (positioned && !reduced) breadcrumbScroll.animateScrollTo(end, tween(180))
+        else breadcrumbScroll.scrollTo(end)
+        positioned = true
     }
     Row(
         modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 10.dp, top = 4.dp, bottom = 2.dp),
@@ -617,11 +615,7 @@ internal fun FilterAndSortTray(
     onSelectSort: (SortField) -> Unit,
     onToggleHidden: () -> Unit,
 ) {
-    AnimatedVisibility(
-        visible = visible,
-        enter = expandVertically() + fadeIn(),
-        exit = shrinkVertically() + fadeOut(),
-    ) {
+    AnimatedExpandable(visible) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -887,10 +881,10 @@ internal fun MediaGridTile(
     val (icon, iconTint, iconBg) = iconAndColorForNode(node)
     val isImg = node.extension in setOf("png", "jpg", "jpeg", "webp", "gif", "bmp", "heic")
     val isVid = node.extension in setOf("mp4", "mkv", "webm", "mov", "3gp")
-    var thumb by remember(node.path) { mutableStateOf<Bitmap?>(null) }
+    var thumb by remember(node.ref, node.lastModifiedMs) { mutableStateOf<Bitmap?>(null) }
 
-    LaunchedEffect(node.path, isImg, isVid) {
-        if (!isImg && !isVid) return@LaunchedEffect
+    LaunchedEffect(node.ref, node.lastModifiedMs, isImg, isVid) {
+        if (node.isDirectory || (!isImg && !isVid)) return@LaunchedEffect
         thumb = withContext(Dispatchers.IO) {
             runCatching {
                 val f = app.fileManager.stageReadableFile(node.ref, maxBytes = if (isImg) 8L * 1024 * 1024 else -1L)
@@ -902,10 +896,12 @@ internal fun MediaGridTile(
                     BitmapFactory.decodeFile(f.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })
                 } else {
                     val r = MediaMetadataRetriever()
-                    r.setDataSource(f.absolutePath)
-                    val frame = r.getFrameAtTime(1_000_000L)
-                    r.release()
-                    frame
+                    try {
+                        r.setDataSource(f.absolutePath)
+                        r.getScaledFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 280, 280)
+                    } finally {
+                        r.release()
+                    }
                 }
             }.getOrNull()
         }
@@ -925,11 +921,18 @@ internal fun MediaGridTile(
                 modifier = Modifier.fillMaxWidth().aspectRatio(1.08f).clip(D.shape(8.dp)).background(iconBg),
                 contentAlignment = Alignment.Center,
             ) {
-                if (thumb != null) {
-                    Image(bitmap = thumb!!.asImageBitmap(), contentDescription = node.name, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-                } else {
-                    SolIcon(icon, contentDescription = null, tint = iconTint, modifier = Modifier.size(26.dp))
+                val preview: @Composable (Bitmap?) -> Unit = { bitmap ->
+                    if (bitmap != null) {
+                        Image(bitmap.asImageBitmap(), contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                    } else {
+                        SolIcon(icon, contentDescription = null, tint = iconTint, modifier = Modifier.size(26.dp))
+                    }
                 }
+                if ((isImg || isVid) && !node.isDirectory && !LocalReducedMotion.current) {
+                    Crossfade(thumb, Modifier.fillMaxSize(), animationSpec = tween(150), label = "thumbnail") { bitmap ->
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { preview(bitmap) }
+                    }
+                } else preview(thumb)
                 if (selectionMode) {
                     Box(Modifier.align(Alignment.TopEnd).padding(4.dp)) { GaliaisCheckbox(selected) }
                 } else {

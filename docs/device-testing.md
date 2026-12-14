@@ -40,6 +40,8 @@ Run `CloneEnvironmentAcceptanceTest` in the isolated acceptance app. It covers t
 
 ## Tabs and predictive back
 
+`FilesScreenTest` uses the isolated display and app-owned temporary directories. Keep broad storage access disabled. Measure folder entry and return at three frames. Check grid scroll restoration after a cancelled gesture, a completed return and a search. Delay one directory response beyond the animation duration and deliver a cancelled response last. Verify that pending rows stay visible but cannot receive input. With a built-in backdrop, compare a full scanline below the file rows while dragging from each edge and after cancellation or commit. The test checks the file row displacement and saves `folder-*.png`.
+
 `PageMotionTest` checks nested page reversals, physical back edges, commit without replay and conversation route transitions using local test content. Use `python3 tools/regressions.py device-plan FilesScreenTest PageMotionTest RoleRouteAndDeletionTest#deletingAFileKeepsItsSiblingAndCurrentDirectory` for the isolated batch.
 
 `MotionAcceptanceTest` drives the production tab controls, route host, file browser and component gallery. It checks retained pages and short-lived forms at the start, midpoint and end of a tab change. It also checks list position, touch isolation, adjacent and distant indicator movement, clipped labels and both layout directions. Back events come from the activity dispatcher. The test measures the revealed page at several progress values, reverses and cancels, checks completed navigation and sends a fast flick within a single frame. It also checks reduced motion and file history.
