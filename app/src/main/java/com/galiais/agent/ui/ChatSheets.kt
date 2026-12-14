@@ -790,7 +790,7 @@ fun ConversationModelOptions(app: GaliaisApplication, key: ConversationKey, stat
                     ) {
                         repo.setWebSearch(key, it)
                     }
-                } else if (key.engine.isClaudeFamily && (model?.supportsFastMode == true || !state?.fastModeDisabledReason.isNullOrBlank())) {
+                } else if (key.engine.isClaudeFamily) {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         if (model?.supportsFastMode == true) {
                             AgentOptionChips(
@@ -807,6 +807,14 @@ fun ConversationModelOptions(app: GaliaisApplication, key: ConversationKey, stat
                         state?.fastModeDisabledReason?.takeIf { it.isNotBlank() }?.let { reason ->
                             Text("快速模式不可用，$reason", style = SolTheme.typography.labelSmall, color = G.warning)
                         }
+                        AgentOptionChips(
+                            "网页搜索",
+                            listOf(null to "默认", "disabled" to "关闭", "live" to "实时"),
+                            state?.webSearch ?: settings.claudeWebSearch,
+                            icon = GaliaisIcons.Globe,
+                            enabled = true,
+                            compact = compact,
+                        ) { repo.setWebSearch(key, it) }
                     }
                 } else if (!builtin) {
                     extraConfigs.forEach { opt ->

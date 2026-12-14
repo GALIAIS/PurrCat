@@ -18,6 +18,8 @@ import {stripLocalOnlyToolsForRemote} from "./security-policy.mjs";
 import {createDelegateMcpHandler} from "./delegate-mcp.mjs";
 import {createPluginControlMcpHandler} from "./plugin-mcp.mjs";
 import {callHostControl} from "./galiais-ctl-client.mjs";
+import {normalizeWebSearchConfig, webSearchConfigured, createWebSearchMcpHandler, WEB_SEARCH_TOOL_NAME} from "./web-search-proxy.mjs";
+import {WEB_FETCH_TOOL_NAME} from "./web-fetch-proxy.mjs";
 import {listClaudeSubagentsMerged, getClaudeSubagentMessagesMerged} from "./claude-subagents.mjs";
 import {isSyntheticNonUserMessageText, isUserInitiatedInterruptMarkerText} from "./acp-driver.mjs";
 import {
@@ -130,6 +132,23 @@ function deepMergePlainSettings(base, patch, depth = 0) {
   }
   return out;
 }
+
+/**
+ * The custom provider's backend can't search by itself, so the CLI gets plain
+ * function tools and the host searches and fetches. Claude Code's own
+ * WebSearch/WebFetch are disallowed at open, since they would send server
+ * tools the backend rejects.
+ */
+const WEB_SEARCH_APPEND_PROMPT = [
+  "Web search is available through the `web_search` tool, which runs in the host and answers with the pages it found, each with its URL. Never claim you searched without calling it, and cite the URLs you use.",
+  "A page can be read with the `web_fetch` tool, which runs in the host and returns the page's text (HTML as Markdown). A long page comes in parts: call it again with `offset` to read on.",
+].join("\n");
+
+/** The web tools' in-process MCP server; its config is held for the session's life. */
+function webSearchToolServer(searchConfig, configError) {
+  return createInProcessSdkMcpServer("websearch", createWebSearchMcpHandler(searchConfig, configError), {alwaysLoad: true, timeout: 2 * 60 * 1000});
+}
+
 const maximumFrame = 8 * 1024 * 1024 - 1024;
 const sessions = new Map(), prompts = new Map(), opening = new Set(), operations = new Set();
 const pendingDeleteIds = new Set();
@@ -574,6 +593,55 @@ function withStderrContext(message, stderrTail) {
   return `${message} · stderr: ${tail}`;
 }
 
+// null means "follow the CLI defaults"; only an explicit "disabled" is normalized.
+const CLAUDE_WEB_SEARCH_MODES = new Set(["disabled", "live"]);
+const WEB_SEARCH_TOOLS = new Set(["WebSearch", "WebFetch"]);
+
+function webSearchMode(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (!CLAUDE_WEB_SEARCH_MODES.has(raw)) throw new Error(`Invalid web search mode: ${JSON.stringify(raw)}`);
+  return raw;
+}
+
+/**
+ * Apply a live web-search switch to a connected session without reopening it.
+ * A proxied session's search is the host's own tool, whose calls are refused
+ * by canUseTool while search is off; the CLI's tool set stays as it opened.
+ */
+async function applyWebSearchMode(session, mode) {
+  if (!session.hostWebSearch) {
+    const options = mode === "disabled"
+      ? {disallowedTools: [...WEB_SEARCH_TOOLS]}
+      : {disallowedTools: [], allowedTools: ["WebSearch"]};
+    await session.query.applyFlagSettings(options);
+  }
+  session.webSearch = mode;
+}
+
+/**
+ * The web-search config the app sent with the session, and why it is unusable.
+ * A damaged config doesn't block the conversation: the search tool answers
+ * with the error, which names what to fix.
+ */
+function resolveWebSearchConfig(params) {
+  try {
+    return {config: normalizeWebSearchConfig(params.webSearchConfig ?? {}), error: ""};
+  } catch (error) {
+    return {config: null, error: `网页搜索配置无效：${error?.message || error}`};
+  }
+}
+
+/** Whether the host searches in place of the CLI: a custom provider, a search API set up, and search not turned off. */
+function proxiedWebSearchFor(params) {
+  if (params.customProvider !== true || webSearchMode(params.webSearch) === "disabled") return false;
+  return params.webSearchError !== "" || webSearchConfigured(params.webSearchConfig);
+}
+
+/** Short digest of a config's key for the session fingerprint; the key itself is never put there. */
+function webSearchKeyDigest(config) {
+  return config.key ? createHash("sha256").update(config.key).digest("hex").slice(0, 16) : "";
+}
+
 function buildSessionFingerprint(params, cwd, env, permissionMode, thinkingDisplay, controlFingerprint = "off") {
   return JSON.stringify({
     cwd,
@@ -584,6 +652,12 @@ function buildSessionFingerprint(params, cwd, env, permissionMode, thinkingDispl
     effort: params.effort ?? null,
     thinkingDisplay,
     fastMode: params.fastMode ?? null,
+    webSearch: webSearchMode(params.webSearch),
+    proxiedWebSearch: proxiedWebSearchFor(params),
+    webSearchApi: params.webSearchConfig?.api ?? "",
+    webSearchUrl: params.webSearchConfig?.url ?? "",
+    webSearchKey: webSearchKeyDigest(params.webSearchConfig ?? {}),
+    webSearchConfigError: params.webSearchError !== "",
     ultracode: params.ultracode === true,
     fallbackModel: typeof params.fallbackModel === "string" ? params.fallbackModel.trim() : "",
     maxBudgetUsd: typeof params.maxBudgetUsd === "number" && Number.isFinite(params.maxBudgetUsd) ? params.maxBudgetUsd : null,
@@ -787,6 +861,14 @@ async function openSession(params) {
       /^(http:\/\/127\.0\.0\.1:\d+\/anthropic\/[a-z0-9_-]+(?:\/sid\/[^/]+)?)(?=\/effort\/|$)/i,
       (_, base) => base + "/profile/" + encodeURIComponent(controlAgentId));
   }
+  // Reattach paths that omit webSearch (e.g. rehydration) reuse the live session's mode, so the fingerprint cannot silently re-enable search.
+  const liveExisting = sessions.get(id);
+  if (params.webSearch === undefined && liveExisting && !liveExisting.closed && liveExisting.query && liveExisting.webSearch !== undefined) {
+    params.webSearch = liveExisting.webSearch;
+  }
+  const webSearchConfig = resolveWebSearchConfig(params);
+  params.webSearchConfig = webSearchConfig.config;
+  params.webSearchError = webSearchConfig.error;
   const configFingerprint = buildSessionFingerprint(params, cwd, env, permissionMode, thinkingDisplay, controlFingerprint);
 
   // 幂等重连：Android UI 重启或从后台恢复连接时，若常驻守护进程仍持有同一会话且配置未变，直接平滑复接而不报错。
@@ -821,7 +903,7 @@ async function openSession(params) {
   opening.add(id);
   let session;
   try {
-    session = {id,cwd,input:inputQueue(),controller:new AbortController(),closed:false,busy:false,lastActivity:Date.now(),stderrTail:"",configFingerprint,customProvider:params.customProvider === true};
+    session = {id,cwd,input:inputQueue(),controller:new AbortController(),closed:false,busy:false,lastActivity:Date.now(),stderrTail:"",configFingerprint,customProvider:params.customProvider === true,webSearch:webSearchMode(params.webSearch)};
     if (closing) throw new Error("Claude Code startup was cancelled");
     sessions.set(id,session);
     const mcpServers = {};
@@ -856,12 +938,15 @@ async function openSession(params) {
     } else {
       env.GALIAIS_DELEGATE_DISABLED = "1";
     }
+    const proxiedSearch = proxiedWebSearchFor(params);
     const includeArtifacts = params.artifactsEnabled !== false && (!control.enabled || controlPrompt.includeGaliaisArtifactsPrompt !== false);
     const artifactsPromptText = includeArtifacts
       ? ((control.enabled && controlPrompt.galiaisArtifactsPromptOverride?.trim()) || ARTIFACTS_APPEND_PROMPT)
       : "";
-    let systemPrompt = includeArtifacts
-      ? {type: "preset", preset: "claude_code", append: artifactsPromptText}
+    // A proxied session still needs the host-tools guidance when the artifacts prompt is off or overridden.
+    const promptAppendText = [artifactsPromptText, proxiedSearch ? WEB_SEARCH_APPEND_PROMPT : ""].filter(Boolean).join("\n\n");
+    let systemPrompt = promptAppendText
+      ? {type: "preset", preset: "claude_code", append: promptAppendText}
       : {type: "preset", preset: "claude_code"};
     if (control.enabled) {
       const pMode = controlPrompt.mode || "default";
@@ -871,11 +956,11 @@ async function openSession(params) {
       if (pMode === "empty") {
         systemPrompt = "";
       } else if (pMode === "replace") {
-        const combined = [customPromptText, devPromptText, artifactsPromptText].filter(Boolean).join("\n\n");
+        const combined = [customPromptText, devPromptText, promptAppendText].filter(Boolean).join("\n\n");
         systemPrompt = combined ? {type: "custom", prompt: combined} : "";
       } else {
         const appendParts = [];
-        if (artifactsPromptText) appendParts.push(artifactsPromptText);
+        if (promptAppendText) appendParts.push(promptAppendText);
         if (devPromptText) appendParts.push(devPromptText);
         if (pMode === "append" && customPromptText) appendParts.push(customPromptText);
         else if (pMode === "prepend" && customPromptText && !wireWillIntercept) appendParts.unshift(customPromptText);
@@ -883,6 +968,14 @@ async function openSession(params) {
           ? {type: "preset", preset: "claude_code", append: appendParts.join("\n\n")}
           : {type: "preset", preset: "claude_code"};
       }
+    }
+    if (proxiedSearch) {
+      // The CLI calls these tools as mcp__<server>__<tool>; canUseTool sees those names.
+      const searchServer = webSearchToolServer(params.webSearchConfig, params.webSearchError);
+      session.inProcessSdkServers.push(searchServer);
+      mcpServers.websearch = searchServer;
+      session.hostWebSearch = `mcp__websearch__${WEB_SEARCH_TOOL_NAME}`;
+      session.hostWebFetch = `mcp__websearch__${WEB_FETCH_TOOL_NAME}`;
     }
     if (!env.CLAUDE_CODE_STARTUP_FAILURE_RESULTS) {
       env.CLAUDE_CODE_STARTUP_FAILURE_RESULTS = "1";
@@ -968,6 +1061,7 @@ async function openSession(params) {
       agentProgressSummaries:(control.enabled && controlInj.claudeAgentProgressSummaries != null) ? controlInj.claudeAgentProgressSummaries : (params.agentProgressSummaries !== false),
       ...controlSdkExtras,
       ...(additionalDirs.length ? {additionalDirectories:additionalDirs} : {}),
+      ...(proxiedSearch ? {disallowedTools: [...WEB_SEARCH_TOOLS]} : {}),
       ...(typeof params.fallbackModel === "string" && params.fallbackModel.trim() ? {fallbackModel:string(params.fallbackModel,"fallback model",256)} : {}),
       ...(typeof params.maxBudgetUsd === "number" && Number.isFinite(params.maxBudgetUsd) && params.maxBudgetUsd > 0 ? {maxBudgetUsd:params.maxBudgetUsd} : {}),
       stderr:chunk=>appendStderrTail(session, chunk),
@@ -996,6 +1090,15 @@ async function openSession(params) {
           return {behavior:"allow",updatedInput:decision.updatedInput ?? input};
         }
         if (delegateTools.has(toolName) && session.delegation) return {behavior:"allow"};
+        // Web search is gated before any permission prompt so "disabled" needs no user interaction.
+        if (WEB_SEARCH_TOOLS.has(toolName) && session.webSearch === "disabled") {
+          return {behavior:"deny", message:"Web search is disabled for this session. Enable it in the session options to use WebSearch or WebFetch."};
+        }
+        // The host-side web tools are always available unless the session turned search off.
+        if (toolName === session.hostWebSearch || toolName === session.hostWebFetch) {
+          if (session.webSearch === "disabled") return {behavior:"deny", message:"Web access is disabled for this session. Enable web search in the session options to search or fetch pages."};
+          return {behavior:"allow"};
+        }
         return ask(session,"permission",{toolName,input,...details},signal);
       },
       onElicitation:(request,{signal})=>ask(session,"elicitation",{request},signal),
@@ -1857,6 +1960,14 @@ async function dispatch(method, params) {
       const sess = getSession(params);
       if (sess.query) await sess.query.applyFlagSettings({fastMode:params.enabled});
       return {};
+    }
+    case "session/setWebSearch": {
+      const sess = getSession(params);
+      if (!sess.query) throw new Error("会话尚未就绪，无法切换网页搜索");
+      if (sess.isRemote) throw new Error("远端 Claude 会话不支持在线切换网页搜索，请新建会话后设置");
+      const mode = webSearchMode(params.mode);
+      await applyWebSearchMode(sess, mode);
+      return {webSearch: mode};
     }
     case "model/list": {
       const target = params.sessionId ? getSession(params) : [...sessions.values()].find(s => !s.closed && s.query);

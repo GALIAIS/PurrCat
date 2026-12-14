@@ -516,6 +516,7 @@ class ClaudeEngine(
         permissionMode: String? = null,
         reasoningSummary: String? = null,
         fastMode: Boolean? = null,
+        webSearch: String? = null,
         additionalDirectories: List<String> = emptyList(),
         ultracode: Boolean = false,
     ): JSONObject {
@@ -526,6 +527,14 @@ class ClaudeEngine(
         val effectiveSummary = reasoningSummary ?: state.defaultReasoningSummaryFor(kind)
         val thinkingDisplay: String = resolveClaudeThinkingDisplay(effectiveSummary)
         val extraDirsArr = JSONArray(additionalDirectories)
+        // The custom provider's upstream may not search by itself; the host then searches and returns pages to the model.
+        val webSearchConfig = if (providerId != null && state.webSearchEnabled && state.webSearchApi != "none") {
+            jsonOf(
+                "api" to state.webSearchApi,
+                "url" to state.webSearchUrl,
+                "key" to settings.webSearchApiKey(),
+            )
+        } else null
         if (providerId != null) {
             val provider = state.provider(providerId) ?: error("所选自定义服务商不存在")
             require(provider.enabled) { "所选服务商已停用" }
@@ -543,6 +552,8 @@ class ClaudeEngine(
                 "permissionMode" to resolvedMode,
                 "thinkingDisplay" to thinkingDisplay,
                 "fastMode" to fastMode,
+                "webSearch" to webSearch,
+                "webSearchConfig" to webSearchConfig,
                 "ultracode" to ultracode,
                 "promptSuggestions" to true,
                 "additionalDirectories" to extraDirsArr,
@@ -559,6 +570,7 @@ class ClaudeEngine(
             "oauthToken" to settings.claudeOauthToken(),
             "baseUrl" to state.claudeBaseUrl, "model" to officialModel, "effort" to effort,
             "permissionMode" to resolvedMode, "thinkingDisplay" to thinkingDisplay, "fastMode" to fastMode,
+            "webSearch" to webSearch,
             "ultracode" to ultracode, "promptSuggestions" to true, "additionalDirectories" to extraDirsArr,
             "promptCacheTtl" to state.claudePromptCacheTtl, "commitAttribution" to state.claudeCommitAttribution,
             "artifactsEnabled" to state.artifactsModeEnabled,
@@ -630,7 +642,7 @@ class ClaudeEngine(
         val providerId = settings.claudeSessionProvider(key.id)
         if (providerId != null) repo.syncProvidersNow()
         val options = sessionOptions(cwd, providerId, state.model, state.effort, state.permissionMode,
-            state.reasoningSummary, state.fastMode, state.additionalDirectories, state.ultracode)
+            state.reasoningSummary, state.fastMode, state.webSearch, state.additionalDirectories, state.ultracode)
         if (forTerminal && key.id in connected && !state.running) releaseIdle(key)
         if (key.id in brandNewLocalSessions) {
             return options.put("sessionId", key.id)
@@ -674,6 +686,8 @@ class ClaudeEngine(
         val useModelDefaults = !options.inheritConfiguration && model != null && providerId == state.claudeProviderId && (options.model == null || options.model == state.claudeModel)
         val effort = options.effort ?: if (restoredOptions != null) restoredOptions.effort else state.claudeEffort.takeIf { useModelDefaults }
         val fastMode = options.fastMode ?: if (restoredOptions != null) restoredOptions.fastMode else state.claudeFastMode.takeIf { useModelDefaults }
+        val webSearch = if (options.inheritConfiguration) options.webSearch
+            else options.webSearch ?: (if (restoredOptions != null) restoredOptions.webSearch else state.claudeWebSearch.takeIf { useModelDefaults })
         val requestedPermissionMode = options.permissionMode
             ?: restoredOptions?.permissionMode
             ?: if (state.claudePermissionMode == "auto" && !useModelDefaults) "default" else state.claudePermissionMode
@@ -690,7 +704,7 @@ class ClaudeEngine(
             }
         }
         val opts = sessionOptions(cwd, providerId, model, effort, permissionMode,
-            reasoningSummary, fastMode).put("allowDelegation", options.allowDelegation)
+            reasoningSummary, fastMode, webSearch).put("allowDelegation", options.allowDelegation)
         if (providerId != null) repo.syncProvidersNow()
         repo.envSsh.syncBeforeLaunch()
         val opened = call("session/open", opts)
@@ -709,6 +723,7 @@ class ClaudeEngine(
                 permissionMode = permissionMode,
                 reasoningSummary = reasoningSummary,
                 fastMode = fastMode,
+                webSearch = webSearch,
             )
         }
         applyInitMetadata(key, opened.optJSONObject("initialization"))
@@ -1600,6 +1615,7 @@ class ClaudeEngine(
                 permissionMode = current?.permissionMode ?: settings.state.value.claudePermissionMode,
                 reasoningSummary = current?.reasoningSummary,
                 fastMode = current?.fastMode,
+                webSearch = current?.webSearch,
                 additionalDirectories = current?.additionalDirectories.orEmpty(),
                 ultracode = current?.ultracode == true,
             )
@@ -2116,6 +2132,12 @@ class ClaudeEngine(
         require(enabled != true || models(key).selectedModel(repo.state(key)?.model)?.supportsFastMode == true) { "当前模型不支持快速模式" }
         if (key.id in connected) call("session/setFastMode", jsonOf("sessionId" to key.id).put("enabled", enabled ?: JSONObject.NULL))
         repo.update(key) { it.copy(fastMode = enabled) }
+    }
+
+    suspend fun setWebSearch(key: ConversationKey, mode: String?) {
+        require(mode == null || mode in CLAUDE_WEB_SEARCH_MODES) { "Claude 网页搜索仅支持默认、关闭或实时" }
+        if (key.id in connected) call("session/setWebSearch", jsonOf("sessionId" to key.id).put("mode", mode ?: JSONObject.NULL))
+        repo.update(key) { it.copy(webSearch = mode) }
     }
 
     private fun blockText(content: Any?): String = toolValueText(content)

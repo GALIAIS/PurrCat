@@ -987,6 +987,9 @@ internal fun describeToolCall(rawName: String, input: String, kindHint: String? 
             }
             return ToolCallMeta("Android 系统命令", operation, "warning", ToolCallKind.TERMINAL, runningLabel = "正在$operation")
         }
+        // The host-side search proxy runs locally; render it as a native web search card.
+        lower.endsWith("mcp__websearch__web_search") ->
+            return ToolCallMeta("网页搜索", str("query") ?: plainFallback ?: "搜索网页", "claude", ToolCallKind.WEB_SEARCH)
         lower == "galiais_pc_screenshot" -> return ToolCallMeta("电脑截屏", "查看截图", "claude", ToolCallKind.IMAGE)
         lower == "galiais_pc_shell" -> return ToolCallMeta("电脑命令", "在电脑上执行 Shell 命令", "warning", ToolCallKind.TERMINAL)
         control -> {
