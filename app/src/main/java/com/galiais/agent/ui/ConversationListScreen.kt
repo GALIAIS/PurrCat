@@ -139,6 +139,7 @@ fun ConversationListScreen(
     onOpenDirectory: (String) -> Unit = {},
     onOpenSuperAgentSettings: (() -> Unit)? = null,
     onOpenAgents: () -> Unit = {},
+    onOpenBots: (() -> Unit)? = null,
 ) {
     val runtime by app.runtime.snapshot.collectAsState()
     val environment by app.runtime.environment.collectAsState()
@@ -287,8 +288,16 @@ fun ConversationListScreen(
         }
     }
     val pendingKeys = remember(requests) { requests.mapNotNull { it.conversation }.toSet() }
-    val scopedSummaries = remember(summaries, settings.activeWorkspaceScope, settings.agentProfiles, settings.linuxEnvs) {
-        filterSummariesByWorkspaceScope(summaries, settings.activeWorkspaceScope, settings, app.settings)
+    val botState by app.conversations.bots.state.collectAsState()
+    val botSessions = remember(botState.space?.rounds) {
+        botState.space?.rounds.orEmpty().asSequence().flatMap { it.steps }.mapNotNull { it.key }.toSet()
+    }
+    // Keep the regular inbox compact. Requests, explicit searches and filters still expose raw sessions.
+    val scopedSummaries = remember(summaries, settings.activeWorkspaceScope, settings.agentProfiles, settings.linuxEnvs,
+        botSessions, activeFilterOrSearch, pendingKeys) {
+        val all = filterSummariesByWorkspaceScope(summaries, settings.activeWorkspaceScope, settings, app.settings)
+        if (activeFilterOrSearch || botSessions.isEmpty() || onOpenBots == null) all
+        else all.filterNot { it.key in botSessions && it.key !in pendingKeys }
     }
     val filterChips = remember(scopedSummaries, pendingKeys, selectedFilter) {
         ensureSelectedFilterChip(buildConversationFilterChips(scopedSummaries, pendingKeys, selectedFilter), selectedFilter)
@@ -429,6 +438,9 @@ fun ConversationListScreen(
                     }
                 }
                 ConversationOverflowMenu("更多", showHomeMenu, { showHomeMenu = it }) {
+                    onOpenBots?.let { openBots ->
+                        GaliaisMenuRow("Bot 中心", icon = GaliaisIcons.Bot, onClick = { showHomeMenu = false; openBots() })
+                    }
                     if (runtime.ready) {
                         GaliaisMenuRow("Super-Agent 编排看板", icon = GaliaisIcons.GitBranch, onClick = { showHomeMenu = false; superAgentBoardCwd = settings.defaultCwd; showSuperAgentBoard = true })
                         GaliaisMenuRow("已归档会话", icon = GaliaisIcons.Archive, onClick = { showHomeMenu = false; showArchived = true })

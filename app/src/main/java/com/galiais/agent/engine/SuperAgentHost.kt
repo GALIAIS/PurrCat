@@ -97,7 +97,10 @@ internal class RepositorySuperAgentHost(
         ensureLoaded(key)
         repo.adapter(key.engine).setEffort(key, effort)
     }
-    override fun title(key: ConversationKey, title: String) { repo.update(key) { it.copy(summary = it.summary.copy(title = title)) } }
+    override fun title(key: ConversationKey, title: String) {
+        if (key.engine.isCodexFamily) repo.codexFor(key.engine).assignTaskTitle(key, title)
+        repo.update(key) { it.copy(summary = it.summary.copy(title = title)) }
+    }
     override fun trust(cwd: String) = settings.trust(cwd)
     override fun untrust(cwd: String) = settings.untrust(cwd)
     override fun notify(message: String) = repo.notify(message)

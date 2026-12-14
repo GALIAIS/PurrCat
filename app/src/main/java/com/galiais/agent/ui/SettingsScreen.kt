@@ -66,6 +66,9 @@ private val settingsSearchCatalog = listOf(
     SettingsSearchEntry("settings/extensions", "资源库", "模型与 Agent", listOf(
         "extension", "MCP", "技能", "Skill", "插件", "plugin", "Hook", "子代理", "subagent", "指令", "instruction", "工具",
     )),
+    SettingsSearchEntry("settings/bots", "Bot 中心", "模型与 Agent", listOf(
+        "Bot", "机器人", "群聊", "私聊", "接力", "定时", "汇总",
+    )),
     SettingsSearchEntry("settings/superagent", "Super-Agent 编排", "模型与 Agent", listOf(
         "superagent", "orchestration", "worker", "多智能体", "并行", "任务", "委派", "协作", "编排",
     )),
@@ -376,6 +379,7 @@ fun SettingsScreen(app: GaliaisApplication, modifier: Modifier, onNavigate: (Str
                                 "settings/providers" -> providersSummary
                                 "settings/usage" -> "请求用量、会话统计和估算费用"
                                 "settings/extensions" -> extensionsSummary
+                                "settings/bots" -> "私聊、群聊与定时任务"
                                 "settings/superagent" -> formatSuperAgentPipelineSummary(settings, tickets.count { it.active })
                                 "settings/env" -> environmentSummary
                                 "settings/toolchains" -> tcSummary
@@ -399,6 +403,7 @@ fun SettingsScreen(app: GaliaisApplication, modifier: Modifier, onNavigate: (Str
                                 "settings/providers" -> GaliaisIcons.Server
                                 "settings/usage" -> GaliaisIcons.Activity
                                 "settings/extensions" -> GaliaisIcons.Code
+                                "settings/bots" -> GaliaisIcons.Bot
                                 "settings/superagent" -> GaliaisIcons.GitBranch
                                 "settings/env" -> GaliaisIcons.Wrench
                                 "tab/ssh" -> GaliaisIcons.Terminal
@@ -576,6 +581,13 @@ fun SettingsScreen(app: GaliaisApplication, modifier: Modifier, onNavigate: (Str
                         iconTint = G.artifact,
                         iconBg = G.artifactTint,
                         onClick = { onNavigate("settings/extensions") },
+                    )
+                    Hairline(Modifier.padding(start = 66.dp))
+                    SettingsNavRow(
+                        icon = GaliaisIcons.Bot,
+                        title = "Bot 中心",
+                        subtitle = "私聊、群聊与定时任务",
+                        onClick = { onNavigate("settings/bots") },
                     )
                     Hairline(Modifier.padding(start = 66.dp))
                     val activeTicketCount = tickets.count { it.active }
