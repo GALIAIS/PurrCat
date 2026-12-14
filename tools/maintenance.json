@@ -171,7 +171,7 @@
       "jvm": [
         "MobileUseAndParityTest", "DesktopParityAndRemoteTest", "ComputerUseModelTest", "MobileServerAndMcpTest"
       ],
-      "device": []
+      "device": ["MobileUseImeTest"]
     },
     "持续维护": {
       "paths": [

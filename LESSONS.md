@@ -310,3 +310,23 @@ Codex 0.177.3 默认关闭 `step_model_switching`，会拒绝当前轮更新。�
 查询接口不可用时读取 OpenAI 的 GitHub 正式发布页。主程序和代码模式组件必须匹配同一版本与架构，分别核对下载地址和同一行的 SHA-256。信息缺失、冲突或重复时停止更新，保留已安装版本。测试覆盖并发检查、403、429、清单异常和服务恢复。另在 ARM64 隔离目录下载并安装 0.177.4，重开更新器复查版本。
 
 - Node `tools/test-cli-watch.mjs`
+
+## Mobile Use 急停按钮遮挡操作目标
+
+2026-12-13 按两种旧窗口的布局参数复算。360 × 800 dp 可用区域内，右上角的点击位置 x 336、y 56 落在按钮内。旧窗口跟随动作文案变宽，无障碍与普通悬浮窗各自实现，均未检查手势坐标。
+
+两种窗口共用固定尺寸和贴边位置。注入主屏手势前检查实际窗口是否已让开，双指分别检查。手动拖动才保存位置，系统取消触摸不能触发急停。副屏通过审批后恢复操作指示，不使用副屏坐标移动主屏按钮。
+
+- JVM `MobileUseAndParityTest.stopButtonClearsToolbarAndRespectsSafeEdgesAfterRotation` `MobileUseAndParityTest.stopButtonAvoidsTapsDragsAndBothFingersWithoutLosingUserDock`
+- 设备 `MobileUseImeTest.floatingStopAvoidsGesturesAndKeepsEditorFocus`
+
+## Mobile Use 副屏反复拉起主屏输入法
+
+2026-12-13 在 Android 16 真机复现。独立焦点未隔离输入法，系统对副屏返回策略 1，会把键盘请求转到主屏。旧测试在两个屏幕上都禁止自动弹出键盘。无障碍写入未聚焦输入框时还会多点一次。Root 单次命令退出时会回收同组的副屏服务，导致连接超时。
+
+副屏服务先验证独立焦点，设置并回读仅限副屏的隐藏策略，成功后才返回屏幕编号。失败立即释放副屏。Root 副屏服务单独建组，连接关闭时退出。无障碍直接写入，明确提交时才按需聚焦。测试保留输入框默认的键盘行为，核对主屏输入法窗口、重复输入、提交、密码框保护和副屏重建。
+
+同日运行服务商切换验收时复发。系统记录显示验收副屏连续请求三次键盘。旧测试只覆盖 Mobile Use 服务，独立验收包自行创建的副屏仍使用策略 1。普通验收和系统选择器副屏都要在启动页面前检查系统授予的标志，复用副屏服务设置并回读策略 2。验证失败立即释放，禁止修改主屏策略。测试在创建、输入和释放期间持续检查主屏键盘窗口。
+
+- 设备 `MobileUseImeTest.acceptanceDisplaysIsolateEditorsFromTheMainScreen` `ProviderSwitchTest.activeTurnBlocksSwitchUntilIdleThenManualModelIsApplied`
+- 设备 `MobileUseImeTest.isolatedDisplayNeverRoutesEditorRequestsToMainScreen` `MobileUseImeTest.accessibilityWritesWithoutSyntheticClicksOrFocusChanges`

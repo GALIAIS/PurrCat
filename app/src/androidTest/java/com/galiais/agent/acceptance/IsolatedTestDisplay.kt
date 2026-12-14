@@ -6,9 +6,12 @@ import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.ParcelFileDescriptor
 import androidx.test.platform.app.InstrumentationRegistry
+import com.galiais.agent.engine.mobile.MobileDisplayHost
 import java.io.Closeable
 
 /** Keeps the acceptance app visible without putting its activity on the user's screen. */
@@ -27,8 +30,10 @@ internal class IsolatedTestDisplay(allowSystemPicker: Boolean = false, densityDp
     init {
         try {
             reader.setOnImageAvailableListener({ it.acquireLatestImage()?.close() }, handler)
-            // VIRTUAL_DISPLAY_FLAG_TRUSTED is a system API. Only DocumentsUI needs a public display.
-            val flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or (1 shl 10) or
+            // Android 12 and 13 support IME isolation but lack per-display focus flags.
+            val independentFocus = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+            val focusFlags = if (independentFocus) MobileDisplayHost.ISOLATED_FLAGS else 1 shl 10
+            val flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or focusFlags or
                 (if (allowSystemPicker) DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC else 0)
             val automation = inst.uiAutomation
             automation.adoptShellPermissionIdentity("android.permission.ADD_TRUSTED_DISPLAY")
@@ -36,6 +41,10 @@ internal class IsolatedTestDisplay(allowSystemPicker: Boolean = false, densityDp
                 app.getSystemService(DisplayManager::class.java)
                     .createVirtualDisplay("PurrCat tests", 1080, 2376, densityDpi, reader.surface, flags)
             } finally { automation.dropShellPermissionIdentity() }
+            // Check Android's actual grants before any window can open an input connection.
+            val required = if (independentFocus) MobileDisplayHost.REQUIRED_DISPLAY_FLAGS else 1 shl 7
+            check(checkNotNull(display).display.flags and required == required) { "Missing display isolation flags" }
+            check(displayImePolicy(displayId, isolate = true) == 2) { "Test display IME isolation failed" }
             val intent = Intent(app, ChatAcceptanceActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
             host = inst.startActivitySync(intent, options) as ChatAcceptanceActivity
@@ -55,4 +64,17 @@ internal class IsolatedTestDisplay(allowSystemPicker: Boolean = false, densityDp
             worker.quitSafely()
         }
     }
+}
+
+/** Only the shell process can access the system window manager APIs. */
+internal fun displayImePolicy(id: Int, isolate: Boolean = false): Int {
+    val inst = InstrumentationRegistry.getInstrumentation()
+    check(inst.targetContext.packageName == "com.galiais.agent.acceptance")
+    require(!isolate || id > 0)
+    val classpath = "${inst.context.applicationInfo.sourceDir}:${inst.targetContext.applicationInfo.sourceDir}"
+    val command = "env CLASSPATH=$classpath /system/bin/timeout 8 /system/bin/app_process /system/bin " +
+        "com.galiais.agent.displaytest.DisplayImeProbe $id" + if (isolate) " isolate" else ""
+    val output = ParcelFileDescriptor.AutoCloseInputStream(inst.uiAutomation.executeShellCommand(command))
+        .bufferedReader().use { it.readText().trim() }
+    return checkNotNull(output.toIntOrNull()) { "Cannot verify IME policy for display $id" }
 }

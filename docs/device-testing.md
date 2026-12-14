@@ -81,11 +81,27 @@ Use `x86_64` instead for a matching device or emulator. Other build requirements
 
 ## Host control and chat layout
 
-Run `python3 tools/regressions.py device-plan ChatAcceptanceTest DelegationAcceptanceTest` on a separate acceptance build. The Codex fixture replays a restored tool call and the current tool call. Each must produce exactly one hub request and one success response. No real Android command runs in this fixture.
+Run `python3 tools/regressions.py device-plan ChatAcceptanceTest DelegationAcceptanceTest MobileUseImeTest` on a separate acceptance build. The Codex fixture replays a restored tool call and the current tool call. Each must produce exactly one hub request and one success response. No real Android command runs in this fixture.
 
 Review the narrow layout with enlarged text, both color schemes and the keyboard open. Check the parent action, approval count, current step, completed fraction, model label and pause button. The generated step title should be absent. Keep real plan notes visible. A zero context reading must have an empty track. Verify the assistant can still navigate back and the draft survives approval.
 
 In an isolated installation compare the Linux runtime label with Android command status. With system commands disabled, in independent display mode or during an emergency stop, the command status must be unavailable. Leave the user's stop state and permissions untouched. Record any untested drivers.
+
+## Mobile Use stop button
+
+Run `python3 tools/regressions.py device-plan MobileUseImeTest#floatingStopAvoidsGesturesAndKeepsEditorFocus`. The isolated activity hosts the production button in an application panel. The test checks the touch bounds with a long label, gesture clearance, cancellation, dragging, reopening, one-tap stop and editor focus. It uses a local callback. It does not inject input into other apps or require overlay permission.
+
+With an isolated test installation, separately check accessibility and application overlays. Verify the phone, display and approval icons, both screen orientations, the notification action, and service disconnect. After dragging the button to either edge, run a tap at its center in a controlled fixture. Check that the fixture receives the tap and the button returns to its saved position on the next action. A secondary display gesture must not reposition the main display button.
+
+## Mobile Use keyboard isolation
+
+Run `python3 tools/regressions.py device-plan MobileUseImeTest` on Android 14 or later with the isolated packages. Leave the main keyboard closed and avoid interacting with the device during the run. The test launches the production display host with both command variants under the Android shell UID. It checks the Root process group, reads the effective IME policy before opening an editor, then taps, requests the keyboard, types, captures the display and verifies release. The main display must retain its policy and IME windows.
+
+The same suite checks both the private acceptance display and the public display used by the system picker. Before starting an activity, `IsolatedTestDisplay` verifies the granted display flags and configures the display through the Mobile Use IME policy code. If isolation fails, it releases the display. Android 12 and 13 can isolate the IME but lack the independent focus flags required by the full test suite.
+
+The IME tests sample main-screen keyboard windows every 40 ms during display creation, input and release. Keep the main screen idle throughout. Repeat `ProviderSwitchTest` to cover manual model entry inside a Compose dialog. A public display test alone does not exercise DocumentsUI.
+
+The accessibility case uses UiAutomation and a real EditText. It checks Chinese text, hints, appending, replacement, click count, focus, submission and password rejection. Record separate results for a Root process and a connected Shizuku service when available.
 
 ## Android archive parsing
 
