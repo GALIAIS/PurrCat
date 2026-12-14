@@ -29,7 +29,7 @@ internal class ExecutionJournal(private val repo: ConversationRepository) {
         guard()
         val paths = resources(cwd, project)
         guard()
-        val scope = if (role == "规划" || role == "审查") "read-$id" else paths.getString("scope")
+        val scope = if (role == "规划" || role == "审查" || role == BOT_DISCUSSION_ROLE) "read-$id" else paths.getString("scope")
         store.reserve(env, id, role, key, scope, grant, since, paths.getString("project"))
         var status = "notSent"
         try {

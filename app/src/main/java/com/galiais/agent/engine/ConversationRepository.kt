@@ -433,6 +433,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     val cliUpdates = CliUpdateRepository(this)
     val superAgent = SuperAgentCoordinator(this, runtime, settings)
     val maintenance = MaintenanceCoordinator(this)
+    internal val bots = BotCoordinator(RepositorySuperAgentHost(this, runtime, settings), BotDatabase(runtime.app), scope, registry = executionRegistry)
     private var wasReady = false
     private var lastReadyMode: String? = null
     private var startupSyncJob: Job? = null
@@ -514,6 +515,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
 
     init {
         maintenance.initialize()
+        bots.observe(initialSyncDone)
         AgentCatalog.setClonedProfiles(settings.state.value.agentProfiles)
         scope.launch {
             settings.state.map { it.agentProfiles }.distinctUntilChanged().collect { profiles ->

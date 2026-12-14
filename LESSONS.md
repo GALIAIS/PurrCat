@@ -4,6 +4,29 @@
 
 每节的 JVM 和设备行列出相对 `com.galiais.agent` 和 `com.galiais.agent.acceptance` 的测试方法。Node 行列出脚本路径，Python 行列出维护工具测试类和方法。设备行只代表必须验收的入口。
 
+## 不同 Bot 显示相同头像
+
+2026-12-14 在 Android 16 独立验收包中排列 20 位同引擎成员。编号 `Aa` 与 `BB` 的头像逐像素相同。线团猫主题只按编号哈希选取五种颜色和三种花纹，其他主题直接复用引擎图标。原有测试检查了消息和名称，未比较头像。
+
+按运行环境为现有成员保留独立编号，缺失或冲突时补齐。新建、复制、连续预览和保存都要检查占用情况。验收时区分编号去重和实际绘制，逐层检查最小缩略图，核对编辑取消和旧版数据库重开。
+
+- JVM `BotCoordinatorTest.avatarPoolBalancesSmallGroupsAndUsesEveryCombinationOnce` `BotCoordinatorTest.missingAndDuplicateAvatarsAreRepairedOnceWithoutChangingProfiles` `BotCoordinatorTest.competingAvatarDraftsKeepDistinctFacesAfterRenameAndRemoval` `BotCoordinatorTest.changingOnlyTheAvatarKeepsSchedulesAndRunningTurnsIntact`
+- 设备 `BotRoomAcceptanceTest.portraitsDistinguishTwentyMembersOnOneEngine` `BotRoomAcceptanceTest.everyPortraitLayerChangesTheRoomThumbnail` `BotRoomAcceptanceTest.avatarPreviewCancelsSavesAndGivesCopiesANewFace` `BotRoomAcceptanceTest.legacyProfilesGetUniqueAvatarsOnFirstOpenAndKeepThemOnDisk`
+
+## Bot 编辑器的模型菜单被表单挡住
+
+2026-12-14 在 Android 16 独立验收包中用九个模型复现。菜单注册到了根窗口，绘制顺序早于弹窗遮罩。测试树里能找到选项，实际点第二项后仍是第一项。每层对话框应在卡片外持有自己的全窗菜单，点按、返回和外部关闭先交给最上层。验收需要在应用同款窗口中实际触摸选项，检查字段变化及取消后重新打开的值。
+
+离线时模型卡清空了本地服务商的配置。切换服务商应同步切换列表，同一来源刷新期间保留当前结果。新建 Bot 手输模型后直接保存，原先会落盘旧值。编辑器现在只维护一份可保存的草稿，独立的角色设置仍需点击应用。
+
+- 设备 `BotRoomAcceptanceTest.modelMenuReceivesTouchesAndBackBeforeBotEditor` `BotRoomAcceptanceTest.offlineBotEditorUsesOnlyTheSelectedProvidersConfiguredModels` `BotRoomAcceptanceTest.savingNewBotKeepsTypedModelWithoutAnExtraApplyStep`
+
+## 已命名的 Bot 首轮重复请求标题
+
+2026-12-14 真机接力时，同一成员在首轮同时触发回答和标题请求。编排只更新了界面，Codex 仍将会话视为未命名，首条消息覆盖了任务标题并触发额外模型调用。现在先登记新会话的任务名，再写入引擎。命名回执晚于发送时仍保留标题。
+
+- 设备 `BotRoomAcceptanceTest.assignedCodexTitleSurvivesFirstTurnWithoutSampling`
+
 ## Codex 增量工具声明被服务商拒绝
 
 2026-12-14 使用本地 Responses 服务复现。Codex 将工具声明放入 `input` 的 `additional_tools` 项，部分中转返回 400。原网关只处理顶层 `tools`，直接转发时请求失败，转入其他协议时工具丢失。
@@ -227,8 +250,10 @@ Linux 就绪曾被当作 Android Root 证据，手机操控可用也没有说明
 
 2026-12-14 真机复现。两页透明度之和为一，逐层覆盖仍会二次衰减下层。黑底红蓝页在 96 毫秒时两个通道之和只有 196。两页各占一半时跳往第三页，首帧又变成了纯红。现在仅在切换期间隔离背景，按权重合成页面。连续切换最多保留两个淡出页，反向时用同一帧的参照画面核对颜色。目录和局部返回不额外持有历史页面。
 
+Bot 中心切换时清空了共用搜索词，旧页在退出前先恢复完整列表。房间和 Bot 分开保存搜索与滚动状态，搜索栏与离线提示各绘制一次。快速切换三页后回到原页，应保留原筛选结果。切回房间后，常驻任务页仍暴露同名入口。只有当前页应提供可操作的语义节点。
+
 - JVM `UiTransitionAndTabStabilityTest.thirdTabKeepsBothVisibleFramesAndCanReturnToEitherOne`
-- 设备 `PageMotionTest.tabFramesBlendWithoutExposingTheBackdrop`
+- 设备 `PageMotionTest.tabFramesBlendWithoutExposingTheBackdrop` `BotRoomAcceptanceTest.centerKeepsEachSearchWhenTabsChangeQuickly` `BotRoomAcceptanceTest.panelHighlightsChairAndOpensTheirSession`
 
 2026-12-13 在独立验收包复现。文件页按存储域索引决定是否播放动画，同一标签内进入目录时先清空列表，新行横坐标三次采样均为 42 px。转场应在目标数据可绘制后开始。等待读取时保留原列表并屏蔽输入，过期请求不得回写。手势完成后直接接续预览。
 

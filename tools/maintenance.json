@@ -45,6 +45,12 @@
       ],
       "device": ["CloneEnvironmentAcceptanceTest", "AgentReloadAcceptanceTest", "AgentChooserTest", "OnDemandRuntimeTest", "AgentFeedbackDeviceTest"]
     },
+    "Bot 协作": {
+      "paths": ["engine/Bot*", "ui/Bot*", "engine/ConversationRepository.kt", "engine/ExecutionJournal.kt",
+        "ui/GaliaisApp.kt", "ui/ConversationListScreen.kt", "ui/SettingsScreen.kt", "ui/SuperAgentSettingsUi.kt", "docs/bots.md"],
+      "jvm": ["BotCoordinatorTest", "SuperAgentCoordinatorTest"],
+      "device": ["BotRoomAcceptanceTest", "BotLiveAcceptanceTest", "RoleRouteAndDeletionTest"]
+    },
     "对话与委派": {
       "paths": [
         "ui/Chat*", "ui/Conversation*", "ui/*Drawer*", "ui/ProgressiveGlassChrome.kt", "ui/*Composer*",

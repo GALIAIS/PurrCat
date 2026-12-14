@@ -1294,9 +1294,20 @@ class CodexEngine(
         job.invokeOnCompletion { titleJobs.remove(key.id, job) }
     }
 
+    internal fun assignTaskTitle(key: ConversationKey, title: String) {
+        if (key.id !in newEmptyThreads) return
+        // The first submit can run before the name RPC returns. Never sample a title for a named task.
+        emptyThreadNames[key.id] = title
+        repo.launchOperation("保存任务标题失败") { setThreadName(key, title) }
+    }
+
+    private suspend fun setThreadName(key: ConversationKey, title: String) {
+        call("thread/name/set", jsonOf("threadId" to key.id, "name" to title))
+    }
+
     override suspend fun rename(key: ConversationKey, title: String) {
         titleJobs.remove(key.id)?.cancel()
-        call("thread/name/set", jsonOf("threadId" to key.id, "name" to title))
+        setThreadName(key, title)
         if (key.id in newEmptyThreads) emptyThreadNames[key.id] = title
     }
 

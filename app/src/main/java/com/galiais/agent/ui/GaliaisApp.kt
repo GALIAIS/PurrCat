@@ -289,6 +289,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                                                 app = app,
                                                 modifier = modifier,
                                                 open = openConversation,
+                                                onOpenBots = { safeNavigate("settings/bots") },
                                                 pendingCreate = pendingCreate,
                                                 onConsumePendingCreate = { pendingCreate = null },
                                                 pendingAddProject = pendingAddProject,
@@ -419,6 +420,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                                             app = app,
                                             modifier = modifier,
                                             open = openConversation,
+                                            onOpenBots = { safeNavigate("settings/bots") },
                                             pendingCreate = pendingCreate,
                                             onConsumePendingCreate = { pendingCreate = null },
                                             pendingAddProject = pendingAddProject,
@@ -581,6 +583,15 @@ fun GaliaisApp(app: GaliaisApplication) {
                 )
             }
             composable("settings/extensions") { ExtensionsScreen(app, snackbar, onBack = ::safePopBack) }
+            composable("settings/bots") {
+                BotCenterScreen(app, snackbar, onBack = ::safePopBack, room = { safeNavigate("settings/bots/$it") })
+            }
+            composable("settings/bots/{room}?task={task}", arguments = listOf(
+                navArgument("task") { type = NavType.StringType; nullable = true; defaultValue = null },
+            )) { entry ->
+                BotRoomScreen(app, snackbar, entry.arguments?.getString("room").orEmpty(), ::safePopBack, openConversation,
+                    target = entry.arguments?.getString("task"), openRoom = { safeNavigate("settings/bots/$it") })
+            }
             composable("settings/superagent") {
                 SuperAgentSettingsScreen(
                     app = app,
