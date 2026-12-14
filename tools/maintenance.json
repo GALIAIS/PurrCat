@@ -175,11 +175,11 @@
     },
     "持续维护": {
       "paths": [
-        "engine/Maintenance*", "engine/SuperAgentStore*", "ui/Maintenance*", "runtime/super-maintenance*",
+        "engine/Maintenance*", "engine/ExecutionRegistry.kt", "engine/SuperAgentStore*", "ui/Maintenance*", "runtime/super-maintenance*",
         "tools/test-super-agent-maintenance*", "docs/super-agent-*"
       ],
       "jvm": ["MaintenancePolicyTest", "SuperAgentCoordinatorTest"],
-      "device": ["MaintenanceStoreTest", "SuperAgentDeliveryTest"]
+      "device": ["MaintenanceEditorTest", "MaintenanceStoreTest", "SuperAgentDeliveryTest"]
     },
     "构建与发布": {
       "paths": [

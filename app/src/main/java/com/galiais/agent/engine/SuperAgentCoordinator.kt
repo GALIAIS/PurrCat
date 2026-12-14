@@ -97,6 +97,12 @@ data class WorkTicket(
 ) {
     val dependsOnTicketId get() = dependsOnTicketIds.firstOrNull()
     val active: Boolean get() = stage !in setOf(TicketStage.MERGED, TicketStage.DISCARDED)
+    // Only the initial row inserted atomically with the finding is safe to resume.
+    internal val unstartedRepair: Boolean get() = repair != null && id.startsWith("repair-") &&
+        stage == TicketStage.QUEUED && revision == 1L && !cancelled && !deliveryPending &&
+        attemptId == null && childConversation == null && wantWorktree && !isolated &&
+        ruleFile == repair.file && ruleFile.isNotEmpty() && pendingFollowUp == null &&
+        dependsOnTicketIds.isEmpty() && role == RoleRouteConfig.ROLE_WORKER && !autoReview
 
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
@@ -176,7 +182,7 @@ data class WorkTicket(
             }
             val rawReviewStatus = obj.str("reviewStatus")
             val restoredReviewStatus = if (rawReviewStatus == REVIEW_RUNNING) REVIEW_FAILED else rawReviewStatus
-            return WorkTicket(
+            val ticket = WorkTicket(
                 id = obj.getString("id"),
                 title = obj.optString("title", "未命名工单"),
                 task = obj.optString("task"),
@@ -230,6 +236,11 @@ data class WorkTicket(
                 ruleFile = obj.optString("ruleFile"),
                 repair = obj.obj("repair")?.let(RepairAuthorization::parse),
             )
+            if (obj.str("stage") == TicketStage.QUEUED.id) {
+                val queued = ticket.copy(stage = TicketStage.QUEUED, error = obj.str("error"))
+                if (queued.unstartedRepair) return queued
+            }
+            return ticket
         }
     }
 }
@@ -459,6 +470,7 @@ class SuperAgentCoordinator internal constructor(
     private val deletedTicketIds = mutableSetOf<String>()
     private val ticketPersistence = Mutex()
     private val persistedRevisions = mutableMapOf<String, Long>()
+    private val admittedRepairs = mutableSetOf<String>()
     private var schedulingPaused = true
     private var environment = host.environment
     private var generation = 0L
@@ -537,6 +549,7 @@ class SuperAgentCoordinator internal constructor(
     fun resetActiveJobs() {
         generation++
         schedulingPaused = true
+        admittedRepairs.clear()
         pendingPrompts.clear()
         pendingReviews.clear()
         runningJobs.values.toList().forEach { it.cancel() }
@@ -548,7 +561,7 @@ class SuperAgentCoordinator internal constructor(
         if (planningFlow.value.running) {
             planningFlow.value = planningFlow.value.copy(running = false, error = "运行环境已停止，请就绪后重试")
         }
-        ticketsFlow.value.filter { it.stage == TicketStage.QUEUED }.forEach {
+        ticketsFlow.value.filter { it.stage == TicketStage.QUEUED && !it.unstartedRepair }.forEach {
             upsert(it.copy(stage = TicketStage.BLOCKED_FAILED, error = "运行环境已停止，请就绪后重试", updatedAt = System.currentTimeMillis()))
         }
         ticketsFlow.value.filter { it.reviewStatus == WorkTicket.REVIEW_RUNNING }.forEach {
@@ -837,6 +850,30 @@ class SuperAgentCoordinator internal constructor(
     private var drainAgain = false
 
     // A synchronous save or slot release may wake the scheduler inside its own pass.
+    /** Admit a committed queue row only once, after maintenance has restored the plan. */
+    internal fun admitRepair(ticket: WorkTicket): Boolean {
+        if (!ticket.unstartedRepair || ticket.ownerEnv != environment || environment != host.environment ||
+            ticket.id in deletedTicketIds || ticket.id in admittedRepairs || schedulingPaused) return false
+        val existing = ticketsFlow.value.firstOrNull { it.id == ticket.id }
+        if (existing != null && (existing != ticket || persistedRevisions[ticket.id] != ticket.revision)) return false
+        if (existing == null) {
+            persistedRevisions[ticket.id] = ticket.revision
+            ticketsFlow.value = listOf(ticket) + ticketsFlow.value
+        }
+        try {
+            host.checkGrant(ticket)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (err: Exception) {
+            upsert(ticket.copy(stage = TicketStage.BLOCKED_FAILED, updatedAt = System.currentTimeMillis(),
+                error = err.message ?: "维护授权已失效，请重新巡检"))
+            return false
+        }
+        admittedRepairs += ticket.id
+        drainQueue()
+        return true
+    }
+
     private fun drainQueue() {
         if (draining) {
             drainAgain = true
@@ -873,6 +910,7 @@ class SuperAgentCoordinator internal constructor(
         }
         val queued = ticketsFlow.value.filter { it.stage == TicketStage.QUEUED }.sortedBy { it.createdAt }
         for (ticket in queued) {
+            if (ticket.unstartedRepair && ticket.id !in admittedRepairs) continue
             if (ticket.id in runningJobs || ticket.id in busyTicketsFlow.value || ticket.id in stopRequested) continue
             if (ticket.dependsOnTicketIds.any { id ->
                     val parent = byId[id]
@@ -893,6 +931,7 @@ class SuperAgentCoordinator internal constructor(
         if (initial.id in runningJobs || ticketsFlow.value.firstOrNull { it.id == initial.id }?.stage != TicketStage.QUEUED) return
         val owner = "ticket:${initial.id}"
         if (!registry.acquire(owner, limit, initial.repoCwd.takeUnless { initial.wantWorktree })) return
+        admittedRepairs.remove(initial.id)
         val epoch = generation
         val job = scope.launch(start = CoroutineStart.LAZY) {
             var shouldAutoReview = false
@@ -973,7 +1012,7 @@ class SuperAgentCoordinator internal constructor(
                 }
                 val grant = current.repair
                 val reply = if (grant == null) executeWorker() else {
-                    val result = withTimeoutOrNull((grant.deadline - System.currentTimeMillis()).coerceAtLeast(1)) { executeWorker() }
+                    val result = grant.withinDeadline { executeWorker() }
                     if (result == null) {
                         runCatching { host.interrupt(childKey) }
                         error("修复已超时，请核对执行结果")
@@ -1148,6 +1187,7 @@ class SuperAgentCoordinator internal constructor(
         "repoRoot" to ticket.repoRoot, "worktreePath" to ticket.worktreePath, "cwd" to ticket.targetCwd,
         "branch" to ticket.branch, "baseBranch" to ticket.baseBranch, "baseCommit" to ticket.baseCommit,
         "requiredHead" to ticket.repair?.head,
+        "regression" to ticket.repair?.regression?.toJson(),
         "previewId" to ticket.previewId, "commitMessage" to "$APP_NAME ${ticket.id} · ${ticket.title}",
     )
 
@@ -1182,7 +1222,8 @@ class SuperAgentCoordinator internal constructor(
             check(report.targetHead == cur.repair.head) { "维护目标提交已变化，请重新巡检" }
             host.checkDelivery(cur)
         }
-        check(report.previewId == previewId && report.squash == squash && report.testFile == file && report.ruleFile == cur.ruleFile) { "验收内容不匹配，请刷新变更" }
+        check(report.previewId == previewId && report.squash == squash && report.testFile == file &&
+            report.ruleFile == cur.ruleFile && report.regression == cur.repair?.regression) { "验收内容不匹配，请刷新变更" }
         check(file.isEmpty() || cur.repoCwd in host.settingsState.value.trustedProjects) { "项目信任已撤销" }
         val ok = result.optBoolean("ok") && report.matches(previewId, squash, file)
         val message = if (ok || !result.optBoolean("ok")) report.message else "缺少有效测试报告，请重新验收"
@@ -1214,6 +1255,7 @@ class SuperAgentCoordinator internal constructor(
             check(host.snapshot.value.ready && host.hubAvailable) { "运行环境未就绪" }
             val report = checkNotNull(cur.verification) { "请先验收工单" }
             check((cur.repair == null || report.targetHead == cur.repair.head && report.ruleFile == cur.repair.file) &&
+                report.regression == cur.repair?.regression &&
                 report.ruleFile == cur.ruleFile && report.matches(cur.previewId, squash, report.testFile) && verificationId == report.verificationId) {
                 "验收记录已失效，请重新验收"
             }
@@ -1662,6 +1704,7 @@ class SuperAgentCoordinator internal constructor(
     )
 
     private fun upsert(ticket: WorkTicket, retry: Boolean = false): Deferred<Boolean> {
+        admittedRepairs.remove(ticket.id)
         if (ticket.id in deletedTicketIds || ticket.ownerEnv?.let { it != environment } == true) return CompletableDeferred(false)
         val previous = ticketsFlow.value.firstOrNull { it.id == ticket.id }
         // A late prepare can still supply worktree ownership, but cannot revive a stopped task.

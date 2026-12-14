@@ -68,7 +68,7 @@ import * as ociPull from "./oci-pull.mjs";
 import {workspaceExec, workspaceSearch} from "./workspace-service.mjs";
 import {applyClaudeProviderEnv, createCliUpdater, resolveCliInstallation, bundledCliInstallation, cliPathDirectories} from "./cli-components.mjs";
 import * as extSync from "./extension-sync.mjs";
-import {inspectProject, watchProjects, aggregateUsage, resolveResources} from "./super-maintenance.mjs";
+import {inspectProject, inspectLinks, watchProjects, aggregateUsage, resolveResources} from "./super-maintenance.mjs";
 import * as worktreeMgr from "./worktree-manager.mjs";
 import * as envSsh from "./env-ssh-hub.mjs";
 import {createComputerUseHub} from "./computer-use-hub.mjs";
@@ -8452,6 +8452,8 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
     }
     case "maintenance/inspect":
       return await inspectProject(params);
+    case "maintenance/links":
+      return await inspectLinks(params);
     case "maintenance/watch":
       return await watchProjects(params.projects, id => notify("maintenance/changed", {id}));
     case "worktree/probe":

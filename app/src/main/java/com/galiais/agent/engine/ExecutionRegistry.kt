@@ -29,7 +29,7 @@ internal class ExecutionRegistry {
 
 internal data class UsageSettlement(val micros: Long?, val requests: Int, val estimated: Boolean)
 internal fun canReserveRepair(plan: MaintenancePlan, used: Int, outstanding: Int, now: Long): Boolean =
-    now < plan.expires && used in 0 until plan.repairs && outstanding == 0 && plan.dailyLimitMicros == null
+    now < plan.expires && plan.permitsRound(used) && outstanding == 0 && plan.dailyLimitMicros == null
 
 internal fun SettingsState.workerFingerprint(): String {
     val r = roleRoutes[RoleRouteConfig.ROLE_WORKER] ?: RoleRouteConfig("codex")
@@ -41,7 +41,7 @@ internal fun SettingsState.workerFingerprint(): String {
 
 internal data class ProjectBudget(val calls: Int? = null, val micros: Long? = null, val zone: String = java.time.ZoneId.systemDefault().id) {
     fun validate() {
-        require(calls == null || calls in 0..10000) { "每日轮次应在 0 到 10000 之间" }
+        require(calls == null || calls >= 0) { "每日轮次不能为负数" }
         require(micros == null || micros >= 0) { "金额无效" }
         java.time.ZoneId.of(zone)
     }

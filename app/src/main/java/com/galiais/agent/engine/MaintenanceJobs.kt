@@ -43,7 +43,7 @@ internal object MaintenanceJobs {
         for (group in 0..3) {
             val id = BASE + group
             val existing = scheduler.getPendingJob(id)
-            val due = groups[group]?.minOfOrNull { minOf(it.plan.expires, it.dueAt) }
+            val due = groups[group]?.minOfOrNull { minOf(it.plan.expires, it.nextWake(now)) }
             if (due == null) {
                 if (existing != null) scheduler.cancel(id)
                 continue

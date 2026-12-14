@@ -77,6 +77,33 @@ Linux 就绪曾被当作 Android Root 证据，手机操控可用也没有说明
 - 设备 `ProviderSwitchTest.modelPromptIsInsideTheSheetAndCancellationDoesNotSwitch` `ProviderSwitchTest.singleModelFailureIsVisibleAndCanBeRetried` `ProviderSwitchTest.codexSwitchUsesChosenModelInTheSameConversation` `ProviderSwitchTest.activeTurnBlocksSwitchUntilIdleThenManualModelIsApplied` `ProviderSwitchTest.switchingBackToOfficialMigratesOnlyAfterConfirmation`
 - Node `tools/test-provider-parameters.mjs`
 
+## 项目回归测试误派发
+
+2026-12-13 在临时 Git 仓库复现。上下限颠倒的配置仍能通过 JSON 语法检查。接入项目测试后，缺依赖等普通异常也曾被当成可自动修复的回归。只看通过率还无法发现用例被替换、旧失败消失但发生新失败的情况。
+
+项目测试单独授权。核对测试版本、用例身份、运行计数和退出状态。异常中断、跳过、缺项或计数矛盾都不能派发。继续返工前比较失败序号，要求新集合是旧集合的真子集。系统未授权运行测试时保持原有文件检查。
+
+- JVM `MaintenancePolicyTest.projectChecksPinTheTestAndEveryReproducedCase` `SuperAgentCoordinatorTest.regressionRepairRejectsAWeakerOrSubstitutedCheck`
+- 设备 `MaintenanceEditorTest.testsAreOptInAndRequireAnIndependentFile` `SuperAgentDeliveryTest.pinnedTestsDetectBrokenConfigurationAndRefuseReplacement`
+- Node `tools/test-super-agent-maintenance.mjs`
+
+## 文档巡检范围与移动歧义
+
+2026-12-13 在本仓库复现跨目录引用和标题标点导致的误报。用临时仓库复现隐藏子目录里的二进制文档导致检查中止。两个原文件内容相同、同时删除后仅新增一个同内容文件时，单看新版本会误判为唯一移动。
+
+批量读取正文前过滤隐藏路径与发布说明。范围外引用单列，越出仓库的路径继续阻止生成补丁。按内容核对移动时，旧版和新版都必须只匹配一个路径。用真实 Git 仓库验证跨文件补丁可应用，歧义时仅报告问题。
+
+- Node `tools/test-super-agent-maintenance.mjs`
+
+## 维护工单在派发前中断
+
+2026-12-13 核查到保存修复输入与创建工单分两步执行。中间退出可能留下已记账但无工单的输入。原恢复测试只检查未完成任务会阻塞。新增测试在旧版上将已持久化且从未启动的维护工单恢复成了阻塞状态。
+
+巡检结果、授权、工单编号和初始队列行同事务提交。启动前必须先持久化执行状态。只有未经尝试的初始维护工单可以在计划恢复后重新入队，已启动、取消、丢失授权和普通工单继续阻塞。数据库测试覆盖缺工单回滚、重复提交和重开。
+
+- JVM `SuperAgentCoordinatorTest.onlyCommittedUnstartedRepairsMayReenterTheQueue` `SuperAgentCoordinatorTest.repairRecoveryWaitsForAdmissionAndStartsExactlyOneAttempt`
+- 设备 `MaintenanceStoreTest.committedRepairSurvivesRestartAndMissingIntentRollsBack`
+
 ## 维护检查漏报改动和测试缺项
 
 2026-12-13 在独立仓库复现。只暂存的文件和改名显示为零项。移除设备用例的测试注解后引用检查仍然通过。一份仅含 54 个历史用例、声明有跳过的报告也能通过。旧检查仅查同名函数和部分报告，未核对完整测试清单。旧版只检查 Node 脚本是否存在，未核对实际执行。
@@ -268,6 +295,27 @@ Linux 就绪曾被当作 Android Root 证据，手机操控可用也没有说明
 
 - JVM `SuperAgentCoordinatorTest.failureBranchWaitsForCommitThenRunsWithoutAnotherSignal` `SuperAgentCoordinatorTest.skippedConditionStopsArbitrarilyDeepBranches` `SuperAgentCoordinatorTest.conditionalRootIsNotAnUnconditionalWorker` `SuperAgentCoordinatorTest.directSubmissionRejectsEmptyOrBlankDependencies` `SuperAgentCoordinatorTest.restoredConditionalRootCannotStartOnRetry` `MaintenancePolicyTest.delayedAndMissedTriggersKeepTheOriginalClock` `MaintenancePolicyTest.aRetryMustNotMoveTheNextCalendarRunOrDiscardTheMissedWindow`
 - 设备 `SuperAgentDeliveryTest.verifiedIntegrationAndStaleConfirmation`
+
+## 重试推迟常规巡检
+
+2026-12-14 用模拟时钟复现。距常规巡检还有两分钟时检查失败，原逻辑优先读取十五分钟后的重试时间。之前的回归只核对周期基准，遗漏了实际唤醒时刻。失败重试和条件延后都应保留更早的巡检。自动巡检按计划时区处理跨午夜和夏令时，报告与系统调度采用同一计算。
+
+夏令时回拨前若当天的巡检时段已结束，直接查找次日时段会漏掉回拨后再次出现的时段。调度在时区偏移变化时重新判断当前时段。
+
+自定义上限与不限状态分别保存。不限修复不改变项目预算、未知费用拦截、目标授权和无进展停止条件。留空兼容已有项目预算，轮次为零仍暂停派发。
+
+- JVM `MaintenancePolicyTest.scheduledCheckIsNotDelayedByALateFailureOrDeferral` `MaintenancePolicyTest.savedRetryAndReuseSettingsControlTheNextRun` `MaintenancePolicyTest.automaticWindowCoversMidnightMissedChecksRetriesAndDst` `MaintenancePolicyTest.clockRollbackCanReopenAWindowThatAlreadyClosed`
+- JVM `MaintenancePolicyTest.optionalRepairLimitsNeverOverrideRevocationOrOutstandingCosts` `MaintenancePolicyTest.foreverAndDisabledLimitsSurviveEditingWithoutChangingOtherPolicies` `MaintenancePolicyTest.invalidLimitsOnlyBlockTheirOwnActiveFields` `MaintenancePolicyTest.optionalLookbackAndAlertsAreLocalToTheirKinds` `MaintenancePolicyTest.unlimitedReuseAndZeroRetriesNeverHideAFailedCheck`
+- 设备 `MaintenanceEditorTest.advancedLimitsRestoreDraftValuesAndPreviewTheActualPolicy` `MaintenanceEditorTest.unlimitedAlertAndIssueHistoryStayIndependent` `MaintenanceStoreTest.unlimitedPlanStillHonorsSharedBudgetAndRevocation`
+
+## 维护计划自定义数值被拒绝或改写
+
+2026-12-13 复现。编辑页只提供固定选项，模型校验也会拒绝 25 小时、每天 8 轮和单次 137 分钟。调度按整天换算长周期，导致 25 小时少算 1 小时。旧计划只保存到期时刻，重新编辑一律预填 30 天。旧测试只覆盖预设周期，未核对用户输入、落库和系统任务是否一致。
+
+检查间隔保存数值和单位，整天按本地日历计算，其他间隔按实际时长计算。有效期同时保存天数和到期时刻。旧数据沿用小时单位，按剩余天数回填。修复和项目轮次分别按授权预留，金额按百万分之一美元精确读写。用量告警和修复限额不得串用。
+
+- JVM `MaintenancePolicyTest.customHoursAndRepairLimitsAreNotRestrictedToPresets` `MaintenancePolicyTest.customRepairAndProjectRoundsKeepTheirExactLimits` `MaintenancePolicyTest.minuteIntervalsRestoreAndBoundRetriesWithoutMovingTheSchedule` `MaintenancePolicyTest.oldHoursAndExpiryAndCustomWeeksRemainValidAcrossDst` `MaintenancePolicyTest.badDurationsCannotBecomeGrantsAndDollarValuesRoundTripExactly`
+- 设备 `MaintenanceEditorTest.customValuesSurvivePreviewAndOnlyValidNumbersCanRun` `MaintenanceEditorTest.usagePlanReopensWithItsUnitExpiryAndExactThreshold` `MaintenanceEditorTest.projectBudgetReopensAndDistinguishesZeroFromNoLimit` `MaintenanceEditorTest.largeTextKeepsRepairInputsAndActionsReachable` `MaintenanceStoreTest.customPlanReopensAndSchedulesTheExactMinuteAndRoundLimit`
 
 ## 真机验收首帧与测试结果
 
