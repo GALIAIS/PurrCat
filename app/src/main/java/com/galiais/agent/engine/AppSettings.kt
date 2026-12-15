@@ -150,9 +150,12 @@ data class SettingsState(
     val customThemes: List<CustomThemeSlot> = emptyList(),
     /** 用户自定义/导入的外部 CLI Agent 清单（GUAP v1）。 */
     val customAgents: List<AgentManifest> = emptyList(),
-    /** 第三方 Agent 默认绑定的自定义服务商与模型（agentId -> providerId / model）。 */
+    /** 第三方 Agent 默认绑定的自定义服务商与模型（agentId -> providerId / model / effort / mode / bypass）。 */
     val agentProviders: Map<String, String> = emptyMap(),
     val agentModels: Map<String, String> = emptyMap(),
+    val agentEfforts: Map<String, String> = emptyMap(),
+    val agentModes: Map<String, String> = emptyMap(),
+    val agentBypassPermissions: Set<String> = emptySet(),
     /** Mobile Super-Agent 编排配置：最大并发 Worker 槽位（1..3）及按角色路由的引擎/模型。 */
     val maxParallelWorkers: Int = 2,
     val roleRoutes: Map<String, RoleRouteConfig> = RoleRouteConfig.defaults(),
@@ -215,6 +218,37 @@ data class SettingsState(
             "codex" -> codexModel
             "claude" -> claudeModel
             else -> agentModels[agent.id]
+        }
+    }
+    fun defaultEffortFor(agent: EngineKind): String? {
+        agentProfiles.firstOrNull { it.id == agent.id }?.let { return it.effort }
+        return when (agent.id) {
+            "codex" -> codexEffort
+            "claude" -> claudeEffort
+            "antigravity" -> antigravityEffort
+            else -> agentEfforts[agent.id]
+        }
+    }
+    fun defaultModeFor(agent: EngineKind): String {
+        agentProfiles.firstOrNull { it.id == agent.id }?.permissionMode?.takeIf { it.isNotBlank() }?.let { return it }
+        return when {
+            agent.id == "codex" -> approvalPolicy
+            agent.id == "claude" -> claudePermissionMode
+            agent.id == "antigravity" -> antigravityPermissionMode
+            agent.isOpenCodeFamily -> agentModes[agent.id] ?: "build"
+            agent.isOmpFamily -> agentModes[agent.id] ?: "default"
+            else -> agentModes[agent.id] ?: "default"
+        }
+    }
+    fun defaultBypassPermissionsFor(agent: EngineKind): Boolean {
+        agentProfiles.firstOrNull { it.id == agent.id }?.let { p ->
+            return p.permissionMode in setOf("bypass", "bypassPermissions", "never")
+        }
+        return when (agent.id) {
+            "codex" -> approvalPolicy == "never"
+            "claude" -> claudePermissionMode == "bypassPermissions"
+            "antigravity" -> antigravityPermissionMode == "bypass"
+            else -> agent.id in agentBypassPermissions
         }
     }
     fun defaultReasoningSummaryFor(agent: EngineKind): String =
@@ -664,6 +698,9 @@ class AppSettings(context: Context) {
         }
     }
 
+    private fun loadStringSet(key: String): Set<String> =
+        prefs.getStringSet(key, emptySet())?.toSet().orEmpty()
+
     private fun loadProjects(defaultCwd: String): List<String> {
         val raw = prefs.getString("projects.list", null)
         val parsed = if (raw.isNullOrBlank()) emptyList() else memoizedParse("projects.list", raw) {
@@ -789,6 +826,9 @@ class AppSettings(context: Context) {
             customAgents = customAgents,
             agentProviders = loadStringMap("agents.providers").filterValues { it in ids },
             agentModels = loadStringMap("agents.models"),
+            agentEfforts = loadStringMap("agents.efforts"),
+            agentModes = loadStringMap("agents.modes"),
+            agentBypassPermissions = loadStringSet("agents.bypassPermissions"),
             maxParallelWorkers = prefs.getInt("superagent.maxWorkers", 2).coerceIn(1, 3),
             roleRoutes = loadRoleRoutes(ids, profileIds),
             downloadNetwork = prefs.getString("runtime.downloadNetwork", null).let { raw ->
@@ -1090,11 +1130,15 @@ class AppSettings(context: Context) {
 
     fun removeCustomReasoningEffort(value: String) {
         val next = stateFlow.value.customReasoningEfforts.filterNot { it.equals(value, ignoreCase = true) }
+        val nextAgentEfforts = stateFlow.value.agentEfforts.filterValues { !it.equals(value, ignoreCase = true) }
         edit {
             putString("model.customEfforts", JSONArray(next).toString())
             if (stateFlow.value.codexEffort?.equals(value, ignoreCase = true) == true) remove("codex.effort")
             if (stateFlow.value.claudeEffort?.equals(value, ignoreCase = true) == true) remove("claude.effort")
             if (stateFlow.value.antigravityEffort?.equals(value, ignoreCase = true) == true) remove("antigravity.effort")
+            if (nextAgentEfforts.size != stateFlow.value.agentEfforts.size) {
+                putString("agents.efforts", JSONObject().apply { nextAgentEfforts.forEach { (k, v) -> put(k, v) } }.toString())
+            }
         }
     }
 
@@ -1569,7 +1613,10 @@ class AppSettings(context: Context) {
         val removedGroupVirtualIds = prunedGroups.filter { it.targets.isEmpty() }.map { it.virtualProviderId }.toSet()
         val nextGroups = prunedGroups.filter { it.targets.isNotEmpty() }
         val removedRefs = removedGroupVirtualIds + id
+        val removedAgentIds = stateFlow.value.agentProviders.filterValues { it in removedRefs }.keys
         val nextAgentProviders = stateFlow.value.agentProviders.filterValues { it !in removedRefs }
+        val nextAgentModels = stateFlow.value.agentModels - removedAgentIds
+        val nextAgentEfforts = stateFlow.value.agentEfforts - removedAgentIds
         edit {
             putString("providers.list", array.toString())
             putString("providers.routingGroups", JSONArray().apply { nextGroups.forEach { put(it.toJson()) } }.toString())
@@ -1578,6 +1625,8 @@ class AppSettings(context: Context) {
             if (stateFlow.value.codexProviderId in removedRefs) { remove("codex.providerId"); remove("codex.model") }
             if (stateFlow.value.claudeProviderId in removedRefs) { remove("claude.providerId"); remove("claude.model") }
             putString("agents.providers", JSONObject().apply { nextAgentProviders.forEach { (k, v) -> put(k, v) } }.toString())
+            putString("agents.models", JSONObject().apply { nextAgentModels.forEach { (k, v) -> put(k, v) } }.toString())
+            putString("agents.efforts", JSONObject().apply { nextAgentEfforts.forEach { (k, v) -> put(k, v) } }.toString())
         }
     }
 
@@ -1594,12 +1643,17 @@ class AppSettings(context: Context) {
     fun deleteRoutingGroup(id: String) {
         val virtualId = CustomProvider.GROUP_PREFIX + id
         val next = stateFlow.value.routingGroups.filterNot { it.id == id }
+        val removedAgentIds = stateFlow.value.agentProviders.filterValues { it == virtualId }.keys
         val nextAgentProviders = stateFlow.value.agentProviders.filterValues { it != virtualId }
+        val nextAgentModels = stateFlow.value.agentModels - removedAgentIds
+        val nextAgentEfforts = stateFlow.value.agentEfforts - removedAgentIds
         edit {
             putString("providers.routingGroups", JSONArray().apply { next.forEach { put(it.toJson()) } }.toString())
             if (stateFlow.value.codexProviderId == virtualId) { remove("codex.providerId"); remove("codex.model") }
             if (stateFlow.value.claudeProviderId == virtualId) { remove("claude.providerId"); remove("claude.model") }
             putString("agents.providers", JSONObject().apply { nextAgentProviders.forEach { (k, v) -> put(k, v) } }.toString())
+            putString("agents.models", JSONObject().apply { nextAgentModels.forEach { (k, v) -> put(k, v) } }.toString())
+            putString("agents.efforts", JSONObject().apply { nextAgentEfforts.forEach { (k, v) -> put(k, v) } }.toString())
         }
     }
 
@@ -1613,7 +1667,7 @@ class AppSettings(context: Context) {
     }
 
     fun saveCustomAgent(manifest: AgentManifest) {
-        require(manifest.id !in setOf("codex", "claude", "agent-hub")) { "不能覆盖系统内置 Agent 标识" }
+        require(manifest.id !in setOf("codex", "claude", "antigravity", "pi", "opencode2", "omp", "agent-hub")) { "不能覆盖系统内置 Agent 标识" }
         val cleaned = manifest.copy(builtIn = false, preinstalled = false)
         val next = stateFlow.value.customAgents.filterNot { it.id == cleaned.id } + cleaned
         val arr = JSONArray().apply { next.forEach { put(it.toJson()) } }
@@ -1625,10 +1679,16 @@ class AppSettings(context: Context) {
         val arr = JSONArray().apply { next.forEach { put(it.toJson()) } }
         val nextProv = stateFlow.value.agentProviders - id
         val nextMod = stateFlow.value.agentModels - id
+        val nextEff = stateFlow.value.agentEfforts - id
+        val nextMode = stateFlow.value.agentModes - id
+        val nextBypass = stateFlow.value.agentBypassPermissions - id
         edit {
             putString("agents.custom", arr.toString())
             putString("agents.providers", JSONObject().apply { nextProv.forEach { (k, v) -> put(k, v) } }.toString())
             putString("agents.models", JSONObject().apply { nextMod.forEach { (k, v) -> put(k, v) } }.toString())
+            putString("agents.efforts", JSONObject().apply { nextEff.forEach { (k, v) -> put(k, v) } }.toString())
+            putString("agents.modes", JSONObject().apply { nextMode.forEach { (k, v) -> put(k, v) } }.toString())
+            putStringSet("agents.bypassPermissions", nextBypass)
         }
     }
 
@@ -1647,9 +1707,11 @@ class AppSettings(context: Context) {
             if (providerId == null) remove(agentId) else put(agentId, providerId)
         }
         val nextMod = if (existing != providerId) stateFlow.value.agentModels - agentId else stateFlow.value.agentModels
+        val nextEff = if (existing != providerId) stateFlow.value.agentEfforts - agentId else stateFlow.value.agentEfforts
         edit {
             putString("agents.providers", JSONObject().apply { nextProv.forEach { (k, v) -> put(k, v) } }.toString())
             putString("agents.models", JSONObject().apply { nextMod.forEach { (k, v) -> put(k, v) } }.toString())
+            putString("agents.efforts", JSONObject().apply { nextEff.forEach { (k, v) -> put(k, v) } }.toString())
             if (agentId == "antigravity" && existing != providerId) remove("antigravity.effort")
         }
     }
@@ -1664,13 +1726,62 @@ class AppSettings(context: Context) {
         }
         if (agentId == "codex") { setCodexModel(model); return }
         if (agentId == "claude") { setClaudeModel(model); return }
+        val changed = stateFlow.value.agentModels[agentId] != model?.trim()?.ifBlank { null }
         val nextMod = stateFlow.value.agentModels.toMutableMap().apply {
             if (model.isNullOrBlank()) remove(agentId) else put(agentId, model.trim())
         }
+        val nextEff = if (changed) stateFlow.value.agentEfforts - agentId else stateFlow.value.agentEfforts
         edit {
             putString("agents.models", JSONObject().apply { nextMod.forEach { (k, v) -> put(k, v) } }.toString())
-            if (agentId == "antigravity" && stateFlow.value.agentModels[agentId] != model) remove("antigravity.effort")
+            putString("agents.efforts", JSONObject().apply { nextEff.forEach { (k, v) -> put(k, v) } }.toString())
+            if (agentId == "antigravity" && changed) remove("antigravity.effort")
         }
+    }
+
+    @Synchronized
+    fun setAgentEffort(agentId: String, effort: String?) {
+        val clean = effort?.trim()?.ifBlank { null }
+        stateFlow.value.agentProfile(agentId)?.let { profile ->
+            if (profile.effort != clean) {
+                publishAgentProfiles(listOf(profile.copy(effort = clean)), updating = true)
+            }
+            return
+        }
+        if (agentId == "codex") { setCodexEffort(clean); return }
+        if (agentId == "claude") { setClaudeEffort(clean); return }
+        if (agentId == "antigravity") { setAntigravityEffort(clean); return }
+        val nextEff = stateFlow.value.agentEfforts.toMutableMap().apply {
+            if (clean == null) remove(agentId) else put(agentId, clean)
+        }
+        edit { putString("agents.efforts", JSONObject().apply { nextEff.forEach { (k, v) -> put(k, v) } }.toString()) }
+    }
+
+    @Synchronized
+    fun setAgentMode(agentId: String, mode: String?) {
+        val clean = mode?.trim()?.ifBlank { null }
+        stateFlow.value.agentProfile(agentId)?.let { profile ->
+            if (profile.permissionMode != clean.orEmpty()) {
+                publishAgentProfiles(listOf(profile.copy(permissionMode = clean.orEmpty())), updating = true)
+            }
+            return
+        }
+        if (agentId == "antigravity") { setAntigravityPermissionMode(clean ?: "default"); return }
+        val nextModes = stateFlow.value.agentModes.toMutableMap().apply {
+            if (clean == null) remove(agentId) else put(agentId, clean)
+        }
+        edit { putString("agents.modes", JSONObject().apply { nextModes.forEach { (k, v) -> put(k, v) } }.toString()) }
+    }
+
+    @Synchronized
+    fun setAgentBypassPermissions(agentId: String, bypass: Boolean) {
+        stateFlow.value.agentProfile(agentId)?.let { profile ->
+            val targetMode = if (bypass) "bypass" else (if (profile.baseEngineId == "opencode2") "build" else "default")
+            publishAgentProfiles(listOf(profile.copy(permissionMode = targetMode)), updating = true)
+            return
+        }
+        if (agentId == "antigravity") { setAntigravityPermissionMode(if (bypass) "bypass" else "default"); return }
+        val next = if (bypass) stateFlow.value.agentBypassPermissions + agentId else stateFlow.value.agentBypassPermissions - agentId
+        edit { putStringSet("agents.bypassPermissions", next) }
     }
 
     fun providerApiKey(id: String): String? = prefs.getString(PROVIDER_SECRET_PREFIX + id, null)?.let(::decrypt)

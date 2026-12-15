@@ -110,9 +110,11 @@ fun UniversalAgentDetailScreen(
     val tint = agentTint(manifest.engineKind)
     val isAgy = manifest.engineKind.isAntigravityFamily
     val isPi = manifest.engineKind.isPiFamily
-    val selectedProviderId = settings.agentProviders[agentId]
+    val isOpenCode = manifest.engineKind.isOpenCodeFamily
+    val isOmp = manifest.engineKind.isOmpFamily
+    val selectedProviderId = settings.defaultProviderIdFor(manifest.engineKind)
     val selectedProvider = settings.provider(selectedProviderId)
-    val selectedModel = settings.agentModels[agentId] ?: ""
+    val selectedModel = settings.defaultModelFor(manifest.engineKind).orEmpty()
 
     var showAcceleration by remember { mutableStateOf(false) }
     var confirmUninstall by remember { mutableStateOf(false) }
@@ -161,7 +163,9 @@ fun UniversalAgentDetailScreen(
                 coroutineScope {
                     val statusDef = if (needStatusProbe) async { runCatching { app.conversations.hub.refreshStatuses(agentId) } } else null
                     val authDef = async { runCatching { app.conversations.hub.queryAuthStatus(agentId) }.getOrNull() }
-                    val modelsDef = if (isAgy) async { runCatching { app.conversations.hub.fetchAgyCatalog(forceRefresh = forceRefresh) }.getOrElse { emptyList() } } else null
+                    val modelsDef = if (isAgy || isPi || isOpenCode || isOmp) async {
+                        runCatching { app.conversations.hub.fetchAgentCatalog(agentId, forceRefresh = forceRefresh) }.getOrElse { emptyList() }
+                    } else null
                     val agentsDef = if (isAgy) async { runCatching { app.conversations.hub.agyAgents() }.getOrElse { emptyList() } } else null
                     val pluginsDef = if (isAgy) async { runCatching { app.conversations.hub.listAgyPlugins() }.getOrNull() } else null
                     val artifactsDef = if (isAgy) async { runCatching { app.conversations.hub.listAgyArtifacts() }.getOrNull() } else null
@@ -186,8 +190,8 @@ fun UniversalAgentDetailScreen(
                     if (nextAuth != null) app.conversations.hub.markAuthRefreshed(agentId, version)
 
                     if (nextAuth != null) authStatus = nextAuth
+                    if (nextModels.isNotEmpty()) agyModels = nextModels
                     if (isAgy) {
-                        if (nextModels.isNotEmpty()) agyModels = nextModels
                         if (nextAgents.isNotEmpty()) agyAgents = nextAgents
                         if (nextPlugins != null) agyPlugins = nextPlugins
                         if (nextArtifacts != null) agyArtifacts = nextArtifacts
@@ -941,7 +945,13 @@ fun UniversalAgentDetailScreen(
                             Column(Modifier.weight(1f)) {
                                 Text("默认服务商", style = SolTheme.typography.titleSmall, color = G.ink)
                                 Text(
-                                    selectedProvider?.let { "${it.name} · ${it.displayTypeBadge()}" } ?: if (isAgy) "Google 官方账号 / API Key" else "使用 Agent 自带配置",
+                                    selectedProvider?.let { "${it.name} · ${it.displayTypeBadge()}" } ?: when {
+                                        isAgy -> "Google 官方账号 / API Key"
+                                        isPi -> "Pi 官方 / 多服务商凭据"
+                                        isOpenCode -> "OpenCode 官方 / 多服务商凭据"
+                                        isOmp -> "OMP 官方 / 多服务商凭据"
+                                        else -> "使用 Agent 自带配置"
+                                    },
                                     style = SolTheme.typography.bodySmall,
                                     color = G.inkMuted,
                                 )
@@ -951,15 +961,21 @@ fun UniversalAgentDetailScreen(
                         GaliaisDropdownMenu(expanded = providerMenu, onDismissRequest = { providerMenu = false }, matchAnchorWidth = true) {
                             Column(Modifier.padding(horizontal = 6.dp, vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 GaliaisMenuRow(
-                                    title = if (isAgy) "Google 官方账号 / API Key" else "使用 Agent 自带配置",
-                                    selected = settings.agentProviders[agentId] == null,
+                                    title = when {
+                                        isAgy -> "Google 官方账号 / API Key"
+                                        isPi -> "Pi 官方 / 多服务商凭据"
+                                        isOpenCode -> "OpenCode 官方 / 多服务商凭据"
+                                        isOmp -> "OMP 官方 / 多服务商凭据"
+                                        else -> "使用 Agent 自带配置"
+                                    },
+                                    selected = selectedProviderId == null,
                                     onClick = { app.settings.setAgentProvider(agentId, null); providerMenu = false },
                                 )
                                 settings.allSelectableProviders().forEach { p ->
                                     GaliaisMenuRow(
                                         title = p.name,
                                         subtitle = p.displayTypeBadge(),
-                                        selected = settings.agentProviders[agentId] == p.id,
+                                        selected = selectedProviderId == p.id,
                                         onClick = { app.settings.setAgentProvider(agentId, p.id); providerMenu = false },
                                     )
                                 }
@@ -973,7 +989,7 @@ fun UniversalAgentDetailScreen(
                         }
                     }
                     Spacer(Modifier.height(10.dp))
-                    if (selectedProvider == null && isAgy && agyModels.isNotEmpty()) {
+                    if (selectedProvider == null && (isAgy || isPi || isOpenCode || isOmp) && agyModels.isNotEmpty()) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text("可用模型 · ${agyModels.size}", style = SolTheme.typography.labelMedium, color = G.success, modifier = Modifier.weight(1f))
                             CompactActionButton(text = "刷新", tonal = true, onClick = { refreshTick++ })
@@ -1038,6 +1054,52 @@ fun UniversalAgentDetailScreen(
                             app.settings.setAgentModel(agentId, modelDraft.ifBlank { null })
                             app.conversations.notify("已保存 ${manifest.name} 默认模型")
                         })
+                    }
+                    if (isPi || isOpenCode || isOmp) {
+                        Spacer(Modifier.height(12.dp))
+                        Hairline()
+                        Spacer(Modifier.height(10.dp))
+                        val curEffort = settings.defaultEffortFor(manifest.engineKind)
+                        val effortCandidates = selectedProvider?.reasoningEffortsFor(
+                            selectedModel.ifBlank { selectedProvider.models.firstOrNull().orEmpty() },
+                            extraCustomEfforts = settings.customReasoningEfforts,
+                        )?.ifEmpty { null } ?: if (isOpenCode) listOf("low", "medium", "high", "xhigh", "max")
+                            else listOf("off", "minimal", "low", "medium", "high", "xhigh", "max")
+                        Text("默认思考 / 推理强度", style = SolTheme.typography.titleSmall, color = G.ink)
+                        Spacer(Modifier.height(6.dp))
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            SelectableChip(text = "跟随默认", selected = curEffort == null, onClick = {
+                                app.settings.setAgentEffort(agentId, null)
+                            })
+                            effortCandidates.forEach { eff ->
+                                SelectableChip(text = effortLabel(eff), selected = curEffort == eff, onClick = {
+                                    app.settings.setAgentEffort(agentId, eff)
+                                })
+                            }
+                        }
+                        if (isOpenCode || isOmp) {
+                            Spacer(Modifier.height(10.dp))
+                            val curMode = settings.defaultModeFor(manifest.engineKind)
+                            val modeOptions = if (isOpenCode) listOf("build" to "构建模式", "plan" to "计划模式")
+                                else listOf("default" to "默认询问", "plan" to "计划模式")
+                            Text("默认会话模式", style = SolTheme.typography.titleSmall, color = G.ink)
+                            Spacer(Modifier.height(6.dp))
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                modeOptions.forEach { (mid, mlabel) ->
+                                    SelectableChip(text = mlabel, selected = curMode == mid, onClick = {
+                                        app.settings.setAgentMode(agentId, mid)
+                                    })
+                                }
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            val bypass = settings.defaultBypassPermissionsFor(manifest.engineKind)
+                            SettingsToggleRow(
+                                title = "默认自动允许权限（完全访问）",
+                                subtitle = if (isOpenCode) "启动时注入完全放行权限规则并自动通过 ACP 审批" else "启动时附带 --auto-approve 并自动通过 ACP 审批",
+                                checked = bypass,
+                                onCheckedChange = { app.settings.setAgentBypassPermissions(agentId, it) },
+                            )
+                        }
                     }
                 }
                 }

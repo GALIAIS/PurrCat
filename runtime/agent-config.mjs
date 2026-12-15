@@ -70,15 +70,94 @@ const SPECS = {
       ".agents/skills",
     ],
   },
+  omp: {
+    global: [
+      ".omp/agent/config.yml",
+      ".omp/agent/config.yaml",
+      ".omp/agent/models.yml",
+      ".omp/agent/models.yaml",
+      ".omp/agent/mcp.json",
+      ".omp/agent/settings.json",
+      ".omp/agent/AGENTS.md",
+      ".omp/agent/RULES.md",
+      ".omp/agent/SYSTEM.md",
+      ".omp/agent/SYSTEM_TEMPLATE.md",
+      ".omp/agent/APPEND_SYSTEM.md",
+    ],
+    project: [
+      ".omp/config.yml",
+      ".omp/config.yaml",
+      ".omp/models.yml",
+      ".omp/models.yaml",
+      ".omp/mcp.json",
+      "AGENTS.md",
+      ".omp/AGENTS.md",
+      ".omp/RULES.md",
+      ".omp/SYSTEM.md",
+      ".omp/SYSTEM_TEMPLATE.md",
+      ".omp/APPEND_SYSTEM.md",
+    ],
+    dirs: [
+      ".omp/agent/agents",
+      ".omp/agent/skills",
+      ".omp/agent/commands",
+      ".omp/agent/extensions",
+      ".omp/agent/hooks",
+      ".omp/agent/prompts",
+      ".omp/agent/themes",
+      ".omp/agents",
+      ".omp/skills",
+      ".omp/commands",
+      ".omp/extensions",
+      ".omp/hooks",
+      ".omp/prompts",
+      ".omp/themes",
+      ".agents/skills",
+    ],
+  },
+  opencode2: {
+    global: [
+      ".config/opencode/opencode.json",
+      ".config/opencode/opencode.jsonc",
+      ".config/opencode/AGENTS.md",
+    ],
+    project: [
+      "opencode.json",
+      "opencode.jsonc",
+      ".opencode/opencode.json",
+      ".opencode/opencode.jsonc",
+      "AGENTS.md",
+    ],
+    dirs: [
+      ".config/opencode/agents",
+      ".config/opencode/commands",
+      ".config/opencode/skills",
+      ".config/opencode/plugins",
+      ".opencode/agents",
+      ".opencode/commands",
+      ".opencode/skills",
+      ".opencode/plugins",
+      ".agents/skills",
+    ],
+  },
 };
 
-function resolveAgentSpecId(agentId) {
+const AGENT_ID_ALIASES = {opencode: "opencode2"};
+
+function canonicalAgentId(agentId) {
   const id = String(agentId || "").trim();
+  return AGENT_ID_ALIASES[id] || id;
+}
+
+function resolveAgentSpecId(agentId) {
+  const id = canonicalAgentId(agentId);
   if (SPECS[id]) return id;
   if (id.startsWith("cx_")) return "codex";
   if (id.startsWith("cc_") || id.startsWith("cl_")) return "claude";
   if (id.startsWith("ag_")) return "antigravity";
   if (id.startsWith("pi_")) return "pi";
+  if (id.startsWith("oc_")) return "opencode2";
+  if (id.startsWith("omp_")) return "omp";
   return id;
 }
 const MAX_BYTES = 1024 * 1024;
@@ -147,10 +226,41 @@ async function runningInstance(prefix, codex) {
   const {mtimeNs, ino} = marker.stat;
   return {started:Number(marker.stat.mtimeMs), generation:digest([prefix, pid, ino, mtimeNs].join(":"))};
 }
+function stripJsonc(text) {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    const next = text[i + 1];
+    if (inString) {
+      out += ch;
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === "\"") inString = false;
+      continue;
+    }
+    if (ch === "\"") {
+      inString = true;
+      out += ch;
+    } else if (ch === "/" && next === "/") {
+      i += 1;
+      while (i + 1 < text.length && text[i + 1] !== "\n") i += 1;
+    } else if (ch === "/" && next === "*") {
+      i += 1;
+      while (i + 1 < text.length && !(text[i] === "*" && text[i + 1] === "/")) i += 1;
+      i += 1;
+    } else {
+      out += ch;
+    }
+  }
+  return out.replace(/,\s*([}\]])/g, "$1");
+}
+
 const formatOf = file => file.endsWith(".toml") ? "toml" : file.endsWith(".json") ? "json" : "text";
 const pointer = keys => "/" + keys.map(k => k.replace(/~/g, "~0").replace(/\//g, "~1")).join("/");
 function parse(content, format) {
-  const data = format === "toml" ? toml.parse(content) : JSON.parse(content);
+  const data = format === "toml" ? toml.parse(content) : JSON.parse(stripJsonc(content));
   if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("配置根节点必须为对象");
   return data;
 }
@@ -242,11 +352,12 @@ export function createAgentConfigStore(home, {
 
   async function location(params, scope) {
     const id = String(params.agentId || "");
+    const canonicalId = canonicalAgentId(id);
     const engine = resolveAgentSpecId(id);
-    if (!Object.hasOwn(SPECS, engine) || (id !== engine && !/^(cx|cc|cl|ag|pi)_[a-z0-9_-]{1,29}$/.test(id))) {
+    if (!Object.hasOwn(SPECS, engine) || (canonicalId !== engine && !/^(cx|cc|cl|ag|pi|oc|omp)_[a-z0-9_-]{1,29}$/.test(canonicalId))) {
       throw new Error("无效的 Agent");
     }
-    if (scope === "project" || id === engine) {
+    if (scope === "project" || canonicalId === engine) {
       const base = scope === "project" ? await resolveSafeHomePath(params.cwd, {allowedRoot: home}) : home;
       return {base, locate: name => path.join(base, name)};
     }
@@ -256,6 +367,7 @@ export function createAgentConfigStore(home, {
     const roots = [
       [".codex", profile.codexHome], [".claude", profile.claudeConfigDir],
       [".claude.json", profile.claudeJsonFile], [".pi/agent", profile.piAgentDir],
+      [".config/opencode", profile.openCodeConfigDir], [".omp/agent", profile.ompAgentDir],
       [".gemini", profile.geminiDir],
     ];
     return {base, locate(name) {
@@ -266,7 +378,7 @@ export function createAgentConfigStore(home, {
 
   // Return digests and enabled server names only. Never return file bodies or credentials.
   async function revision(params, captureSignal) {
-    const id = String(params.agentId || "");
+    const id = canonicalAgentId(params.agentId);
     const engine = resolveAgentSpecId(id);
     const global = await location(params, "global");
     const spec = SPECS[engine];
@@ -313,7 +425,11 @@ export function createAgentConfigStore(home, {
         const newer = started > 0 && Number(stat.mtimeMs) > started;
         const isCodex = name === ".codex/config.toml";
         const isClaude = name === ".mcp.json";
-        if ((isCodex || isClaude) && stat.size <= MAX_BYTES) {
+        const isStandaloneMcp = name === ".pi/agent/mcp.json" || name === ".pi/mcp.json"
+          || name === ".omp/agent/mcp.json" || name === ".omp/mcp.json"
+          || name === ".gemini/config/mcp_config.json";
+        const isOpenCodeCfg = engine === "opencode2" && /(?:^|\/)opencode\.jsonc?$/i.test(name);
+        if ((isCodex || isClaude || isStandaloneMcp || isOpenCodeCfg) && stat.size <= MAX_BYTES) {
           const content = (await readChecked(file, stat)).toString("utf8");
           let data;
           try { data = parse(content, formatOf(name)); } catch { /* Track malformed files as text. */ }
@@ -330,8 +446,10 @@ export function createAgentConfigStore(home, {
               }
               if (!Object.keys(data.model_providers).length) delete data.model_providers;
             }
-            const definitions = isCodex ? data.mcp_servers : data.mcpServers;
-            if (definitions && Object.keys(definitions).length) {
+            const definitions = isCodex ? data.mcp_servers
+              : isOpenCodeCfg ? (data.mcp?.servers || data.mcp)
+                : data.mcpServers;
+            if (definitions && typeof definitions === "object" && Object.keys(definitions).length) {
               mcp.push([file, digest(encode(definitions))]);
               for (const [server, value] of Object.entries(definitions)) {
                 if (claude?.disabled.has(server) || value?.enabled === false || value?.disabled === true) servers.delete(server);
@@ -339,8 +457,9 @@ export function createAgentConfigStore(home, {
               }
               newerSkills ||= newer && !generated;
             }
-            if (isClaude) continue;
-            delete data.mcp_servers;
+            if (isClaude || isStandaloneMcp) continue;
+            if (isCodex) delete data.mcp_servers;
+            if (isOpenCodeCfg) delete data.mcp;
             if (Object.keys(data).length) {
               startup.push([file, digest(encode(data))]);
               newerConfig ||= newer && !generated;
@@ -418,7 +537,7 @@ export function createAgentConfigStore(home, {
   async function target(params) {
     const specId = resolveAgentSpecId(params.agentId);
     const spec = SPECS[specId];
-    if (!spec) throw new Error("仅支持 Codex、Claude Code、Antigravity 和 Pi 配置");
+    if (!spec) throw new Error("仅支持 Codex、Claude Code、Antigravity、Pi、OMP 和 OpenCode 配置");
     const scope = params.scope === "project" ? "project" : "global";
     const {base, locate} = await location(params, scope);
     if (!(await fs.stat(base)).isDirectory()) throw new Error("项目目录不存在");
@@ -427,7 +546,7 @@ export function createAgentConfigStore(home, {
     if (!spec[scope].includes(relative) && !spec.dirs.some(dir => relative.startsWith(dir + "/"))) throw new Error("请选择此 Agent 的配置文件、规则、命令、扩展或子代理目录");
     const isHookScript = (relative.startsWith(".claude/hooks/") || relative.startsWith(".codex/hooks/") || relative.startsWith(".agents/hooks/")) && /\.(sh|mjs|js|cjs|py)$/i.test(relative);
     const isPiExtension = (relative.startsWith(".pi/agent/extensions/") || relative.startsWith(".pi/extensions/")) && /\.(ts|tsx|mjs|js|cjs)$/i.test(relative);
-    if (!isHookScript && !isPiExtension && !/\.(json|toml|md|rules|yaml|yml)$/i.test(relative)) throw new Error("不支持的配置文件类型");
+    if (!isHookScript && !isPiExtension && !/\.(json|jsonc|toml|md|rules|yaml|yml)$/i.test(relative)) throw new Error("不支持的配置文件类型");
     const file = await resolveSafeHomePath(locate(relative), {allowedRoot: base, allowMissing: true});
     // Do not let a symlink change which configuration the user is editing.
     if (file !== locate(relative)) throw new Error("配置文件是符号链接，请直接编辑其实际路径");
@@ -525,9 +644,9 @@ export function createAgentConfigStore(home, {
           const relative = `${dir}/${entry.name}`;
           if (entry.isDirectory()) await walk(relative, depth + 1);
           else if (
-            /\.(json|toml|md|rules|yaml|yml)$/i.test(entry.name) ||
-            (dir.endsWith("/hooks") && /\.(sh|mjs|js|cjs|py)$/i.test(entry.name)) ||
-            (dir.endsWith("/extensions") && /\.(ts|tsx|mjs|js|cjs)$/i.test(entry.name))
+            /\.(json|jsonc|toml|md|rules|yaml|yml)$/i.test(entry.name) ||
+            (dir.endsWith("/hooks") && /\.(sh|mjs|js|cjs|py|ts)$/i.test(entry.name)) ||
+            ((dir.endsWith("/extensions") || dir.endsWith("/plugins")) && /\.(ts|tsx|mjs|js|cjs)$/i.test(entry.name))
           ) names.add(relative);
           if (names.size >= 300) break;
         }
@@ -545,7 +664,7 @@ export function createAgentConfigStore(home, {
     async validate(params) {
       const t = await target(params);
       check(params.content, t.format);
-      return {ok: true, ...describe(params.content, t.format, params.agentId, t.relative)};
+      return {ok: true, ...describe(params.content, t.format, resolveAgentSpecId(params.agentId), t.relative)};
     },
     async editField(params) {
       const t = await target(params);
@@ -567,7 +686,7 @@ export function createAgentConfigStore(home, {
         : t.format === "toml" ? toml.parse(`value = ${params.value}`).value : JSON.parse(params.value);
       const content = t.format === "toml" ? toml.stringify(obj) : JSON.stringify(obj, null, 2) + "\n";
       check(content, t.format);
-      return {content, ...describe(content, t.format, params.agentId, t.relative)};
+      return {content, ...describe(content, t.format, resolveAgentSpecId(params.agentId), t.relative)};
     },
     async write(params, restore = false) {
       const t = await target(params);

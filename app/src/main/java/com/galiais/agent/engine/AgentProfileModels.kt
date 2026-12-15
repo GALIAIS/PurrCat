@@ -17,7 +17,7 @@ internal fun nativeProfileMuxChannel(id: String): String? {
     return if (id.startsWith("cx_")) "codex:$id" else "claude:$id"
 }
 
-private val BASE_AGENT_IDS = setOf("codex", "claude", "antigravity", "pi")
+private val BASE_AGENT_IDS = setOf("codex", "claude", "antigravity", "pi", "opencode2", "omp")
 
 /** 克隆分身创建时按维度勾选的拷贝策略（默认全独立深拷贝，绝不反向污染基准三 Agent）。 */
 @Immutable
@@ -163,6 +163,8 @@ data class AgentProfile(
                 "claude" -> id.startsWith("cc_") || id.startsWith("cl_")
                 "antigravity" -> id.startsWith("ag_")
                 "pi" -> id.startsWith("pi_")
+                "opencode2" -> id.startsWith("oc_")
+                "omp" -> id.startsWith("omp_")
                 else -> false
             }
 
@@ -171,6 +173,8 @@ data class AgentProfile(
                 "codex" -> "cx"
                 "claude" -> "cc"
                 "pi" -> "pi"
+                "opencode2" -> "oc"
+                "omp" -> "omp"
                 else -> "ag"
             }
             val rand = UUID.randomUUID().toString().replace("-", "").take(8)
@@ -188,6 +192,8 @@ data class AgentProfile(
             "claude" -> "Claude Code"
             "antigravity" -> "Antigravity"
             "pi" -> "Pi"
+            "opencode2" -> "OpenCode"
+            "omp" -> "OMP"
             else -> baseId
         }
 

@@ -43,6 +43,13 @@ NODE = {
     "tools/test-ci-components.mjs": "CI_COMPONENTS_TESTS_PASSED",
     "tools/test-web-search-proxy.mjs": "web-search-proxy: ok",
     "tools/test-web-fetch-proxy.mjs": "web-fetch-proxy: ok",
+    "tools/test-agent-hub-configure.mjs": "AGENT_HUB_CONFIGURE_TESTS_PASSED",
+    "tools/test-tool-details.mjs": "TOOL_DETAILS_TESTS_PASSED",
+    "tools/test-live-context-usage.mjs": "LIVE_CONTEXT_USAGE_TESTS_PASSED",
+    "tools/test-subagent-all-agents.mjs": "PASS: test-subagent-all-agents.mjs (Antigravity + Claude + OpenCode + OMP + packaging checks)",
+    "tools/test-provider-model-catalog.mjs": "PROVIDER_MODEL_CATALOG_TESTS_PASSED",
+    "tools/test-unified-gateway-models.mjs": "UNIFIED_GATEWAY_MODELS_TESTS_PASSED",
+    "tools/test-resource-projection.mjs": "resource-projection: ok",
 }
 SELF_TESTS = {"tools/test-agent-config.mjs", "tools/test-super-agent-maintenance.mjs", "tools/test-super-agent-worktrees.mjs",
               "tools/test-claude-turn-lifecycle.mjs", "tools/test-provider-parameters.mjs",

@@ -526,12 +526,11 @@ internal fun UniversalAgentEcosystemSection(
                     checked = piSettings.autoRetry,
                     onCheckedChange = { patchPi("autoRetry" to it) },
                 )
-                SettingsToggleRow(
-                    title = "JS Codemode 工具编排",
-                    subtitle = "允许 Pi 通过脚本组合调用多个 MCP 工具，减少上下文占用",
-                    checked = piSettings.codemode == "on",
-                    onCheckedChange = { patchPi("codemode" to if (it) "on" else "off") },
-                )
+                AgentOptionChips(
+                    "JS Codemode 工具模式",
+                    listOf("on" to "混合（直调 + 脚本）", "only" to "仅脚本编排"),
+                    if (piSettings.codemode == "only") "only" else "on",
+                ) { v -> if (v != null) patchPi("codemode" to v) }
                 SettingsToggleRow(
                     title = "启用技能斜杠指令",
                     subtitle = "将已发现的 SKILL.md 自动暴露为 /skill 快捷指令",

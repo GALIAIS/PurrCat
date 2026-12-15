@@ -52,7 +52,7 @@ private val settingsSearchCatalog = listOf(
         "island", "dynamic", "live", "update", "capsule", "灵动岛", "超级岛", "流体云", "原子岛", "实况通知", "焦点通知", "胶囊", "悬浮", "Now Bar", "Flyme", "HyperOS", "ColorOS", "OriginOS",
     )),
     SettingsSearchEntry("settings/agents", "Agent 管理", "模型与 Agent", listOf(
-        "agent", "智能体", "安装", "更新", "Codex", "Claude Code", "Gemini", "Antigravity", "模型", "默认",
+        "agent", "智能体", "安装", "更新", "Codex", "Claude Code", "Gemini", "Antigravity", "Pi", "OpenCode", "OMP", "oh-my-pi", "网页搜索", "web search", "模型", "默认",
     )),
     SettingsSearchEntry("settings/remote", "连接电脑桌面端", "模型与 Agent", listOf(
         "桌面", "电脑", "远连", "扫码", "二维码", "QR", "remote", "CCR", "WebSocket", "Codex", "Claude", "Antigravity", "同账号",
@@ -73,7 +73,7 @@ private val settingsSearchCatalog = listOf(
         "superagent", "orchestration", "worker", "多智能体", "并行", "任务", "委派", "协作", "编排",
     )),
     SettingsSearchEntry("settings/clones", "Agent 克隆分身", "模型与 Agent", listOf(
-        "clone", "profile", "克隆", "分身", "隔离", "套装", "跨环境会话", "复制会话", "Codex", "Claude", "Antigravity", "沙箱",
+        "clone", "profile", "克隆", "分身", "隔离", "套装", "跨环境会话", "复制会话", "Codex", "Claude", "Antigravity", "Pi", "OpenCode", "OMP", "沙箱",
     )),
     SettingsSearchEntry("settings/linux-envs", LINUX_MANAGEMENT_TITLE, "协作与环境", listOf(
         "linux", "distro", "发行版", "环境配方", "存储空间", "Ubuntu", "Debian", "Alpine", "musl", "Arch", "Fedora", "Kali", "openSUSE", "Void",
@@ -169,7 +169,7 @@ fun SettingsScreen(app: GaliaisApplication, modifier: Modifier, onNavigate: (Str
     val searchScrollState = rememberScrollState()
 
     val installedAgents = remember(hubStatuses) {
-        AgentCatalog.all().filter { it.preinstalled || hubStatuses[it.id]?.installed == true }
+        AgentCatalog.baseOnly().filter { it.preinstalled || hubStatuses[it.id]?.installed == true }
     }
     val agentsSummary = remember(installedAgents) {
         buildString {

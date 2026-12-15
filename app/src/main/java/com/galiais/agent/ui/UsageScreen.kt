@@ -239,12 +239,18 @@ private fun fmtDurationMs(ms: Int): String = when {
 
 private fun fmtRatePct(pct: Double): String = String.format(Locale.US, "%.1f%%", pct.coerceIn(0.0, 100.0))
 
-private fun displayAgentName(agentId: String): String = when (agentId.lowercase()) {
-    "codex" -> "Codex"
-    "claude" -> "Claude Code"
-    "antigravity" -> "Antigravity"
-    "gateway" -> "本地网关"
-    else -> agentId.ifBlank { "未知引擎" }
+private fun displayAgentName(agentId: String): String {
+    val lower = agentId.lowercase()
+    return when (lower) {
+        "codex" -> "Codex"
+        "claude" -> "Claude Code"
+        "antigravity" -> "Antigravity"
+        "pi" -> "Pi"
+        "opencode2", "opencode" -> "OpenCode"
+        "omp" -> "OMP"
+        "gateway" -> "本地网关"
+        else -> com.galiais.agent.engine.AgentCatalog.find(agentId)?.name ?: agentId.ifBlank { "未知引擎" }
+    }
 }
 
 private fun parseUsageTotals(o: JSONObject?): UsageTotals {

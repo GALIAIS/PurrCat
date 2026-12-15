@@ -639,6 +639,8 @@ internal fun ToolCallDetails(item: TimelineItem.ToolCall, meta: ToolCallMeta) {
     }
     val input = item.input.takeUnless { it.isBlank() || it.trim() in setOf("{}", "null") }
     val output = item.result?.takeIf { it.isNotBlank() }
+    val script = remember(item.name, item.input, item.kind) { orchestrationScript(item.name, item.input, item.kind) }
+    val childCalls = remember(item.result) { orchestrationChildCalls(item.result) }
     var viewingInput by rememberSaveable(item.id) { mutableStateOf<Boolean?>(null) }
     var inputTreeMode by rememberSaveable(item.id) { mutableStateOf(false) }
     var outputTreeMode by rememberSaveable(item.id) { mutableStateOf(false) }
@@ -657,6 +659,9 @@ internal fun ToolCallDetails(item: TimelineItem.ToolCall, meta: ToolCallMeta) {
     val inputNotice by rememberRetainedBackgroundValue<String?>(null, item.id, input) {
         input?.let { buildTruncationNotice(it, 12_000) }
     }
+    val scriptNotice by rememberRetainedBackgroundValue<String?>(null, item.id, script?.code) {
+        script?.code?.let { buildTruncationNotice(it, 12_000) }
+    }
     val outputNotice by rememberRetainedBackgroundValue<String?>(null, item.id, output) {
         output?.let { buildTruncationNotice(it, 24_000) }
     }
@@ -667,7 +672,41 @@ internal fun ToolCallDetails(item: TimelineItem.ToolCall, meta: ToolCallMeta) {
             if (hits.isNotEmpty()) GrepHitsVisualCard(hits)
             if (entries.isNotEmpty() && hits.isEmpty()) DirectoryTreeVisualCard(entries)
         }
-        if (input != null) {
+        if (script != null) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("编排脚本", style = SolTheme.typography.labelSmall, color = G.inkMuted, modifier = Modifier.weight(1f))
+                TagPill(script.language, fg = G.accent, bg = G.accentContainer)
+            }
+            Box(Modifier.fillMaxWidth().heightIn(max = 220.dp).verticalScroll(rememberScrollState()).testTag("tool-input-${item.id}")) {
+                CodeBlock(
+                    script.code.take(12_000), script.language,
+                    copyText = script.code,
+                    truncationNotice = scriptNotice,
+                    onViewFull = { viewingInput = true },
+                )
+            }
+            if (childCalls.isNotEmpty()) {
+                Text("子工具调用（${childCalls.size}）", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+                childCalls.forEach { child ->
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TagPill(
+                            child.status.ifBlank { "completed" },
+                            fg = when (child.status.lowercase()) {
+                                "failed", "error" -> G.danger
+                                "running", "pending", "in_progress" -> G.warning
+                                else -> G.success
+                            },
+                            bg = when (child.status.lowercase()) {
+                                "failed", "error" -> G.dangerTint
+                                "running", "pending", "in_progress" -> G.warningTint
+                                else -> G.successTint
+                            },
+                        )
+                        Text(child.name, style = SolTheme.typography.labelSmall, fontFamily = Mono, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    }
+                }
+            }
+        } else if (input != null) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text("参数", style = SolTheme.typography.labelSmall, color = G.inkMuted, modifier = Modifier.weight(1f))
                 if (inputIsJson) {
@@ -713,7 +752,7 @@ internal fun ToolCallDetails(item: TimelineItem.ToolCall, meta: ToolCallMeta) {
         }
     }
     val fullText = when (viewingInput) {
-        true -> input
+        true -> script?.code ?: input
         false -> output
         null -> null
     }
@@ -797,6 +836,7 @@ internal enum class ToolCallKind {
     IMAGE,
     MOBILE,
     MCP,
+    ORCHESTRATION,
     GENERIC,
 }
 
@@ -839,6 +879,7 @@ internal fun toolKindIcon(kind: ToolCallKind): ImageVector = when (kind) {
     ToolCallKind.IMAGE -> GaliaisIcons.Image
     ToolCallKind.MOBILE -> GaliaisIcons.Smartphone
     ToolCallKind.MCP -> GaliaisIcons.Plug
+    ToolCallKind.ORCHESTRATION -> GaliaisIcons.Code
     ToolCallKind.GENERIC -> GaliaisIcons.Wrench
 }
 
@@ -926,6 +967,9 @@ internal fun describeToolCall(rawName: String, input: String, kindHint: String? 
         obj?.optString(k)?.takeIf { it.isNotBlank() }
     }
     val plainFallback = input.take(256).trim().takeIf { it.isNotEmpty() && !it.startsWith("{") && !it.startsWith("[") }?.lineSequence()?.firstOrNull()?.take(80)
+    orchestrationScript(cleanName, input, kindHint)?.let { script ->
+        return ToolCallMeta("工具编排", script.summary, "accent", ToolCallKind.ORCHESTRATION)
+    }
     val strippedSubject = cleanName.replace(TOOL_ACTION_PREFIX_RE, "").trim().ifBlank { cleanName }
     fun pathSummary(): String {
         val fromInput = str("file_path", "path", "Path", "TargetFile", "file", "target_file", "notebook_path")
@@ -1041,11 +1085,11 @@ internal fun describeToolCall(rawName: String, input: String, kindHint: String? 
     return when {
         lower == "read" || lower == "cat" || lower.startsWith("file ") || lower.startsWith("read ") || lower.startsWith("view ") || lower.contains("read_file") || lower.contains("read_many") || lower.contains("view_file") || lower.contains("open_file") || lower.contains("get_file") || name.startsWith("读取") ->
             ToolCallMeta("读取文件", pathSummary(), "codex", ToolCallKind.READ_FILE, imagePath())
-        lower == "ls" || lower == "tree" || lower.startsWith("list ") || lower.contains("list_dir") || lower.contains("list_files") || lower.contains("directory") || name.startsWith("列出") ->
+        lower == "ls" || lower == "list" || lower == "tree" || lower.startsWith("list ") || lower.contains("list_dir") || lower.contains("list_files") || lower.contains("directory") || name.startsWith("列出") ->
             ToolCallMeta("浏览目录", str("path", "dir", "directory", "dir_path", "DirectoryPath") ?: strippedSubject, "codex", ToolCallKind.LIST_DIR)
         lower.contains("delete_file") || lower.contains("remove_file") || lower.startsWith("delete ") ->
             ToolCallMeta("删除文件", pathSummary(), "warning", ToolCallKind.DELETE_FILE)
-        lower == "edit" || lower == "write" || lower == "multiedit" || lower.startsWith("edit ") || lower.startsWith("write ") || lower.contains("edit_file") || lower.contains("write_file") || lower.contains("create_file") || lower.contains("replace") || lower.contains("patch") || lower.contains("notebookedit") ->
+        lower == "edit" || lower == "write" || lower == "multiedit" || lower == "ast_edit" || lower == "notebook" || lower.startsWith("edit ") || lower.startsWith("write ") || lower.contains("edit_file") || lower.contains("write_file") || lower.contains("create_file") || lower.contains("replace") || lower.contains("patch") || lower.contains("notebookedit") ->
             ToolCallMeta("编辑文件", pathSummary(), "codex", ToolCallKind.EDIT_FILE)
         lower == "toolsearch" || lower == "tool_search" ->
             ToolCallMeta("加载工具", str("query", "name") ?: plainFallback ?: "按需发现工具", "accent", ToolCallKind.GENERIC)
@@ -1053,8 +1097,8 @@ internal fun describeToolCall(rawName: String, input: String, kindHint: String? 
             ToolCallMeta("子代理交接", str("summary", "reason", "agentId") ?: plainFallback ?: cleanName, "claude", ToolCallKind.SUBAGENT)
         lower == "artifact" ->
             ToolCallMeta("生成产物", str("title", "name", "id", "path") ?: plainFallback ?: cleanName, "claude", ToolCallKind.PLAN_TODO)
-        lower == "enterplanmode" || lower == "exitplanmode" ->
-            ToolCallMeta("计划模式", if (lower == "enterplanmode") "进入计划模式" else "提交方案审核", "accent", ToolCallKind.PLAN_TODO)
+        lower == "enterplanmode" || lower == "exitplanmode" || lower == "enter_plan_mode" || lower == "exit_plan_mode" ->
+            ToolCallMeta("计划模式", if (lower.startsWith("enter")) "进入计划模式" else "提交方案审核", "accent", ToolCallKind.PLAN_TODO)
         lower == "enterworktree" || lower == "exitworktree" ->
             ToolCallMeta("工作树", str("name", "branch", "path") ?: if (lower == "enterworktree") "创建隔离工作树" else "退出工作树", "codex", ToolCallKind.LIST_DIR)
         lower == "lsp" ->
@@ -1073,13 +1117,17 @@ internal fun describeToolCall(rawName: String, input: String, kindHint: String? 
             ToolCallMeta("后台任务", str("Action", "action", "TaskId") ?: plainFallback ?: cleanName, "codex", ToolCallKind.TERMINAL)
         lower == "send_message" ->
             ToolCallMeta("代理通信", str("Recipient", "recipient", "Message", "message") ?: plainFallback ?: cleanName, "claude", ToolCallKind.SUBAGENT)
-        lower == "ask_question" || lower == "askuserquestion" ->
-            ToolCallMeta("向用户提问", str("question", "header") ?: plainFallback ?: "等待用户确认", "accent", ToolCallKind.GENERIC)
+        lower == "ask_question" || lower == "askuserquestion" || lower == "question" || lower == "ask" ->
+            ToolCallMeta("向用户提问", str("question", "header", "prompt") ?: plainFallback ?: "等待用户确认", "accent", ToolCallKind.GENERIC)
+        lower == "batch" ->
+            ToolCallMeta("批量调用", str("description") ?: plainFallback ?: "并行执行多工具", "accent", ToolCallKind.GENERIC)
+        lower == "calc" ->
+            ToolCallMeta("表达式计算", str("expression", "expr") ?: plainFallback ?: cleanName, "accent", ToolCallKind.GENERIC)
         lower == "websearch" || lower.contains("web_search") || lower.contains("search_web") || lower.contains("google_search") || name == "网页搜索" ->
             ToolCallMeta("网页搜索", str("query", "q") ?: plainFallback ?: cleanName, "claude", ToolCallKind.WEB_SEARCH)
         lower == "webfetch" || lower.contains("web_fetch") || lower.contains("fetch") || lower.contains("read_url") || lower.contains("browser") ->
             ToolCallMeta("网页读取", str("url", "uri") ?: plainFallback ?: cleanName, "claude", ToolCallKind.WEB_FETCH)
-        lower == "grep" || lower == "rg" || (lower.contains("search") && !lower.contains("web")) ->
+        lower == "grep" || lower == "rg" || lower == "ast_grep" || (lower.contains("search") && !lower.contains("web")) ->
             ToolCallMeta("搜索代码", str("pattern", "query", "Query", "regex") ?: plainFallback ?: strippedSubject, "accent", ToolCallKind.SEARCH_CODE)
         lower == "glob" || lower.contains("find") ->
             ToolCallMeta("查找文件", str("pattern", "path", "glob") ?: plainFallback ?: strippedSubject, "accent", ToolCallKind.FIND_FILES)

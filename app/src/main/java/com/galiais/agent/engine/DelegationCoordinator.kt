@@ -95,6 +95,7 @@ internal data class DelegationLaunchConfig(
     val collaborationMode: String? = null,
     val webSearch: String? = null,
     val inheritConfiguration: Boolean = false,
+    val bypassPermissions: Boolean = false,
 )
 
 @Immutable
@@ -177,7 +178,7 @@ internal fun isParentInFullAccessMode(
     "codex" -> (parentState.approvalPolicy ?: settings.approvalPolicy) == "never"
     "claude" -> parentState.permissionMode == "bypassPermissions"
     "antigravity" -> parentState.permissionMode == "bypass"
-    else -> parentState.permissionMode == "bypass"
+    else -> parentState.bypassPermissions || parentState.permissionMode == "bypass"
 }
 
 /**
@@ -236,10 +237,10 @@ internal fun resolveDelegationProviderId(
     }?.id
 }
 
-internal fun CustomProvider.supportsDelegationAgent(agentId: String): Boolean = when (AgentCatalog.baseEngineOf(agentId)) {
+internal fun CustomProvider.supportsDelegationAgent(agentId: String): Boolean = when (val base = AgentCatalog.baseEngineOf(agentId)) {
     "codex" -> protocol in setOf(ProviderProtocol.OPENAI_RESPONSES, ProviderProtocol.OPENAI_CHAT)
     "claude" -> protocol in setOf(ProviderProtocol.ANTHROPIC_MESSAGES, ProviderProtocol.OPENAI_CHAT, ProviderProtocol.OPENAI_RESPONSES)
-    else -> AgentCatalog.find(agentId)?.providerBridge != null
+    else -> AgentCatalog.find(base)?.providerBridge != null
 }
 
 /**
@@ -294,34 +295,41 @@ internal fun resolveDelegationLaunchConfig(
     val useTargetModelDefaults = !sameProvider &&
         provider == (settings.defaultProviderIdFor(target) ?: "") && model == settings.defaultModelFor(target)
     val effort = normalizeDelegationEffort(explicitEffort, allowedCustomEfforts) ?: defaultEffort
-        ?: if (matchesParentModel) parentState.effort else if (useTargetModelDefaults) when (target.id) {
-            "codex" -> settings.codexEffort
-            "claude" -> settings.claudeEffort
-            "antigravity" -> settings.antigravityEffort
-            else -> null
-        } else null
+        ?: if (matchesParentModel) parentState.effort else if (useTargetModelDefaults) settings.defaultEffortFor(target) else null
     val resolvedServiceTier = if (!target.isCodexFamily) null else {
         normalizeDelegationServiceTier(explicitServiceTier, allowedCustomTiers)
             ?: defaultTier
             ?: if (matchesParentModel) parentState.serviceTier
             else settings.codexServiceTier.takeIf { useTargetModelDefaults }
     }
+    val targetBase = target.baseEngineId
+    val parentFullAccess = isParentInFullAccessMode(from, parentState, settings)
     val permissionMode = when {
-        sameEngineAsParent -> when (target.id) {
+        sameEngineAsParent -> when (targetBase) {
             "codex" -> parentState?.approvalPolicy ?: settings.approvalPolicy
             "claude" -> when (val mode = parentState?.permissionMode ?: "default") {
                 "bypassPermissions" -> if (resolvedCwd in settings.trustedProjects) mode else "default"
                 "auto" -> if (provider.isNullOrEmpty() && matchesParentModel) mode else "default"
                 else -> mode
             }
+            "opencode2" -> parentState?.permissionMode ?: "build"
             else -> parentState?.permissionMode ?: "default"
         }
-        isParentInFullAccessMode(from, parentState, settings) -> when (target.id) {
+        parentFullAccess -> when (targetBase) {
             "codex" -> "never"
             "claude" -> if (resolvedCwd in settings.trustedProjects) "bypassPermissions" else "default"
             else -> "bypass"
         }
-        else -> if (target == EngineKind.CODEX) "on-request" else "default"
+        else -> when (targetBase) {
+            "codex" -> "on-request"
+            "opencode2" -> "build"
+            else -> "default"
+        }
+    }
+    val resolvedBypass = when {
+        sameEngineAsParent && targetBase !in setOf("codex", "claude") -> parentState?.bypassPermissions == true || permissionMode == "bypass"
+        parentFullAccess && targetBase !in setOf("codex", "claude") -> true
+        else -> permissionMode == "bypass"
     }
     return DelegationLaunchConfig(
         target = target,
@@ -330,21 +338,22 @@ internal fun resolveDelegationLaunchConfig(
         effort = effort,
         permissionMode = permissionMode,
         inheritsParent = matchesParentModel && effort == parentState.effort && (!target.isCodexFamily || resolvedServiceTier == parentState.serviceTier),
-        approvalsReviewer = if (sameEngineAsParent && target == EngineKind.CODEX) parentState?.approvalsReviewer ?: settings.approvalsReviewer else "user",
+        approvalsReviewer = if (sameEngineAsParent && target.isCodexFamily) parentState?.approvalsReviewer ?: settings.approvalsReviewer else "user",
         reasoningSummary = (if (sameEngineAsParent) parentState?.reasoningSummary else null)
             ?: settings.defaultReasoningSummaryFor(target),
         serviceTier = resolvedServiceTier,
-        fastMode = if (target != EngineKind.CLAUDE) null else if (matchesParentModel) parentState.fastMode
+        fastMode = if (!target.isClaudeFamily) null else if (matchesParentModel) parentState.fastMode
             else settings.claudeFastMode.takeIf { useTargetModelDefaults },
-        collaborationMode = if (target == EngineKind.CODEX) (if (sameEngineAsParent) parentState?.collaborationMode else null)
+        collaborationMode = if (target.isCodexFamily) (if (sameEngineAsParent) parentState?.collaborationMode else null)
             ?: settings.codexCollaborationMode else null,
-        webSearch = when (target) {
-            EngineKind.CODEX -> (if (sameEngineAsParent) parentState?.webSearch else null) ?: settings.codexWebSearch
-            EngineKind.CLAUDE -> (if (sameEngineAsParent) parentState?.webSearch else null) ?: settings.claudeWebSearch
+        webSearch = when (targetBase) {
+            "codex" -> (if (sameEngineAsParent) parentState?.webSearch else null) ?: settings.codexWebSearch
+            "claude" -> (if (sameEngineAsParent) parentState?.webSearch else null) ?: settings.claudeWebSearch
             else -> null
         },
         // 已解析的 null 也是快照的一部分，创建时不能再次混入后来改变的全局默认。
         inheritConfiguration = true,
+        bypassPermissions = resolvedBypass,
     )
 }
 
@@ -1259,6 +1268,7 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
                 fastMode = launch.fastMode,
                 collaborationMode = launch.collaborationMode,
                 webSearch = launch.webSearch,
+                bypassPermissions = launch.bypassPermissions,
                 inheritConfiguration = launch.inheritConfiguration,
                 parent = parent,
                 parentKind = ConversationParentKind.DELEGATION,

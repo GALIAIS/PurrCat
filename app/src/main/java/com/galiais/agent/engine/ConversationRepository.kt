@@ -54,7 +54,7 @@ internal suspend fun <T : Any> requireForkTarget(
 }
 
 internal fun compatibleDecision(request: PendingRequest, decision: Decision): Boolean = when (request) {
-    is PendingRequest.UserInput -> decision is Decision.Answers || decision is Decision.Deny
+    is PendingRequest.UserInput -> decision is Decision.Answers || decision is Decision.SkipQuestions || decision is Decision.Deny
     is PendingRequest.Elicitation -> decision is Decision.FormSubmit || decision is Decision.Deny ||
         (request.schemaFields.isEmpty() && listOf("requestedSchema", "requested_schema", "schema").none { request.raw.optJSONObject(it) != null })
     else -> true
@@ -103,6 +103,8 @@ data class CreateOptions(
     val effort: String? = null,
     /** 可选：覆盖新建会话的权限/审批模式（Codex 为 approvalPolicy，Claude / Antigravity 为 permissionMode）。 */
     val permissionMode: String? = null,
+    /** 外部 ACP Agent 的完全访问开关；不改变其 build/plan 会话模式。 */
+    val bypassPermissions: Boolean = false,
     /** 可选：Codex 审批审校者（user / auto_review）。 */
     val approvalsReviewer: String? = null,
     /** 可选：Codex / Claude 推理摘要显示档位。 */
@@ -174,6 +176,7 @@ interface EngineAdapter {
     suspend fun setProvider(key: ConversationKey, providerId: String?, model: String?): ConversationKey
     suspend fun setModel(key: ConversationKey, model: String?)
     suspend fun setEffort(key: ConversationKey, effort: String?)
+    suspend fun setBypassPermissions(key: ConversationKey, enabled: Boolean) {}
     fun onEvent(event: EngineEvent)
     fun resolve(request: PendingRequest, decision: Decision)
     fun reset()
@@ -2285,7 +2288,15 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             val max = u?.contextWindow ?: inferModelContextWindow(st?.model) ?: 1_048_576L
             val pct = if (max > 0) (used * 100.0 / max).coerceIn(0.0, 100.0) else 0.0
             val rows = buildList {
-                if (used > 0) add(ContextCategoryRow("messages", "当前上下文占用", used, "used"))
+                if (u != null && (u.cachedInputTokens > 0 || u.uncachedInputTokens > 0 || u.outputTokens > 0 || u.reasoningTokens > 0)) {
+                    if (u.cachedInputTokens > 0) add(ContextCategoryRow("cached_input", "缓存命中输入", u.cachedInputTokens, "used"))
+                    if (u.cacheWriteTokens > 0) add(ContextCategoryRow("cache_write", "缓存写入", u.cacheWriteTokens, "used"))
+                    if (u.uncachedInputTokens > 0) add(ContextCategoryRow("uncached_input", "新增输入", u.uncachedInputTokens, "used"))
+                    if (u.outputTokens > 0) add(ContextCategoryRow("output", "模型输出", u.outputTokens, "used"))
+                    if (u.reasoningTokens > 0) add(ContextCategoryRow("reasoning", "推理思考", u.reasoningTokens, "used"))
+                } else if (used > 0) {
+                    add(ContextCategoryRow("messages", "当前上下文占用", used, "used"))
+                }
                 add(ContextCategoryRow("free_space", "剩余可用窗口", (max - used).coerceAtLeast(0L), "free"))
             }
             ContextUsageBreakdown(
@@ -2349,14 +2360,15 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             val options = when {
                 key.engine.isCodexFamily -> codexFor(key.engine).nativeCliOptions(key)
                 key.engine.isClaudeFamily -> claudeFor(key.engine).resumeOptions(key, forTerminal = true)
-                key.engine.isAntigravityFamily -> {
+                key.engine.isAntigravityFamily || key.engine.isPiFamily || key.engine.isOpenCodeFamily || key.engine.isOmpFamily -> {
                     val provider = hub.providerPayload(key.engine.id, current.providerId, current.model)
                     if (provider != null) syncProvidersNow()
                     hub.syncNetworkConfig()
                     jsonOf("provider" to provider, "model" to current.model, "effort" to current.effort,
-                        "mode" to current.permissionMode, "remoteSessionId" to current.remoteSessionId,
+                        "mode" to current.permissionMode, "bypassPermissions" to current.bypassPermissions,
+                        "remoteSessionId" to current.remoteSessionId,
                         "additionalDirectories" to JSONArray(current.additionalDirectories),
-                        "apiKey" to if (provider == null) settings.antigravityApiKey() else null)
+                        "apiKey" to if (provider == null && key.engine.isAntigravityFamily) settings.antigravityApiKey() else null)
                 }
                 else -> JSONObject()
             }
@@ -2530,9 +2542,13 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                 else if (ready) catalogOr { hub.fetchAgyCatalog() } else emptyList()
             }
             else -> {
-                val cached = hub.globalModelsOf(engine.id)
+                val cached = hub.globalModelsOf(engine.id).ifEmpty { hub.globalModelsOf(engine.baseEngineId) }
                 if (cached.isNotEmpty()) cached
-                else conversations.value.keys.firstOrNull { it.engine.id == engine.id }?.let { hub.modelsOf(it) }.orEmpty()
+                else if (ready && (engine.isPiFamily || engine.isOpenCodeFamily || engine.isOmpFamily)) {
+                    catalogOr { hub.fetchAgentCatalog(engine.id) }
+                } else {
+                    conversations.value.keys.firstOrNull { it.engine.id == engine.id }?.let { hub.modelsOf(it) }.orEmpty()
+                }
             }
         }
     }
@@ -2548,6 +2564,10 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             hub.adapterFor(key.engine).setMode(key, mode)
             persistOptions(key)
         }
+    }
+    fun setBypassPermissions(key: ConversationKey, enabled: Boolean) = launchOperation("切换执行权限失败") {
+        adapter(key.engine).setBypassPermissions(key, enabled)
+        persistOptions(key)
     }
     fun compact(key: ConversationKey) = launchOperation("压缩上下文失败") {
         adapter(key.engine).compact(key)
@@ -2944,10 +2964,13 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                 adapter(key.engine).setProvider(key, providerId, model)
             }
             persistOptions(nextKey)
-            val targetName = providerId?.let { settings.state.value.provider(it)?.name ?: it } ?: when (key.engine.id) {
+            val targetName = providerId?.let { settings.state.value.provider(it)?.name ?: it } ?: when (key.engine.baseEngineId) {
                 "codex" -> "OpenAI 官方"
                 "claude" -> "Anthropic 官方"
                 "antigravity" -> "Google 官方"
+                "pi" -> "Pi 官方"
+                "opencode2" -> "OpenCode 官方"
+                "omp" -> "OMP 官方"
                 else -> "官方配置"
             }
             if (nextKey != key) {
@@ -2971,7 +2994,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         withEngineOperation(key.engine.id) {
             ensureUserCanModify(key)
             val current = checkNotNull(state(key)) { "会话已关闭" }
-            check(!current.running || key.engine.isCodexFamily && current.activeTurnId != null) { "请等待当前操作完成" }
+            check(!current.running || (key.engine.isCodexFamily && current.activeTurnId != null) || key.engine.isPiFamily) { "请等待当前操作完成" }
             adapter(key.engine).setModel(key, model)
             persistOptions(key)
         }

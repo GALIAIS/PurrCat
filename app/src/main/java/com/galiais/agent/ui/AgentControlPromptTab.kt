@@ -30,6 +30,9 @@ internal fun LazyListScope.promptControlTabItems(
                     "codex" -> "Codex 通过 app-server 的 baseInstructions 和 developerInstructions 配置提示词。开启请求改写后，可用正则替换文本或移除 XML 块。"
                     "claude" -> "通过 Claude SDK 自定义、追加或清空系统提示词。可关闭内置产物提示和计费头。"
                     "antigravity" -> "追加内容通过 ACP _meta 和本地代理传递。替换、前置、清空或移除内置标签需启用本地路由或自定义网关。"
+                    "pi" -> "补充指令通过 --append-system-prompt 注入，自定义服务商请求还支持本地网关线级提示词改写。"
+                    "opencode2" -> "补充指令通过会话级 instructions 规则文件注入，自定义服务商请求还支持本地网关线级提示词改写。"
+                    "omp" -> "补充指令通过 --append-system-prompt 注入，自定义服务商请求还支持本地网关线级提示词改写。"
                     else -> "设置系统提示词和本地网关的改写规则。"
                 },
                 style = SolTheme.typography.bodySmall,

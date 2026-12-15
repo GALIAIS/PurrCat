@@ -61,6 +61,13 @@ export function registerBuiltinHostPlugins(kernel, coreRefs) {
       impl: coreRefs.worktreeMgr,
     },
     {
+      id: "galiais.core.host-automation",
+      name: "宿主自动化桥接",
+      description: "向受信任插件提供受控的 Android 宿主桥接、HTTPS 健康探测与 SSH 巡检服务。",
+      serviceName: "hostAutomation",
+      impl: coreRefs.hostAutomation || {},
+    },
+    {
       id: "galiais.plugin.agy-hidden-router",
       name: "Antigravity 隐藏模型路由",
       description: "通过本地 Cloud Code 网关访问当前账号可用的 Antigravity 模型。",

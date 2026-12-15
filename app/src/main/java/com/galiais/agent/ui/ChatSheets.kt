@@ -659,22 +659,30 @@ fun ConversationModelOptions(app: GaliaisApplication, key: ConversationKey, stat
     val builtin = key.engine.isCodexFamily || key.engine.isClaudeFamily
     val isAgy = key.engine.isAntigravityFamily
     val customProvider = settings.provider(state?.providerId)
-    val acpConfigs = if (!builtin) repo.hub.configOptionsOf(key) else emptyList()
+    val acpConfigsMap by repo.hub.configOptionsState.collectAsState()
+    val acpConfigs = if (!builtin) (acpConfigsMap[key] ?: repo.hub.configOptionsOf(key)) else emptyList()
     val thoughtOpt = acpConfigs.firstOrNull { it.id == "thought_level" || it.category == "thought_level" }
     val modelId = state?.model ?: model?.id ?: customProvider?.models?.firstOrNull().orEmpty()
+    val acpEfforts = thoughtOpt?.options?.map { it.value }.orEmpty()
+        .filterNot { it.equals("default", ignoreCase = true) }
+    val providerEfforts = customProvider?.modelOption(
+        modelId,
+        listOfNotNull(model),
+        extraCustomEfforts = settings.customReasoningEfforts,
+        extraCustomTiers = settings.customServiceTiers,
+    )?.reasoningEfforts().orEmpty()
     val baseEfforts = when {
-        customProvider != null -> customProvider.modelOption(
-            modelId,
-            listOfNotNull(model),
-            extraCustomEfforts = settings.customReasoningEfforts,
-            extraCustomTiers = settings.customServiceTiers,
-        ).reasoningEfforts()
+        customProvider != null && !isAgy && customProvider.hasExplicitEfforts(modelId) -> providerEfforts
+        customProvider != null && !isAgy && acpEfforts.isNotEmpty() -> acpEfforts
+        customProvider != null -> providerEfforts
         builtin -> model?.reasoningEfforts().orEmpty()
-        isAgy -> model?.efforts.orEmpty().ifEmpty { thoughtOpt?.options.orEmpty().map { it.value } }
-        else -> (model?.efforts.orEmpty() + thoughtOpt?.options.orEmpty().map { it.value }).distinct()
+        isAgy -> model?.efforts.orEmpty().ifEmpty { acpEfforts }
+        acpEfforts.isNotEmpty() -> acpEfforts
+        else -> model?.efforts.orEmpty()
     }
     val stalePersistent = key.engine.isCodexFamily && state?.effort == "persistent" && "persistent" !in baseEfforts
     val efforts = if (!stalePersistent && state?.effort != null && state.effort !in baseEfforts) baseEfforts + state.effort else baseEfforts
+    val selectedEffort = state?.effort ?: thoughtOpt?.currentValue?.takeUnless { it.equals("default", ignoreCase = true) }
     val baseTiers = if (key.engine.isCodexFamily) {
         if (customProvider != null) {
             customProvider.serviceTiersFor(modelId, model?.serviceTiers, settings.customServiceTiers)
@@ -696,18 +704,19 @@ fun ConversationModelOptions(app: GaliaisApplication, key: ConversationKey, stat
     }
     Column(verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp)) {
         if (efforts.isNotEmpty() || stalePersistent || (customProvider != null && state?.effort != null)) {
-            val effortOptions = if ((isAgy || key.engine.isPiFamily) && customProvider == null) efforts.map { it to effortLabel(it) }
+            val requiresConcreteEffort = (isAgy || key.engine.isPiFamily || key.engine.isOpenCodeFamily || key.engine.isOmpFamily) && customProvider == null
+            val effortOptions = if (requiresConcreteEffort) efforts.map { it to effortLabel(it) }
             else listOf(null to "默认") + efforts.map { it to effortLabel(it) }
             AgentOptionChips(
                 "推理强度",
                 effortOptions,
-                if (customProvider != null) state?.effort else state?.effort ?: thoughtOpt?.currentValue,
+                selectedEffort,
                 icon = GaliaisIcons.Lightbulb,
                 enabled = true,
                 compact = compact,
                 onManageCustom = if (allowCustomEffortManage) ({ showCustomEffortDialog = true }) else null,
             ) { effort ->
-                if ((!isAgy && !key.engine.isPiFamily) || effort != null || customProvider != null) {
+                if (!requiresConcreteEffort || effort != null) {
                     repo.setEffort(key, effort)
                 }
             }
@@ -1121,7 +1130,7 @@ fun builtInSlashCommands(engine: EngineKind): List<SlashCommand> = buildList {
     if (caps.modes || engine.isCodexFamily || engine.isClaudeFamily || engine.isAntigravityFamily) {
         add(SlashCommand("plan", "切换计划与协作模式", localAction = "plan"))
     }
-    if (engine.isCodexFamily || engine.isClaudeFamily || engine.isAntigravityFamily || engine.isPiFamily) {
+    if (engine.isCodexFamily || engine.isClaudeFamily || engine.isAntigravityFamily || engine.isPiFamily || engine.isOpenCodeFamily || engine.isOmpFamily) {
         add(SlashCommand("tui", "在原生 CLI 中打开会话", localAction = "tui"))
     }
     if (caps.archive) {
@@ -1257,6 +1266,9 @@ internal fun EngineKind.defaultProviderLabel(): String = when (baseEngineId) {
     "codex" -> "OpenAI 官方"
     "claude" -> "Anthropic 官方"
     "antigravity" -> "Google 官方"
+    "pi" -> "Pi 官方"
+    "opencode2" -> "OpenCode 官方"
+    "omp" -> "OMP 官方"
     else -> "Agent 自带配置"
 }
 
@@ -1276,6 +1288,7 @@ fun ModelPickerSheet(
     supportsAutoMode: Boolean,
     optionsContent: @Composable () -> Unit,
     permissionMode: String,
+    bypassPermissions: Boolean,
     codexApprovalPolicy: String = "on-request",
     codexApprovalsReviewer: String = "user",
     codexSandboxMode: String? = null,
@@ -1283,6 +1296,7 @@ fun ModelPickerSheet(
     onSelectModel: (String?) -> Unit,
     onManualModel: () -> Unit,
     onSelectPermissionMode: (String) -> Unit,
+    onSelectBypassPermissions: (Boolean) -> Unit,
     onSelectCodexApproval: (policy: String, reviewer: String) -> Unit = { _, _ -> },
     onDismiss: () -> Unit,
 ) {
@@ -1380,6 +1394,23 @@ fun ModelPickerSheet(
                     }
 
                     optionsContent()
+
+                    if (!engine.isCodexFamily && !engine.isClaudeFamily && !engine.isAntigravityFamily &&
+                        AgentCatalog.capabilitiesOf(engine).approval) {
+                        SectionLabel("执行权限")
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            SelectableChip(
+                                text = "Agent 默认",
+                                selected = !bypassPermissions,
+                                onClick = { onSelectBypassPermissions(false) },
+                            )
+                            SelectableChip(
+                                text = "完全访问",
+                                selected = bypassPermissions,
+                                onClick = { onSelectBypassPermissions(true) },
+                            )
+                        }
+                    }
 
                     if (engine.isCodexFamily) {
                         val activeKey = when {

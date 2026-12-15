@@ -5,6 +5,7 @@ import com.galiais.agent.engine.AgentProtocol
 import com.galiais.agent.engine.BuiltInAgents
 import com.galiais.agent.engine.ConversationKey
 import com.galiais.agent.engine.EngineKind
+import com.galiais.agent.engine.applyLiveUsageUpdate
 import com.galiais.agent.ui.ComposerPrimaryAction
 import com.galiais.agent.ui.builtInSlashCommands
 import com.galiais.agent.ui.computeComposerState
@@ -14,6 +15,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.json.JSONObject
 import java.io.File
 
 class PiAndUniversalParityTest {
@@ -102,6 +104,57 @@ class PiAndUniversalParityTest {
         assertTrue("swarm" in byEngine[agy]!!)
         assertFalse("credits" in byEngine[EngineKind.PI]!!)
         assertFalse("swarm" in byEngine[EngineKind.CODEX]!!)
+    }
+
+    @Test
+    fun liveUsageUpdatePreservesContextAndTokenBreakdown() {
+        val live = applyLiveUsageUpdate(
+            null,
+            JSONObject()
+                .put("used", 1210L)
+                .put("size", 128_000L)
+                .put("inputTokens", 1_200L)
+                .put("cachedReadTokens", 900L)
+                .put("cachedWriteTokens", 0L)
+                .put("outputTokens", 10L)
+                .put("thoughtTokens", 4L),
+            200_000L,
+        )
+        assertNotNull(live)
+        assertEquals(1210L, live!!.totalTokens)
+        assertEquals(1_200L, live.inputTokens)
+        assertEquals(300L, live.uncachedInputTokens)
+        assertEquals(900L, live.cachedInputTokens)
+        assertEquals(10L, live.outputTokens)
+        assertEquals(4L, live.reasoningTokens)
+        assertEquals(128_000L, live.contextWindow)
+
+        val exclusive = applyLiveUsageUpdate(
+            live,
+            JSONObject()
+                .put("used", 500L)
+                .put("inputTokens", 100L)
+                .put("cachedReadTokens", 350L)
+                .put("outputTokens", 50L),
+            128_000L,
+        )
+        assertNotNull(exclusive)
+        assertEquals(450L, exclusive!!.inputTokens)
+        assertEquals(100L, exclusive.uncachedInputTokens)
+        assertEquals(350L, exclusive.cachedInputTokens)
+        assertEquals(50L, exclusive.outputTokens)
+
+        val contextOnly = applyLiveUsageUpdate(
+            exclusive,
+            JSONObject().put("used", 600L).put("size", 200_000L),
+            128_000L,
+        )
+        assertNotNull(contextOnly)
+        assertEquals(600L, contextOnly!!.totalTokens)
+        assertEquals(200_000L, contextOnly.contextWindow)
+        assertEquals(450L, contextOnly.inputTokens)
+        assertEquals(350L, contextOnly.cachedInputTokens)
+        assertEquals(50L, contextOnly.outputTokens)
     }
 
     @Test

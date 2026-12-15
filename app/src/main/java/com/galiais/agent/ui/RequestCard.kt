@@ -462,8 +462,13 @@ fun RequestCard(
                             Text("预授权 · $prompt", style = SolTheme.typography.bodySmall, color = G.inkMuted)
                         }
                     } else {
+                        val shellCmd = request.input.optString("command").ifBlank { request.input.optString("cmd") }
+                        val isShellTool = request.toolName.equals("Bash", ignoreCase = true) ||
+                            request.toolName.equals("shell", ignoreCase = true) ||
+                            request.toolName.equals("run_command", ignoreCase = true) ||
+                            request.reason.equals("execute", ignoreCase = true)
                         if (request.changes.isNotEmpty()) InlineDiffList(request.changes, inlineCompact = false)
-                        else if (request.toolName == "Bash") CodeBlock(request.input.optString("command"), "bash")
+                        else if (isShellTool && shellCmd.isNotBlank()) CodeBlock(shellCmd, "bash")
                         else if (request.input.length() > 0) CodeBlock(request.input.pretty(), "json")
                     }
                 }
@@ -635,6 +640,9 @@ internal fun isHighRiskApprovalRequest(request: PendingRequest): Boolean = when 
     is PendingRequest.FileApproval -> true
     is PendingRequest.ToolApproval -> !request.isExitPlanMode && (
         request.defaultToNo ||
+            request.changes.isNotEmpty() ||
+            request.reason.equals("execute", ignoreCase = true) ||
+            request.reason.equals("edit", ignoreCase = true) ||
             request.toolName.equals("Bash", ignoreCase = true) ||
             request.toolName.equals("Monitor", ignoreCase = true) ||
             request.toolName.equals("run_command", ignoreCase = true) ||
@@ -679,7 +687,9 @@ private fun DecisionButtonsRow(
             }
             is PendingRequest.ToolApproval -> {
                 if (!request.engine.isCodexFamily && !request.engine.isClaudeFamily && request.permissionOptions.isNotEmpty()) {
-                    request.permissionOptions.filter { it.kind == "allow_once" }.forEachIndexed { idx, option ->
+                    val primaryOptions = request.permissionOptions.filter { it.kind == "allow_once" }
+                        .ifEmpty { request.permissionOptions.filter { it.kind == "allow_always" } }
+                    primaryOptions.forEachIndexed { idx, option ->
                         val select = { onDecision(Decision.Answers(mapOf("optionId" to listOf(option.id)))) }
                         val lbl = if (dwellReady) option.name else "确认中…"
                         if (idx == 0) PrimaryPillButton(lbl, enabled = dwellReady, onClick = select)
@@ -967,6 +977,7 @@ internal fun QuestionForm(request: PendingRequest.UserInput, onDecision: (Decisi
             when {
                 request.allowPartialSkip -> onDecision(Decision.SkipQuestions(values = emptyMap(), skippedQuestions = request.questions.map { it.id }.toSet()))
                 request.isClaudeAskUserQuestion -> onDecision(Decision.Deny("用户跳过选择", interrupt = false))
+                !request.engine.isCodexFamily && !request.engine.isClaudeFamily -> onDecision(Decision.SkipQuestions(values = emptyMap(), skippedQuestions = request.questions.map { it.id }.toSet()))
                 else -> onDecision(Decision.Answers(emptyMap()))
             }
         })

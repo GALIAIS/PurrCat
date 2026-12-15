@@ -30,6 +30,8 @@ internal fun accountAuthModeLabel(rawMode: String?): String = when (rawMode?.tri
     "agent-platform" -> "Agent Platform"
     "claude.ai" -> "Claude.ai"
     "chatgpt" -> "ChatGPT"
+    "opencode" -> "OpenCode"
+    "omp" -> "OMP"
     "apikey", "api_key" -> "API Key"
     "oauth" -> "OAuth"
     else -> rawMode?.trim().orEmpty().takeIf { it.isNotEmpty() && !it.equals("none", true) && !it.equals("null", true) }.orEmpty()

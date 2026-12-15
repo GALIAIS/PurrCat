@@ -18,6 +18,8 @@ internal fun LazyListScope.injectionsControlTabItems(
         "codex" -> codexInjectionsItems(draft.codex) { onChange(draft.copy(codex = it)) }
         "claude" -> claudeInjectionsItems(draft.claude) { onChange(draft.copy(claude = it)) }
         "antigravity" -> agyInjectionsItems(draft.agy) { onChange(draft.copy(agy = it)) }
+        "opencode2" -> item(key = "opencode-inj") { OpenCodeInjectionsSection() }
+        "omp" -> item(key = "omp-inj") { OmpInjectionsSection() }
         else -> item(key = "pi-inj") { PiInjectionsSection() }
     }
 }
@@ -253,7 +255,37 @@ private fun PiInjectionsSection() {
             Text("Pi 原生配置", style = SolTheme.typography.titleSmall, color = G.ink, fontWeight = FontWeight.SemiBold)
             Text(
                 "可在「配置文件与高级设置」中编辑 Pi 的 SYSTEM.md、APPEND_SYSTEM.md、settings.json、models.json 和扩展脚本。" +
-                    "Pi 也支持提示词改写、工具限制、请求参数和启动环境变量。",
+                    "Pi 也支持提示词改写、工具白名单（--tools）、请求参数和启动环境变量。",
+                style = SolTheme.typography.bodySmall,
+                color = G.inkMuted,
+            )
+        }
+    }
+}
+
+@Composable
+private fun OpenCodeInjectionsSection() {
+    CrispCard {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("OpenCode 原生配置", style = SolTheme.typography.titleSmall, color = G.ink, fontWeight = FontWeight.SemiBold)
+            Text(
+                "可在「配置文件」中编辑 ~/.config/opencode/opencode.json、AGENTS.md 与 plugins/agents/commands。" +
+                    "补充系统指令会自动注入到每会话独立的 instructions 规则文件；自定义服务商下同样支持线级提示词与采样参数改写。",
+                style = SolTheme.typography.bodySmall,
+                color = G.inkMuted,
+            )
+        }
+    }
+}
+
+@Composable
+private fun OmpInjectionsSection() {
+    CrispCard {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("OMP (Oh-My-Pi) 原生配置", style = SolTheme.typography.titleSmall, color = G.ink, fontWeight = FontWeight.SemiBold)
+            Text(
+                "可在「配置文件」中编辑 ~/.omp/agent/config.yml、models.yml、mcp.json、AGENTS.md 与 extensions/hooks。" +
+                    "补充系统指令会自动通过 --append-system-prompt 注入；自定义服务商下同样支持线级提示词与采样参数改写。",
                 style = SolTheme.typography.bodySmall,
                 color = G.inkMuted,
             )

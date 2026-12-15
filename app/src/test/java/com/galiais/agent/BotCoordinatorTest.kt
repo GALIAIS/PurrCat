@@ -591,6 +591,14 @@ class BotCoordinatorTest {
         assertTrue(runCatching { policy("pi", BotApproval.FULL_ACCESS) }.isFailure)
         assertTrue(runCatching { policy("antigravity", BotApproval.DEFAULT, BotWorkspacePolicy.ISOLATED_WORKTREE) }.isFailure)
         assertEquals("default", policy("pi", BotApproval.DEFAULT, read).permissionMode)
+        for ((agent, native) in listOf("opencode2" to "build", "omp" to "default")) {
+            val unrestricted = policy(agent, BotApproval.FULL_ACCESS)
+            assertEquals(native, unrestricted.permissionMode)
+            assertTrue(unrestricted.bypassPermissions)
+            assertFalse(policy(agent, BotApproval.READ_ONLY).bypassPermissions)
+            assertEquals("plan", policy(agent, BotApproval.DEFAULT, read).permissionMode)
+            assertTrue(runCatching { policy(agent, BotApproval.AUTO) }.isFailure)
+        }
     }
 
     @Test fun policyChangePausesTriggersAndCannotElevateAnExistingRetry() = runScenario {

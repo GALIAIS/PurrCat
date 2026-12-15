@@ -3,6 +3,7 @@ import {randomUUID} from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import {isDuplicateErrorAgentText, isSoftAgentErrorReply, isSyntheticInterruptMessageText} from "./acp-driver.mjs";
+import {unifiedGatewayModelSpecs, piModelEntry} from "./unified-gateway-models.mjs";
 
 const DEFAULT_RPC_TIMEOUT_MS = 30_000;
 const SETTLE_FALLBACK_AFTER_END_MS = 1500;
@@ -53,6 +54,18 @@ function normalizePiUsage(rawUsage) {
     cache_read_tokens: cacheRead,
     cache_write_tokens: cacheWrite,
     total_tokens: total,
+  };
+}
+
+function addPiUsage(base, delta) {
+  if (!delta) return base || null;
+  if (!base) return {...delta};
+  return {
+    input_tokens: (base.input_tokens || 0) + (delta.input_tokens || 0),
+    output_tokens: (base.output_tokens || 0) + (delta.output_tokens || 0),
+    cache_read_tokens: (base.cache_read_tokens || 0) + (delta.cache_read_tokens || 0),
+    cache_write_tokens: (base.cache_write_tokens || 0) + (delta.cache_write_tokens || 0),
+    total_tokens: (base.total_tokens || 0) + (delta.total_tokens || 0),
   };
 }
 
@@ -179,6 +192,11 @@ export async function preparePiGatewayAgentDir({baseAgentDir, overlayDir, provid
     : (modelId ? [modelId] : (providerInfo?.model ? [providerInfo.model] : ["default"]));
   const uniqueIds = [...new Set(rawModels.map(m => String(typeof m === "string" ? m : (m?.id || "")).trim()).filter(Boolean))];
   if (modelId && !uniqueIds.includes(modelId)) uniqueIds.unshift(modelId);
+  let capabilityById = new Map();
+  try {
+    const specs = unifiedGatewayModelSpecs({...providerInfo, models: uniqueIds});
+    capabilityById = new Map(specs.map(spec => [spec.id, piModelEntry(spec)]));
+  } catch {}
   const modelsJson = {
     providers: {
       galiais: {
@@ -187,15 +205,20 @@ export async function preparePiGatewayAgentDir({baseAgentDir, overlayDir, provid
         apiKey: "$GALIAIS_GATEWAY_TOKEN",
         api,
         authHeader,
-        models: uniqueIds.map(id => ({
-          id,
-          name: id,
-          reasoning: true,
-          input: ["text", "image"],
-          contextWindow: 200000,
-          maxTokens: 16384,
-          cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0},
-        })),
+        compat: {sendSessionAffinityHeaders: true},
+        models: uniqueIds.map(id => {
+          const cap = capabilityById.get(id);
+          return {
+            id,
+            name: cap?.name || id,
+            reasoning: cap?.reasoning ?? true,
+            input: cap?.input?.length ? cap.input : ["text", "image"],
+            contextWindow: cap?.contextWindow || 200000,
+            maxTokens: cap?.maxTokens || 16384,
+            ...(cap?.thinkingLevelMap ? {thinkingLevelMap: cap.thinkingLevelMap} : {}),
+            cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0},
+          };
+        }),
       },
     },
   };
@@ -520,7 +543,7 @@ export class PiRpcDriver {
 
     if (type === "turn_end") {
       const norm = normalizePiUsage(evt.message?.usage);
-      if (norm && active) active.usage = norm;
+      if (norm && active) active.usage = addPiUsage(active.usage, norm);
       const used = norm ? (norm.input_tokens + norm.output_tokens + norm.cache_read_tokens + norm.cache_write_tokens) : 0;
       const win = Number(this.stateSnapshot?.model?.contextWindow || 0) || 200000;
       if (used > 0) {
@@ -543,6 +566,17 @@ export class PiRpcDriver {
     if (type === "compaction_end") {
       const msgText = evt.aborted ? "上下文压缩已取消" : (evt.errorMessage ? `上下文压缩失败：${evt.errorMessage}` : "Pi 已完成上下文压缩");
       this.onEvent?.({kind: "notice", text: msgText, error: Boolean(evt.errorMessage)});
+      if (!evt.aborted && !evt.errorMessage) {
+        this.request({type: "get_session_stats"}, 5_000).then(stats => {
+          if (stats?.contextUsage && typeof stats.contextUsage.tokens === "number") {
+            const win = stats.contextUsage.contextWindow || Number(this.stateSnapshot?.model?.contextWindow || 0) || 200000;
+            this.onEvent?.({
+              kind: "acp-update",
+              update: {sessionUpdate: "usage_update", used: stats.contextUsage.tokens, size: win},
+            });
+          }
+        }).catch(() => {});
+      }
       return;
     }
 
@@ -556,8 +590,32 @@ export class PiRpcDriver {
       return;
     }
 
+    if (type === "auto_retry_end") {
+      if (evt.success === false && evt.finalError) {
+        this.onEvent?.({kind: "notice", text: `Pi 自动重试失败：${evt.finalError}`, error: true});
+      }
+      return;
+    }
+
+    if (type === "summarization_retry_start") {
+      const attempt = evt.attempt || 1;
+      const maxAttempts = evt.maxAttempts || 3;
+      this.onEvent?.({
+        kind: "acp-update",
+        update: {sessionUpdate: "focus_update", focus: `上下文摘要重试 · 第 ${attempt}/${maxAttempts} 次`},
+      });
+      return;
+    }
+
+    if (type === "extension_error") {
+      const extErr = evt.error || evt.message || "扩展执行出错";
+      this.onEvent?.({kind: "notice", text: `Pi 扩展错误${evt.extensionPath ? ` (${path.basename(String(evt.extensionPath))})` : ""}：${extErr}`, error: true});
+      return;
+    }
+
     if (type === "thinking_level_changed") {
-      if (this.stateSnapshot) this.stateSnapshot.thinkingLevel = evt.thinkingLevel;
+      const nextLevel = evt.level ?? evt.thinkingLevel;
+      if (this.stateSnapshot && nextLevel !== undefined) this.stateSnapshot.thinkingLevel = String(nextLevel);
       this.onEvent?.({
         kind: "acp-update",
         update: {sessionUpdate: "config_option_update", configOptions: this.getConfigOptions()},
@@ -568,6 +626,12 @@ export class PiRpcDriver {
     if (type === "session_info_changed") {
       if (evt.sessionFile) this.sessionFile = evt.sessionFile;
       if (evt.sessionId) this.piSessionId = evt.sessionId;
+      if (typeof evt.name === "string" && evt.name.trim()) {
+        this.onEvent?.({
+          kind: "acp-update",
+          update: {sessionUpdate: "session_title_update", title: evt.name.trim()},
+        });
+      }
       return;
     }
 
@@ -583,11 +647,11 @@ export class PiRpcDriver {
     if (type === "agent_end") {
       if (active) {
         if (evt.willRetry) return;
-        if (Array.isArray(evt.messages)) {
+        if (!active.usage && Array.isArray(evt.messages)) {
           for (const m of evt.messages) {
             if (m?.role === "assistant" && m?.usage) {
               const norm = normalizePiUsage(m.usage);
-              if (norm) active.usage = norm;
+              if (norm) active.usage = addPiUsage(active.usage, norm);
             }
           }
         }
@@ -664,6 +728,9 @@ export class PiRpcDriver {
       return;
     }
     if (method === "set_editor_text") {
+      if (typeof req.text === "string") {
+        this.onEvent?.({kind: "pi-editor-text", text: req.text});
+      }
       return;
     }
     try {
@@ -691,8 +758,12 @@ export class PiRpcDriver {
             questions: [{
               id: "value",
               header: req.title || "Pi 扩展输入",
-              question: req.placeholder || req.prefill || req.title || "请输入内容",
+              question: method === "editor"
+                ? (req.placeholder || req.title || "请编辑内容")
+                : (req.placeholder || req.prefill || req.title || "请输入内容"),
               options: opts,
+              allowOther: method !== "select",
+              ...(req.prefill ? {prefill: String(req.prefill)} : {}),
             }],
           });
           if (decision?.cancelled) {
@@ -905,7 +976,21 @@ export class PiRpcDriver {
     const updated = await this.request({type: "set_model", provider, modelId}, 15_000);
     const modelObj = updated?.id ? updated : (updated?.model?.id ? updated.model : {provider, id: modelId});
     if (this.stateSnapshot) this.stateSnapshot.model = modelObj;
-    return {model: modelObj, modelId: modelObj?.provider && modelObj?.id ? `${modelObj.provider}/${modelObj.id}` : modelId};
+    const levelsRes = await this.request({type: "get_available_thinking_levels"}, 8_000).catch(() => null);
+    if (Array.isArray(levelsRes?.levels) && levelsRes.levels.length) {
+      this.availableThinkingLevels = levelsRes.levels.map(String);
+    }
+    const configOptions = this.getConfigOptions();
+    this.onEvent?.({
+      kind: "acp-update",
+      update: {sessionUpdate: "config_option_update", configOptions},
+    });
+    return {model: modelObj, modelId: modelObj?.provider && modelObj?.id ? `${modelObj.provider}/${modelObj.id}` : modelId, configOptions};
+  }
+
+  async abortRetry() {
+    await this.start();
+    return await this.request({type: "abort_retry"}, 10_000).catch(() => ({ok: false}));
   }
 
   async setConfigOption(_sessionId, configId, value) {

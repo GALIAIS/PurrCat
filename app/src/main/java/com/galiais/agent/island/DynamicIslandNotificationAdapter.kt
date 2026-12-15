@@ -66,10 +66,14 @@ internal object DynamicIslandNotificationAdapter {
         IslandPhase.COMPLETED -> COLOR_ACCENT_GREEN
         IslandPhase.FAILED -> COLOR_ACCENT_RED
         else -> {
+            val baseId = state.conversationKey?.engine?.baseEngineId?.lowercase().orEmpty()
             val engine = state.engineLabel.lowercase()
             when {
-                "claude" in engine -> COLOR_ACCENT_CLAUDE
-                "codex" in engine -> COLOR_ACCENT_CODEX
+                baseId == "claude" || "claude" in engine -> COLOR_ACCENT_CLAUDE
+                baseId == "codex" || "codex" in engine -> COLOR_ACCENT_CODEX
+                baseId == "pi" || engine == "pi" -> 0xFF6366F1.toInt()
+                baseId == "opencode2" || "opencode" in engine -> 0xFF0EA5E9.toInt()
+                baseId == "omp" || engine == "omp" -> 0xFFA855F7.toInt()
                 else -> COLOR_ACCENT_BLUE
             }
         }
@@ -425,18 +429,22 @@ internal object DynamicIslandNotificationAdapter {
         fallbackRes: Int,
         preRounded: Boolean = false,
     ): Icon = runCatching {
+        val baseId = state.conversationKey?.engine?.baseEngineId?.lowercase().orEmpty()
         val engine = state.engineLabel.lowercase()
         val yarn = context.usesYarnIcons
         val (drawableRes, tileBg, fullBleed) = when {
             yarn -> Triple(
-                yarnBadge(state.conversationKey?.engine?.baseEngineId) ?: R.drawable.sol_yarn_mark,
+                yarnBadge(baseId.ifEmpty { null }) ?: R.drawable.sol_yarn_mark,
                 Tokens.ISLAND_YARN_BG,
                 false,
             )
-            "claude" in engine -> Triple(R.drawable.agent_claude, Tokens.ISLAND_CLAUDE_BG, false)
-            "codex" in engine -> Triple(R.drawable.agent_codex, Tokens.ISLAND_CODEX_BG, false)
-            "antigravity" in engine -> Triple(R.drawable.agent_antigravity, Tokens.ISLAND_ANTIGRAVITY_BG, false)
+            baseId == "claude" || "claude" in engine -> Triple(R.drawable.agent_claude, Tokens.ISLAND_CLAUDE_BG, false)
+            baseId == "codex" || "codex" in engine -> Triple(R.drawable.agent_codex, Tokens.ISLAND_CODEX_BG, false)
+            baseId == "antigravity" || "antigravity" in engine -> Triple(R.drawable.agent_antigravity, Tokens.ISLAND_ANTIGRAVITY_BG, false)
             "gemini" in engine -> Triple(R.drawable.agent_gemini, Tokens.ISLAND_GEMINI_BG, true)
+            baseId == "opencode2" || "opencode" in engine -> Triple(R.drawable.ic_agent_opencode, 0xFF131010.toInt(), true)
+            baseId == "omp" || engine == "omp" -> Triple(R.drawable.ic_agent_omp, 0xFF0F0A14.toInt(), false)
+            baseId == "pi" || engine == "pi" -> Triple(R.drawable.ic_agent_pi, 0xFF111111.toInt(), false)
             "qwen" in engine -> Triple(R.drawable.agent_qwen, Tokens.ISLAND_QWEN_BG, false)
             "aider" in engine -> Triple(R.drawable.agent_aider, Tokens.ISLAND_AIDER_BG, false)
             else -> Triple(R.drawable.ic_galiais_brand, Tokens.ISLAND_BRAND_BG, true)

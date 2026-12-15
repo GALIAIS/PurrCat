@@ -108,7 +108,7 @@ const SYNTHETIC_USER_INTERRUPT_RE = /^(?:\[Request interrupted(?:\s+by\s+user[^\
 const USER_INITIATED_INTERRUPT_MARKER_RE = /^\[(?:Request\s+)?(?:interrupted|aborted|cancelled|canceled)\s+by\s+user[^\]]*\]$/i;
 const SYNTHETIC_ASSISTANT_INTERRUPT_OR_PLACEHOLDER_RE = /^(?:API\s+Error:\s*)?(?:Request\s+was\s+aborted|Request\s+(?:aborted|cancelled|canceled|interrupted)(?:\s+by\s+user)?|Operation\s+(?:aborted|cancelled|canceled)|Execution\s+(?:aborted|cancelled|canceled|interrupted)|Turn\s+(?:aborted|cancelled|canceled|interrupted)(?:\s+by\s+user)?|(?:Aborted|Cancelled|Canceled|Interrupted)\s+by\s+user|No\s+response\s+requested)\.?$/i;
 const SYNTHETIC_WRAPPER_OPEN_TAG_RE = /^<(local-command-caveat|local-command-stdout|local-command-stderr|task-notification|system-reminder|system-note|turn_aborted|environment_context|permissions instructions|collaboration_mode|skills_instructions|subagent_notification|user_shell_command|recommended_plugins_instructions|agent_message_board_notification|internal_model_context|hook_prompt|user_instructions|multi_agent_[a-z0-9_]+)(?:\s[^>]*)?>/i;
-const ENGINE_ERROR_NOTICE_PREFIX_RE = /^(?:(?:Claude\s*Code|Codex|Antigravity|Pi)\s*(?:本轮失败|执行失败|出错|失败)\s*[:：]\s*|.*已自动重试\s*\d+\s*次仍失败\s*[:：]\s*|进程非零退出(?:（\d+）\s*[:：]|\s*·\s*\d+\s*·)\s*|消息未发送\s*[:：]\s*)/i;
+const ENGINE_ERROR_NOTICE_PREFIX_RE = /^(?:(?:Claude\s*Code|Codex|Antigravity|Pi|OpenCode|OMP)\s*(?:本轮失败|执行失败|出错|失败)\s*[:：]\s*|.*已自动重试\s*\d+\s*次仍失败\s*[:：]\s*|进程非零退出(?:（\d+）\s*[:：]|\s*·\s*\d+\s*·)\s*|消息未发送\s*[:：]\s*)/i;
 const SHORT_ERROR_SIGNAL_RE = /^(?:(?:API\s+Error|Error|HTTP\s*[45]\d{2}|FAILED_PRECONDITION|PERMISSION_DENIED|NOT_FOUND|INVALID_ARGUMENT|RESOURCE_EXHAUSTED|UNAUTHENTICATED|INTERNAL|UNAVAILABLE|DEADLINE_EXCEEDED|ABORTED)\b|\[ede_diagnostic\](?:\s|$))|\b(?:400|401|402|403|404|408|422|429|500|502|503|504|529|unauthorized|forbidden|overloaded|timeout|timed\s*out|aborted|cancelled|canceled|rate\s*limit|invalid\s+api\s+key|credit\s+balance|prompt\s+is\s+too\s+long|context\s+length)\b|失败|错误|超时|中断|限流|无权限|未授权/i;
 
 export function isSyntheticContinuationPromptText(text) {
@@ -668,12 +668,16 @@ export class AcpDriver {
         fs: {readTextFile: true, writeTextFile: true},
         terminal: true,
         elicitation: {form: {}, url: {}},
+        session: {compaction: {}},
+        auth: {terminal: true},
+        _meta: {"opencode/child-session-updates": true, "terminal-auth": true},
       },
       clientInfo: {name: "galiais_android", title: "PurrCat Agent Harness", version: "1.0.0"},
     }, 30_000);
 
     this.initialized = true;
     this.agentCapabilities = init?.agentCapabilities || {};
+    this.agentInitMeta = init?._meta || {};
     this.agentInfo = init?.agentInfo || {};
     this.authMethods = Array.isArray(init?.authMethods) ? init.authMethods : [];
     return init;
@@ -945,6 +949,7 @@ export class AcpDriver {
         if (e && typeof e.name === "string" && typeof e.value === "string") extraEnv[e.name] = e.value;
       }
     }
+    const sessionId = String(params.sessionId || "");
     const id = `term-${++this.termSeq}-${Date.now()}`;
     const child = spawn(command, args, {
       cwd,
@@ -970,12 +975,14 @@ export class AcpDriver {
         entry.output += `\n${err.message}`;
         entry.exited = true;
         entry.exitCode = 1;
+        this.touchPromptWatchers(sessionId);
         resolve();
       });
       child.once("exit", (code, sig) => {
         entry.exited = true;
         entry.exitCode = typeof code === "number" ? code : null;
         entry.signal = sig || null;
+        this.touchPromptWatchers(sessionId);
         resolve();
       });
     });
@@ -986,15 +993,21 @@ export class AcpDriver {
   async safePath(rawPath, allowMissing = false) {
     if (typeof rawPath !== "string" || !rawPath.length) throw new Error("Invalid path");
     const home = "/home/agent";
+    const allowedRoots = [home];
+    const profileRoot = String(this.env?.GALIAIS_PROFILE_ROOT || "").trim();
+    if (profileRoot && /^\/opt\/galiais-profiles\/[a-z0-9_-]{3,40}$/i.test(profileRoot)) {
+      allowedRoots.push(profileRoot);
+    }
+    const isAllowed = target => allowedRoots.some(root => target === root || target.startsWith(root + "/"));
     const resolved = path.resolve(this.cwd || "/home/agent/workspace", rawPath);
-    if (!resolved.startsWith(home + "/") && resolved !== home) {
+    if (!isAllowed(resolved)) {
       throw new Error("Path outside guest agent home is denied");
     }
     let ancestor = resolved;
     while (true) {
       try {
         const real = await fs.realpath(ancestor);
-        if (!real.startsWith(home + "/") && real !== home) throw new Error("Symlink outside guest agent home is denied");
+        if (!isAllowed(real)) throw new Error("Symlink outside guest agent home is denied");
         return path.join(real, path.relative(ancestor, resolved));
       } catch (error) {
         if (!allowMissing || error.code !== "ENOENT") throw error;
@@ -1004,7 +1017,7 @@ export class AcpDriver {
           return null;
         });
         if (entry?.isSymbolicLink()) throw new Error("Dangling symlink is denied");
-        if (ancestor === home) throw error;
+        if (allowedRoots.includes(ancestor) || ancestor === "/") throw error;
         ancestor = path.dirname(ancestor);
       }
     }
@@ -1016,6 +1029,14 @@ export class AcpDriver {
       const update = params.update || params;
       this.touchPromptWatchers(sessionId, update);
       this.onEvent({agentId: this.agentId, sessionId, kind: "acp-update", update});
+    } else if (method === "opencode/session/child_update") {
+      const sessionId = params.parentSessionId || params.sessionId || "";
+      this.touchPromptWatchers(sessionId);
+      this.onEvent({agentId: this.agentId, sessionId, kind: "opencode-child-update", params});
+    } else if (typeof method === "string" && method.startsWith("_omp/")) {
+      const sessionId = params.sessionId || "";
+      this.touchPromptWatchers(sessionId);
+      this.onEvent({agentId: this.agentId, sessionId, kind: "omp-lifecycle", method, params});
     } else {
       this.touchPromptWatchers(params.sessionId || "");
       this.onEvent({agentId: this.agentId, sessionId: params.sessionId || "", kind: "raw", method, params});
@@ -1225,6 +1246,31 @@ export class AcpDriver {
   async setConfigOption(sessionId, configId, value) {
     await this.start();
     return await this.request("session/set_config_option", {sessionId, configId, value}, 30_000);
+  }
+
+  /** Native mid-turn steering supported by OpenCode v2.5+ and OMP v19.4+ (`_session/steering`). */
+  async steerSession(sessionId, promptBlocks, meta = undefined) {
+    await this.start();
+    const params = {sessionId, prompt: promptBlocks, ...(meta ? {_meta: meta} : {})};
+    return await this.request("_session/steering", params, 30_000);
+  }
+
+  /** OMP v19.4+ follow-up queue via `_session/steering`. */
+  async followUpSession(sessionId, promptBlocks) {
+    return await this.steerSession(sessionId, promptBlocks, {steering: {queue: "followUp"}});
+  }
+
+  /** Native session close supported by OpenCode v2.5+ and OMP v19.4+ (`session/close`). */
+  async closeSession(sessionId) {
+    await this.start();
+    if (!this.agentCapabilities?.sessionCapabilities?.close) return {ok: false, unsupported: true};
+    return await this.request("session/close", {sessionId}, 15_000);
+  }
+
+  /** Native session deletion supported by OpenCode v2.5+ (`session/delete`). */
+  async deleteSession(sessionId) {
+    await this.start();
+    return await this.request("session/delete", {sessionId}, 30_000);
   }
 
   close() {

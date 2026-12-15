@@ -249,7 +249,7 @@ internal class BotCoordinator(
                 "请先在 Bot 编辑器选择插件驱动"
             }
             require(approval in engine.botApprovals(policy)) { "${step.name} 不支持当前执行策略" }
-            require(routine == null || !room.canEdit && !engine.isPiFamily) { "此任务不能自动运行" }
+            require(routine == null || !room.canEdit && !engine.isNativePermissionBotEngine) { "此任务不能自动运行" }
             step.copy(approval = approval)
         }
         return BotRound(
@@ -458,7 +458,7 @@ internal class BotCoordinator(
     ) = change(env) {
         val r = room(roomId)
         val recipients = targets(r, prompt, selected)
-        require(!r.canEdit && recipients.none { profile(it).route.pluginBinding != null || EngineKind.of(profile(it).route.engineId).isPiFamily }) {
+        require(!r.canEdit && recipients.none { profile(it).route.pluginBinding != null || EngineKind.of(profile(it).route.engineId).isNativePermissionBotEngine }) {
             "定时任务仅支持具备计划模式的讨论成员"
         }
         newRound(r, prompt, recipients, mode)
@@ -481,7 +481,7 @@ internal class BotCoordinator(
             if (task.due == null) {
                 val r = room(task.room)
                 require(!r.canEdit && r.members.containsAll(task.targets) &&
-                    task.targets.none { profile(it).route.pluginBinding != null || EngineKind.of(profile(it).route.engineId).isPiFamily }) {
+                    task.targets.none { profile(it).route.pluginBinding != null || EngineKind.of(profile(it).route.engineId).isNativePermissionBotEngine }) {
                     "请在只读房间中选择支持计划任务的成员"
                 }
             }
@@ -634,7 +634,7 @@ internal class BotCoordinator(
                 // Isolated worktrees have separate directories, so ARENA parallel members do not block each other on room.cwd.
                 val write = when {
                     room.usesWorktree -> null
-                    room.canEdit || EngineKind.of(step.route.engineId).isPiFamily -> room.cwd
+                    room.canEdit || EngineKind.of(step.route.engineId).isNativePermissionBotEngine -> room.cwd
                     else -> null
                 }
                 val owner = "bot:$generation:${task.id}:${step.stepKey}"
@@ -704,7 +704,7 @@ internal class BotCoordinator(
                 verifyThat(provider.isNullOrBlank() || settings.provider(provider)?.enabled == true, "服务商已停用或移除")
                 verifyThat(task.workspacePolicy == room.effectivePolicy && waiting.approval == room.approvalFor(waiting.bot) &&
                     waiting.approval in engine.botApprovals(task.workspacePolicy), "执行策略已变化，请重新发送任务")
-                verifyThat(task.routine == null || !room.canEdit && !engine.isPiFamily, "此任务不能自动运行")
+                verifyThat(task.routine == null || !room.canEdit && !engine.isNativePermissionBotEngine, "此任务不能自动运行")
             }
             verify()
             persist(step.copy(phase = BotPhase.STARTING))
@@ -768,7 +768,7 @@ internal class BotCoordinator(
             val images = loadBotImageAttachments(task.attachments)
             verify()
             detail = "执行未完成，请查看原会话"
-            val role = if (room.canEdit && step.approval != BotApproval.READ_ONLY || engine.isPiFamily)
+            val role = if (room.canEdit && step.approval != BotApproval.READ_ONLY || engine.isNativePermissionBotEngine)
                 "Bot 执行" else BOT_DISCUSSION_ROLE
             val reply = host.execute(key, prompt, role, effectiveCwd, images = images) {
                 verify()

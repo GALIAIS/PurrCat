@@ -72,6 +72,7 @@ import com.galiais.agent.engine.CustomProvider
 import com.galiais.agent.engine.EngineKind
 import com.galiais.agent.engine.ExperimentalFeatureItem
 import com.galiais.agent.engine.McpServerSummary
+import com.galiais.agent.engine.ModelCapability
 import com.galiais.agent.engine.ModelOption
 import com.galiais.agent.engine.ParsedProviderDraft
 import com.galiais.agent.engine.ProviderAuthMode
@@ -85,6 +86,7 @@ import com.galiais.agent.engine.WEB_SEARCH_APIS
 import com.galiais.agent.engine.buildProviderShareUri
 import com.galiais.agent.engine.exportProvidersBundleJson
 import com.galiais.agent.engine.newProviderId
+import com.galiais.agent.engine.parseModelCatalogCapabilities
 import com.galiais.agent.engine.parsePastedProvider
 import com.galiais.agent.engine.parseProvidersBundleJson
 import com.galiais.agent.engine.cleanStr
@@ -130,7 +132,7 @@ fun ProvidersSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
     var showImportDialog by remember { mutableStateOf(false) }
     var importJsonText by remember { mutableStateOf("") }
     var importError by remember { mutableStateOf<String?>(null) }
-    var fetchedPicker by remember { mutableStateOf<Pair<CustomProvider, List<String>>?>(null) }
+    var fetchedPicker by remember { mutableStateOf<Triple<CustomProvider, List<String>, Map<String, ModelCapability>>?>(null) }
     val testStatus = remember { mutableStateMapOf<String, ProviderTestResult>() }
     val busyActions = remember { mutableStateMapOf<String, String>() }
     val healthMap = remember { mutableStateMapOf<String, ProviderHealthSnapshot>() }
@@ -232,6 +234,9 @@ fun ProvidersSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
             val (codexLbl, codexCustom) = resolveRouteLabel(settings.codexProviderId, "OpenAI 官方")
             val (claudeLbl, claudeCustom) = resolveRouteLabel(settings.claudeProviderId, "Anthropic 官方")
             val (agyLbl, agyCustom) = resolveRouteLabel(settings.agentProviders["antigravity"], "Antigravity 官方")
+            val (piLbl, piCustom) = resolveRouteLabel(settings.agentProviders["pi"], "Pi 自带配置")
+            val (ocLbl, ocCustom) = resolveRouteLabel(settings.agentProviders["opencode2"], "OpenCode 自带")
+            val (ompLbl, ompCustom) = resolveRouteLabel(settings.agentProviders["omp"], "OMP 自带配置")
             ActiveProviderRoutingOverview(
                 codexLabel = codexLbl,
                 codexCustom = codexCustom,
@@ -239,6 +244,12 @@ fun ProvidersSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                 claudeCustom = claudeCustom,
                 agyLabel = agyLbl,
                 agyCustom = agyCustom,
+                piLabel = piLbl,
+                piCustom = piCustom,
+                openCodeLabel = ocLbl,
+                openCodeCustom = ocCustom,
+                ompLabel = ompLbl,
+                ompCustom = ompCustom,
             )
         }
 
@@ -281,6 +292,9 @@ fun ProvidersSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                     val isCodex = settings.codexProviderId == vid
                     val isClaude = settings.claudeProviderId == vid
                     val isAgy = settings.agentProviders["antigravity"] == vid
+                    val isPi = settings.agentProviders["pi"] == vid
+                    val isOc = settings.agentProviders["opencode2"] == vid
+                    val isOmp = settings.agentProviders["omp"] == vid
                     RoutingGroupListCard(
                         group = group,
                         resolveProvider = settings::provider,
@@ -288,11 +302,17 @@ fun ProvidersSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                         isCodex = isCodex,
                         isClaude = isClaude,
                         isAgy = isAgy,
+                        isPi = isPi,
+                        isOpenCode = isOc,
+                        isOmp = isOmp,
                         onEdit = { editingGroup = group },
                         onDelete = { deletingGroup = group },
                         onToggleCodex = { app.settings.setCodexProvider(if (isCodex) null else vid) },
                         onToggleClaude = { app.settings.setClaudeProvider(if (isClaude) null else vid) },
                         onToggleAgy = { app.settings.setAgentProvider("antigravity", if (isAgy) null else vid) },
+                        onTogglePi = { app.settings.setAgentProvider("pi", if (isPi) null else vid) },
+                        onToggleOpenCode = { app.settings.setAgentProvider("opencode2", if (isOc) null else vid) },
+                        onToggleOmp = { app.settings.setAgentProvider("omp", if (isOmp) null else vid) },
                     )
                 }
             }
@@ -320,6 +340,9 @@ fun ProvidersSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                     val isCodexDefault = settings.codexProviderId == provider.id
                     val isClaudeDefault = settings.claudeProviderId == provider.id
                     val isAgyDefault = settings.agentProviders["antigravity"] == provider.id
+                    val isPiDefault = settings.agentProviders["pi"] == provider.id
+                    val isOcDefault = settings.agentProviders["opencode2"] == provider.id
+                    val isOmpDefault = settings.agentProviders["omp"] == provider.id
                     val busyAction = busyActions[provider.id]
 
                     fun runFetchModels() {
@@ -340,7 +363,9 @@ fun ProvidersSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                                     }
                                 }
                                 testStatus[provider.id] = ProviderTestResult(true, ms, "已获取 $count 个模型 · $ms ms")
-                                if (remoteList.isNotEmpty()) fetchedPicker = provider to remoteList
+                                if (remoteList.isNotEmpty()) {
+                                    fetchedPicker = Triple(provider, remoteList, parseModelCatalogCapabilities(res.optJSONArray("catalog")))
+                                }
                             } catch (e: Exception) {
                                 testStatus[provider.id] = ProviderTestResult(false, null, "连接失败：${e.message}")
                             } finally {
@@ -431,6 +456,12 @@ fun ProvidersSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                         onToggleCodex = { app.settings.setCodexProvider(if (isCodexDefault) null else provider.id) },
                         onToggleClaude = { app.settings.setClaudeProvider(if (isClaudeDefault) null else provider.id) },
                         onToggleAgy = { app.settings.setAgentProvider("antigravity", if (isAgyDefault) null else provider.id) },
+                        isPi = isPiDefault,
+                        isOpenCode = isOcDefault,
+                        isOmp = isOmpDefault,
+                        onTogglePi = { app.settings.setAgentProvider("pi", if (isPiDefault) null else provider.id) },
+                        onToggleOpenCode = { app.settings.setAgentProvider("opencode2", if (isOcDefault) null else provider.id) },
+                        onToggleOmp = { app.settings.setAgentProvider("omp", if (isOmpDefault) null else provider.id) },
                     )
                 }
             }
@@ -539,7 +570,7 @@ fun ProvidersSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
         }
     }
 
-    fetchedPicker?.let { (targetProvider, remoteModels) ->
+    fetchedPicker?.let { (targetProvider, remoteModels, remoteCapabilities) ->
         RemoteModelPickerDialog(
             remote = remoteModels,
             existing = targetProvider.models.toSet(),
@@ -548,8 +579,14 @@ fun ProvidersSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                 val remoteSet = remoteModels.map { it.trim() }.toHashSet()
                 val manualKept = targetProvider.models.filterNot { it.trim() in remoteSet }
                 val merged = (manualKept + chosen).distinct()
+                // Fetched catalog fills the fields the user has not set; explicit values stay.
+                val inheritedCapabilities = remoteCapabilities.filterKeys { it in chosen && it !in targetProvider.modelCapabilities }
+                    .mapValues { (id, capability) -> targetProvider.modelCapabilities[id]?.mergedWith(capability) ?: capability }
                 runCatching {
-                    app.conversations.saveProvider(targetProvider.copy(models = merged), null)
+                    app.conversations.saveProvider(
+                        targetProvider.copy(models = merged, modelCapabilities = targetProvider.modelCapabilities + inheritedCapabilities),
+                        null,
+                    )
                     app.conversations.notify("已保存 ${merged.size} 个所选模型到「${targetProvider.name}」")
                 }.onFailure {
                     app.conversations.notify("保存模型失败：${it.message}")

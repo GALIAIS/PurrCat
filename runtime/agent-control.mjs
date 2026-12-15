@@ -40,6 +40,8 @@ export function resolveControlBaseEngine(agentId) {
   if (id === "claude" || id.startsWith("cc_") || id.startsWith("cl_")) return "claude";
   if (id === "antigravity" || id.startsWith("ag_")) return "antigravity";
   if (id === "pi" || id.startsWith("pi_")) return "pi";
+  if (id === "opencode2" || id.startsWith("oc_")) return "opencode2";
+  if (id === "omp" || id.startsWith("omp_")) return "omp";
   return id;
 }
 
@@ -419,7 +421,7 @@ export function readAgentControlProfileSync(agentId, {home = process.env.HOME ||
 }
 
 export function readProfileLaunchSync(id, {profilesRoot = process.env.GALIAIS_PROFILES_ROOT || "/opt/galiais-profiles"} = {}) {
-  if (!/^(cx|cc|cl|ag|pi)_[a-z0-9_-]{1,29}$/.test(id)) return null;
+  if (!/^(cx|cc|cl|ag|pi|oc|omp)_[a-z0-9_-]{1,29}$/.test(id)) return null;
   const root = path.join(profilesRoot, id);
   const file = path.join(root, "profile.launch.json");
   let instance;
@@ -452,17 +454,17 @@ export function readLaunchControlSync(id, options = {}, instance = readProfileLa
   }
   const merged = control.enabled ? control : defaultAgentControlProfile();
   const prefix = String(instance.systemPromptPrefix || "").trim();
-  const native = /^(cx|cc|cl)_/.test(id);
-  if (prefix && !id.startsWith("pi_")) {
-    merged.prompt.developerInstructions = [prefix,merged.prompt.developerInstructions].filter(Boolean).join("\n\n");
+  const applyLaunchRuntime = /^(cx|cc|cl|pi|oc|omp)_/.test(id);
+  if (prefix) {
+    merged.prompt.developerInstructions = [prefix, merged.prompt.developerInstructions].filter(Boolean).join("\n\n");
     merged.enabled = true;
   }
-  if (native) {
+  if (applyLaunchRuntime) {
     const env = instance.extraEnv || {};
     const args = Array.isArray(instance.extraCliArgs) ? instance.extraCliArgs : [];
     if (Object.keys(env).length || args.length) {
-      merged.runtime.extraEnv = {...merged.runtime.extraEnv,...env};
-      merged.runtime.extraCliArgs = [...merged.runtime.extraCliArgs,...args];
+      merged.runtime.extraEnv = {...merged.runtime.extraEnv, ...env};
+      merged.runtime.extraCliArgs = [...merged.runtime.extraCliArgs, ...args];
       merged.enabled = true;
     }
   }

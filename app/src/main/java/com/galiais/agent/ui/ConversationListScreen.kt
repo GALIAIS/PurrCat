@@ -192,13 +192,16 @@ fun ConversationListScreen(
     var syncingAgy by remember { mutableStateOf(false) }
     val searchTargetEngines = remember(selectedFilter) {
         if (!selectedFilter.startsWith("engine:")) {
-            listOf("antigravity", "claude", "codex")
+            listOf("antigravity", "claude", "codex", "pi", "opencode2", "omp")
         } else {
             val eng = EngineKind.of(selectedFilter.removePrefix("engine:"))
             when {
                 eng.isCodexFamily -> listOf("codex")
                 eng.isClaudeFamily -> listOf("claude")
                 eng.isAntigravityFamily -> listOf("antigravity")
+                eng.isPiFamily -> listOf("pi")
+                eng.isOpenCodeFamily -> listOf("opencode2")
+                eng.isOmpFamily -> listOf("omp")
                 else -> emptyList()
             }
         }

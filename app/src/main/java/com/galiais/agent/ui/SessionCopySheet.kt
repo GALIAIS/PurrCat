@@ -51,7 +51,7 @@ fun SessionCopyDialog(
         mutableStateOf(allTargets.firstOrNull { it.id != source.key.engine.id }?.id ?: source.key.engine.id)
     }
     val targetBase = remember(targetAgentId, settings.agentProfiles) { AgentCatalog.baseEngineOf(targetAgentId) }
-    val supportsNative = sourceBase == targetBase && sourceBase in setOf("codex", "claude", "antigravity")
+    val supportsNative = sourceBase == targetBase && sourceBase in setOf("codex", "claude", "antigravity", "pi", "opencode2", "omp")
 
     var selectedMode by remember(supportsNative) {
         mutableStateOf(if (supportsNative) SessionCopyMode.NATIVE_FIDELITY else SessionCopyMode.CONTEXT_BRIDGE)

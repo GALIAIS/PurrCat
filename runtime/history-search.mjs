@@ -428,10 +428,52 @@ async function searchAntigravitySqlite({home, query, queryLower, limit}) {
   }
 }
 
-/** 跨三引擎统一全文检索入口（支持限定 engines / limit / 自定义 home 供测试）。 */
+async function searchHubMirrorEngine({engine, rootDir, queryLower, limit}) {
+  const discovered = await collectFilesSortedByMtime(rootDir, name => name.endsWith(".json") && !name.startsWith("."), {
+    discoverCap: MAX_DISCOVER_FILES,
+    scanCap: MAX_SEARCH_FILES_PER_ENGINE,
+  });
+  const hits = [];
+  for (const item of discovered.files) {
+    if (hits.length >= limit * 2) break;
+    try {
+      const raw = await fsp.readFile(item.path, "utf8");
+      if (!raw.toLowerCase().includes(queryLower)) continue;
+      const rec = JSON.parse(raw);
+      if (!rec || typeof rec !== "object") continue;
+      const parts = [];
+      if (typeof rec.title === "string") parts.push(rec.title);
+      if (typeof rec.preview === "string") parts.push(rec.preview);
+      for (const msg of (Array.isArray(rec.messages) ? rec.messages : [])) {
+        if (typeof msg?.text === "string" && msg.text) parts.push(msg.text);
+      }
+      const joined = parts.join("\n");
+      const count = countOccurrences(joined.toLowerCase(), queryLower);
+      if (count <= 0) continue;
+      hits.push({
+        engine,
+        sessionId: String(rec.id || path.basename(item.path, ".json")),
+        title: String(rec.title || rec.preview || rec.id || path.basename(item.path, ".json")).slice(0, 80),
+        cwd: String(rec.cwd || ""),
+        updatedAt: Number(rec.updatedAt || item.mtimeMs || 0) || 0,
+        matchCount: count,
+        snippet: makeSnippet(joined, queryLower),
+      });
+    } catch {}
+  }
+  hits.sort((a, b) => (b.matchCount - a.matchCount) || (b.updatedAt - a.updatedAt));
+  return {
+    hits: hits.slice(0, limit),
+    truncated: discovered.truncated,
+    scannedFiles: discovered.scannedFiles,
+    totalFiles: discovered.totalFiles,
+  };
+}
+
+/** 跨全引擎统一全文检索入口（支持限定 engines / limit / 自定义 home 供测试）。 */
 export async function searchAllEnginesHistory({
   query = "",
-  engines = ["antigravity", "claude", "codex"],
+  engines = ["antigravity", "claude", "codex", "pi", "opencode2", "omp"],
   limit = 30,
   home = process.env.HOME || os.homedir() || "/home/agent",
 } = {}) {
@@ -439,7 +481,7 @@ export async function searchAllEnginesHistory({
   if (!trimmed) return {ok: true, query: "", results: [], counts: {}};
   const queryLower = trimmed.toLowerCase();
   const maxPerEngine = Math.max(5, Math.min(100, Number(limit) || 30));
-  const wanted = new Set(Array.isArray(engines) ? engines.map(e => String(e).toLowerCase()) : ["antigravity", "claude", "codex"]);
+  const wanted = new Set(Array.isArray(engines) ? engines.map(e => normalizeSessionEngine(e)) : ["antigravity", "claude", "codex", "pi", "opencode2", "omp"]);
 
   const tasks = [];
   if (wanted.has("antigravity")) {
@@ -464,6 +506,16 @@ export async function searchAllEnginesHistory({
       limit: maxPerEngine,
     }));
   }
+  for (const hubEngine of ["pi", "opencode2", "omp"]) {
+    if (wanted.has(hubEngine)) {
+      tasks.push(searchHubMirrorEngine({
+        engine: hubEngine,
+        rootDir: path.join(home, ".galiais", "agent-sessions", hubEngine),
+        queryLower,
+        limit: maxPerEngine,
+      }));
+    }
+  }
   const chunks = await Promise.all(tasks);
   const merged = chunks.flatMap(c => c.hits);
   const truncated = chunks.some(c => c.truncated);
@@ -486,8 +538,8 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const LEADING_WRAP_RE = /^["'`(<[「『【（《]+/;
 const TRAILING_WRAP_PUNCT_RE = /["'`>\])」』】）》.,;:!?，。；：！？、]+$/;
 
-const ENGINE_TO_SHORT = {antigravity: "agy", claude: "cc", codex: "cx"};
-const SHORT_TO_ENGINE = {agy: "antigravity", cc: "claude", cx: "codex"};
+const ENGINE_TO_SHORT = {antigravity: "agy", claude: "cc", codex: "cx", pi: "pi", opencode2: "oc", omp: "omp"};
+const SHORT_TO_ENGINE = {agy: "antigravity", cc: "claude", cx: "codex", pi: "pi", oc: "opencode2", opencode: "opencode2", omp: "omp"};
 
 export function normalizeSessionEngine(raw) {
   const e = String(raw || "").trim().toLowerCase();
@@ -1835,7 +1887,7 @@ export async function readCrossEngineSession({
   let truncatedByBudget = false;
   if (useOffset) {
     for (const item of windowSlice) {
-      const clippedText = item.text.length > perMsgCap ? `${item.text.slice(0, perMsgCap)}\n已截断，原长 || 字符)=> 个字符${item.text.length} 字符)` : item.text;
+      const clippedText = item.text.length > perMsgCap ? `${item.text.slice(0, perMsgCap)}\n...(已截断，原长 ${item.text.length} 字符)` : item.text;
       if (selected.length > 0 && usedChars + clippedText.length > charBudget) {
         truncatedByBudget = true;
         break;
@@ -1846,7 +1898,7 @@ export async function readCrossEngineSession({
   } else {
     for (let i = windowSlice.length - 1; i >= 0; i--) {
       const item = windowSlice[i];
-      const clippedText = item.text.length > perMsgCap ? `${item.text.slice(0, perMsgCap)}\n已截断，原长 || 字符)=> 个字符${item.text.length} 字符)` : item.text;
+      const clippedText = item.text.length > perMsgCap ? `${item.text.slice(0, perMsgCap)}\n...(已截断，原长 ${item.text.length} 字符)` : item.text;
       if (selected.length > 0 && usedChars + clippedText.length > charBudget) {
         truncatedByBudget = true;
         break;

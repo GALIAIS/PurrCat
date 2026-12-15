@@ -17,14 +17,14 @@ const USAGE = `PurrCat 宿主控制命令
   galiais health
   galiais actions
   galiais delegate <run|start|wait|status|list|cancel> [选项]
-      --agent <codex|claude|antigravity|inherit>  目标/筛选子代理
+      --agent <codex|claude|antigravity|pi|opencode2|omp|inherit>  目标/筛选子代理
       --task <text> | --task-file <path> | --stdin  任务内容
       --model <id> --effort <low|medium|high|xhigh|max|ultra|persistent> --service-tier <priority|ultrafast|flex>
       persistent 仅适用于支持该档位的 Codex 模型
       --desc <标题> --resume <sessionId> --cwd <目录>
       --job <jobId> --timeout <秒，0=无上限> --mine --raw
   galiais session <list|read> [<galiais://session/engine/id>] [选项]
-      --agent <antigravity|codex|claude|...>  筛选/指定引擎
+      --agent <antigravity|codex|claude|pi|opencode2|omp|...>  筛选/指定引擎
       --tail <N> | --offset <N> --limit <N>   消息范围，默认 --tail 24
       --max-chars <N> --query <关键词> --include-tools --include-thoughts --raw
   galiais self-build <status|build|apply|build-and-apply|rollback|cleanup> [--target app|panel] [--variant debug|release] [--apk <path>] [--skip-tests]

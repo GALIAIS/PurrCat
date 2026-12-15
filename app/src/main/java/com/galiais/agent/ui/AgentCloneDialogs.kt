@@ -53,7 +53,7 @@ fun CreateAgentCloneDialog(
     var name by remember { mutableStateOf("") }
     var groupName by remember { mutableStateOf(if (suiteModeInitial) "独立工作区" else "") }
     var sourceProfileId by remember { mutableStateOf<String?>(null) }
-    val bases = remember { listOf("codex", "claude", "antigravity", "pi").map { it to AgentProfile.baseEngineLabel(it) } }
+    val bases = remember { listOf("codex", "claude", "antigravity", "pi", "opencode2", "omp").map { it to AgentProfile.baseEngineLabel(it) } }
     var members by remember { mutableStateOf(bases.take(3).map { it.first }) }
     val sources = settings.agentProfiles.filter { it.baseEngineId == baseEngineId }
     val validSource = sourceProfileId == null || sources.any { it.id == sourceProfileId }
@@ -274,6 +274,8 @@ fun AgentProfileEditorDialog(
             "codex" -> listOf("codex/config.toml", "codex/AGENTS.md")
             "claude" -> listOf("claude/settings.json", "claude/CLAUDE.md")
             "pi" -> listOf("pi/settings.json", "pi/AGENTS.md", "pi/mcp.json")
+            "opencode2" -> listOf("opencode/opencode.json", "opencode/AGENTS.md")
+            "omp" -> listOf("omp/config.yml", "omp/models.yml", "omp/mcp.json", "omp/AGENTS.md")
             else -> listOf("gemini/config/GEMINI.md", "gemini/config/mcp_config.json")
         }
     }

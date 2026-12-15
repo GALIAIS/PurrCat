@@ -66,7 +66,7 @@ class AgentProfileManager(
         badgeColorHex: String, iconEmoji: String,
     ): AgentProfile {
         val base = baseEngineId.trim().lowercase()
-        require(base in setOf("codex", "claude", "antigravity", "pi")) { "基础引擎无效" }
+        require(base in setOf("codex", "claude", "antigravity", "pi", "opencode2", "omp")) { "基础引擎无效" }
         val profileId = AgentProfile.newProfileId(base)
         val currentSettings = settings.state.value
         currentSettings.requireLinuxEnv(defaultLinuxEnvId)
@@ -79,10 +79,7 @@ class AgentProfileManager(
         val inheritedEffort = when {
             !options.copyProviderRouting -> null
             sourceProfile != null -> sourceProfile.effort
-            base == "codex" -> currentSettings.codexEffort
-            base == "claude" -> currentSettings.claudeEffort
-            base == "antigravity" -> currentSettings.antigravityEffort
-            else -> null
+            else -> currentSettings.defaultEffortFor(EngineKind.of(base))
         }
 
         return AgentProfile(

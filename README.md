@@ -6,7 +6,7 @@
 </h1>
 
 <p align="center">
-  <strong>在 Android 上用 Codex、Claude Code、Antigravity 和 Pi 写代码</strong><br>
+  <strong>在 Android 上用 Codex、Claude Code、Antigravity、OpenCode、Pi 和 OMP 写代码</strong><br>
   本地 Ubuntu 24.04 &nbsp;·&nbsp; Android 9 及以上 &nbsp;·&nbsp; ARM64 &nbsp;·&nbsp; 支持免 Root
 </p>
 
@@ -28,7 +28,7 @@
 
 1. **安装应用**　从[发布页](https://github.com/GALIAIS/PurrCat/releases/latest)下载 `arm64-v8a.apk` 结尾的文件。同名的 `.sha256` 文件用于校验下载内容。
 2. **启动 Ubuntu**　首次打开选「免 Root 模式」即可。应用会从安装包中解压并启动本地环境。
-3. **选装 Agent**　在会话首页点「选择安装」，或打开「设置 → Agent 管理」。只安装需要的 Agent，Pi 通过 npm 安装。
+3. **选装 Agent**　在会话首页点「选择安装」，或打开「设置 → Agent 管理」。只安装需要的 Agent，Pi、OpenCode 与 OMP 通过 npm 安装。
 4. **连接模型**　打开「设置 → Agent 管理」完成账号授权。使用 API 密钥时，在「设置 → 服务商」填写服务地址、密钥和模型。
 5. **打开项目**　新建会话，选定项目目录、Agent 和模型。可以先让它读一遍项目。
 

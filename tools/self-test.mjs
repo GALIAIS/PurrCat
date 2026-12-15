@@ -984,7 +984,7 @@ async function testPluginKernel() {
     assert.equal(snap1.generationSeq, 1);
     assert.equal(snap1.safeMode, false);
     assert.equal(snap1.hasLastKnownGood, true);
-    assert.equal(snap1.plugins.filter(p => p.kind === "core" && p.status === "active").length, 7);
+    assert.equal(snap1.plugins.filter(p => p.kind === "core" && p.status === "active").length, 8);
     assert.equal(snap1.plugins.some(p => p.id === "galiais.core.self-evolution" && p.kind === "core" && p.status === "active"), true);
     assert.equal(snap1.plugins.some(p => p.id === "galiais.builtin.workspace-inspector"), false);
     assert.equal(snap1.drivers.length, 3);
@@ -1051,7 +1051,7 @@ async function testPluginKernel() {
     const snapFault = await kernel.boot();
     assert.equal(snapFault.plugins.find(p => p.id === "broken.crasher")?.status, "failed");
     assert.ok(snapFault.plugins.find(p => p.id === "broken.crasher")?.error?.includes("intentional-plugin-crash"));
-    assert.equal(snapFault.plugins.filter(p => p.kind === "core" && p.status === "active").length, 7);
+    assert.equal(snapFault.plugins.filter(p => p.kind === "core" && p.status === "active").length, 8);
     assert.equal(snapFault.plugins.find(p => p.id === "test.lifo.effects")?.status, "active");
 
     // 6. 安全模式（Safe Mode）+ Last-Known-Good 回滚 + 导出/导入本地插件包 + 卸载
@@ -1061,7 +1061,7 @@ async function testPluginKernel() {
 
     const snapSafe = await kernel.setSafeMode(true);
     assert.equal(snapSafe.safeMode, true);
-    assert.equal(snapSafe.plugins.filter(p => p.kind === "core" && p.status === "active").length, 7);
+    assert.equal(snapSafe.plugins.filter(p => p.kind === "core" && p.status === "active").length, 8);
     assert.equal(snapSafe.plugins.find(p => p.id === "test.lifo.effects")?.status, "safe_mode_skipped");
 
     const snapRollback = await kernel.rollbackLastKnownGood();

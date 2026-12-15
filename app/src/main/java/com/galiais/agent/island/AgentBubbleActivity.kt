@@ -120,7 +120,7 @@ internal data class BubbleDrafts(
 internal fun PendingRequest.supportsBubbleApproval(): Boolean = when (this) {
     is PendingRequest.CommandApproval, is PendingRequest.FileApproval,
     is PendingRequest.PermissionGrant, is PendingRequest.Delegation -> true
-    is PendingRequest.ToolApproval -> permissionOptions.isEmpty() || engine.isCodexFamily || engine.isClaudeFamily
+    is PendingRequest.ToolApproval -> allowOnceOnSurface
     is PendingRequest.UserInput, is PendingRequest.Elicitation -> false
 }
 

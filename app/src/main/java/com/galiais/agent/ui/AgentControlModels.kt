@@ -162,9 +162,11 @@ internal fun resolveControlBaseEngine(agentId: String): String {
     val id = agentId.trim()
     return when {
         id == "codex" || id.startsWith("cx_") -> "codex"
-        id == "claude" || id.startsWith("cc_") -> "claude"
+        id == "claude" || id.startsWith("cc_") || id.startsWith("cl_") -> "claude"
         id == "antigravity" || id.startsWith("ag_") -> "antigravity"
         id == "pi" || id.startsWith("pi_") -> "pi"
+        id == "opencode2" || id == "opencode" || id.startsWith("oc_") -> "opencode2"
+        id == "omp" || id.startsWith("omp_") -> "omp"
         else -> id
     }
 }
@@ -174,6 +176,8 @@ internal fun defaultSystemPromptFileFor(baseEngine: String): String = when (base
     "claude" -> "~/.claude/SYSTEM.md"
     "antigravity" -> "~/.gemini/SYSTEM.md"
     "pi" -> "~/.pi/agent/SYSTEM.md"
+    "opencode2" -> "~/.config/opencode/AGENTS.md"
+    "omp" -> "~/.omp/agent/SYSTEM.md"
     else -> "~/.galiais/SYSTEM.md"
 }
 

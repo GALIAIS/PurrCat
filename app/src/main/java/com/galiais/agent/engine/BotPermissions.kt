@@ -1,5 +1,9 @@
 package com.galiais.agent.engine
 
+/** Engines whose native permission model runs directly without a separate plan/sandbox mode. */
+internal val EngineKind.isNativePermissionBotEngine: Boolean
+    get() = isPiFamily
+
 /** Workspace selection and native tool approval are independent. DEFAULT keeps legacy rooms unchanged. */
 internal enum class BotApproval(val label: String) {
     DEFAULT("默认询问"),
@@ -22,8 +26,8 @@ internal enum class BotApproval(val label: String) {
 
 internal fun EngineKind.supportsBotWorkspace(workspace: BotWorkspacePolicy): Boolean = when (workspace) {
     BotWorkspacePolicy.READ_ONLY -> true
-    BotWorkspacePolicy.ISOLATED_WORKTREE -> isCodexFamily || isClaudeFamily
-    BotWorkspacePolicy.DIRECT_WORKSPACE -> isCodexFamily || isClaudeFamily || isAntigravityFamily
+    BotWorkspacePolicy.ISOLATED_WORKTREE -> isCodexFamily || isClaudeFamily || isOpenCodeFamily || isOmpFamily
+    BotWorkspacePolicy.DIRECT_WORKSPACE -> isCodexFamily || isClaudeFamily || isAntigravityFamily || isOpenCodeFamily || isOmpFamily
 }
 
 internal fun EngineKind.botApprovals(workspace: BotWorkspacePolicy): List<BotApproval> = buildList {
@@ -33,7 +37,7 @@ internal fun EngineKind.botApprovals(workspace: BotWorkspacePolicy): List<BotApp
     if (edit) add(BotApproval.READ_ONLY)
     if (isCodexFamily) add(BotApproval.ON_REQUEST)
     if (edit && (isClaudeFamily || isAntigravityFamily)) add(BotApproval.ACCEPT_EDITS)
-    if (isCodexFamily || edit) add(BotApproval.AUTO)
+    if (isCodexFamily || edit && !isOpenCodeFamily && !isOmpFamily) add(BotApproval.AUTO)
     if (isCodexFamily) add(BotApproval.GUARDIAN)
     if (isCodexFamily || edit && isClaudeFamily) add(BotApproval.DONT_ASK)
     if (edit) add(BotApproval.FULL_ACCESS)
@@ -83,7 +87,8 @@ internal fun BotStep.options(workspace: BotWorkspacePolicy): CreateOptions {
     val mode = when (approval) {
         BotApproval.DEFAULT, BotApproval.READ_ONLY -> when {
             engine.isCodexFamily -> "untrusted"
-            engine.isPiFamily || edit -> "default"
+            engine.isNativePermissionBotEngine -> "default"
+            edit -> if (engine.isOpenCodeFamily) "build" else "default"
             else -> "plan"
         }
         BotApproval.ON_REQUEST, BotApproval.GUARDIAN -> "on-request"
@@ -93,12 +98,15 @@ internal fun BotStep.options(workspace: BotWorkspacePolicy): CreateOptions {
         BotApproval.FULL_ACCESS -> when {
             engine.isCodexFamily -> "never"
             engine.isClaudeFamily -> "bypassPermissions"
+            engine.isOpenCodeFamily -> "build"
+            engine.isOmpFamily -> "default"
             else -> "bypass"
         }
     }
     return CreateOptions(
         providerId = route.providerId, model = route.model, effort = route.effort,
         permissionMode = mode,
+        bypassPermissions = approval == BotApproval.FULL_ACCESS && (engine.isOpenCodeFamily || engine.isOmpFamily),
         approvalsReviewer = when {
             approval == BotApproval.GUARDIAN -> "guardian_subagent"
             approval == BotApproval.AUTO && engine.isCodexFamily -> "auto_review"
@@ -125,7 +133,10 @@ internal fun SuperAgentHost.matchesBotPolicy(key: ConversationKey, options: Crea
         key.engine.isCodexFamily -> actual.approvalPolicy == options.permissionMode &&
             actual.approvalsReviewer == options.approvalsReviewer && actual.collaborationMode == options.collaborationMode &&
             actual.codexSandboxMode == options.sandboxMode
-        key.engine.isClaudeFamily || key.engine.isAntigravityFamily -> actual.permissionMode == options.permissionMode
-        else -> key.engine.isPiFamily
+        key.engine.isOpenCodeFamily || key.engine.isOmpFamily ->
+            actual.permissionMode == options.permissionMode && actual.bypassPermissions == options.bypassPermissions
+        key.engine.isClaudeFamily || key.engine.isAntigravityFamily ->
+            actual.permissionMode == options.permissionMode
+        else -> key.engine.isNativePermissionBotEngine
     }
 }

@@ -573,8 +573,8 @@ class SuperAgentCoordinator internal constructor(
         engine: EngineKind,
         route: RoleRouteConfig,
         parent: ConversationKey? = null,
-    ): CreateOptions = if (engine.isCodexFamily) {
-        CreateOptions(
+    ): CreateOptions = when {
+        engine.isCodexFamily -> CreateOptions(
             providerId = route.providerId,
             model = route.model,
             permissionMode = "untrusted",
@@ -583,8 +583,14 @@ class SuperAgentCoordinator internal constructor(
             parent = parent,
             allowDelegation = false,
         )
-    } else {
-        CreateOptions(
+        engine.isPiFamily -> CreateOptions(
+            providerId = route.providerId,
+            model = route.model,
+            permissionMode = "default",
+            parent = parent,
+            allowDelegation = false,
+        )
+        else -> CreateOptions(
             providerId = route.providerId,
             model = route.model,
             permissionMode = "plan",
@@ -985,7 +991,11 @@ class SuperAgentCoordinator internal constructor(
                         engine = engine,
                         cwd = current.targetCwd,
                         options = CreateOptions(
-                            permissionMode = if (current.repair == null) null else if (engine.isCodexFamily) "untrusted" else "default",
+                            permissionMode = if (current.repair == null) null else when {
+                                engine.isCodexFamily -> "untrusted"
+                                engine.isOpenCodeFamily -> "build"
+                                else -> "default"
+                            },
                             approvalsReviewer = "user".takeIf { current.repair != null && engine.isCodexFamily },
                             sandboxMode = "workspace-write".takeIf { current.repair != null && engine.isCodexFamily },
                             providerId = current.providerId,
