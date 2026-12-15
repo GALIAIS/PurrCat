@@ -46,6 +46,7 @@ private fun MessageOptions(
     panel: MessagePanel?, change: (MessagePanel?) -> Unit, action: BotAction, text: String,
     step: BotStep? = null, avatar: BotAvatar? = null, quote: (() -> Unit)? = null, pin: (() -> Unit)? = null,
     sessionTag: String = "", open: (() -> Unit)? = null,
+    addBoard: (() -> Unit)? = null, promote: (() -> Unit)? = null, fork: (() -> Unit)? = null,
 ) {
     if (panel == null) return
     val title = step?.name ?: "我的消息"
@@ -90,6 +91,13 @@ private fun MessageOptions(
                 if (open != null) SolButton("原会话", { run(open) }, Modifier.weight(1f).testTag(sessionTag),
                     variant = SolButtonVariant.Tonal, leadingIcon = GaliaisIcons.Comments)
             }
+            if (addBoard != null || promote != null || fork != null) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (addBoard != null) CompactActionButton("记到黑板", { run(addBoard) }, icon = GaliaisIcons.ListCheck)
+                    if (promote != null) CompactActionButton("转 Super Agent 工单", { run(promote) }, icon = GaliaisIcons.Sparkles)
+                    if (fork != null) CompactActionButton("分叉到普通会话", { run(fork) }, icon = GaliaisIcons.GitBranch)
+                }
+            }
         }
     }
 }
@@ -117,6 +125,19 @@ internal fun BotQuestion(
                 Text(task.quote, style = SolTheme.typography.bodySmall, color = G.onUserBubble,
                     maxLines = 3, overflow = TextOverflow.Ellipsis)
                 Spacer(Modifier.fillMaxWidth().height(1.dp).background(G.onUserBubble.copy(alpha = .25f)))
+            }
+            if (task.attachments.isNotEmpty()) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    task.attachments.forEach { att ->
+                        val icon = when (att.kind) {
+                            "image" -> GaliaisIcons.Image
+                            "git_diff" -> GaliaisIcons.FileDiff
+                            else -> GaliaisIcons.File
+                        }
+                        val label = att.label.ifBlank { att.path.substringAfterLast('/') }
+                        SolBadge(label.take(28), leadingIcon = icon)
+                    }
+                }
             }
             Text(task.prompt, style = SolTheme.typography.bodyLarge, color = G.onUserBubble)
         }
@@ -161,11 +182,17 @@ private fun liveAnswer(app: GaliaisApplication, key: ConversationKey): LiveAnswe
 internal fun BotAnswer(
     app: GaliaisApplication, task: BotRound, position: Int, avatar: BotAvatar, pending: Boolean, modifier: Modifier, action: BotAction,
     open: (ConversationKey) -> Unit, quote: () -> Unit, pin: (() -> Unit)?,
+    onSteer: (() -> Unit)? = null,
+    onSkip: (() -> Unit)? = null,
+    onAdoptBoard: ((BotBoardSuggestion) -> Unit)? = null,
+    onAddBoard: (() -> Unit)? = null,
+    onPromoteTicket: (() -> Unit)? = null,
+    onForkChat: (() -> Unit)? = null,
 ) {
     val step = task.steps[position]
     val session = step.key
     val approval = step.phase.active && pending
-    val chair = step.bot == task.chair?.bot
+    val chair = step.stepKey == task.chair?.stepKey
     val failed = step.phase == BotPhase.FAILED || step.phase == BotPhase.INTERRUPTED
     val done = step.phase == BotPhase.DONE
     val live = if (!approval && step.phase == BotPhase.RUNNING && session != null) liveAnswer(app, session) else null
@@ -173,6 +200,7 @@ internal fun BotAnswer(
     val wide = text.length > 100 || '\n' in text || "```" in text
     val canOpen = done || session != null
     var panel by remember { mutableStateOf<MessagePanel?>(null) }
+    val suggestions = remember(done, step.text) { if (done) parseBotBoardSuggestions(step.text) else emptyList() }
     val tint = when {
         approval -> G.warning
         failed -> G.danger
@@ -181,7 +209,7 @@ internal fun BotAnswer(
     }
     val radius = D.radius(18.dp)
     val reduced = LocalReducedMotion.current
-    val memberId = "${task.id}-${step.bot}"
+    val memberId = "${task.id}-${step.stepKey}"
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             BotPortrait(avatar, 34.dp)
@@ -191,8 +219,11 @@ internal fun BotAnswer(
                         color = G.ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     when {
                         chair -> SolBadge("主持", tone = SolTone.Accent, leadingIcon = GaliaisIcons.Sparkles)
+                        task.mode == BotMode.DEBATE && step.pass == 1 -> SolBadge("立场")
+                        task.mode == BotMode.DEBATE && step.pass == 2 -> SolBadge("质询", tone = SolTone.Accent)
                         task.mode == BotMode.RELAY && task.steps.size > 1 ->
                             SolBadge("${position + 1}/${task.steps.size}", tabularNumbers = true)
+                        step.phase == BotPhase.SKIPPED -> SolBadge("已跳过")
                     }
                 }
                 BotRouteLabel(step.route.engineId, step.route.model)
@@ -215,19 +246,50 @@ internal fun BotAnswer(
                     Markdown(text, sourceItemId = "bot-$memberId", streaming = live != null)
                 }
                 when {
-                    approval && session != null -> CompactActionButton("处理请求", { open(session) },
-                        Modifier.testTag("bot-session-$memberId"), primary = true, icon = GaliaisIcons.ShieldCheck)
-                    live != null -> Row(verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TypingWaveDots(G.accent, dotSize = 3.5.dp)
-                        BotCaption(live.status, lines = 3)
+                    approval && session != null -> Row(horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        CompactActionButton("处理请求", { open(session) },
+                            Modifier.testTag("bot-session-$memberId"), primary = true, icon = GaliaisIcons.ShieldCheck)
+                        if (onSkip != null) CompactActionButton("跳过", onSkip, ghost = true, icon = GaliaisIcons.MinusCircle)
                     }
-                    !done -> BotHint(step.text.ifBlank { step.phase.label }, failed)
+                    live != null -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TypingWaveDots(G.accent, dotSize = 3.5.dp)
+                            BotCaption(live.status, lines = 3)
+                        }
+                        if (onSteer != null || onSkip != null) {
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (onSteer != null) CompactActionButton("引导", onSteer, icon = GaliaisIcons.Send, ghost = true)
+                                if (onSkip != null) CompactActionButton("跳过", onSkip, icon = GaliaisIcons.MinusCircle, ghost = true)
+                            }
+                        }
+                    }
+                    !done -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        BotHint(step.text.ifBlank { step.phase.label }, failed)
+                        if (step.phase == BotPhase.QUEUED && onSkip != null) {
+                            CompactActionButton("跳过", onSkip, icon = GaliaisIcons.MinusCircle, ghost = true)
+                        }
+                    }
+                }
+                if (done) {
+                    step.trace?.let { BotTraceSummaryBar(it) }
+                    if (suggestions.isNotEmpty() && onAdoptBoard != null) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            suggestions.forEach { s ->
+                                SolChip("采纳 · ${s.kind.label} · ${s.title}", { onAdoptBoard(s) },
+                                    leadingIcon = GaliaisIcons.Add)
+                            }
+                        }
+                    }
                 }
             }
         }
     }
     MessageOptions(panel, { panel = it }, action, if (done) text else "", step, avatar,
         quote = if (done) quote else null, pin = if (done) pin else null, sessionTag = "bot-session-$memberId",
-        open = if (session == null) null else ({ open(session) }))
+        open = if (session == null) null else ({ open(session) }),
+        addBoard = if (done) onAddBoard else null,
+        promote = if (done) onPromoteTicket else null,
+        fork = if (session != null) onForkChat else null)
 }

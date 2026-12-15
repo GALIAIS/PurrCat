@@ -352,11 +352,24 @@ function httpJsonRequest(urlStr, {method = "POST", headers = {}, body = "", time
         resolve({status: res.statusCode || 0, raw, json});
       });
     });
+    let abortedByPolicy = false;
     req.on("timeout", () => req.destroy(new Error(`请求电脑代理超时 · ${Math.round(timeoutMs / 1000)}s`)));
-    req.on("error", err => reject(new Error(`无法连接电脑代理 · ${parsed.host}：${err.message}`)));
+    req.on("error", err => {
+      if (abortedByPolicy) return;
+      reject(new Error(`无法连接电脑代理 · ${parsed.host}：${err.message}`));
+    });
     const send = () => {
       try {
         beforeSend?.();
+      } catch (err) {
+        abortedByPolicy = true;
+        const policyErr = err instanceof Error ? err : new Error(String(err));
+        Object.assign(policyErr, {rpcPolicyError: true});
+        req.destroy();
+        reject(policyErr);
+        return;
+      }
+      try {
         req.end(body || undefined);
       } catch (err) { req.destroy(err); }
     };
@@ -432,7 +445,7 @@ async function probeUsbLocalPort(port, timeoutMs = 1200) {
     const hostname = String(j.hostname || j.name || "desktop");
     return {
       address: "127.0.0.1",
-      port: Number(j.port) || port,
+      port,
       id: String(j.id || hostname.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || "desktop"),
       name: String(j.name || hostname),
       hostname,
@@ -548,6 +561,7 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
   }
 
   function stopSshTunnel(hostId) {
+    sshTunnelStarting.delete(hostId);
     const existing = sshTunnels.get(hostId);
     if (!existing) return false;
     sshTunnels.delete(hostId);
@@ -601,6 +615,9 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
 
       let stderr = "";
       let spawnError = null;
+      if (sshTunnelStarting.get(host.id) !== work || stateCache?.emergencyStop || !stateCache?.hosts.includes(host)) {
+        throw new Error("连接已取消或主机配置已变更");
+      }
       const child = spawn("ssh", sshArgs, {stdio: ["ignore", "ignore", "pipe"]});
       child.stderr?.on("data", d => { if (stderr.length < 2048) stderr += d.toString("utf8"); });
       const entry = {child, localPort, remotePort, sshAlias: sshTarget, startedAt: Date.now()};
@@ -615,10 +632,11 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
       try {
         await waitTcpReady("127.0.0.1", localPort, 8000);
         if (spawnError) throw spawnError;
+        if (sshTunnels.get(host.id) !== entry) throw new Error("隧道已停止");
         if (child.exitCode !== null) throw new Error(stderr.trim() || `ssh 进程提前退出 · ${child.exitCode}`);
         return localPort;
       } catch (err) {
-        stopSshTunnel(host.id);
+        if (sshTunnels.get(host.id) === entry) stopSshTunnel(host.id);
         throw new Error(`建立 SSH 隧道到 ${sshTarget} 失败：${stderr.trim() || spawnError?.message || err.message}`);
       }
     })();
@@ -675,7 +693,7 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
     return found;
   }
 
-  async function callPcRpcDirect(host, ep, method, params = {}, timeoutMs = 35_000, beforeSend = () => {}, overrideTlsFp = "", operation = {}) {
+  async function callPcRpcDirect(host, ep, method, params = {}, timeoutMs = 35_000, beforeSend = () => {}, overrideTlsFp = undefined, operation = {}) {
     const requestId = operation.opId || randomUUID();
     const bodyStr = JSON.stringify({id: requestId, method, params, ...operation, responseAuth: 1});
     const authHeaders = signPcRequest(host.token, bodyStr);
@@ -693,7 +711,7 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
       body: bodyStr,
       beforeSend,
       timeoutMs,
-      tlsFingerprint: overrideTlsFp || host.tlsFingerprint || "",
+      tlsFingerprint: overrideTlsFp !== undefined ? overrideTlsFp : (host.tlsFingerprint || ""),
       rejectUnauthorized: host.tlsInsecure === true ? false : true,
     });
     if (!res.json?.signature && (res.status === 401 || res.status === 403)) {
@@ -743,7 +761,10 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
         via: "usb(auto)",
       };
       try {
-        return await callPcRpcDirect(host, usbEp, method, params, timeoutMs, () => { beforeSend(); sent = true; }, usbLink.tls ? (host.tlsFingerprint || usbLink.tlsFingerprint) : "", operation);
+        const usbFp = usbLink.tls
+          ? (host.transport === "relay" ? (usbLink.tlsFingerprint || "") : (host.tlsFingerprint || usbLink.tlsFingerprint || ""))
+          : "";
+        return await callPcRpcDirect(host, usbEp, method, params, timeoutMs, () => { beforeSend(); sent = true; }, usbFp, operation);
       } catch (err) {
         if (err?.rpcPolicyError) throw err;
         usbFastPath.delete(host.id);
@@ -755,14 +776,14 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
     if (recoverResult) {
       try {
         const ep = await resolveEndpoint(host);
-        return await callPcRpcDirect(host, ep, "agent/operationResult", {}, timeoutMs, beforeSend, "", operation);
+        return await callPcRpcDirect(host, ep, "agent/operationResult", {}, timeoutMs, beforeSend, undefined, operation);
       } catch (cause) {
         if (cause.cachedOperationError) throw cause;
         throw new Error("连接中断，执行结果未知", {cause});
       }
     }
     const ep = await resolveEndpoint(host);
-    return await callPcRpcDirect(host, ep, method, params, timeoutMs, beforeSend, "", operation);
+    return await callPcRpcDirect(host, ep, method, params, timeoutMs, beforeSend, undefined, operation);
   }
 
   async function resolveSafeTransferPath(rawLocalPath, {allowMissing}) {
@@ -817,7 +838,11 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
 
     if (act === "emergency_stop") {
       const enabled = params.enabled !== false;
-      if (enabled) stopGeneration++;
+      if (enabled) {
+        stopGeneration++;
+        usbFastPath.clear();
+        for (const id of new Set([...sshTunnels.keys(), ...sshTunnelStarting.keys()])) stopSshTunnel(id);
+      }
       st.emergencyStop = enabled;
       await saveState(st);
       await appendAudit({action: "emergency_stop", enabled, ok: true});
@@ -833,6 +858,8 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
       const id = safeId(params.id || params.name) || `pc-${randomUUID().slice(0, 6)}`;
       const existingIdx = st.hosts.findIndex(h => h.id === id);
       const prev = existingIdx >= 0 ? st.hosts[existingIdx] : null;
+      if (act === "add" && params.createOnly === true && prev) throw new Error("主机 ID 已存在，请编辑原主机或更换 ID");
+      if (act === "update" && !prev) throw new Error("主机不存在，请刷新后重试");
       const transport = String(params.transport || prev?.transport || "lan").toLowerCase();
       if (!VALID_TRANSPORTS.has(transport)) throw new Error(`不支持的传输模式：${transport}，可选 lan / usb / ssh / public / relay`);
       const permissionLevel = String(params.permissionLevel || prev?.permissionLevel || "operate").toLowerCase();
@@ -846,7 +873,7 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
         os: String(params.os || prev?.os || "auto").trim().toLowerCase(),
         transport,
         address: String(params.address ?? prev?.address ?? (transport === "usb" ? "127.0.0.1" : "")).trim(),
-        port: Number(params.port || prev?.port || 29840),
+        port: params.port !== undefined && params.port !== null && params.port !== "" ? Number(params.port) : (prev?.port ?? 29840),
         url: String(params.url ?? prev?.url ?? "").trim(),
         relayUrl: String(params.relayUrl ?? prev?.relayUrl ?? "").trim(),
         relaySecret: String(params.relaySecret ?? prev?.relaySecret ?? "").trim(),
@@ -854,7 +881,7 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
         engine: String(params.engine ?? prev?.engine ?? "").trim(),
         sshAlias: String(params.sshAlias ?? prev?.sshAlias ?? "").trim(),
         sshHost: String(params.sshHost ?? prev?.sshHost ?? "").trim(),
-        sshPort: Number(params.sshPort || prev?.sshPort || 22),
+        sshPort: params.sshPort !== undefined && params.sshPort !== null && params.sshPort !== "" ? Number(params.sshPort) : (prev?.sshPort ?? 22),
         sshKeyPath: String(params.sshKeyPath ?? prev?.sshKeyPath ?? "").trim(),
         tls: params.tls !== undefined ? Boolean(params.tls) : Boolean(prev?.tls),
         tlsFingerprint: String(params.tlsFingerprint ?? prev?.tlsFingerprint ?? "").trim(),
@@ -867,6 +894,12 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
         updatedAt: Date.now(),
       };
       if (transport === "relay" && !hostObj.relaySecret) throw new Error("请填写中继密钥，并确保手机、电脑和中继服务器使用相同密钥");
+      if (!Number.isInteger(hostObj.port) || hostObj.port < 1 || hostObj.port > 65535) throw new Error("电脑代理端口无效");
+      if (!Number.isInteger(hostObj.sshPort) || hostObj.sshPort < 1 || hostObj.sshPort > 65535) throw new Error("SSH 端口无效");
+      if (prev) {
+        usbFastPath.delete(id);
+        stopSshTunnel(id);
+      }
       if (existingIdx >= 0) st.hosts[existingIdx] = hostObj;
       else st.hosts.push(hostObj);
       if (!st.defaultHostId || params.setDefault === true) st.defaultHostId = hostObj.id;
@@ -879,6 +912,7 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
     if (act === "remove") {
       const host = await resolveHost(params.hostId || params.id);
       stopSshTunnel(host.id);
+      usbFastPath.delete(host.id);
       st.hosts = st.hosts.filter(h => h.id !== host.id);
       if (st.defaultHostId === host.id) st.defaultHostId = st.hosts[0]?.id || "";
       await saveState(st);
@@ -921,7 +955,12 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
     if (act === "ping") {
       const host = await resolveHost(params.hostId || params.id);
       const started = Date.now();
-      const {via, data} = await callPcRpc(host, "agent/ping", {}, 10_000);
+      const generation = stopGeneration;
+      const checkCurrent = () => {
+        if (generation !== stopGeneration || st.emergencyStop || !st.hosts.includes(host)) throw new Error("连接已停止或配置已变更");
+      };
+      const {via, data} = await callPcRpc(host, "agent/ping", {}, 10_000, checkCurrent);
+      checkCurrent();
       let dirty = false;
       if (data?.platform && host.os === "auto") {
         host.os = data.platform;
@@ -956,6 +995,7 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
           if (Number.isInteger(n) && n >= 1 && n <= 65535) portSet.add(n);
         }
       }
+      const generation = stopGeneration;
       const probes = await Promise.all([...portSet].map(p => probeUsbLocalPort(p, timeoutMs)));
       const found = probes.filter(Boolean);
       const activeMatchedIds = new Set();
@@ -974,6 +1014,9 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
             via: "usb(auto)",
           };
           try {
+            const usbFp = item.tls
+              ? (matched.transport === "relay" ? (item.tlsFingerprint || "") : (matched.tlsFingerprint || item.tlsFingerprint || ""))
+              : "";
             const ping = await callPcRpcDirect(
               matched,
               usbEp,
@@ -981,15 +1024,18 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
               {},
               Math.max(timeoutMs, 2500),
               () => {},
-              item.tls ? (matched.tlsFingerprint || item.tlsFingerprint) : "",
+              usbFp,
             );
+            if (generation !== stopGeneration || st.emergencyStop || !st.hosts.includes(matched)) continue;
+            item.emergencyStopActive = ping.data?.emergencyStopActive === true;
+            item.permissionLevel = ping.data?.permissionLevel || item.permissionLevel;
             verified = true;
             latencyMs = Date.now() - started;
             activeMatchedIds.add(matched.id);
             usbFastPath.set(matched.id, {
               port: item.port,
               tls: item.tls,
-              tlsFingerprint: item.tlsFingerprint || matched.tlsFingerprint || "",
+              tlsFingerprint: item.tls ? (item.tlsFingerprint || (matched.transport === "relay" ? "" : matched.tlsFingerprint) || "") : "",
               opIdInstance: ping.data?.opIdInstance,
               verifiedAt: Date.now(),
             });

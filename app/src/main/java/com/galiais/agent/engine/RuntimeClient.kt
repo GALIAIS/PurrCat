@@ -1,5 +1,8 @@
 package com.galiais.agent.engine
 
+import com.galiais.sol.SolOperation
+import com.galiais.sol.SolPhase
+import com.galiais.sol.SolRuntime
 import kotlinx.coroutines.flow.receiveAsFlow
 
 import androidx.compose.runtime.Immutable
@@ -36,6 +39,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.future.await
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
@@ -81,12 +85,15 @@ data class RuntimeSnapshot(
     val stepTotal: Int = 0,
     val stepLabel: String = "",
     val firstTimeSetup: Boolean = false,
+    val operation: SolOperation? = null,
+    val revision: Long = 0L,
 ) {
-    val ready get() = state == "ready"
-    val standby get() = state == "standby"
-    val busy get() = state in setOf("preparing", "downloading", "starting-vm", "starting-engine", "backing-up", "stopping", "maintenance")
-    val maintenance get() = state in setOf("maintenance", "backing-up")
-    val idle get() = state == "stopped" || state == "standby" || state == "error"
+    val surface = SolRuntime(SolPhase.of(state), operation)
+    val ready get() = surface.phase == SolPhase.READY
+    val standby get() = surface.phase == SolPhase.STANDBY
+    val busy get() = surface.busy
+    val maintenance get() = surface.maintenance
+    val idle get() = surface.idle
 }
 
 /** 引擎发来的通知（无 id）或服务端请求（有 id，需要 respond/reject）。 */
@@ -121,6 +128,7 @@ class RuntimeClient(val app: Application) {
         private val target: Channel<T>,
         private val maxOverflow: Int,
         scope: CoroutineScope,
+        private val onDropped: ((T) -> Unit)? = null,
     ) {
         private val lock = Any()
         private val queue = ArrayDeque<T>()
@@ -147,33 +155,37 @@ class RuntimeClient(val app: Application) {
 
         fun offer(item: T) {
             if (pendingCount.get() == 0 && target.trySend(item).isSuccess) return
-            var droppedNow = false
+            var droppedItem: T? = null
+            var enqueued = true
             synchronized(lock) {
                 if (queue.isEmpty() && target.trySend(item).isSuccess) return
                 if (queue.size >= maxOverflow) {
                     // 保留队头（可能正处于 drainer send 中），丢弃次旧项维持严格内存上界
                     if (queue.size > 1) {
-                        queue.removeAt(1)
+                        droppedItem = queue.removeAt(1)
                         pendingCount.decrementAndGet()
-                        droppedNow = true
                     } else {
-                        droppedNow = true
-                        return
+                        droppedItem = item
+                        enqueued = false
                     }
                 }
-                queue.addLast(item)
-                pendingCount.incrementAndGet()
+                if (enqueued) {
+                    queue.addLast(item)
+                    pendingCount.incrementAndGet()
+                }
             }
-            if (droppedNow) {
+            if (droppedItem != null) {
                 val total = droppedCount.incrementAndGet()
                 if (total == 1 || total % 64 == 0) {
                     Log.w("GALIAIS", "$name 缓冲区已达上限 $maxOverflow，累计丢弃 $total 条旧事件")
                 }
+                onDropped?.invoke(droppedItem)
             }
-            wakeSignal.trySend(Unit)
+            if (enqueued) wakeSignal.trySend(Unit)
         }
     }
 
+    internal val replayCursor = com.galiais.agent.ReplayCursor()
     private val eventFlow = MutableSharedFlow<EngineEvent>(extraBufferCapacity = 4096, onBufferOverflow = BufferOverflow.SUSPEND)
     val events: SharedFlow<EngineEvent> = eventFlow.asSharedFlow()
     private val engineEventQueue = Channel<EngineEvent>(4096)
@@ -202,8 +214,12 @@ class RuntimeClient(val app: Application) {
     private val tcpFrames = Channel<JSONObject>(256)
     @Volatile internal var onTcpOverflow: ((String) -> Unit)? = null
     internal val tcpEvents = tcpFrames.receiveAsFlow()
-    private val hubEventOverflow = BoundedOverflowBridge("Agent Hub事件通道", hubEventQueue, maxOverflow = 2048, scope = scope)
-    private val engineEventOverflow = BoundedOverflowBridge("引擎事件通道", engineEventQueue, maxOverflow = 2048, scope = scope)
+    private val hubEventOverflow = BoundedOverflowBridge("Agent Hub事件通道", hubEventQueue, maxOverflow = 2048, scope = scope) { packet ->
+        (packet as? com.galiais.agent.DeliveredEvent)?.fail?.invoke("离线事件缓存溢出，请重新连接")
+    }
+    private val engineEventOverflow = BoundedOverflowBridge("引擎事件通道", engineEventQueue, maxOverflow = 2048, scope = scope) { event ->
+        (event.data as? com.galiais.agent.DeliveredEvent)?.fail?.invoke("离线事件缓存溢出，请重新连接")
+    }
     @Volatile private var lastAppForeground: Boolean = true
     private var inspectJob: Job? = null
     private var keepAliveInspectJob: Job? = null
@@ -224,7 +240,10 @@ class RuntimeClient(val app: Application) {
             val runtime = (binder as VmRuntimeService.LocalBinder).runtime
             service = runtime
             observer?.close()
-            observer = runtime.observe(::receive)
+            lastStateSerial = -1L
+            observer = runtime.observe { packet ->
+                if (runtime === service) receive(packet)
+            }
             runtime.setAppForeground(lastAppForeground)
             maybeAutoStart()
         }
@@ -250,11 +269,13 @@ class RuntimeClient(val app: Application) {
         }
         scope.launch {
             for (packet in hubEventQueue) {
+                if (packet is com.galiais.agent.DeliveredEvent) hubEventFlow.subscriptionCount.first { it > 0 }
                 hubEventFlow.emit(packet)
             }
         }
         scope.launch {
             for (event in engineEventQueue) {
+                if (event.data is com.galiais.agent.DeliveredEvent) eventFlow.subscriptionCount.first { it > 0 }
                 eventFlow.emit(event)
             }
         }
@@ -265,9 +286,17 @@ class RuntimeClient(val app: Application) {
             snapshotFlow.value = RuntimeSnapshot("error", "无法连接本地运行服务")
     }
 
+    // A service rebind reuses the same pending request objects. Never execute one twice.
+    private val receivedRequests = java.util.Collections.newSetFromMap(java.util.WeakHashMap<JSONObject, Boolean>())
+
+    private var lastStateSerial = -1L
+
     private fun receive(packet: VmRuntimeService.RuntimePacket) {
         when (packet) {
             is VmRuntimeService.RuntimePacket.State -> {
+                // observe delivers a live snapshot before the old FIFO has drained.
+                if (packet.serial <= lastStateSerial) return
+                lastStateSerial = packet.serial
                 snapshotFlow.value = RuntimeSnapshot(
                     state = packet.state,
                     message = packet.message,
@@ -280,11 +309,14 @@ class RuntimeClient(val app: Application) {
                     stepTotal = packet.stepTotal,
                     stepLabel = packet.stepLabel,
                     firstTimeSetup = packet.firstTimeSetup,
+                    operation = packet.operation,
+                    revision = packet.revision,
                 )
             }
             is VmRuntimeService.RuntimePacket.Engine -> {
                 val engId = packet.engineName
                 val data = packet.data
+                if (data.has("id") && data.has("method") && !receivedRequests.add(data)) return
                 if (engId == "agent-hub" && data.optString("method") !in setOf("galiais/daemonRestarting", "galiais/daemonRecovered")) {
                     val method = data.optString("method")
                     if (method == "tcp/data" || method == "tcp/closed") {

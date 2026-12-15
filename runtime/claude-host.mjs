@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import fsSync from "node:fs";
 import net from "node:net";
 import path from "node:path";
+import {pathToFileURL} from "node:url";
 import {randomUUID} from "node:crypto";
 import {execFile} from "node:child_process";
 import {promisify} from "node:util";
@@ -12,8 +13,8 @@ import {applyClaudeProviderEnv, resolveCliInstallation, bundledCliInstallation} 
 import {readDownloadNetwork, downloadEnvironment} from "./download-network.mjs";
 import {captureFileCheckpoint, resolveSafeHomePath} from "./safe-file-io.mjs";
 import {historyWindow, historyResponse, readHistoryChunk} from "./session-history.mjs";
-import {claudeAttachmentMap, claudeAttachmentPrompts, claudeForkCheckpoint, interruptClaudeTurn, reloadClaudeMcp} from "./claude-turn-lifecycle.mjs";
-import {ClaudeRemoteTransport, NativeRemoteControlDaemonManager, RemoteEndpointStore} from "./native-remote-bridges.mjs";
+import {claudeControlSession, claudeAttachmentMap, claudeAttachmentPrompts, claudeForkCheckpoint, interruptClaudeTurn, reloadClaudeMcp} from "./claude-turn-lifecycle.mjs";
+import {createClaudeCcrQuery, ClaudeRemoteTransport, NativeRemoteControlDaemonManager, RemoteEndpointStore} from "./native-remote-bridges.mjs";
 import {stripLocalOnlyToolsForRemote} from "./security-policy.mjs";
 import {createDelegateMcpHandler} from "./delegate-mcp.mjs";
 import {createPluginControlMcpHandler} from "./plugin-mcp.mjs";
@@ -598,6 +599,78 @@ function buildSessionFingerprint(params, cwd, env, permissionMode, thinkingDispl
   });
 }
 
+async function openAccountClaudeSession(session, endpoint) {
+  const id = session.id;
+  const sdkFile = path.join(sdkDirectory, "browser-sdk.js");
+  if (!(await fs.lstat(sdkFile).catch(() => null))?.isFile()) {
+    throw new Error("当前 Claude SDK 缺少远控模块，请更新 Claude Code");
+  }
+  const browser = await import(pathToFileURL(sdkFile).href);
+  if (closing || session.closed) throw new Error("Claude 远程连接已取消");
+  let ready = false;
+  let lastSeq = 0;
+  let failure;
+  const fail = message => {
+    if (session.closed) return;
+    failure = new Error(message);
+    if (ready) event("claude/sessionClosed", {sessionId: id, reason: message, remote: true});
+    closeSession(session);
+  };
+  const query = createClaudeCcrQuery(endpoint, browser, {
+    prompt: session.input,
+    controller: session.controller,
+    onPermission: (toolName, input, request) => ask(session, "permission", {
+      toolName, input, defaultToNo: true, suppressAlwaysAllowRule: true,
+      decisionReason: "来自 Claude 远程会话，请核对电脑上的操作",
+      toolUseID: request.toolUseID, suggestions: [],
+    }, request.signal || session.controller.signal),
+    onElicitation: (request, {signal}) => ask(session, "elicitation", {request}, signal || session.controller.signal),
+    onTruncated: () => fail("Claude 远程记录不完整，请重新打开会话同步。请先在电脑确认任务状态。"),
+    onDelivery: update => {
+      if (!session.closed) event("claude/remoteStatus", {sessionId: id, state: "delivery", status: update.status});
+    },
+  });
+  session.query = query;
+  session.reading = (async () => {
+    try {
+      for await (const message of query) {
+        if (session.closed) break;
+        const seq = browser.getCcrEvent?.(query, message)?.sequence_num;
+        if (Number.isSafeInteger(seq) && seq > 0) {
+          if (seq <= lastSeq) continue;
+          lastSeq = seq;
+        }
+        session.lastActivity = Date.now();
+        if (message.type === "result" && ready) {
+          session.busy = false;
+          session.finishTurn?.();
+        }
+        event("claude/message", {
+          sessionId: id, remote: true, remoteReplay: !ready,
+          message: ready && message.type === "result" && session.interruptedTurn
+            ? {...message, galiaisInterrupted: true} : message,
+        });
+      }
+      fail("Claude 远程会话已关闭，请核对电脑上的任务状态");
+    } catch {
+      fail("Claude 远程会话未能恢复，请检查授权和电脑上的任务状态");
+    }
+  })();
+  let timer;
+  try {
+    const initialization = await Promise.race([
+      query.initializationResult(),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Claude 远程初始化超时，请确认电脑在线")), 20_000); }),
+    ]);
+    if (session.closed) throw failure || new Error("Claude 远程会话已关闭");
+    ready = true;
+    return {sessionId: id, cwd: session.cwd, remote: true, transport: "claude_ccr", endpointId: endpoint.id,
+      localOnlyGuarded: true, initialization};
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function openRemoteClaudeSession(id, params, endpoint) {
   const session = {
     id,
@@ -614,6 +687,15 @@ async function openRemoteClaudeSession(id, params, endpoint) {
     configFingerprint: `remote:${endpoint.id}:${endpoint.kind}:${params.model || ""}:${params.permissionMode || ""}`,
   };
   sessions.set(id, session);
+  if (endpoint.kind === "claude_ccr" && (endpoint.accountAuth || !endpoint.url ||
+      /^https:\/\/api\.anthropic\.com(?::443)?\/?$/i.test(endpoint.url))) {
+    try {
+      return await openAccountClaudeSession(session, endpoint);
+    } catch (error) {
+      closeSession(session);
+      throw error;
+    }
+  }
   const tr = new ClaudeRemoteTransport(endpoint, {
     onMessage: msg => {
       session.lastActivity = Date.now();
@@ -1541,7 +1623,7 @@ async function dispatch(method, params) {
       return {mode: effectiveMode};
     }
     case "session/listPermissionRules": {
-      const target = params.sessionId ? getSession(params) : [...sessions.values()].find(s => !s.closed && s.query);
+      const target = claudeControlSession(params, sessions, getSession);
       if (!target?.query) return {rules: []};
       const fn = target.query.listPermissionRules ?? target.query.getPermissionRules;
       if (typeof fn !== "function") return {rules: []};
@@ -1564,13 +1646,13 @@ async function dispatch(method, params) {
       return await target.query.getContextUsage({detail});
     }
     case "session/accountInfo": {
-      const target = params.sessionId ? getSession(params) : [...sessions.values()].find(s => !s.closed && s.query);
+      const target = claudeControlSession(params, sessions, getSession);
       if (!target?.query) throw new Error("请先打开或发送一条本地 Claude Code 会话消息后再查询账号信息");
       if (typeof target.query.accountInfo !== "function") throw new Error("当前 Claude Code SDK 版本不支持 accountInfo");
       return {account: await target.query.accountInfo()};
     }
     case "session/usage": {
-      const target = params.sessionId ? getSession(params) : [...sessions.values()].find(s => !s.closed && s.query);
+      const target = claudeControlSession(params, sessions, getSession);
       if (!target?.query) throw new Error("请先打开或发送一条本地 Claude Code 会话消息后再查询实时配额");
       const usageFn = target.query.usage ?? target.query.getUsage ?? target.query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET;
       if (typeof usageFn !== "function") throw new Error("当前 Claude Code SDK 版本未暴露结构化配额接口");
@@ -1643,8 +1725,8 @@ async function dispatch(method, params) {
       return {tag};
     }
     case "mcp/setPermissionOverride": {
-      const target = params.sessionId ? getSession(params) : [...sessions.values()].find(s => !s.closed && s.query);
-      if (!target?.query) throw new Error("No active local Claude Code session");
+      const target = claudeControlSession(params, sessions, getSession);
+      if (!target?.query) throw new Error("请先打开本地 Claude Code 会话");
       if (typeof target.query.setMcpPermissionModeOverride !== "function") throw new Error("当前 Claude Code SDK 版本不支持单 MCP 权限覆写");
       const serverName = string(params.serverName, "MCP server name", 200);
       const mode = params.mode === null || params.mode === undefined ? null : string(params.mode, "MCP permission mode", 16);
@@ -1691,21 +1773,21 @@ async function dispatch(method, params) {
       return await target.query.rewindFiles(msgId, {dryRun});
     }
     case "mcp/list": {
-      const target = params.sessionId ? getSession(params) : [...sessions.values()].find(s => !s.closed && s.query);
+      const target = claudeControlSession(params, sessions, getSession);
       if (!target?.query) return {servers:[]};
       return {servers: await target.query.mcpServerStatus()};
     }
     case "mcp/toggle": {
       const name = string(params.serverName,"MCP server name",200);
-      const target = params.sessionId ? getSession(params) : [...sessions.values()].find(s => !s.closed && s.query);
-      if (!target?.query) throw new Error("No active local Claude Code session");
+      const target = claudeControlSession(params, sessions, getSession);
+      if (!target?.query) throw new Error("请先打开本地 Claude Code 会话");
       await target.query.toggleMcpServer(name, params.enabled === true);
       return {};
     }
     case "mcp/reconnect": {
       const name = string(params.serverName,"MCP server name",200);
-      const target = params.sessionId ? getSession(params) : [...sessions.values()].find(s => !s.closed && s.query);
-      if (!target?.query) throw new Error("No active local Claude Code session");
+      const target = claudeControlSession(params, sessions, getSession);
+      if (!target?.query) throw new Error("请先打开本地 Claude Code 会话");
       await target.query.reconnectMcpServer(name);
       return {};
     }
@@ -1714,14 +1796,14 @@ async function dispatch(method, params) {
       return await reloadClaudeMcp(target, target.loadMcpServers);
     }
     case "mcp/setServers": {
-      const target = params.sessionId ? getSession(params) : [...sessions.values()].find(s => !s.closed && s.query);
-      if (!target?.query) throw new Error("No active local Claude Code session");
+      const target = claudeControlSession(params, sessions, getSession);
+      if (!target?.query) throw new Error("请先打开本地 Claude Code 会话");
       const servers = object(params.servers ?? {}, "MCP servers");
       return await target.query.setMcpServers(servers);
     }
     case "session/reloadPlugins": {
-      const target = params.sessionId ? getSession(params) : [...sessions.values()].find(s => !s.closed && s.query);
-      if (!target?.query) throw new Error("No active local Claude Code session");
+      const target = claudeControlSession(params, sessions, getSession);
+      if (!target?.query) throw new Error("请先打开本地 Claude Code 会话");
       if (typeof target.query.reloadPlugins !== "function") throw new Error("当前 Claude Code SDK 版本不支持热重载插件");
       const opts = {};
       if (typeof params.holdOnCacheImpact === "boolean") opts.holdOnCacheImpact = params.holdOnCacheImpact;
@@ -1730,14 +1812,14 @@ async function dispatch(method, params) {
       return await target.query.reloadPlugins(opts);
     }
     case "session/reloadSkills": {
-      const target = params.sessionId ? getSession(params) : [...sessions.values()].find(s => !s.closed && s.query);
-      if (!target?.query) throw new Error("No active local Claude Code session");
+      const target = claudeControlSession(params, sessions, getSession);
+      if (!target?.query) throw new Error("请先打开本地 Claude Code 会话");
       if (typeof target.query.reloadSkills !== "function") throw new Error("当前 Claude Code SDK 版本不支持热重载技能");
       return await target.query.reloadSkills();
     }
     case "session/reloadOutputStyles": {
-      const target = params.sessionId ? getSession(params) : [...sessions.values()].find(s => !s.closed && s.query);
-      if (!target?.query) throw new Error("No active local Claude Code session");
+      const target = claudeControlSession(params, sessions, getSession);
+      if (!target?.query) throw new Error("请先打开本地 Claude Code 会话");
       if (typeof target.query.reloadOutputStyles !== "function") throw new Error("当前 Claude Code SDK 版本不支持热重载输出风格");
       return await target.query.reloadOutputStyles();
     }
@@ -1747,7 +1829,7 @@ async function dispatch(method, params) {
       return {initialization: await target.query.reinitialize()};
     }
     case "agent/list": {
-      const target = params.sessionId ? getSession(params) : [...sessions.values()].find(s => !s.closed && s.query);
+      const target = claudeControlSession(params, sessions, getSession);
       if (!target?.query) return {agents:[]};
       return {agents: await target.query.supportedAgents()};
     }
@@ -1859,7 +1941,7 @@ async function dispatch(method, params) {
       return {};
     }
     case "model/list": {
-      const target = params.sessionId ? getSession(params) : [...sessions.values()].find(s => !s.closed && s.query);
+      const target = claudeControlSession(params, sessions, getSession);
       if (target?.query) {
         const models = await target.query.supportedModels();
         cachedProbeModels = models;

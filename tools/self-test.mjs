@@ -72,6 +72,7 @@ import {testSuperAgentWorktrees} from "./test-super-agent-worktrees.mjs";
 import {testClaudeTurnLifecycle} from "./test-claude-turn-lifecycle.mjs";
 import {testToolDetails} from "./test-tool-details.mjs";
 import {testPlanProgress} from "./test-plan-progress.mjs";
+import {testPcUsbAutodetect} from "./test-pc-usb-autodetect.mjs";
 import {testDesktopParity} from "./test-desktop-parity.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1313,11 +1314,13 @@ async function testSelfEvolvingPluginPipeline() {
   };
 
   try {
-    // 1. MCP initialize & tools/list 必须完整暴露 50 个工具（15 插件运维 + 5 安全文件 + 14 Mobile-Use + 13 Computer-Use + 3 工具链/依赖/编译）
+    // 1. 核对完整工具清单，包含插件性能监控入口。
     const initResp = await rpc("initialize", {protocolVersion: "2025-06-18"});
     assert.equal(initResp.result.serverInfo.name, "galiais-plugin-ctl");
     const listTools = await rpc("tools/list");
-    assert.equal(listTools.result.tools.length, 52);
+    assert.equal(listTools.result.tools.length, 53);
+    assert.equal(new Set(listTools.result.tools.map(t => t.name)).size, 53);
+    assert.deepEqual(listTools.result.tools.find(t => t.name === "galiais_plugin_metrics").inputSchema.required, ["pluginId"]);
     assert.ok(listTools.result.tools.some(t => t.name === "galiais_host_health"));
     assert.ok(listTools.result.tools.some(t => t.name === "galiais_ctl"));
     assert.ok(listTools.result.tools.some(t => t.name === "galiais_self_build"));
@@ -1364,6 +1367,12 @@ async function testSelfEvolvingPluginPipeline() {
     assert.equal(scaffolded.isError, false);
     assert.equal(scaffolded.data.plugin.status, "active");
     assert.equal(scaffolded.data.plugin.version, "0.1.0");
+    const initialMetrics = await callTool("galiais_plugin_metrics", {pluginId: "local.evolve.demo"});
+    assert.equal(initialMetrics.isError, false);
+    assert.equal(initialMetrics.data.status, "active");
+    assert.equal(initialMetrics.data.generationId, scaffolded.data.generationId);
+    assert.equal(initialMetrics.data.recent.at(-1).operation, "activate");
+    assert.equal(initialMetrics.data.recent.at(-1).ok, true);
 
     // 4. validate 门禁：拦截核心覆写（含自进化控制内核）、语法错误与恶意 child_process
     const vCore = await callTool("galiais_plugin_validate", {
@@ -4950,7 +4959,7 @@ await import("./test-hook-command.mjs");
 await testAcpDriver();
 await testAntigravityResilienceAndWatchdog();
 await testAntigravityCustomSettings();
-await testAgentConfig();
+await runRegisteredRegression("tools/test-agent-config.mjs", testAgentConfig);
 await testAgentModelOptions();
 await testStreamCompletion();
 await testConversationImages();
@@ -5280,7 +5289,8 @@ await testThreeAgentRetryAndThoughtAlignment();
 await testDualModeBackgroundAndSelfBuildHardening();
 const {testLongTurnLifecycle} = await import("./test-long-turn-lifecycle.mjs");
 await testLongTurnLifecycle();
-await testDesktopParity();
+await runRegisteredRegression("tools/test-desktop-parity.mjs", testDesktopParity);
+await runRegisteredRegression("tools/test-pc-usb-autodetect.mjs", testPcUsbAutodetect);
 await runRegisteredRegression("tools/test-agent-cloning-and-linux-envs.mjs", () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "purrcat-clone-home-"));
   try {

@@ -1,7 +1,7 @@
 package com.galiais.agent.ui
 
-import android.content.ClipData
-import android.content.ClipboardManager
+import com.galiais.agent.ui.ds.rememberSolClipboard
+
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -83,9 +83,9 @@ internal fun MaintenanceLinksDialog(app: GaliaisApplication, state: MaintenanceS
                 if (expanded) Text(audit.patch.pretty(6000), style = SolTheme.typography.bodySmall, color = G.ink)
             }
             if (data.notices.isNotEmpty()) {
-                SolCopyAction("复制回复草稿") {
-                    app.getSystemService(ClipboardManager::class.java)
-                        .setPrimaryClip(ClipData.newPlainText("回复草稿", data.drafts()))
+                val clipboard = rememberSolClipboard()
+                SolCopyAction("复制回复草稿", targetKey = data) {
+                    clipboard.write("回复草稿", data.drafts())
                 }
                 Text(data.drafts().pretty(1500), style = SolTheme.typography.bodySmall, color = G.inkMuted)
             }

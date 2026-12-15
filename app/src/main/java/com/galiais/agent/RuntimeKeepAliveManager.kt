@@ -191,7 +191,6 @@ object RuntimeKeepAliveManager {
             "cmd appops set $packageName RUN_ANY_IN_BACKGROUND allow && " +
             "cmd appops set $packageName WAKE_LOCK allow\""
 
-    private const val HOST_DIR = "/data/local/galiais-keepalive"
 
     internal fun trustedHostScriptCommand(
         context: Context,
@@ -200,19 +199,24 @@ object RuntimeKeepAliveManager {
         extraEnv: Map<String, String> = emptyMap(),
     ): String {
         require(entry in setOf(SCRIPT_NAME, "run-linux.sh", "self-update-watchdog.sh"))
+        val uid = context.applicationInfo.uid
+        val pkg = context.packageName
+        require(pkg in setOf("com.galiais.agent", "com.galiais.agent.design", "com.galiais.agent.acceptance"))
+        val suffix = if (uid / 100000 == 0 && pkg == "com.galiais.agent") "" else "-$pkg-$uid"
+        val hostDir = "/data/local/galiais-keepalive$suffix"
         val envExports = buildString {
             for ((k, v) in extraEnv) {
                 require(Regex("^[A-Za-z_][A-Za-z0-9_]*$").matches(k)) { "非法环境变量名：$k" }
                 append("export ").append(k).append('=').append(shQuote(v)).append('\n')
             }
         }
-        val entries = if (entry == SCRIPT_NAME) listOf(SCRIPT_NAME, "run-linux.sh") else listOf(entry)
+        val entries = listOf("host-identity.sh") + if (entry == SCRIPT_NAME) listOf(SCRIPT_NAME, "run-linux.sh") else listOf(entry)
         val isReadOnlyStatus = entry == SCRIPT_NAME && arguments.firstOrNull() == "--status"
         val migrate = if (entry == SCRIPT_NAME) {
             if (isReadOnlyStatus) {
-                "/system/bin/sh $HOST_DIR/$SCRIPT_NAME --migrate-boot-entries >/dev/null 2>&1 || true"
+                "/system/bin/sh $hostDir/$SCRIPT_NAME --migrate-boot-entries >/dev/null 2>&1 || true"
             } else {
-                "/system/bin/sh $HOST_DIR/$SCRIPT_NAME --migrate-boot-entries"
+                "/system/bin/sh $hostDir/$SCRIPT_NAME --migrate-boot-entries"
             }
         } else ""
         val apk = shQuote(context.applicationInfo.sourceDir)
@@ -232,9 +236,10 @@ object RuntimeKeepAliveManager {
             set -eu
             export PATH=/system/bin
             ${androidHostEnvPrefix()}
-            export GALIAIS_APP_FILES=${shQuote(context.filesDir.absolutePath)}
             $envExports
-            dir=$HOST_DIR
+            export GALIAIS_APP_FILES=${shQuote(context.filesDir.absolutePath)}
+            export GALIAIS_HOST_UID=$uid GALIAIS_HOST_PACKAGE=$pkg
+            dir=$hostDir
             test ! -L /data/local && test "${'$'}(stat -c %u /data/local)" = 0 || { echo "不可信的 /data/local 目录" >&2; exit 126; }
             _dl_gid=${'$'}(stat -c %g /data/local 2>/dev/null || echo 0)
             mode=${'$'}(stat -c %a /data/local)
@@ -286,7 +291,7 @@ object RuntimeKeepAliveManager {
             }
             $deploy
             $migrate
-            exec /system/bin/sh "$HOST_DIR/$entry" ${arguments.joinToString(" ", transform = ::shQuote)}
+            exec /system/bin/sh "$hostDir/$entry" ${arguments.joinToString(" ", transform = ::shQuote)}
             )
         """.trimIndent()
     }

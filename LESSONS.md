@@ -4,6 +4,110 @@
 
 每节的 JVM 和设备行列出相对 `com.galiais.agent` 和 `com.galiais.agent.acceptance` 的测试方法。Node 行列出脚本路径，Python 行列出维护工具测试类和方法。设备行只代表必须验收的入口。
 
+## 系统入口复用旧审批和运行状态
+
+2026-12-15 在 JVM 中先后构造同一引擎、会话和请求编号的两条不同命令。旧通知匹配了替换后的命令。单看请求编号不能区分重连后的操作。运行通知的附加参数也会因系统复用同一操作而被覆盖。
+
+审批操作绑定本次请求的独立标识，执行前重新核对解锁状态和当前请求。运行操作按状态版本区分，磁贴与通知共用防重入检查。旧版缺少标识的审批只引导用户进入会话。重放同一组输入后，旧操作已被拒绝。
+
+- JVM `AuditBatch1M3Test.decisionsRequireUnlockedDeviceAndExactLiveRequest` `AuditBatch1M3Test.oldNotificationCannotAnswerReusedRequestId` `DynamicIslandTest.stateProjectorRespectsApprovalQuestionProgressAndCompletionPriority` `SolComponentContractTest.systemActionsUseTheSamePhaseAndOperationAcrossSurfaces` `SolComponentContractTest.onlyOneConcurrentRequestWinsAndAnOldFailureCannotUnlockItsSuccessor` `SolComponentContractTest.islandActionCannotMoveToAnotherTurnOrConversation`
+
+## 复制失败无反馈与键盘菜单冲突
+
+2026-12-15 在 Chromium 中禁用剪贴板接口，原配对页点击复制后抛出异常，状态栏仍为空。组件菜单按 Shift+F10 会打开窗口菜单。旧检查只覆盖接口存在和鼠标点击，未覆盖权限拒绝、延迟完成及嵌套焦点。
+
+复制只在写入完成时提示成功，失败时选中仍有效的原文。按钮等待期间阻止重复写入。键盘优先处理当前控件，取消或切换目标后不能误提交。用 `tools/sol-browser.mjs` 验证浏览器行为，用桌面代理的 `TestClipboardCommandMustSucceed` 验证系统命令失败。
+
+- JVM `SolComponentContractTest.portsKeepAccessibleAlternativesAndRespectTheWorkArea` `SolDesignSystemTest.componentRegistryMatchesJsonManifestAndSupportsAgentDiscovery`
+- Node `tools/test-sol-system.mjs`
+- 设备 `DesignSystemAcceptanceTest.holdDoesNotFollowAChangedTargetOrDisabledAction` `DesignSystemAcceptanceTest.holdKeyboardTapAndCancellationNeverCommit` `DesignSystemAcceptanceTest.commandPaletteMovesByKeyboardAndEscDoesNotSubmit`
+
+## 插件运行方式、来源与授权未贯穿更新流程
+
+2026-12-15 在临时环境指定受限进程时，旧版仍返回主线程。切换插件代次后提交旧草稿也返回成功。工作区内指向区外文件的硬链接可读取原内容。独立线程传入非文本日志可能使宿主异常退出。旧测试只核对正常命令和线程启动，未验证系统限制、工作区文件身份、旧请求和异步错误。
+
+拒绝未知执行方式。受限进程在动态加载阶段禁用异步系统调用环，随后启用全线程过滤并验证读文件被拒绝，最后才接收插件源码。Node 24 早期创建的环曾导致退出异常。工作区拒绝硬链接和特殊文件，替换前检查真实路径。签名来源和本地文件经过预检并绑定安装内容。服务需双方许可。工作台在重载后重新同步，新增权限再次核对。Bot 会话向已绑定的驱动派发，拒绝失效的源码和授权，事件不含会话内容。
+
+- JVM `SelfEvolvingPluginModelTest.signedPluginReviewsRequireMatchingPublisherAndVersion` `SelfEvolvingPluginModelTest.pluginReviewUsesCurrentEnvironmentAndRejectsDuplicateSubmission` `PluginWorkbenchTest.applyRequiresTheReviewedGenerationAndCompleteDraft` `PluginWorkbenchTest.newServicePeersAndDependenciesRequireAuthorization` `PluginWorkbenchTest.monitoringRejectsAnotherGenerationAndDoesNotInventSamples` `BotCoordinatorTest.pluginBotRequiresCurrentBindingAndReadOnlyText` `BotCoordinatorTest.revokedPluginDuringSessionCreationNeverReceivesPrompt`
+- Node `tools/test-plugin-market.mjs` `tools/test-plugin-sandbox.mjs` `tools/test-plugin-platform.mjs` `tools/test-plugin-grants.mjs`
+- 设备 `DesignSystemAcceptanceTest.pluginImportDropsStaleReviewAndKeepsSignedDraft` `DesignSystemAcceptanceTest.pluginMarketReviewsHistoryAndConfirmsAutomaticUpdates` `BotRoomAcceptanceTest.pluginDriverSelectionRequiresRebindingAfterUpdate`
+
+## 自构建验收未指定 Android 用户
+
+2026-12-15 运行旧的安装和恢复用例，提取的脚本片段因缺少 `user_id` 提前退出。完整看门狗会从宿主身份取得用户编号。两处独立测试补充非零用户并核对查询安装路径、创建安装任务与回退命令的目标用户。
+
+- Node `tools/test-audit-batch3-m1.mjs` `tools/test-audit-batch4-m1.mjs`
+
+## 宿主插件更新丢失旧版，停用后仍可用旧入口
+
+2026-12-15 在临时目录导入缺失入口或激活抛错的版本，旧版覆盖原文件或返回成功。拒绝可选权限后，声明式命令和面板仍各注册一项。读取工作区相邻目录成功，导出遗漏 150 KB 文件。带点号的插件 ID 和 RPC 名组合后还可能调用另一个插件。冷启动时，损坏的状态或恢复记录会使核心服务无法初始化，清单 ID 错误的目录可以冒用内置插件。旧测试集中在正常启动，未覆盖异常冷启动、更新中断、关闭授权、连接更替和页面复用。
+
+启动时核对清单与目录，恢复记录损坏时保留原件。权限状态不可读时只加载核心插件。先预检再确认，串行替换单个插件，更新前归档，激活失败恢复原目录和授权。导出与快照共用完整性检查。注册失败要传回宿主，释放时清理命令和驱动。工作区校验真实路径。宿主和页面核对当前插件、授权与代次，断线后丢弃旧结果和排队请求。原生组件校验覆盖嵌套标签页、交互动作与数量限制。
+
+- JVM `SelfEvolvingPluginModelTest.importUsesOnlyReviewedFilesAndChosenSupportedPermissions` `SelfEvolvingPluginModelTest.pluginControlsReflectConfiguredGrantsEntryAndActualStatus` `SelfEvolvingPluginModelTest.pluginRequestsAreOrderedAndDisconnectedResultsAreDiscarded` `PluginSurfaceStateTest.sameGenerationDisableSafeModeAndDisconnectInvalidateLiveSurfaces` `PluginSurfaceStateTest.formIdentityChangesWithWorkspaceGenerationAndGrantsButNotUnrelatedRefresh` `PluginSurfaceStateTest.staleRequestDoesNotRunOrPublishAfterItsOwnerChanges` `PluginSurfaceStateTest.pluginWebViewBridgeRequiresTheOpenedGenerationWorkspaceAndRpcGrant`
+- Node `tools/test-plugin-lifecycle.mjs` `tools/test-plugin-runtime.mjs` `tools/test-plugin-grants.mjs`
+- 设备 `DesignSystemAcceptanceTest.pluginImportRequiresReviewAndRetainsDraftOnFailure`
+
+## Bot 无法选用工具审批策略
+
+2026-12-15 在只读私聊完成一轮后尝试切换到直接编辑，旧版报错「更换成员、项目或权限请另建房间」。派发时又固定了 Codex 严格审批。旧测试只验证默认值，没有覆盖用户切换和撤销。另将只读沙箱与禁止询问一起写入会话设置，旧版回读的沙箱字段为空。
+
+在空闲房间选择各成员的执行策略。保存后由调度器按原生能力派发，复用前检查实际权限。变更时暂停定时与提交触发器，旧任务不能通过重试升权。Codex 保存并恢复沙箱范围，避免把仅自动放行误认成完全访问。
+
+- JVM `BotCoordinatorTest.privateChatCanChangeWorkspaceWithoutLosingHistoryOrReusingSandbox` `BotCoordinatorTest.fullAccessPersistsAcrossTurnsAndRevocationStartsARestrictedSession` `BotCoordinatorTest.mixedRoomDispatchesIndependentNativeModesAndRevokesRemovedMembers` `BotCoordinatorTest.policyChangePausesTriggersAndCannotElevateAnExistingRetry` `BotCoordinatorTest.codexRestrictedNoPromptSandboxIsPreservedByConversationOptions` `BotCoordinatorTest.staleEngineStateOrLostSandboxPreventsThreadReuse`
+- 设备 `BotRoomAcceptanceTest.roomPolicyRequiresSaveAndSurvivesReopenWithoutSending` `BotRoomAcceptanceTest.assignedCodexTitleSurvivesFirstTurnWithoutSampling`
+
+## 更新界面时中断运行中的会话
+
+2026-12-15 界面与运行服务共用安装包，覆盖安装会结束宿主进程。临时目录中的真实后台通道和模拟引擎在断线期间发出 2200 条进度，原缓冲只保留 2047 条。旧测试仅检查重连成功，未覆盖完成消息再次断线、重复调度手机操作和确认期间新任务启动。
+
+会话界面使用独立安装包。模拟 Android 用户 10 时，原安装和备份命令未指定用户，验收失败。查询、安装、恢复和启动都使用目录属主对应的用户。按用户、包名、签名和协议校验，主程序等待连续空闲，交给安装器前核对目标与摘要。后台通道按进程代次和序号确认消息。未确认的完成事件可再次投递，已派发且结果未知的手机操作不得重试。设备验收须单独验证会话界面覆盖前后主程序进程和原任务均未更换。
+
+- JVM `SelfBuildConfigTest.panelRequiresCompatibleProtocolPackageAndSigner` `SelfBuildConfigTest.panelSnapshotIsBoundedAndDoesNotExposePrivateToolInput` `SelfBuildConfigTest.replayRequiresSuccessfulHandlingAndDoesNotConsumeDuplicatesTwice` `SelfBuildConfigTest.confirmationRaceKeepsVerifiedCandidateUntilNextIdleWindow` `UniversalAgentTurnLifecycleTest.recoveredTurnCanFinishExactlyOnceWithoutReplacingLiveTurn`
+- Node `tools/test-keepalive.mjs` `tools/test-self-update-watchdog.mjs` `tools/test-self-build.mjs` `tools/test-native-ctl.mjs`
+- 设备 `ArchiveSignatureTest.androidRecognizesSingleSigner` `ArchiveSignatureTest.panelServiceRequiresSignatureAndRejectsHostAsPanel` `LiveRuntimeAcceptanceTest.restartAndRecover`
+
+## Linux 管理的安装状态被磁盘统计阻塞
+
+2026-12-15 在独立验收包中配置两个环境，在第一个环境加入 6000 个小文件。旧实现逐个遍历目录，直到第一个环境统计完才显示第二个环境已安装。未知状态还会显示成已停止和 0 B。旧测试只验证配置与挂载，没有核对状态到达顺序和详情直开。
+
+列表先发布整批安装状态，存储统计最多同时处理两个环境。详情直开只请求目标环境。区分主环境和用户选中的默认环境，保留原名称搜索入口和自定义名称。验证并发、缓存失效、手动刷新、失效回调和挂载排除。设备不允许创建硬链接时，在 JVM 上用真实硬链接验证去重。
+
+- JVM `AgentProfileAndLinuxEnvTest.linuxManagementPreservesAliasesAndCustomEnvironmentNames` `AgentProfileAndLinuxEnvTest.linuxStateSeparatesPendingMissingAndPartialStorage` `AgentProfileAndLinuxEnvTest.linuxStatsCountRealHardLinksOnce` `AgentProfileAndLinuxEnvTest.linuxStatsCoalesceRequestsAndExpireOnlyMatchingStorage` `AgentProfileAndLinuxEnvTest.linuxStatsBoundConcurrencyAndDiscardDeletedResults`
+- 设备 `LinuxManagementTest.publishesEveryInstallationBeforeWalkingTheFirstTree` `LinuxManagementTest.managerShowsConfiguredEnvironmentsAndOpensDetails` `LinuxManagementTest.directDetailRefreshesOnlyThisEnvironment` `LinuxManagementTest.storageExcludesMountsAndLinksAndValidatesMarker`
+
+## 官方远控的配对与跨设备会话
+
+2026-12-14 Codex 返回 `env_id`、`display_name` 和分页游标，旧样本仅含 `environment_id`。电脑会显示成临时编号，下一页不可见。仅列出远控主机，按真实编号去重。配对链接和 CLI 配对 JSON 只在确认后交给 ChatGPT，不显示码值。Google 控制台使用浏览器登录，不能把已发现设备当作应用内直连。
+
+旧 Claude 发送体缺少远程会话编号，SDK 远程回合中断未确认时还会被当作本地进程关闭。官方会话使用安装目录内的浏览器 SDK，区分历史和实时事件，远程权限逐次确认。区分凭据失效与组织拒绝授权。
+
+Claude SDK 远程会话也持有查询对象。只有远端会话时，未指定会话的 MCP 设置曾发往电脑。本地模拟服务收到了额外的 `mcp_set_servers`。全局操作只选择本地会话，远程会话不能载入手机的 MCP 配置。
+
+- JVM `DesktopParityAndRemoteTest.codexPairingRecognizesOfficialQrAndRejectsInvalidOrExpiredCodes`
+- Node `tools/test-desktop-parity.mjs` `tools/test-claude-turn-lifecycle.mjs`
+- 设备 `DesktopConnectTest.officialPairingOnlyHandsCodeToChatGptAfterConfirmation` `DesktopConnectTest.accountControllersAreAvailableWithoutLocalRuntime`
+
+## 电脑连接误报成功与配对覆盖
+
+2026-12-14 本地回显服务只完成 WebSocket 握手，旧探测就返回成功。扫码还会改写转义路径，丢失重复查询项。普通协议往返测试没有核对初始化响应。Codex 应检查初始化请求编号和客户端信息，Claude 应确认会话身份，SSH 应在指定目录检查远端程序。切换前验证合并后的配置。Codex 忙碌时保留原路由，恢复失败时明确提示。
+
+Codex 0.177.4 的真实本机套接字使用 WebSocket，并以符号链接指向私有目录。旧样本仅覆盖直接传输的换行 JSON。通用规则继续拒绝符号链接，Codex 桥接单独核对源路径摘要、链接属主、目标目录与套接字权限。连接独立推导的目标地址。
+
+副屏实测将 SSH 端口从 2202 改成 3422，切到 WebSocket 再切回时修改丢失。端口输入独立于保存模型，需要按协议保留原始文本和每个引擎上次选择的方式。
+
+同一主机 ID 再次导入会覆盖已配对电脑。新增时拒绝冲突，失败保留草稿。编辑后清除旧 USB 直连与 SSH 隧道。设备用例只在独立副屏操作，网络用例使用本地回显服务、协议样本和临时目录。
+
+- JVM `DesktopParityAndRemoteTest.desktopLinksKeepRoutingAndExtractSecretsWithoutChangingTheRequest` `DesktopParityAndRemoteTest.desktopSwitchRevertsBusyAndFailedRestartsWithoutClaimingRecovery` `DesktopParityAndRemoteTest.desktopDraftSeparatesAccountAuthAndRetainsExplicitEdits` `ComputerUseModelTest.rejectsInvalidPcPairingInsteadOfChangingDestination`
+- Node `tools/test-desktop-parity.mjs` `tools/test-pc-usb-autodetect.mjs`
+- 设备 `DesktopConnectTest.failedProbeKeepsDraftAndLetsUserSaveWithoutConnecting` `DesktopConnectTest.discoveryReachesSeventhDesktopAndIdentifiesSavedAction` `DesktopConnectTest.pcPairingKeepsOriginalSshDetailsAfterRejectedSave` `DesktopConnectTest.sshDraftKeepsCustomPortAndMethodAcrossTabs`
+
+## 并行 Bot 验收错认成员
+
+2026-12-14 辩论测试向先抵达的调用注入失败，再断言第一位成员失败。并行生成提示词会改变调用顺序，导致实际失败的是另一位成员。按步骤和会话编号定位该成员最近一次调用，保留对成功、失败和后续停止的检查。
+
+- JVM `BotCoordinatorTest.debateRunsBlindPositionsThenCrossExaminationThenChairAndStopsOnFailure` `BotCoordinatorTest.steerTargetsRunningStepAndSkipUnlocksPanelChair` `BotCoordinatorTest.boardUpdatesWhileBusyInjectActiveItemsParseSuggestionsAndGuardRoutines`
+
 ## 不同 Bot 显示相同头像
 
 2026-12-14 在 Android 16 独立验收包中排列 20 位同引擎成员。编号 `Aa` 与 `BB` 的头像逐像素相同。线团猫主题只按编号哈希选取五种颜色和三种花纹，其他主题直接复用引擎图标。原有测试检查了消息和名称，未比较头像。
@@ -41,6 +145,10 @@
 
 长草稿和排队栏超过原渐变高度时，命令卡从输入区间隙透出，居中的回底按钮还会盖住输出。使用输入区实测上沿限制消息绘制和触控，保留列表锚点。为避让命令输出把回底按钮移到右边后，普通聊天和投递时按钮分别偏到右侧和左侧。旧检查只验证按钮可见和可点击。回底按钮应在消息区水平居中，投递时独占操作栏上方一行，长草稿、窄屏和从右到左布局都要检查中心位置。
 
+2026-12-15 用户截图显示运行中输入 `/` 后，回底按钮和排队、引导操作隔开了命令列表与编辑器。旧布局把候选列表放在整个输入区上方，原测试只检查了按钮居中和命令匹配。命令与文件候选放在操作栏和插件栏之后，紧贴编辑器。先测量编辑器和操作区，再用剩余高度显示可滚动的候选。消息区按完整底栏裁剪，滚动范围排除候选列表的临时高度。
+
+- JVM `ChatComposerAndDraftTest.inlineSuggestionsSitBetweenRunningControlsAndTheEditor` `ChatComposerAndDraftTest.inlineSlashPopupMatchesAsciiFullWidthAndRunningSafeCommands`
+- 设备 `ActivityStatusAcceptanceTest.slashSuggestionsStayBelowRunningActionsAndTouchTheEditorWithIme`
 - JVM `ui.InteractiveVisualComponentsTest.commandReportsRequireRealTestSummaries` `RuntimeKeepAliveTest.scrollControlIsCenteredAboveTheMeasuredComposer`
 - 设备 `AdaptiveAppearanceAcceptanceTest.commandReportUsesCodeColorsAndOnlyAppearsAfterCompletion` `AdaptiveAppearanceAcceptanceTest.bothCommandCardsCopyTheFullPayloadEvenWhenThePreviewIsBounded`
 - 设备 `AdaptiveAppearanceAcceptanceTest.deliveryHintKeepsItsIconAndBothActionsReadableAtLargeText` `ActivityStatusAcceptanceTest.runningScrollControlUsesDotsAndStillScrollsToTheLatestMessage`
@@ -93,11 +201,17 @@ Linux 就绪曾被当作 Android Root 证据，手机操控可用也没有说明
 
 2026-12-13 用两个临时 Codex 分身复现。配置编辑器按基础引擎选文件，分身读到了默认配置。后台可以启动分身，却拒绝单独停止它。专用编辑器还会沿目录链接读到另一分身。原有测试只验证分身专用配置接口，未从通用编辑器和重启入口检查真实进程。使用 Codex 0.177.4 还复现了新会话在首次发送前重启后无法读取。Claude Code 2.1.346 的插件和技能重载均返回成功，新增的 MCP 却没有接入。
 
+2026-12-15 在 Android 宿主快速将技能内容从 `example` 改为 `updated`，两次写入的文件大小和时间戳一致，应用漏掉了更新。编辑器支持范围内的可读配置和技能按内容核对，保留原有分身隔离、链接检查和读取上限。测试固定修改时间，分别覆盖只改时间和等长改写。
+
+同日在临时目录复现 Codex 同步本地网关后反复提示配置和 MCP 更新。配置指纹未变，首次检查却按整份 TOML 的修改时间判定。切换项目和断线重连会重新触发首次检查。Codex 后台在启动和自动恢复前记录全局启动配置、MCP 与技能的摘要，按进程代次和项目分别核对。旧进程缺少摘要时，带网关配置的文件从首次观察开始比较。忽略只对相同内容有效，工具重载通过核对才更新工具记录。覆盖原样重写、端口和字段顺序变化、首次打开聊天前修改、删除、分身隔离和同一后台进程内的恢复。使用 Codex 0.177.4 在临时目录实际执行 `config/batchWrite`，还发现首次启动时自动安装的 7 个系统技能会触发重载提示。仅跳过当前实例全局技能目录中带官方安装标记的 `.system`，项目同名目录和无标记目录仍需检查。
+
+同日真机取消排队后记录到 8 条电源状态通知，重启探测与中断均为零。验收曾把同名的单向通知也计为重启探测。按请求编号和电源字段区分两者，并检查原任务仍在运行。
+
 配置定位、重启和排队都用完整实例编号。先确认任务和审批结束，保留空会话原有标题，再重启目标并核对新进程。断线后仍须向后台核实任务和待审批请求。工具重载需回读全部 MCP 分页和技能，不能清除尚未应用的启动配置。Claude 通过 SDK 更新当前会话的 MCP，保留内置委派并核对连接状态。检查另外一个分身、默认实例和终端仍可用。
 
-- JVM `AgentReloadTest.channelIdentityAndBusyScope` `AgentReloadTest.waitsForOnlyTheTargetAndCoalescesRequests` `AgentReloadTest.rechecksAfterLockAndDefersIfDaemonBusy` `AgentReloadTest.cancelledWorkDoesNotReturnAndFailedReloadCanRetry` `AgentReloadTest.runningRestartCannotBeCancelledOrDuplicated` `AgentReloadTest.toolsNeverClearAnUnappliedStartupChange` `AgentReloadTest.readbackRejectsMissingOrBrokenServices`
-- 设备 `AgentReloadAcceptanceTest.restartCanBeDismissedOrCancelledWhileBusy` `AgentReloadAcceptanceTest.reloadVerifiesEveryPageAndTheSelectedWorkspace` `AgentReloadAcceptanceTest.claudeReloadChecksTheSelectedSessionAndRejectsFailedServers`
-- Node `tools/test-agent-control.mjs` `tools/test-claude-turn-lifecycle.mjs`
+- JVM `AgentReloadTest.channelIdentityAndBusyScope` `AgentReloadTest.waitsForOnlyTheTargetAndCoalescesRequests` `AgentReloadTest.rechecksAfterLockAndDefersIfDaemonBusy` `AgentReloadTest.cancelledWorkDoesNotReturnAndFailedReloadCanRetry` `AgentReloadTest.runningRestartCannotBeCancelledOrDuplicated` `AgentReloadTest.toolsNeverClearAnUnappliedStartupChange` `AgentReloadTest.readbackRejectsMissingOrBrokenServices` `AgentReloadTest.ignoredChangesFollowTheBackendAndRespectProjectBoundaries` `AgentReloadTest.verifiedToolReloadSurvivesReconnectAndDetectsReverts`
+- 设备 `AgentReloadAcceptanceTest.restartCanBeDismissedOrCancelledWhileBusy` `AgentReloadAcceptanceTest.reloadVerifiesEveryPageAndTheSelectedWorkspace` `AgentReloadAcceptanceTest.claudeReloadChecksTheSelectedSessionAndRejectsFailedServers` `AgentReloadAcceptanceTest.ignoredGlobalChangeStaysDismissedUntilTheNextEdit`
+- Node `tools/test-agent-control.mjs` `tools/test-claude-turn-lifecycle.mjs` `tools/test-agent-config.mjs`
 
 ## 会话切换服务商时弹窗被遮挡
 
@@ -411,3 +525,13 @@ Codex 0.177.3 默认关闭 `step_model_switching`，会拒绝当前轮更新。�
 
 - 设备 `MobileUseImeTest.acceptanceDisplaysIsolateEditorsFromTheMainScreen` `ProviderSwitchTest.activeTurnBlocksSwitchUntilIdleThenManualModelIsApplied`
 - 设备 `MobileUseImeTest.isolatedDisplayNeverRoutesEditorRequestsToMainScreen` `MobileUseImeTest.accessibilityWritesWithoutSyntheticClicksOrFocusChanges`
+
+## 主屏输入时副屏操作或验收收起键盘
+
+2026-12-15 用户反馈主屏已展开的键盘在副屏操作或验收中被收起。旧用例只验证键盘原本关闭的情况。单测复现了两个漏判。输入法服务已报告隐藏时，窗口仍可能可见。无障碍点击和仅写入也可能触发编辑器切换。另有验收用例直接请求隐藏输入法。
+
+副屏检查主屏窗口和输入法服务，结合无障碍可见信号。状态不明时不执行，等待后连续确认收起才继续。每次注入重新核对目标窗口。验收在打开主屏和副屏窗口前使用相同检查。独立副屏只观察键盘状态。新增主屏验收在自己的编辑框内验证键盘、焦点和草稿，关闭该键盘后再打开副屏。
+
+- JVM `MobileUseAndParityTest.mainImeStillVisibleDuringInputMethodTransitions` `MobileUseAndParityTest.secondaryActionsCanOpenEditorsEvenWithoutInjectingTouch` `MobileUseAndParityTest.imeVisibilityIsScopedToTheMainWindowAndCannotBeInferredFromFailures`
+- JVM `MobileUseAndParityTest.waitingForImeRejectsFlickerTimeoutAndCancellation` `MobileUseAndParityTest.resumedInputChecksFocusFromTheSameDisplaySnapshot` `MobileUseAndParityTest.secondaryDisplayYieldsWhileMainDisplayImeIsVisibleAndAllowsNonDisruptiveOps`
+- 设备 `ChatAcceptanceTest.secondaryLaunchWaitsWithoutDismissingTheActiveKeyboard` `AsyncQuestionAcceptanceTest.idleMultipleQuestionsSendOneTurnWithCustomAnswer` `MobileUseImeTest.acceptanceDisplaysIsolateEditorsFromTheMainScreen`

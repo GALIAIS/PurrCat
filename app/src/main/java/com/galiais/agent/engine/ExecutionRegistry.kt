@@ -7,6 +7,8 @@ import java.io.File
 /** One admission point for delegation, planning, work, reviews and scheduled checks. */
 internal class ExecutionRegistry {
     private val owners = mutableMapOf<String, String?>()
+    private val occupied = MutableStateFlow(false)
+    val busy = occupied.asStateFlow()
     private val releasedFlow = MutableStateFlow(0L)
     val released = releasedFlow.asStateFlow()
 
@@ -17,12 +19,14 @@ internal class ExecutionRegistry {
         val path = write?.let { File(it).normalize().path.trimEnd('/') + "/" }
         if (path != null && owners.values.any { it != null && (path.startsWith(it) || it.startsWith(path)) }) return false
         owners[owner] = path
+        occupied.value = true
         return true
     }
 
     @Synchronized fun release(owner: String) {
         if (owner !in owners) return
         owners.remove(owner)
+        occupied.value = owners.isNotEmpty()
         releasedFlow.value++
     }
 }

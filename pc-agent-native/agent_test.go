@@ -592,3 +592,61 @@ func TestUpgradeDesktopState(t *testing.T) {
 		t.Fatal("copied PID")
 	}
 }
+
+func TestWriteChunkAtomicAndCancel(t *testing.T) {
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "pushed.bin")
+	if _, err := handleFilesAction(map[string]any{
+		"action":     "write_chunk_atomic",
+		"path":       dst,
+		"transferId": "tx-ok-1",
+		"offset":     0,
+		"truncate":   true,
+		"eof":        false,
+		"base64":     base64.StdEncoding.EncodeToString([]byte("hello ")),
+	}); err != nil {
+		t.Fatalf("chunk 0 failed: %v", err)
+	}
+	if _, err := os.Stat(dst); !os.IsNotExist(err) {
+		t.Fatalf("destination must not exist before eof")
+	}
+	if _, err := handleFilesAction(map[string]any{
+		"action":     "write_chunk_atomic",
+		"path":       dst,
+		"transferId": "tx-ok-1",
+		"offset":     6,
+		"truncate":   false,
+		"eof":        true,
+		"base64":     base64.StdEncoding.EncodeToString([]byte("world")),
+	}); err != nil {
+		t.Fatalf("chunk 1 failed: %v", err)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil || string(got) != "hello world" {
+		t.Fatalf("unexpected content: %q err=%v", string(got), err)
+	}
+
+	dstCancel := filepath.Join(dir, "cancelled.bin")
+	if _, err := handleFilesAction(map[string]any{
+		"action":     "write_chunk_atomic",
+		"path":       dstCancel,
+		"transferId": "tx-cancel-1",
+		"offset":     0,
+		"truncate":   true,
+		"eof":        false,
+		"base64":     base64.StdEncoding.EncodeToString([]byte("partial")),
+	}); err != nil {
+		t.Fatalf("cancel chunk 0 failed: %v", err)
+	}
+	if _, err := handleFilesAction(map[string]any{
+		"action":     "write_chunk_atomic",
+		"path":       dstCancel,
+		"transferId": "tx-cancel-1",
+		"cancel":     true,
+	}); err != nil {
+		t.Fatalf("cancel failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".galiais-upload-tx-cancel-1.tmp")); !os.IsNotExist(err) {
+		t.Fatalf("staged file must be cleaned on cancel")
+	}
+}

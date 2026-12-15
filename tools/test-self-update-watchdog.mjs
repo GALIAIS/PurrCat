@@ -40,6 +40,42 @@ function testSyntaxAndStaticContracts() {
     const r = spawnSync(shellBin, ["-n", file], {encoding: "utf8"});
     assert.equal(r.status, 0, `${shellBin} -n ${file} failed: ${r.stderr}`);
   }
+  for (const name of ["run-linux", "prepare-vm-runtime", "sync-hot-runtime", "chroot-keepalive", "self-update-watchdog"]) {
+    const script = fs.readFileSync(path.join(repoRoot, "runtime", name + ".sh"), "utf8");
+    assert.ok(!script.includes("*) base=/data/user/0/com.galiais.agent/files"), name + " must not fall back to the production app");
+    assert.ok(script.includes("host-identity.sh"), name);
+  }
+  const identity = fs.readFileSync(path.join(repoRoot, "runtime/host-identity.sh"), "utf8");
+  const check = (base, uid, success = true) => runShell(`
+    base=$1
+    mocked_uid=$2
+    stat() { printf '%s' "$mocked_uid"; }
+    ${identity}
+    printf '%s %s %s' "$PKG" "$user_id" "$host_suffix"
+  `, [base, String(uid)], success).stdout;
+  assert.equal(check("/data/data/com.galiais.agent/files", 10234), "com.galiais.agent 0 ");
+  assert.equal(check("/data/user/10/com.galiais.agent.acceptance/files", 1010234),
+    "com.galiais.agent.acceptance 10 -com.galiais.agent.acceptance-1010234");
+  const launcher = fs.readFileSync(path.join(repoRoot, "runtime/run-linux.sh"), "utf8");
+  const lookup = launcher.split("\n").find(line => line.trim().startsWith("apk=$(/system/bin/cmd package path "));
+  assert.ok(lookup);
+  for (const [pkg, user] of [["com.galiais.agent",0],["com.galiais.agent.design",2],["com.galiais.agent.acceptance",10]]) {
+    const result = runShell(`
+      base=$1
+      mocked_uid=$2
+      stat() { printf '%s' "$mocked_uid"; }
+      ${identity}
+      lookup_cmd() { printf 'package:%s' "$*"; }
+      ${lookup.replace("/system/bin/cmd", "lookup_cmd")}
+      printf '%s' "$apk"
+    `, [`/data/user/${user}/${pkg}/files`,String(user*100000+10234)]);
+    assert.equal(result.stdout, `package path --user ${user} ${pkg}`);
+  }
+  check("/data/user/0/com.galiais.agent.design/files", 1010234, false);
+  check("/data/user/0/../com.galiais.agent/files", 10234, false);
+  check("/data/user/0/com.galiais.agent.evil/files", 10234, false);
+  check("/data/user/0/com.galiais.agent/files", 0, false);
+  assert.doesNotMatch(wdSrc, /am start -S/);
   // Ensure no direct Binder command writes to $LOG_FILE or reads directly from $WORK_DIR file
   assert.doesNotMatch(wdSrc, /pm path "\$PKG" > /);
   assert.doesNotMatch(wdSrc, /pm install[^|\n]*< "\$/);
@@ -67,6 +103,7 @@ function testBinderFdIsolationAtRuntime() {
     BACKUP_APK="$WORK_DIR/last-known-good.apk"
     LOG_FILE="$WORK_DIR/watchdog.log"
     HEARTBEAT_FILE="$PWD/hb-fd.json"
+    user_id=10
     PKG=com.galiais.agent
     ACTIVITY=com.galiais.agent/.MainActivity
     TX_ID=tx-fd-1
@@ -103,6 +140,9 @@ function testBinderFdIsolationAtRuntime() {
     pm() {
       assert_no_workdir_fds || return $?
       case "$1" in
+        path|install|install-create) [ "$2" = --user ] && [ "$3" = 10 ] || return 96 ;;
+      esac
+      case "$1" in
         path) printf 'package:%s\\r\\n\\n' "$PWD/installed/base.apk" ;;
         install-create) echo "Success: created install session [77]" ;;
         install-write) cat >/dev/null; echo "Success: streamed" ;;
@@ -113,6 +153,7 @@ function testBinderFdIsolationAtRuntime() {
     }
     am() {
       assert_no_workdir_fds || return $?
+      [ "$2" = --user ] && [ "$3" = 10 ] || return 96
       printf '{"txId":"%s","ok":1,"versionCode":14,"pid":%s,"processStartTime":%s}\\n' "$TX_ID" "$$" "$expected_start" > "$HEARTBEAT_FILE"
       echo "Starting: Intent { cmp=com.galiais.agent/.MainActivity }"
     }
@@ -126,6 +167,7 @@ function testBinderFdIsolationAtRuntime() {
     publish_backup
     out=$(pm_install_with_optional_dm "$TX_DIR/cand.apk" "$TX_DIR/cand.dm" -r -t)
     case "$out" in *"dmSubmitted=true"*) ;; *) echo "missing dmSubmitted" >&4; exit 1 ;; esac
+    pm_install_stream "$TX_DIR/cand.apk" -r -t
     restore_backup "$(current_backup)"
     launch_and_verify
     exec 1>&3 2>&4 3>&- 4>&- 9<&-
@@ -142,6 +184,7 @@ function testPmExitZeroFailureRejected() {
     log_line() { :; }
     printf 'PK\\003\\004payload' > "$PWD/f.apk"
     printf 'dmdata' > "$PWD/f.dm"
+    user_id=10
     # Simulate Android pm quirk: prints Failure [...] but returns exit code 0!
     pm() {
       case "$1" in
@@ -174,6 +217,7 @@ function testBackupFallbackAndStalePublish() {
     BACKUP_STAGE="$TX_DIR/backup"
     GENERATION="$WORK_DIR/backup-new"
     BACKUP_APK="$WORK_DIR/last-known-good.apk"
+    user_id=10
     PKG=com.galiais.agent
     mkdir -p "$TX_DIR" "$PWD/appdir"
     printf 'PK\\003\\004old-base' > "$PWD/appdir/base.apk"
@@ -186,7 +230,7 @@ function testBackupFallbackAndStalePublish() {
     # pm path returns empty -> cmd package path supplies valid path
     pm() { return 1; }
     cmd() {
-      if [ "$1" = "package" ] && [ "$2" = "path" ]; then
+      if [ "$1" = "package" ] && [ "$2" = "path" ] && [ "$3" = "--user" ] && [ "$4" = "10" ]; then
         printf 'package:%s\\n' "$PWD/appdir/base.apk"
         return 0
       fi
@@ -264,6 +308,7 @@ function testLaunchRetryAndJsonEscaping() {
     STATUS_FILE="$WORK_DIR/status.json"
     LOG_FILE="$WORK_DIR/watchdog.log"
     HEARTBEAT_FILE="$WORK_DIR/hb.json"
+    user_id=10
     PKG=mock
     ACTIVITY=mock/.Main
     TX_ID=tx-retry-1

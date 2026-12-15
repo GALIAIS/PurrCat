@@ -54,6 +54,9 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
 
     var statusJson by remember { mutableStateOf<JSONObject?>(null) }
     var busyLabel by remember { mutableStateOf<String?>(null) }
+    var panelOnly by remember { mutableStateOf(false) }
+    var lastDigest by remember { mutableStateOf("") }
+    var lastPanel by remember { mutableStateOf(false) }
     var lastApkPath by remember { mutableStateOf<String?>(null) }
     var lastOutputTail by remember { mutableStateOf<String?>(null) }
     var confirmDialog by remember { mutableStateOf<String?>(null) }
@@ -73,12 +76,19 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
         }
     }
 
+    var statusRequest by remember { mutableStateOf(0L) }
+    fun toolchainParams() = jsonOf("repoDir" to saved.repoDir, "abis" to saved.targetAbis,
+        "target" to if (panelOnly) "panel" else "app")
+
     fun refreshStatus(silent: Boolean = false) {
         if (!runtime.ready || !app.runtime.hubAvailable) return
+        val ticket = ++statusRequest
+        val params = toolchainParams()
         scope.launch {
             if (!silent) busyLabel = "正在检测本机编译工具链…"
             try {
-                statusJson = app.runtime.hubRequest("selfBuild/status", jsonOf("repoDir" to saved.repoDir), timeoutMs = 25_000)
+                val result = app.runtime.hubRequest("selfBuild/status", params, timeoutMs = 25_000)
+                if (ticket == statusRequest) statusJson = result
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (e: Exception) {
@@ -89,7 +99,10 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
         }
     }
 
-    LaunchedEffect(runtime.ready, app.runtime.hubAvailable, saved.repoDir, saved.androidHome, saved.javaHome, saved.aapt2Path, saved.signingPropertiesPath) {
+    LaunchedEffect(runtime.ready, app.runtime.hubAvailable, saved.repoDir, saved.androidHome, saved.javaHome,
+        saved.aapt2Path, saved.signingPropertiesPath, saved.targetAbis, panelOnly) {
+        statusRequest++
+        statusJson = null
         if (runtime.ready && app.runtime.hubAvailable) {
             runCatching { app.conversations.syncSelfBuildConfigNow() }
             refreshStatus(silent = true)
@@ -170,7 +183,7 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                                 Text(
                                     when (saved.installConfirmMode) {
                                         com.galiais.agent.engine.SELF_BUILD_CONFIRM_AUTO ->
-                                            "校验通过后，将在当前回复结束时自动安装并重启。"
+                                            "独立会话界面立即更新，主程序等待任务结束。"
                                         com.galiais.agent.engine.SELF_BUILD_CONFIRM_MANUAL ->
                                             "仅保留编译后的 APK，需手动触发安装。"
                                         else ->
@@ -552,8 +565,29 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                 }
                 val canOperate = saved.enabled && runtime.ready && app.runtime.hubAvailable && busyLabel == null
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SettingsToggleRow(
+                        title = "仅构建独立会话界面",
+                        subtitle = "单独安装 PurrCat 会话，更新时主程序和任务继续运行",
+                        checked = panelOnly,
+                        onCheckedChange = { if (busyLabel == null) panelOnly = it },
+                    )
+                    if (panelOnly) {
+                        SecondaryPillButton(
+                            text = "打开 PurrCat 会话",
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                val wire = com.galiais.bridge.PanelProtocol
+                                val peer = wire.panelPackage(app.packageName)
+                                val pm = app.packageManager
+                                val opened = wire.trusted(pm, app.packageName, peer) && runCatching {
+                                    app.startActivity(checkNotNull(pm.getLaunchIntentForPackage(peer)))
+                                }.isSuccess
+                                if (!opened) app.conversations.notify("请先安装同签名的独立会话界面")
+                            },
+                        )
+                    }
                     PrimaryPillButton(
-                        text = "编译并安装 APK",
+                        text = if (panelOnly) "编译并安装会话界面" else "编译并安装主程序",
                         solid = true,
                         enabled = canOperate,
                         onClick = {
@@ -562,9 +596,12 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                                 try {
                                     val res = app.runtime.hubRequest(
                                         "selfBuild/buildAndApply",
-                                        jsonOf("repoDir" to saved.repoDir, "variant" to saved.variant, "abis" to saved.targetAbis),
+                                        jsonOf("repoDir" to saved.repoDir, "variant" to saved.variant, "abis" to saved.targetAbis,
+                                                "target" to if (panelOnly) "panel" else "app"),
                                         timeoutMs = 920_000,
                                     )
+                                    lastPanel = panelOnly
+                                    lastDigest = res.optString("sha256")
                                     lastApkPath = res.optString("apkPath").takeIf { it.isNotBlank() }
                                     lastOutputTail = res.optString("outputTail").takeIf { it.isNotBlank() }
                                     val sec = (res.optLong("durationMs") / 1000L).coerceAtLeast(1)
@@ -590,9 +627,12 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                                     try {
                                         val res = app.runtime.hubRequest(
                                             "selfBuild/build",
-                                            jsonOf("repoDir" to saved.repoDir, "variant" to saved.variant, "abis" to saved.targetAbis),
+                                            jsonOf("repoDir" to saved.repoDir, "variant" to saved.variant, "abis" to saved.targetAbis,
+                                                "target" to if (panelOnly) "panel" else "app"),
                                             timeoutMs = 920_000,
                                         )
+                                        lastPanel = panelOnly
+                                        lastDigest = res.optString("sha256")
                                         lastApkPath = res.optString("apkPath").takeIf { it.isNotBlank() }
                                         lastOutputTail = res.optString("outputTail").takeIf { it.isNotBlank() }
                                         val sec = (res.optLong("durationMs") / 1000L).coerceAtLeast(1)
@@ -613,9 +653,10 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                             enabled = canOperate,
                             onClick = {
                                 scope.launch {
-                                    busyLabel = "正在初始化 ARM64 工具链与离线资产…"
+                                    busyLabel = "正在初始化工具链和离线资源"
+                                    statusRequest++
                                     try {
-                                        val res = app.runtime.hubRequest("selfBuild/bootstrap", jsonOf("repoDir" to saved.repoDir), timeoutMs = 480_000)
+                                        val res = app.runtime.hubRequest("selfBuild/bootstrap", toolchainParams(), timeoutMs = 480_000)
                                         statusJson = res
                                         lastOutputTail = res.optString("outputTail").takeIf { it.isNotBlank() }
                                         app.conversations.notify("工具链初始化完成")
@@ -708,24 +749,28 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
         val isProot = settings.effectiveRuntimeMode == com.galiais.agent.engine.RUNTIME_MODE_PROOT
         GaliaisConfirmDialog(
             title = "安装自编译 APK？",
-            message = if (isProot) {
-                "将通过系统安装器安装：$lastApkPath"
+            message = if (lastPanel) {
+                "将安装独立会话界面，主程序继续运行。"
+            } else if (isProot) {
+                "将通过系统安装器安装 $lastApkPath"
             } else {
                 "将安装 $lastApkPath 并重启应用。" +
                     if (saved.watchdogEnabled) "已启用自动回滚，启动超时为 ${saved.watchdogTimeoutSec} 秒。"
                     else "当前未启用自动回滚，异常时需手动回滚。"
             },
-            confirmText = if (isProot) "打开系统安装器" else "确认安装并重启",
+            confirmText = if (isProot) "打开系统安装器" else if (lastPanel) "确认安装" else "确认安装并重启",
             onConfirm = {
                 val apk = lastApkPath!!
                 confirmDialog = null
                 scope.launch {
                     busyLabel = if (isProot) "正在打开 Android 系统安装器…" else "正在提交 APK 安装请求…"
                     try {
-                        val res = app.runtime.hubRequest("selfBuild/apply", jsonOf("apkPath" to apk, "confirmInstall" to true), timeoutMs = 30_000)
+                        val res = app.runtime.hubRequest("selfBuild/apply", jsonOf("apkPath" to apk, "confirmInstall" to true,
+                            "target" to if (lastPanel) "panel" else "app", "expectedSha256" to lastDigest), timeoutMs = 30_000)
                         val mode = res.optString("mode")
                         app.conversations.notify(
-                            if (mode == "android_system_installer") "已调起 Android 系统安装器，请在弹窗中确认安装"
+                            if (res.optString("message").isNotBlank()) res.optString("message")
+                            else if (mode == "android_system_installer") "请在系统安装器中确认安装"
                             else "已提交安装请求，应用即将重启…",
                         )
                     } catch (cancel: CancellationException) {

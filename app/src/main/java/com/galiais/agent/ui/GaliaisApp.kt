@@ -296,6 +296,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                                                 onConsumePendingAddProject = { pendingAddProject = false },
                                                 onOpenAgents = { safeNavigate("settings/agents") },
                                                 onOpenDirectory = { dir -> pendingBrowseDir = dir; tab = 2 },
+                                                onOpenSuperAgentSettings = { safeNavigate("settings/superagent") },
                                             )
                                         }
                                         1 -> PluginPageTakeoverHost(app = app, replaceSlotName = "ssh.replace", cwd = settings.defaultCwd, modifier = modifier) {
@@ -790,10 +791,10 @@ fun GaliaisApp(app: GaliaisApplication) {
                     )
                     Text(
                         when {
-                            settling && pending.requireConfirmation -> "回复已结束，即将弹出安装确认…"
-                            settling -> "回复已结束，即将自动安装并重启…"
-                            pending.requireConfirmation -> "新版本 APK 已就绪，回复结束后确认安装"
-                            else -> "新版本 APK 已就绪，回复结束后自动安装"
+                            settling && pending.requireConfirmation -> "任务已结束，即将弹出安装确认…"
+                            settling -> "任务已结束，即将自动安装并重启…"
+                            pending.requireConfirmation -> "新版本 APK 已就绪，任务结束后确认安装"
+                            else -> "新版本 APK 已就绪，任务结束后自动安装"
                         },
                         style = SolTheme.typography.labelMedium,
                         color = G.ink,
@@ -801,7 +802,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
-                    if (!settling) {
+                    if (settling) {
                         CompactActionButton(text = "立即安装", tonal = true, onClick = { app.mobileUse.triggerPendingSelfBuildInstallNow(pending.id) })
                     }
                     CompactActionButton(text = "取消", onClick = { app.mobileUse.cancelPendingSelfBuildInstall("已取消待执行的自动安装", pending.id) })
@@ -811,19 +812,22 @@ fun GaliaisApp(app: GaliaisApplication) {
         val mobileApproval by app.mobileUse.pendingApproval.collectAsState()
         mobileApproval?.let { request ->
             val isSelfBuildInstall = request.action == com.galiais.agent.engine.mobile.SELF_BUILD_INSTALL_APPROVAL_ACTION
+            val isPanel = request.action == com.galiais.agent.engine.mobile.PANEL_INSTALL_APPROVAL_ACTION
             val isSelfBuildRollback = request.action == "回滚应用"
             GaliaisAlertDialog(
                 title = when {
+                    isPanel -> "安装 PurrCat 会话"
                     isSelfBuildInstall -> "安装自编译 APK"
                     isSelfBuildRollback -> "回滚应用版本"
                     else -> "确认手机操作"
                 },
                 confirmText = when {
-                    isSelfBuildInstall -> "立即安装并重启"
+                    isPanel -> "确认安装"
+                    isSelfBuildInstall -> "安装并重启"
                     isSelfBuildRollback -> "确认回滚"
                     else -> "允许本次"
                 },
-                dismissText = if (isSelfBuildInstall) "暂不安装" else "拒绝",
+                dismissText = if (isSelfBuildInstall || isPanel) "暂不安装" else "拒绝",
                 onConfirm = { app.mobileUse.resolveApproval(request.id, true) },
                 onDismissRequest = { app.mobileUse.resolveApproval(request.id, false) },
             ) {
@@ -831,7 +835,8 @@ fun GaliaisApp(app: GaliaisApplication) {
                 Text(request.details, style = SolTheme.typography.bodySmall, color = G.inkMuted)
                 Text(
                     when {
-                        isSelfBuildInstall -> "确认后校验签名并安装重启；暂不安装将保留 APK。"
+                        isPanel -> "更新完成后可重新打开会话界面。"
+                        isSelfBuildInstall -> "主程序空闲后才能安装。暂不安装将保留 APK。"
                         isSelfBuildRollback -> "确认后将恢复上一稳定版本并重启应用。"
                         request.returnToApp -> "确认后请在 30 秒内返回目标应用，仅本次有效。"
                         else -> "仅本次操作有效。"

@@ -80,6 +80,8 @@ class MobileUseImeTest {
                     val lp = button.layoutParams as WindowManager.LayoutParams
                     check(lp.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE != 0)
                     check(lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL != 0)
+                    assertEquals(WindowManager.LayoutParams.SOFT_INPUT_STATE_UNCHANGED,
+                        lp.softInputMode and WindowManager.LayoutParams.SOFT_INPUT_MASK_STATE)
                     check(button.display.displayId == display.displayId)
                     assertEquals(192, button.width)
                     assertEquals(132, button.height)
@@ -186,7 +188,9 @@ class MobileUseImeTest {
                 flags = oldFlags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
                     AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
             }
+            inst.requireMainImeIdle()
             val mainIme = mainImeWindows()
+            check(mainIme.isEmpty()) { "Main screen keyboard appeared before the test" }
             coroutineScope {
                 // A keyboard can appear and disappear while a blocking input command is running.
                 val monitor = launch(Dispatchers.IO) {
@@ -214,11 +218,15 @@ class MobileUseImeTest {
         .filter { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
         .map { it.id }.toSet()
 
-    private fun startActivity(id: Int) = inst.startActivitySync(
-        Intent(app, ChatAcceptanceActivity::class.java)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK),
-        ActivityOptions.makeBasic().setLaunchDisplayId(id).toBundle(),
-    )
+    private fun startActivity(id: Int): Activity {
+        check(id > 0)
+        inst.requireMainImeIdle()
+        return inst.startActivitySync(
+            Intent(app, ChatAcceptanceActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK),
+            ActivityOptions.makeBasic().setLaunchDisplayId(id).toBundle(),
+        )
+    }
 
     private suspend fun exerciseEditor(id: Int, host: Activity? = null) {
         val mainIme = mainImeWindows()
@@ -236,12 +244,14 @@ class MobileUseImeTest {
             repeat(3) {
                 // Separate taps so Android doesn't select the previous word on a double tap.
                 if (it != 0) delay(ViewConfiguration.getDoubleTapTimeout().toLong())
+                inst.requireMainImeIdle()
                 shell("input -d $id tap 600 600")
                 inst.runOnMainSync {
                     check(editor.hasWindowFocus() && editor.isFocused)
                     assertEquals(editor.length(), editor.selectionStart)
                     checkNotNull(editor.windowInsetsController).show(WindowInsets.Type.ime())
                 }
+                inst.requireMainImeIdle()
                 shell("input -d $id text test")
                 inst.waitForIdleSync()
                 assertEquals("main screen IME windows", mainIme, mainImeWindows())

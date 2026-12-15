@@ -705,10 +705,10 @@ fun QueueAndTasksSheet(
                             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     TagPill("#${idx + 1}", fg = G.accent, bg = G.accentContainer)
-                                    Text(item.text, style = SolTheme.typography.bodySmall, color = G.ink, maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                    Text(item.displayPreview, style = SolTheme.typography.bodySmall, color = G.ink, maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                                 }
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    if (running) {
+                                    if (running && item.canSteerNow) {
                                         CompactActionButton(text = "立即引导", primary = true, onClick = {
                                             scope.launch {
                                                 runCatching { app.conversations.steerQueuedNow(key, item.id) }
@@ -759,7 +759,8 @@ fun QueueAndTasksSheet(
                                 GaliaisTextField(value = editingQueuedText, onValueChange = { editingQueuedText = it }, placeholder = "修改队列指令内容…")
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     SecondaryPillButton("取消", onClick = { editingQueued = null })
-                                    PrimaryPillButton("保存修改", enabled = !updatingQueued && editingQueuedText.isNotBlank(), onClick = {
+                                    val canSaveEmpty = target.imageCount > 0 || target.document != null
+                                    PrimaryPillButton("保存修改", enabled = !updatingQueued && (editingQueuedText.isNotBlank() || canSaveEmpty), onClick = {
                                         val updatedText = editingQueuedText.trim()
                                         updatingQueued = true
                                         app.conversations.launchOperation("更新队列失败") {

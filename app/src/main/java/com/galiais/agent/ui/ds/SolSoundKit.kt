@@ -122,16 +122,19 @@ private object SolSoundPlaybackEngine {
 }
 
 @Stable
-class SolSoundKit(private val enabledProvider: () -> Boolean) {
+class SolSoundKit(private val host: SolPlatformAdapter? = null, private val enabledProvider: () -> Boolean) {
     fun play(cue: SolSoundCue) {
         if (!enabledProvider()) return
-        SolSoundPlaybackEngine.enqueue(cue)
+        val adapter = host
+        if (adapter == null) SolSoundPlaybackEngine.enqueue(cue) else runCatching { adapter.sound(cue) }
     }
 }
 
 @Composable
 fun rememberSolSoundKit(): SolSoundKit {
     val enabled = rememberUpdatedState(LocalSolSoundEnabled.current)
+    val host = LocalSolPlatform.current
+    if (host != null) return remember(host) { SolSoundKit(host) { enabled.value } }
     val context = LocalContext.current.applicationContext
     return remember(context) {
         SolSoundKit {

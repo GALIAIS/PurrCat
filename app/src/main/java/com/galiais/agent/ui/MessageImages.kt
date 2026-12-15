@@ -342,7 +342,9 @@ internal fun MessageImagePreview(image: MessageImage, onDismiss: () -> Unit) =
 internal fun MessageImagePreview(images: List<MessageImage>, initialIndex: Int = 0, onDismiss: () -> Unit) {
     if (images.isEmpty()) return
     val clampedInitial = initialIndex.coerceIn(images.indices)
+    val dialogOrder = remember { nextModalLayerOrder() }
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+        InWindowModalHost(layerOrder = dialogOrder) {
         SyncFullscreenDialogWindow(Color.Black)
         val pagerState = rememberPagerState(initialPage = clampedInitial, pageCount = { images.size })
         val scope = rememberCoroutineScope()
@@ -649,6 +651,7 @@ internal fun MessageImagePreview(images: List<MessageImage>, initialIndex: Int =
                     }
                 }
             }
+        }
         }
     }
 }

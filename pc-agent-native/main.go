@@ -497,6 +497,7 @@ func main() {
 	ephemeralFlag := flag.Bool("ephemeral", false, "临时运行，不落盘 config/audit")
 	noDiscFlag := flag.Bool("no-discovery", false, "关闭局域网 UDP 发现广播")
 	noUsbWatchFlag := flag.Bool("no-usb-watch", false, "关闭 USB 手机插线自动识别与 adb reverse")
+	pairUI := flag.Bool("pair-ui", false, "启动后打开本机配对与状态页")
 	trayFlag := flag.Bool("tray", false, "在系统托盘后台运行，Windows 会自动隐藏控制台")
 	bgFlag := flag.Bool("background", false, "以独立后台守护进程启动并立即返回")
 	fgFlag := flag.Bool("foreground", false, "强制在前台保留终端窗口")
@@ -729,7 +730,7 @@ func main() {
 
 	var instanceLock *InstanceLock
 	if !*ephemeralFlag {
-		instanceLock, err = acquireInstanceLock(*cfgDirFlag, cfg, trayMode)
+		instanceLock, err = acquireInstanceLock(*cfgDirFlag, cfg, false)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%v\n", err)
 			os.Exit(1)
@@ -781,10 +782,19 @@ func main() {
 		quitOnce.Do(func() { close(quitCh) })
 	}
 
+	var trayDone <-chan struct{}
 	if trayMode && !*ephemeralFlag {
 		agent.tray = startSystemTray(agent, !autoTrayOnWin, triggerQuit)
-		if agent.tray != nil {
+		if agent.tray != nil && agent.tray.Active() {
 			defer agent.tray.Stop()
+			trayDone = agent.tray.doneCh
+			instanceLock.state.Tray = true
+			_ = instanceLock.write()
+		} else {
+			if autoTrayOnWin {
+				setConsoleVisible(true)
+			}
+			fmt.Fprintln(os.Stderr, "系统托盘不可用，保留终端入口。启动时可加 --pair-ui 打开配对页。")
 		}
 	}
 
@@ -839,11 +849,32 @@ func main() {
 		}
 	}()
 
+	if *pairUI {
+		openURLInBrowser(agent.localPairUIURL())
+	}
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	select {
-	case <-sigCh:
-	case <-quitCh:
+running:
+	for {
+		select {
+		case <-sigCh:
+			break running
+		case <-quitCh:
+			break running
+		case <-trayDone:
+			trayDone = nil
+			instanceLock.state.Tray = false
+			_ = instanceLock.write()
+			select {
+			case <-quitCh:
+				break running
+			default:
+				if autoTrayOnWin {
+					setConsoleVisible(true)
+				}
+				fmt.Fprintln(os.Stderr, "系统托盘连接已断开，电脑代理继续在终端运行。")
+			}
+		}
 	}
 	cancel()
 	closeAllCdpPools()

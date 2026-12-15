@@ -51,7 +51,7 @@ internal class ExecutionJournal(private val repo: ConversationRepository) {
         }
     }
 
-    private suspend fun usage(session: String, since: Long, until: Long): UsageSettlement {
+    internal suspend fun usage(session: String, since: Long, until: Long): UsageSettlement {
         val raw = repo.runtime.hubRequest("maintenance/usage",
             jsonOf("sessionId" to session, "since" to since, "until" to until), 4_000)
         val n = raw.getInt("requests")

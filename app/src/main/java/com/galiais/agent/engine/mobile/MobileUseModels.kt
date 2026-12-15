@@ -638,6 +638,47 @@ object MobileUseLogic {
         }
         return null
     }
+
+    fun parseInputMethodShown(dumpsysOutput: String): Boolean =
+        MainDisplayIme.inputMethodVisible(dumpsysOutput) == true
+
+    // Even an accessibility click on a button can open a new editor. Only reads are exempt.
+    fun mayDisruptMainDisplayImeOnSecondary(action: String, operation: String = ""): Boolean =
+        when (action.trim().lowercase()) {
+            "screenshot", "ui_tree" -> false
+            "app" -> operation.trim().lowercase() != "foreground"
+            else -> true
+        }
+
+    /** A single hidden sample during an IME transition must not release pending input. */
+    suspend fun waitUntilMainImeIdle(
+        timeoutMs: Long = 12_000L,
+        pollIntervalMs: Long = 250L,
+        nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
+        isImeVisible: suspend () -> Boolean?,
+        onCheckActive: () -> Unit = {},
+        sleep: suspend (Long) -> Unit = { kotlinx.coroutines.delay(it) },
+        onWaiting: () -> Unit = {},
+    ): Boolean {
+        val started = nowMs()
+        var waiting = false
+        var previouslyHidden = false
+        while (true) {
+            onCheckActive()
+            val visible = isImeVisible()
+            onCheckActive()
+            val remaining = timeoutMs - (nowMs() - started)
+            if (remaining < 0L) return false
+            if (visible == false && (!waiting || previouslyHidden)) return true
+            if (remaining == 0L) return false
+            previouslyHidden = visible == false
+            if (!waiting) {
+                waiting = true
+                onWaiting()
+            }
+            sleep(minOf(pollIntervalMs.coerceAtLeast(25L), remaining))
+        }
+    }
 }
 
 

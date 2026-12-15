@@ -18,6 +18,22 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ComputerUseModelTest {
+    @Test
+    fun rejectsInvalidPcPairingInsteadOfChangingDestination() {
+        listOf("0", "65536", "1.2", "null").forEach { port ->
+            assertTrue(runCatching {
+                PcHostDraft.parsePairingJson("""{"token":"fixture","port":$port}""")
+            }.isFailure)
+        }
+        assertTrue(runCatching {
+            PcHostDraft.parsePairingJson("""{"token":"fixture","transport":"unknown"}""")
+        }.isFailure)
+        val usb = PcUsbDetectedHost.fromJson(JSONObject().put("id", "lab").put("pairId", "lab123")
+            .put("emergencyStopActive", true).put("verified", true))
+        assertEquals("lab123", usb.toDraft().pairId)
+        assertTrue(usb.emergencyStopActive)
+    }
+
 
     @Test
     fun `parses pc-agent pairing JSON banner accurately`() {

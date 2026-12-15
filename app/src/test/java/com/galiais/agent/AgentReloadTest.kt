@@ -130,6 +130,49 @@ class AgentReloadTest {
         assertTrue(original.sameFiles(original.copy(newerConfig = true)))
     }
 
+    @Test fun ignoredChangesFollowTheBackendAndRespectProjectBoundaries() {
+        val notices = AgentReloadNotices()
+        val a = "codex" to "/a"
+        val b = "codex" to "/b"
+        val value = AgentRevision.fromJson(jsonOf(
+            "generation" to "first", "startup" to "config", "skills" to "skills", "mcp" to "none",
+            "global" to jsonOf("startup" to "one", "tools" to "tools", "newerConfig" to true),
+            "project" to jsonOf("startup" to "local", "tools" to "added", "newerSkills" to true),
+            "newerConfig" to true, "newerSkills" to true,
+        ))
+        assertEquals(ReloadHint(true, true), notices.observe(a, value, null).hint)
+        notices.dismiss(a, value)
+        // After a disconnect there is no previous UI state.
+        assertFalse(notices.observe(a, value, null).hint.changed)
+        assertEquals(ReloadHint(false, true), notices.observe(b, value, null).hint)
+        assertTrue(notices.observe("cx_other" to "/a", value, null).hint.configuration)
+        val next = value.copy(global = value.global!!.copy(startup = "two"))
+        assertEquals(ReloadHint(true, false), notices.observe(a, next, null).hint)
+        assertEquals(ReloadHint(true, false), notices.observe(a, value, null).hint)
+        notices.dismiss(a, value)
+        val restarted = value.copy(generation = "second")
+        assertEquals(ReloadHint(true, true), notices.observe(a, restarted, null).hint)
+        notices.forget("codex")
+        assertTrue(notices.observe(a, value, null).hint.configuration)
+    }
+
+    @Test fun verifiedToolReloadSurvivesReconnectAndDetectsReverts() {
+        val notices = AgentReloadNotices()
+        val key = "codex" to "/a"
+        val scope = RevisionScope("model", "new", newerConfig = true, newerSkills = true)
+        val value = AgentRevision("config", "skills", "mcp", generation = "process", global = scope)
+        notices.toolsApplied(key, value)
+        assertEquals(ReloadHint(true, false), notices.observe(key, value, null).hint)
+        assertEquals(ReloadHint(true, false), notices.observe("codex" to "/b", value, null).hint)
+        val reverted = value.copy(global = scope.copy(tools = "original", newerConfig = false, newerSkills = false))
+        assertEquals(ReloadHint(false, true), notices.observe(key, reverted, null).hint)
+        val legacy = AgentRevision.fromJson(jsonOf("startup" to "one", "skills" to "two", "mcp" to "three",
+            "newerConfig" to true))
+        val prior = notices.observe(key, legacy, null)
+        assertEquals(ReloadHint(true, false), prior.hint)
+        assertEquals(ReloadHint(true, true), notices.observe(key, legacy.copy(mcp = "changed"), prior).hint)
+    }
+
     @Test fun readbackRejectsMissingOrBrokenServices() {
         val server = McpServerSummary("demo", "connected", 3)
         val expected = setOf("demo")

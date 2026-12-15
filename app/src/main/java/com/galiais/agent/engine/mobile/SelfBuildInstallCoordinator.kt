@@ -15,6 +15,30 @@ import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
 
+internal class CoreBecameBusy : IllegalStateException("主程序正在执行任务，稍后重试")
+
+internal enum class UpdateTarget(val wireName: String) {
+    CORE("app"), PANEL("panel");
+
+    fun verifySelection(expected: String, expectedDigest: String, actualDigest: String) {
+        require(expected == wireName) { "安装包与所选构建目标不符" }
+        require(expectedDigest.isEmpty() || expectedDigest == actualDigest) { "构建产物已更换，请重新构建" }
+    }
+}
+
+internal fun verifiedTarget(core: String, pkg: String, protocol: Int, installedSigners: Set<String>,
+                            archiveSigners: Set<String>): UpdateTarget {
+    require(installedSigners.isNotEmpty() && installedSigners == archiveSigners) { "请使用主程序的原签名密钥" }
+    return when (pkg) {
+        core -> UpdateTarget.CORE
+        com.galiais.bridge.PanelProtocol.panelPackage(core) -> {
+            require(protocol == com.galiais.bridge.PanelProtocol.VERSION) { "会话界面和主程序的协议不兼容" }
+            UpdateTarget.PANEL
+        }
+        else -> error("候选 APK 包名不匹配")
+    }
+}
+
 enum class DeferredInstallPhase {
     /** 已完成编译与签名校验，等待当前运行的 Agent 回合结束。 */
     WAITING_FOR_IDLE,
@@ -36,6 +60,7 @@ data class PendingSelfBuildInstall(
     val details: String,
     val phase: DeferredInstallPhase,
     val queuedAtMs: Long = System.currentTimeMillis(),
+    val candidateSha256: String = "",
 )
 
 /**
@@ -164,8 +189,11 @@ class SelfBuildInstallCoordinator(
             pendingFlow.value = updated
             updated
         }
+        var retry = false
         try {
             executeInstall(active)
+        } catch (_: CoreBecameBusy) {
+            retry = true
         } catch (cancel: CancellationException) {
             onCleanupStaged(active.stagedApkPath)
             throw cancel
@@ -178,12 +206,16 @@ class SelfBuildInstallCoordinator(
                 else "自动安装未完成：${msg.ifBlank { "未知错误" }}",
             )
         } finally {
-            synchronized(lock) {
+            val obsolete = synchronized(lock) {
+                if (triggeredId == active.id) triggeredId = null
                 if (current?.id == active.id) {
+                    watcherJob = null
                     current = null
-                    pendingFlow.value = null
-                }
+                    if (retry) schedule(active) else pendingFlow.value = null
+                    false
+                } else retry && current?.stagedApkPath != active.stagedApkPath
             }
+            if (obsolete) onCleanupStaged(active.stagedApkPath)
         }
     }
 }

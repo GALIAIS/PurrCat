@@ -5,7 +5,6 @@ import android.graphics.Bitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
 import android.view.View
 import android.view.autofill.AutofillManager
-import android.view.inputmethod.InputMethodManager
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.compose.ui.test.*
@@ -99,11 +98,11 @@ class AsyncQuestionAcceptanceTest {
         compose.onNodeWithText("Later").performScrollTo().performClick()
         compose.onNodeWithText("下一题").performScrollTo().performClick()
         compose.onNodeWithText("输入回答").performScrollTo().performTextInput("After the build completes")
-        closeSoftKeyboard()
+        awaitIsolatedImeHidden()
         compose.waitForIdle()
         compose.onNodeWithText("上一题").performScrollTo().performClick()
         compose.onNodeWithText("Later").performScrollTo().assertIsSelected()
-        closeSoftKeyboard()
+        awaitIsolatedImeHidden()
         compose.waitForIdle()
         val modelsBefore = fixture.sent("model/list").size
         compose.onNodeWithText("提交全部 · 2 项").performScrollTo().performClick()
@@ -235,11 +234,8 @@ class AsyncQuestionAcceptanceTest {
 
     private fun currentQuestion() = app.conversations.state(key)!!.items.filterIsInstance<TimelineItem.AgentMessage>().single { it.id == questionId }
 
-    private fun closeSoftKeyboard() {
-        compose.runOnUiThread {
-            display.activity.getSystemService(InputMethodManager::class.java)
-                .hideSoftInputFromWindow(display.activity.window.decorView.windowToken, 0)
-        }
+    private fun awaitIsolatedImeHidden() {
+        // The display policy must keep the IME hidden without sending a global hide request.
         var hiddenSince = 0L
         compose.waitUntil(5_000) {
             var visible = false

@@ -1,8 +1,8 @@
 #!/system/bin/sh
-# 非 Root PRoot 原生直跑入口：支持默认主环境与任意多发行版 PRoot，零拷贝直跑原生 CLI。
+# 非 Root PRoot 原生直跑入口：支持主环境与独立环境的 PRoot，零拷贝直跑原生 CLI。
 set -eu
-base="${GALIAIS_APP_FILES:-/data/user/0/com.galiais.agent/files}"
-cache="${GALIAIS_APP_CACHE:-/data/user/0/com.galiais.agent/cache}"
+base="${GALIAIS_APP_FILES:?缺少应用目录}"
+cache="${GALIAIS_APP_CACHE:?缺少缓存目录}"
 nlib="${GALIAIS_NATIVE_LIB:?missing GALIAIS_NATIVE_LIB}"
 env_id="${GALIAIS_ENV_ID:-default}"
 case "$env_id" in *[!a-z0-9]*|?|??|???) echo "环境编号无效" >&2; exit 126 ;; esac
@@ -115,7 +115,7 @@ else
     set -- -i 60000:60000 "$@"
 fi
 
-# 仅主运行环境自动挂载分身。
+# 仅主环境自动挂载分身。
 if test "$env_id" = default && test "${GALIAIS_PACKAGE_ADMIN:-0}" != 1; then
     mkdir -p "$base/ap"
     test ! -L "$base/ap" && test -w "$base/ap" || { echo "应用分身目录不可写，请先修复目录权限" >&2; exit 126; }

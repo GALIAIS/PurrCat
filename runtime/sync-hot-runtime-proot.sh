@@ -2,7 +2,7 @@
 # 免 Root PRoot 模式下常驻守护进程热重连时原子同步最新平台脚本。
 set -eu
 umask 022
-base="${GALIAIS_APP_FILES:-/data/user/0/com.galiais.agent/files}"
+base="${GALIAIS_APP_FILES:?缺少应用目录}"
 root="$base/linux-proot"
 source="$base/vm-runtime"
 mkdir -p "$root/opt/galiais-codex/android" "$root/opt/galiais-codex/usr/lib/chatgpt/resources"

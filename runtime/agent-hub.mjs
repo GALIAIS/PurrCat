@@ -77,7 +77,8 @@ import * as projectDeps from "./project-deps-hub.mjs";
 import * as usageLedger from "./usage-ledger.mjs";
 import {historyWindow, historyResponse, readHistoryChunk} from "./session-history.mjs";
 import {persistSessionImages, promptWithSessionImages, profileSessionDirectory} from "./session-images.mjs";
-import {PluginKernel, startPluginControlServer} from "./plugin-kernel.mjs";
+import {PluginKernel, startPluginControlServer, validateSduiTree} from "./plugin-kernel.mjs";
+import {createPluginMarket} from "./plugin-market.mjs";
 import {MOBILE_HOST_REPLY_MS, localOnlyTarget, saveScreenshotArtifact} from "./galiais-ctl-client.mjs";
 import {registerBuiltinHostPlugins} from "./plugin-builtins.mjs";
 import {normalizeDownloadNetwork, saveDownloadNetwork, downloadEnvironment, githubDownloadUrl, redactNetworkText} from "./download-network.mjs";
@@ -1945,6 +1946,15 @@ function resolveManifestOrNull(agentId) {
   return null;
 }
 
+function checkBotDriver(m, binding, params) {
+  if (binding == null) return;
+  if (m.protocol !== "plugin-driver" || binding !== pluginKernel.botDriverBinding(m.id)) {
+    throw new Error("Bot 驱动已变化，请重新选择插件");
+  }
+  if (params.allowDelegation || params.provider || params.apiKey || params.bypassPermissions ||
+      params.mode && params.mode !== "plan") throw new Error("插件 Bot 仅支持本地只读讨论");
+}
+
 function requireManifest(agentId, actionLabel = "") {
   const m = resolveManifestOrNull(agentId);
   if (m) return m;
@@ -2027,6 +2037,24 @@ const devTools = createDevToolsHub({
 });
 
 const pluginKernel = new PluginKernel({home: HOME, onNotify: notify});
+const pluginMarketIdle = () => !activeTurns.size && !busySessions.size && !preparingPrompts.size && !pluginKernel.activeDriverRuns.size;
+const pluginMarket = createPluginMarket({home: HOME, kernel: pluginKernel, canAutoUpdate: pluginMarketIdle});
+let marketTimer;
+function schedulePluginUpdates(delay = 30000) {
+  clearTimeout(marketTimer);
+  marketTimer = setTimeout(async () => {
+    const idle = pluginMarketIdle() && !pluginKernel.state.safeMode;
+    try {
+      if (idle) {
+        const {results} = await pluginMarket.autoUpdate({refresh: true});
+        if (results.length) notify("plugins/updateResults", {results});
+      }
+    } catch (error) {
+      console.error("插件自动检查失败", error.message);
+    } finally { schedulePluginUpdates(idle ? 6 * 3600000 : 5 * 60000); }
+  }, delay);
+  marketTimer.unref();
+}
 const accountPoolStore = new AccountPoolStore({home: HOME});
 const agyHiddenRouter = new AgyHiddenModelRouter({
   home: HOME,
@@ -5189,6 +5217,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
     await loadPersistedDelegationJobs();
     if (!pluginKernel.generationId) {
       await pluginKernel.boot();
+      schedulePluginUpdates();
     }
     if (!pluginControlServer) {
       try {
@@ -5228,6 +5257,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
             requireConfirmation: opts?.requireConfirmation === true,
             details: String(opts?.details || ""),
             deferUntilIdle: opts?.deferUntilIdle === true,
+            target: opts.target, expectedSha256: opts.expectedSha256,
           }),
           onHostStatus: () => askClient("selfBuild/hostStatus", {}),
           onHostRollbackRequest: () => askClient("selfBuild/requestRollback", {}),
@@ -5616,6 +5646,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
             parentSessionId: s.parentSessionId || null,
             parentKind: s.parentKind || null,
             running: activeTurns.has(`${s.agentId}:${s.id}`),
+            activeTurnId: activeTurns.get(`${s.agentId}:${s.id}`)?.turnId,
           };
         }),
       };
@@ -5623,6 +5654,10 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
 
     case "sessions/create": {
       const m = requireManifest(params.agentId);
+      checkBotDriver(m, params.botBinding, params);
+      if (params.botSession === true && m.protocol === "plugin-driver" && !params.botBinding) {
+        throw new Error("请先选择并确认 Bot 驱动");
+      }
       const requestedCwd = params.cwd || path.join(HOME, "workspace");
       if (typeof requestedCwd !== "string" || !path.isAbsolute(requestedCwd)) throw new Error("工作目录必须是绝对路径");
       const cwd = await fs.realpath(requestedCwd);
@@ -5786,8 +5821,11 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           if (params.model) currentModel = params.provider?.id ? params.model : splitAgyModelEffort(params.model).baseId;
         }
         const officialIdentity = isAgyM && !params.provider?.id ? getOfficialAccountIdentity("antigravity") : null;
+        checkBotDriver(m, params.botBinding, params);
         const record = {
           agentId: m.id,
+          ...(params.botSession === true || params.botBinding ? {botSession: true} : {}),
+          ...(params.botBinding ? {botBinding: params.botBinding} : {}),
           driverName: m.name || m.id,
           id,
           remoteSessionId,
@@ -5899,6 +5937,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           driverName: record.driverName || m?.name || null,
           driverAvailable: Boolean(m),
           running: activeTurns.has(`${agentId}:${record.id}`),
+          activeTurnId: activeTurns.get(`${agentId}:${record.id}`)?.turnId,
           brainPlans,
           ...(telemetrySummary ? {telemetry: telemetrySummary} : {}),
         },
@@ -5911,6 +5950,8 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       const m = requireManifest(params.agentId, "继续对话");
       const record = await loadStoredSession(m.id, params.sessionId);
       if (!record) throw new Error("会话不存在");
+      checkBotDriver(m, record.botBinding, params);
+      if (record.botSession && m.protocol === "plugin-driver" && !record.botBinding) throw new Error("请重新选择 Bot 驱动");
       if ((params.provider?.id || null) !== (record.providerId || null)) {
         throw new Error("会话的服务商已变更，请重新打开会话");
       }
@@ -6140,7 +6181,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       activeTurns.set(key, turn);
       releaseReservation?.();
       notify("sessions/started", {agentId: m.id, sessionId: record.id, turnId, messageId: userMsgId});
-      pluginKernel.emitObserve("session.started", {agentId: m.id, sessionId: record.id, cwd: record.cwd});
+      if (!record.botSession) pluginKernel.emitObserve("session.started", {agentId: m.id, sessionId: record.id, cwd: record.cwd});
       async function executeTurnBody() {
         let replyText = "";
         let stopReason = "end_turn";
@@ -6166,7 +6207,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
               const linkHint = linkedSessions.map(l => `\`galiais session read "${l.shortLink || l.sessionLink}"\``).join("、");
               promptTextForDriver = `${promptTextForDriver}\n\n用户引用了其他会话。可运行 ${linkHint} 读取上下文。支持 --tail N / --offset N --limit N / --query 关键词 / --include-tools。`;
             }
-            const beforeHook = await pluginKernel.runBeforePromptHooks({
+            const beforeHook = record.botSession ? {text: promptTextForDriver, notices: []} : await pluginKernel.runBeforePromptHooks({
               agentId: m.id,
               sessionId: record.id,
               cwd: record.cwd,
@@ -6187,6 +6228,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                 try {
                   res = await pluginKernel.invokePluginDriver({
                     driverId,
+                    botBinding: record.botBinding,
                     sessionId: record.id,
                     prompt: promptTextForDriver,
                     cwd: record.cwd,
@@ -6852,8 +6894,8 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           refreshNativeTitle(record, m);
           const completedText = Buffer.byteLength(replyText || "", "utf8") <= 2 * 1024 * 1024 ? (replyText || "") : "";
           const textStreamed = Boolean(turn.text && turn.text === replyText);
-          pluginKernel.emitObserve("session.completed", {agentId: m.id, sessionId: record.id, stopReason, cwd: record.cwd});
-          const afterHook = await pluginKernel.runAfterResponseHooks({
+          if (!record.botSession) pluginKernel.emitObserve("session.completed", {agentId: m.id, sessionId: record.id, stopReason, cwd: record.cwd});
+          const afterHook = record.botSession ? {notices: []} : await pluginKernel.runAfterResponseHooks({
             agentId: m.id,
             sessionId: record.id,
             cwd: record.cwd,
@@ -6977,7 +7019,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           }
           record.messages.push({id: `error-${failAt}`, role: "notice", text: cleanErrMsg, error: true, ts: failAt});
           record.updatedAt = failAt;
-          pluginKernel.emitObserve("session.failed", {agentId: m.id, sessionId: record.id, message: cleanErrMsg});
+          if (!record.botSession) pluginKernel.emitObserve("session.failed", {agentId: m.id, sessionId: record.id, message: cleanErrMsg});
           let failureMessage = cleanErrMsg;
           try { await saveSession(record); }
           catch (saveError) { failureMessage += "\n保存会话失败 · " + saveError.message; }
@@ -8557,15 +8599,17 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
     case "plugins/toggle":
       return await pluginKernel.togglePlugin(params.pluginId, params.enabled);
     case "plugins/updateSettings":
-      return await pluginKernel.updateSettings(params.pluginId, params.settings);
+      return await pluginKernel.updateSettings(params.pluginId, params.settings, params.expectedGenerationId);
     case "plugins/updateGrants":
-      return await pluginKernel.updateGrants(params.pluginId, params.grantedCapabilities);
+      return await pluginKernel.updateGrants(params.pluginId, params.grantedCapabilities, params.expectedGenerationId);
     case "plugins/setSafeMode":
       return await pluginKernel.setSafeMode(params.enabled);
     case "plugins/rollback":
       return await pluginKernel.rollbackLastKnownGood();
     case "plugins/reload":
       return await pluginKernel.boot();
+    case "plugins/invokeRpc":
+      return await pluginKernel.invokeOwnedRpc(params);
     case "plugins/runCommand":
       return await pluginKernel.runCommand(params);
     case "plugins/renderPanel":
@@ -8573,23 +8617,56 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
     case "plugins/createLocal":
       return await pluginKernel.createLocalPlugin(params);
     case "plugins/removeLocal":
-      return await pluginKernel.removeLocalPlugin(params.pluginId);
+      return await pluginMarket.removeInstalled(params);
+    case "plugins/botEvent": {
+      if (params.expectedGenerationId !== pluginKernel.generationId) throw new Error("插件已变化");
+      const {phase, mode, pass} = params;
+      const engineId = validateAgentId(params.engineId);
+      if (!["started", "completed", "failed"].includes(phase) ||
+          !["PARALLEL", "RELAY", "PANEL", "DEBATE", "ARENA"].includes(mode) ||
+          !Number.isInteger(pass) || pass < 1 || pass > 3) throw new Error("无效的 Bot 事件");
+      pluginKernel.emitObserve("bot." + phase, {phase, engineId, mode, pass});
+      return {ok: true};
+    }
+    case "plugins/metrics":
+      return pluginKernel.metrics(params.pluginId);
+    case "plugins/validateSdui":
+      return validateSduiTree(params.tree);
+    case "plugins/market/list":
+      return await pluginMarket.list();
+    case "plugins/market/inspect":
+      return await pluginMarket.inspect(params);
+    case "plugins/market/subscribe":
+      return await pluginMarket.subscribe(params);
+    case "plugins/market/remove":
+      return await pluginMarket.remove(params);
+    case "plugins/market/refresh":
+      return await pluginMarket.refresh(params);
+    case "plugins/market/policy":
+      return await pluginMarket.updatePolicy(params);
+    case "plugins/market/update":
+      return await pluginMarket.autoUpdate({refresh: true});
+    case "plugins/previewBundle":
+      return await pluginMarket.preview(params);
     case "plugins/installBundle":
-      return await pluginKernel.installPluginBundle(params);
+      return await pluginMarket.install(params);
     case "plugins/exportBundle":
-      return await pluginKernel.exportPluginBundle(params.pluginId);
+      return await pluginMarket.exportBundle(params);
     case "plugins/reloadPlugin":
       return await pluginKernel.reloadPlugin(params.pluginId);
     case "plugins/readSource":
-      return await pluginKernel.readPluginSource(params.pluginId);
+      return await pluginKernel.readPluginSource(params.pluginId, params.expectedGenerationId);
     case "plugins/validate":
       return await pluginKernel.validatePluginCandidate(params || {});
     case "plugins/applySource":
+      if (!params?.dryRun && (typeof params?.expectedGenerationId !== "string" || !params.expectedGenerationId.trim())) {
+        throw new Error("缺少插件版本标识，请重新载入源码");
+      }
       return await pluginKernel.applyPluginSourceUpdate(params || {});
     case "plugins/snapshots":
       return {snapshots: await pluginKernel.listSourceSnapshots(params.pluginId)};
     case "plugins/rollbackSnapshot":
-      return await pluginKernel.rollbackSourceSnapshot(params.pluginId, params.snapshotId || null);
+      return await pluginKernel.rollbackSourceSnapshot(params.pluginId, params.snapshotId || null, params.expectedGenerationId);
     case "plugins/restoreBuiltin":
       return await pluginKernel.restoreBuiltinPlugin(params.pluginId);
     case "plugins/test":
@@ -8612,6 +8689,9 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         onEvent: ev => notify("plugins/driverEvent", {driverId: params?.driverId || "", sessionId: params?.sessionId || "", event: ev}),
       });
     case "plugins/driverModels":
+      if (params.botBinding != null && params.botBinding !== pluginKernel.botDriverBinding(params.driverId)) {
+        throw new Error("Bot 驱动已变化，请重新选择插件");
+      }
       return {models: await pluginKernel.listPluginDriverModels(params.driverId)};
 
     case "selfBuild/getConfig":
@@ -8639,6 +8719,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           requireConfirmation: opts?.requireConfirmation === true,
           details: String(opts?.details || ""),
           deferUntilIdle: opts?.deferUntilIdle === true,
+          target: opts.target, expectedSha256: opts.expectedSha256,
         }),
       });
     case "selfBuild/apply":
@@ -8651,6 +8732,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           requireConfirmation: opts?.requireConfirmation === true,
           details: String(opts?.details || ""),
           deferUntilIdle: opts?.deferUntilIdle === true,
+          target: opts.target, expectedSha256: opts.expectedSha256,
         }),
       });
     case "selfBuild/rollback":
@@ -8802,10 +8884,10 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       return await remoteEndpointStore.upsert(params || {});
 
     case "remote/remove":
-      return await remoteEndpointStore.remove(String(params?.id || ""));
+      return await remoteEndpointStore.remove(String(params?.id || ""), params || {});
 
     case "remote/setActive":
-      return await remoteEndpointStore.setActive(String(params?.engine || ""), String(params?.endpointId || "").trim() || null);
+      return await remoteEndpointStore.setActive(String(params?.engine || ""), String(params?.endpointId || "").trim() || null, params || {});
 
     case "remote/test": {
       const ep = params?.endpoint && typeof params.endpoint === "object"
@@ -9404,6 +9486,7 @@ function shutdown() {
   stopUsageWatchers();
   if (driverIdleTimer) { clearInterval(driverIdleTimer); driverIdleTimer = null; }
   void pluginControlServer?.close?.().catch(() => {});
+  clearTimeout(marketTimer);
   void pluginKernel.dispose().catch(error => console.error("插件内核清理失败：", error.message));
   cliUpdater.close();
   void devTools.closeAll().catch(error => console.error("终端清理失败：", error.message));

@@ -381,6 +381,7 @@ fun NativeDonutChart(
     unit: String = "",
     centerLabel: String = "总计",
     size: Dp = 132.dp,
+    totalText: String? = null,
     onSelectSlice: ((NativePieSlice) -> Unit)? = null,
 ) {
     val palette = nativeChartPalette()
@@ -445,7 +446,7 @@ fun NativeDonutChart(
             }
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(
-                    if (selected != null) "${((selected.value / total) * 100).roundToInt()}%" else formatChartCompactValue(total, unit),
+                    if (selected != null) "${((selected.value / total) * 100).roundToInt()}%" else totalText ?: formatChartCompactValue(total, unit),
                     style = SolTextRole.CodeHeading.style(),
                     fontWeight = FontWeight.Bold,
                     color = G.ink,

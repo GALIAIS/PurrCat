@@ -107,7 +107,7 @@ function collectScannableSegments(bundle) {
 }
 
 /** 第一层：确定性静态恶意代码与结构安全扫描（零网络依赖、严格 Fail-Closed）。 */
-export function scanStaticSecurity(rawBundle) {
+export function scanStaticSecurity(rawBundle, opts = {}) {
   const findings = [];
   const pushFinding = (ruleId, severity, title, location, detail) => {
     findings.push({ruleId, severity, title, location, detail: String(detail || "").slice(0, 220)});
@@ -126,9 +126,11 @@ export function scanStaticSecurity(rawBundle) {
   if (!name || name.length > 80) pushFinding("INVALID_NAME", "high", "资源名称无效", "meta.name", "名称必填且不超过 80 字符");
   if (!SEMVER_RE.test(version)) pushFinding("INVALID_VERSION", "high", "版本号非合法 SemVer", "meta.version", version);
 
+  const maxBytes = Number.isInteger(opts?.maxBytes) && opts.maxBytes > 0 ? opts.maxBytes : 512 * 1024;
   const totalBytes = Buffer.byteLength(JSON.stringify(rawBundle), "utf8");
-  if (totalBytes > 512 * 1024) {
-    pushFinding("BUNDLE_TOO_LARGE", "high", "资源体积超过 512KB 安全上限", "root", `当前大小 ${Math.round(totalBytes / 1024)}KB`);
+  if (totalBytes > maxBytes) {
+    const capLabel = maxBytes >= 1024 * 1024 ? `${Math.round(maxBytes / (1024 * 1024))}MB` : `${Math.round(maxBytes / 1024)}KB`;
+    pushFinding("BUNDLE_TOO_LARGE", "high", `资源体积超过 ${capLabel} 安全上限`, "root", `当前大小 ${Math.round(totalBytes / 1024)}KB`);
   }
 
   // Host 插件结构与文件边界校验

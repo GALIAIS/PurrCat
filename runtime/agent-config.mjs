@@ -1,5 +1,6 @@
 import {legacyName} from "./agent-migration.mjs";
 import fs from "node:fs/promises";
+import {constants} from "node:fs";
 import path from "node:path";
 import {createHash, randomBytes} from "node:crypto";
 import {computeAgentControlFingerprint, readLaunchControlSync, readProfileLaunchSync} from "./agent-control.mjs";
@@ -83,6 +84,69 @@ function resolveAgentSpecId(agentId) {
 const MAX_BYTES = 1024 * 1024;
 const locks = new Map();
 const digest = value => createHash("sha256").update(value).digest("hex");
+// Android can give two equal-length writes the same mtime and ctime.
+// Hash editable text within the editor limit, never following a substituted link.
+async function readChecked(file, stat) {
+  let handle;
+  try {
+    handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const current = await handle.stat({bigint: true});
+    if (!current.isFile() || current.dev !== stat.dev || current.ino !== stat.ino || current.size !== stat.size) {
+      throw new Error("配置文件已变化，请重新检查");
+    }
+    const bytes = Buffer.alloc(Number(stat.size));
+    let offset = 0;
+    while (offset < bytes.length) {
+      const {bytesRead} = await handle.read(bytes, offset, bytes.length - offset);
+      if (!bytesRead) throw new Error("配置文件已变化，请重新检查");
+      offset += bytesRead;
+    }
+    return bytes;
+  } finally {
+    await handle?.close();
+  }
+}
+async function fileRevision(file, stat) {
+  const metadata = [String(stat.mtimeNs), String(stat.ctimeNs), Number(stat.size)];
+  if (stat.size > MAX_BYTES) return metadata;
+  try { return digest(await readChecked(file, stat)); }
+  catch (error) {
+    if (error.code === "EACCES" || error.code === "EPERM") return metadata;
+    throw error;
+  }
+}
+// TOML table order is immaterial. Preserve ordered values such as command arguments.
+function encode(value) {
+  return JSON.stringify(value, (_, v) => {
+    if (typeof v === "bigint") return String(v);
+    if (v && typeof v === "object" && !Array.isArray(v)) {
+      return Object.fromEntries(Object.keys(v).sort().map(key => [key, v[key]]));
+    }
+    return v;
+  });
+}
+
+async function readMarker(file, limit) {
+  const stat = await fs.lstat(file, {bigint:true});
+  if (!stat.isFile() || stat.size > limit) throw new Error("运行标记无效");
+  return {stat, text:(await readChecked(file, stat)).toString("utf8")};
+}
+
+async function runningInstance(prefix, codex) {
+  if (!codex) return {started:await fs.stat(prefix + ".pid").then(s => s.mtimeMs, () => 0)};
+  const marker = await readMarker(prefix + ".pid", 32).catch(() => null);
+  if (!marker || !/^\d+$/.test(marker.text.trim())) return {started:0};
+  const pid = Number(marker.text);
+  const launch = await readMarker(prefix + ".revision", 1024).then(m => JSON.parse(m.text)).catch(() => null);
+  if (launch?.pid === pid && Number.isSafeInteger(launch.started) && /^[a-f0-9]{32}$/.test(launch.generation) &&
+      [launch.startup, launch.tools].every(hash => /^[a-f0-9]{64}$/.test(hash))) {
+    const {started, generation, startup, tools} = launch;
+    return {started, generation, baseline:{startup, tools}};
+  }
+  // A mux kept alive across an app upgrade may predate launch digests.
+  const {mtimeNs, ino} = marker.stat;
+  return {started:Number(marker.stat.mtimeMs), generation:digest([prefix, pid, ino, mtimeNs].join(":"))};
+}
 const formatOf = file => file.endsWith(".toml") ? "toml" : file.endsWith(".json") ? "json" : "text";
 const pointer = keys => "/" + keys.map(k => k.replace(/~/g, "~0").replace(/\//g, "~1")).join("/");
 function parse(content, format) {
@@ -158,7 +222,24 @@ export async function claudeSessionMcp({home, profilesRoot, agentId, cwd, contro
 
 export function createAgentConfigStore(home, {
   profilesRoot = process.env.GALIAIS_PROFILES_ROOT || "/opt/galiais-profiles", loadClaudeManaged,
+  muxDir = process.env.GALIAIS_MUX_DIR || path.join(home, ".galiais", "mux"),
 } = {}) {
+  // Projects are opened lazily. Keep the first observation for this backend only.
+  const observed = new Map();
+  function compare(scope, current, baseline) {
+    const previous = baseline ?? observed.get(scope);
+    if (!previous) {
+      if (observed.size >= 128) observed.delete(observed.keys().next().value);
+      observed.set(scope, current);
+      return current;
+    }
+    return {
+      ...current,
+      newerConfig: previous.newerConfig || previous.startup !== current.startup,
+      newerSkills: previous.newerSkills || previous.tools !== current.tools,
+    };
+  }
+
   async function location(params, scope) {
     const id = String(params.agentId || "");
     const engine = resolveAgentSpecId(id);
@@ -184,34 +265,23 @@ export function createAgentConfigStore(home, {
   }
 
   // Return digests and enabled server names only. Never return file bodies or credentials.
-  async function revision(params) {
+  async function revision(params, captureSignal) {
     const id = String(params.agentId || "");
     const engine = resolveAgentSpecId(id);
     const global = await location(params, "global");
     const spec = SPECS[engine];
     const launch = readProfileLaunchSync(id, {profilesRoot});
     const control = readLaunchControlSync(id, {home}, launch);
-    const startup = [computeAgentControlFingerprint(control)];
-    // Pi and Antigravity also receive instance arguments through their manifests.
-    if (launch) startup.push(digest(JSON.stringify(launch)));
-    const mcp = [], skills = [], servers = new Set();
+    const servers = new Set();
     const claude = engine === "claude" ? await claudeSessionMcp({
       home, profilesRoot, agentId:id, cwd:params.cwd, control, loadManaged:loadClaudeManaged,
     }) : null;
-    if (claude) {
-      mcp.push(["claude", digest(JSON.stringify(claude.servers))]);
-      for (const name of Object.keys(claude.servers)) servers.add(name);
-    }
     const key = id === engine ? id : engine + "-" + id;
-    const mux = process.env.GALIAIS_MUX_DIR || path.join(home, ".galiais", "mux");
-    const started = await fs.stat(path.join(mux, key + ".pid")).then(s => s.mtimeMs, () => 0);
-    let newerConfig = false, newerSkills = false, scanned = 0;
-    if (launch && started > 0) {
-      newerConfig = (await fs.lstat(path.join(global.base, "profile.launch.json"))).mtimeMs > started;
-    }
+    const prefix = path.join(muxDir, key);
+    const {started, generation, baseline} = captureSignal ? {started:0} : await runningInstance(prefix, engine === "codex");
+    let scanned = 0;
     const managedRoots = ["skills", "plugins", "builtin-skills"].map(dir =>
       path.join(global.base, id === engine ? ".galiais/extensions" : "extensions", dir) + path.sep);
-    const encode = value => JSON.stringify(value, (_, v) => typeof v === "bigint" ? String(v) : v);
     async function physical(file) {
       try { return await fs.realpath(file) === file; }
       catch (e) {
@@ -220,7 +290,21 @@ export function createAgentConfigStore(home, {
       }
     }
     async function scan({base, locate}, scope) {
+      const startup = [], mcp = [], skills = [];
+      let newerConfig = false, newerSkills = false;
+      if (scope === "global") {
+        startup.push(computeAgentControlFingerprint(control));
+        if (launch) {
+          startup.push(digest(encode(launch)));
+          if (!baseline && started > 0) newerConfig = (await fs.lstat(path.join(base, "profile.launch.json"))).mtimeMs > started;
+        }
+        if (claude) {
+          mcp.push(["claude", digest(encode(claude.servers))]);
+          for (const name of Object.keys(claude.servers)) servers.add(name);
+        }
+      }
       for (const name of spec[scope]) {
+        captureSignal?.throwIfAborted();
         if (name === ".claude.json" || (name === ".mcp.json" && !claude?.project)) continue;
         const file = locate(name);
         if (!await physical(file)) continue;
@@ -230,10 +314,22 @@ export function createAgentConfigStore(home, {
         const isCodex = name === ".codex/config.toml";
         const isClaude = name === ".mcp.json";
         if ((isCodex || isClaude) && stat.size <= MAX_BYTES) {
-          const content = await fs.readFile(file, "utf8");
+          const content = (await readChecked(file, stat)).toString("utf8");
           let data;
-          try { data = parse(content, formatOf(name)); } catch { /* Track malformed files by metadata. */ }
+          try { data = parse(content, formatOf(name)); } catch { /* Track malformed files as text. */ }
           if (data) {
+            // config/batchWrite updates the whole file on reconnect. Without a launch
+            // digest its mtime cannot date either the user's settings or their MCPs.
+            let generated = false;
+            if (isCodex && data.model_providers && typeof data.model_providers === "object") {
+              for (const wire of Object.keys(data.model_providers)) {
+                if (wire === "galiais" || wire === legacyName || wire.startsWith("galiais_")) {
+                  delete data.model_providers[wire];
+                  generated = true;
+                }
+              }
+              if (!Object.keys(data.model_providers).length) delete data.model_providers;
+            }
             const definitions = isCodex ? data.mcp_servers : data.mcpServers;
             if (definitions && Object.keys(definitions).length) {
               mcp.push([file, digest(encode(definitions))]);
@@ -241,37 +337,36 @@ export function createAgentConfigStore(home, {
                 if (claude?.disabled.has(server) || value?.enabled === false || value?.disabled === true) servers.delete(server);
                 else servers.add(server);
               }
-              newerSkills ||= newer;
+              newerSkills ||= newer && !generated;
             }
             if (isClaude) continue;
             delete data.mcp_servers;
-            // The gateway rewrites its generated provider URLs at every startup.
-            if (data.model_providers && typeof data.model_providers === "object") {
-              for (const wire of Object.keys(data.model_providers)) {
-                if (wire === "galiais" || wire === legacyName || wire.startsWith("galiais_")) delete data.model_providers[wire];
-              }
-              if (!Object.keys(data.model_providers).length) delete data.model_providers;
-            }
             if (Object.keys(data).length) {
               startup.push([file, digest(encode(data))]);
-              newerConfig ||= newer;
+              newerConfig ||= newer && !generated;
             }
             continue;
           }
         }
-        startup.push([file, String(stat.mtimeNs), String(stat.ctimeNs), Number(stat.size)]);
+        startup.push([file, await fileRevision(file, stat)]);
         newerConfig ||= newer;
       }
       async function recordSkill(file, identity) {
         const stat = await fs.lstat(file, {bigint:true});
         if (!stat.isFile()) return;
-        skills.push([identity, file, String(stat.mtimeNs), String(stat.ctimeNs), Number(stat.size)]);
+        skills.push([identity, file, await fileRevision(file, stat)]);
         newerSkills ||= started > 0 && Number(stat.mtimeMs) > started;
       }
       async function visit(dir, depth) {
         if (!dir.startsWith(base + path.sep) || !await physical(dir)) return;
+        // Codex provisions this directory itself before completing initialization.
+        if (scope === "global" && engine === "codex" && dir === locate(".codex/skills/.system")) {
+          const marker = path.join(dir, ".codex-system-skills.marker");
+          if (await physical(marker) && (await fs.lstat(marker)).isFile()) return;
+        }
         const entries = await fs.opendir(dir);
         for await (const entry of entries) {
+          captureSignal?.throwIfAborted();
           if (++scanned > 4096) throw new Error("技能目录过大，无法核对变更");
           const file = path.join(dir, entry.name);
           if (entry.isDirectory() && depth < 4 && ![".git", "node_modules"].includes(entry.name)) {
@@ -291,17 +386,32 @@ export function createAgentConfigStore(home, {
         }
       }
       for (const dir of spec.dirs.filter(d => d.endsWith("/skills"))) await visit(locate(dir), 0);
+      return {startup, mcp, skills, newerConfig, newerSkills};
     }
-    await scan(global, "global");
-    if (params.cwd) {
-      const project = await location(params, "project").catch(() => null);
-      if (project && project.base !== global.base) await scan(project, "project");
+    const summary = ({startup, mcp, skills, newerConfig, newerSkills}) => ({
+      startup:digest(encode(startup)), tools:digest(encode([mcp, skills.sort()])), newerConfig, newerSkills,
+    });
+    const files = await scan(global, "global");
+    if (captureSignal) return summary(files);
+    const project = params.cwd ? await location(params, "project").catch(() => null) : null;
+    const local = project && project.base !== global.base ? await scan(project, "project") : null;
+    const scopes = {};
+    if (generation) {
+      scopes.generation = generation;
+      scopes.global = compare(generation, summary(files), baseline);
+      if (local) scopes.project = compare(generation + ":" + project.base, summary(local));
     }
+    const startup = files.startup.concat(local?.startup ?? []);
+    const mcp = files.mcp.concat(local?.mcp ?? []);
+    const skills = files.skills.concat(local?.skills ?? []);
+    const changes = [scopes.global ?? files, scopes.project ?? local];
     return {
       configuration: digest(encode([startup, mcp])),
       startup: digest(encode(startup)), mcp: digest(encode(mcp)),
       skills: digest(encode(skills.sort())), servers: [...servers].sort(),
-      newerConfig, newerSkills,
+      newerConfig:changes.some(entry => entry?.newerConfig),
+      newerSkills:changes.some(entry => entry?.newerSkills),
+      ...scopes,
     };
   }
 
@@ -387,7 +497,19 @@ export function createAgentConfigStore(home, {
     return {...t, ...state, ...describe(state.content, t.format, resolveAgentSpecId(params.agentId), t.relative), hasBackup};
   }
   return {
-    revision,
+    revision: params => revision(params),
+    async recordCodexLaunch(agentId) {
+      if (resolveAgentSpecId(agentId) !== "codex") throw new Error("无效的 Codex 实例");
+      // Leave the mux handshake time for the CLI even with thousands of installed skills.
+      const signal = AbortSignal.timeout(1000);
+      const {startup, tools} = await revision({agentId}, signal);
+      signal.throwIfAborted();
+      const key = agentId === "codex" ? agentId : "codex-" + agentId;
+      // The mux owns this marker. A backend respawn gets a new generation even if the mux PID stays the same.
+      await atomic(path.join(muxDir, key + ".revision"), JSON.stringify({
+        pid:process.pid, generation:randomBytes(16).toString("hex"), started:Date.now(), startup, tools,
+      }));
+    },
     async list(params) {
       const specId = resolveAgentSpecId(params.agentId);
       const spec = SPECS[specId];

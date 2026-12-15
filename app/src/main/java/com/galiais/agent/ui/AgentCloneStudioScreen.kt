@@ -95,7 +95,7 @@ fun AgentCloneStudioScreen(
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(base.name, style = SolTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = G.ink)
                                 Text(
-                                    "默认基础层，克隆修改互不干扰",
+                                    "分身的设置不影响内置 Agent",
                                     style = SolTheme.typography.bodySmall,
                                     color = G.inkMuted,
                                     maxLines = 1,
@@ -123,7 +123,7 @@ fun AgentCloneStudioScreen(
                         modifier = Modifier.weight(1f),
                     )
                     SecondaryPillButton(
-                        text = "多 Linux",
+                        text = LINUX_MANAGEMENT_TITLE,
                         icon = GaliaisIcons.Server,
                         onClick = onOpenLinuxEnvs,
                     )

@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
@@ -28,7 +29,9 @@ class ExtensionRepository(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val syncMutex = Mutex()
     private val skillMutex = Mutex()
-    private val hostPluginsMutex = Mutex()
+    private val pluginSession = HostPluginSession {
+        "${runtime.snapshot.value.mode}/${settings.state.value.defaultLinuxEnv().id}"
+    }
 
     private val registryFlow = MutableStateFlow(ExtensionRegistry.fromJson(settings.extensionRegistryJson()))
     internal companion object {
@@ -62,8 +65,8 @@ class ExtensionRepository(
     private val syncingFlow = MutableStateFlow(false)
     val syncing: StateFlow<Boolean> = syncingFlow.asStateFlow()
 
-    private val hostPluginsFlow = MutableStateFlow(HostPluginSnapshot())
-    val hostPlugins: StateFlow<HostPluginSnapshot> = hostPluginsFlow.asStateFlow()
+    val hostPlugins: StateFlow<HostPluginSnapshot> = pluginSession.state
+    internal fun disconnectHostPlugins() = pluginSession.disconnected()
 
     private val hookTestsFlow = MutableStateFlow<Map<String, HookTestResult>>(emptyMap())
     val hookTests: StateFlow<Map<String, HookTestResult>> = hookTestsFlow.asStateFlow()
@@ -481,7 +484,7 @@ class ExtensionRepository(
                     )
                 }
             }
-        val fromHost = hostPluginsFlow.value.plugins
+        val fromHost = hostPlugins.value.plugins
             .filter { it.status == "active" }
             .flatMap { plugin ->
                 plugin.commands.map { cmd ->
@@ -497,7 +500,7 @@ class ExtensionRepository(
 
     /** 汇总所有已激活 Host 插件注册到聊天输入框 `+` 菜单的快捷动作（安全模式下隐藏）。 */
     fun activePluginComposerActions(): List<HostPluginComposerAction> {
-        val snap = hostPluginsFlow.value
+        val snap = hostPlugins.value
         if (snap.safeMode) return emptyList()
         return snap.plugins
             .filter { it.status == "active" }
@@ -507,7 +510,7 @@ class ExtensionRepository(
 
     /** 按原生槽位名过滤已激活插件的 UI 挂载项（安全模式下隐藏）。 */
     fun activePluginUiSlots(slotName: String): List<HostPluginUiSlot> {
-        val snap = hostPluginsFlow.value
+        val snap = hostPlugins.value
         if (snap.safeMode) return emptyList()
         return snap.plugins
             .filter { it.status == "active" }
@@ -518,61 +521,88 @@ class ExtensionRepository(
 
     // ── Galiais Host 插件微内核管理（Generation / 安全模式 / Schema 设置 / WebView 面板） ──
 
-    suspend fun refreshHostPlugins(): HostPluginSnapshot = hostPluginsMutex.withLock {
-        if (!runtime.hubAvailable) return@withLock hostPluginsFlow.value
-        val res = runtime.hubRequest("plugins/list", JSONObject(), timeoutMs = 12_000)
-        val snap = HostPluginSnapshot.fromJson(res)
-        val prev = hostPluginsFlow.value
-        if (prev.generationId.isEmpty() || snap.generationSeq >= prev.generationSeq || snap.generationId != prev.generationId) {
-            hostPluginsFlow.value = snap
+    // Serialize reads with mutations so an earlier list response cannot overwrite a newer operation.
+    private suspend fun hostPluginRequest(
+        method: String, params: JSONObject = JSONObject(), timeoutMs: Long = 15_000,
+    ): HostPluginSnapshot = pluginSession.update {
+        check(runtime.hubAvailable) { "运行环境未就绪" }
+        val response = runtime.hubRequest("plugins/$method", params, timeoutMs)
+        if (method == "rollbackSnapshot") requireRollbackSuccess(response)
+        response.optJSONObject("snapshot") ?: response.takeIf { it.has("plugins") }
+            ?: runtime.hubRequest("plugins/list", JSONObject(), timeoutMs = 12_000)
+    }
+
+    internal suspend fun botDriverModels(driver: HostAgentDriver): List<Pair<String, String>> {
+        val info = hostPlugins.value
+        check(driver in info.botDrivers)
+        val response = runtime.hubRequest("plugins/driverModels",
+            jsonOf("driverId" to driver.id, "botBinding" to driver.botBinding), 10_000)
+        check(driver in hostPlugins.value.botDrivers) { "驱动已变化，请重新选择插件" }
+        val values = response.arr("models")
+        return (0 until values.length().coerceAtMost(100)).mapNotNull { index ->
+            when (val item = values.opt(index)) {
+                is String -> item to item
+                is JSONObject -> {
+                    val id = item.str("id") ?: item.str("modelId") ?: return@mapNotNull null
+                    id to (item.str("label") ?: item.str("name") ?: id)
+                }
+                else -> null
+            }
+        }.filter { it.first.isNotBlank() && it.first.length <= 256 }.distinctBy { it.first }
+    }
+
+    suspend fun refreshHostPlugins(): HostPluginSnapshot =
+        if (runtime.hubAvailable) hostPluginRequest("list", timeoutMs = 12_000) else hostPlugins.value
+
+    suspend fun toggleHostPlugin(pluginId: String, enabled: Boolean): HostPluginSnapshot =
+        hostPluginRequest("toggle", jsonOf("pluginId" to pluginId, "enabled" to enabled)).also {
+            if (enabled && it.plugins.none { p -> p.id == pluginId && p.status == "active" })
+                onNotify(it.pluginOutcome(pluginId, "已启用"))
         }
-        hostPluginsFlow.value
-    }
 
-    suspend fun toggleHostPlugin(pluginId: String, enabled: Boolean): HostPluginSnapshot {
-        check(runtime.hubAvailable) { "运行环境未就绪" }
-        val res = runtime.hubRequest("plugins/toggle", jsonOf("pluginId" to pluginId, "enabled" to enabled), timeoutMs = 15_000)
-        val snap = HostPluginSnapshot.fromJson(res)
-        hostPluginsFlow.value = snap
-        return snap
-    }
-
-    suspend fun updateHostPluginSettings(pluginId: String, settingsJson: JSONObject) {
-        check(runtime.hubAvailable) { "运行环境未就绪" }
-        runtime.hubRequest("plugins/updateSettings", jsonOf("pluginId" to pluginId, "settings" to settingsJson), timeoutMs = 12_000)
-        refreshHostPlugins()
+    suspend fun updateHostPluginSettings(pluginId: String, settingsJson: JSONObject, generationId: String) {
+        hostPluginRequest("updateSettings", jsonOf(
+            "pluginId" to pluginId, "settings" to settingsJson, "expectedGenerationId" to generationId,
+        ))
         onNotify("已保存插件配置")
     }
 
-    suspend fun updateHostPluginGrants(pluginId: String, grantedCapabilities: List<String>): HostPluginSnapshot {
-        check(runtime.hubAvailable) { "运行环境未就绪" }
-        val res = runtime.hubRequest(
-            "plugins/updateGrants",
-            jsonOf("pluginId" to pluginId, "grantedCapabilities" to JSONArray(grantedCapabilities)),
-            timeoutMs = 15_000,
-        )
-        val snap = HostPluginSnapshot.fromJson(res)
-        hostPluginsFlow.value = snap
-        onNotify("已更新插件能力授权")
-        return snap
-    }
+    suspend fun updateHostPluginGrants(
+        pluginId: String, grantedCapabilities: List<String>, generationId: String = hostPlugins.value.generationId,
+    ): HostPluginSnapshot = hostPluginRequest("updateGrants", jsonOf(
+        "pluginId" to pluginId, "grantedCapabilities" to JSONArray(grantedCapabilities),
+        "expectedGenerationId" to generationId,
+    )).also { onNotify(it.pluginOutcome(pluginId, "已更新权限")) }
 
     suspend fun exportLocalHostPluginBundle(pluginId: String): JSONObject {
         check(runtime.hubAvailable) { "运行环境未就绪" }
         return runtime.hubRequest("plugins/exportBundle", jsonOf("pluginId" to pluginId), timeoutMs = 15_000)
     }
 
-    /** 导入本地/JSON 导出的 Host 插件包（经清单与静态安全门禁校验后热激活）。 */
-    suspend fun importLocalHostPluginBundle(rawJson: String): HostPluginSnapshot {
+    internal suspend fun reviewLocalHostPlugin(raw: String): HostPluginReview {
         check(runtime.hubAvailable) { "运行环境未就绪" }
-        val root = JSONObject(rawJson.trim())
-        val payload = root.optJSONObject("payload") ?: root
-        require(payload.optJSONObject("manifest") != null) { "JSON 中缺少 manifest 字段" }
-        val snapJson = runtime.hubRequest("plugins/installBundle", payload, timeoutMs = 20_000)
-        val snap = HostPluginSnapshot.fromJson(snapJson)
-        hostPluginsFlow.value = snap
-        onNotify("已通过安全检查并导入 Host 插件")
-        return snap
+        val bundle = withContext(Dispatchers.Default) { HostPluginReview.parseBundle(raw) }
+        return reviewPlugin(bundle)
+    }
+
+    internal suspend fun reviewPlugin(bundle: JSONObject): HostPluginReview {
+        val review = runtime.hubRequest("plugins/previewBundle", bundle, timeoutMs = 60_000)
+        return withContext(Dispatchers.Default) { HostPluginReview.fromPreview(bundle, review) }
+    }
+
+    internal suspend fun trustLocalPlugin(review: HostPluginReview): HostPluginReview {
+        val request = withContext(Dispatchers.Default) { review.subscription() }
+        val origin = runtime.hubRequest("plugins/market/inspect", request, timeoutMs = 30_000)
+        check(origin.getString("fingerprint") == review.fingerprint) { "来源已变化，请重新核对" }
+        request.put("fingerprint", review.fingerprint).put("sourceFingerprint", origin.getString("sourceFingerprint"))
+        runtime.hubRequest("plugins/market/subscribe", request, timeoutMs = 30_000)
+        return reviewPlugin(request.getJSONObject("catalog"))
+    }
+
+    internal suspend fun installReviewedPlugin(review: HostPluginReview, optional: Set<String>) {
+        val payload = withContext(Dispatchers.Default) { review.installation(optional) }
+        val result = hostPluginRequest("installBundle", payload, timeoutMs = 60_000)
+        onNotify(result.pluginOutcome(review.manifest.id, if (review.previousVersion == null) "已安装" else "已更新"))
     }
 
     /** 导出全部托管资源库配置（指令/MCP/子代理/钩子/插件包元信息，不含加密密钥明文）。 */
@@ -607,42 +637,23 @@ class ExtensionRepository(
         return summary
     }
 
-    suspend fun setHostPluginSafeMode(enabled: Boolean): HostPluginSnapshot {
-        check(runtime.hubAvailable) { "运行环境未就绪" }
-        val res = runtime.hubRequest("plugins/setSafeMode", jsonOf("enabled" to enabled), timeoutMs = 15_000)
-        val snap = HostPluginSnapshot.fromJson(res)
-        hostPluginsFlow.value = snap
-        onNotify(if (enabled) "已启用插件安全模式，仅运行核心组件" else "已退出插件安全模式并重载插件")
-        return snap
+    suspend fun setHostPluginSafeMode(enabled: Boolean): HostPluginSnapshot =
+        hostPluginRequest("setSafeMode", jsonOf("enabled" to enabled)).also {
+            onNotify(if (it.safeMode) "已进入插件安全模式" else "已退出插件安全模式")
+        }
+
+    suspend fun rollbackHostPlugins(): HostPluginSnapshot =
+        hostPluginRequest("rollback").also { onNotify("已恢复上次正常的插件配置") }
+
+    suspend fun reloadHostPlugins(): HostPluginSnapshot = hostPluginRequest("reload").also { snap ->
+        val failed = snap.plugins.count { it.status in setOf("failed", "invalid", "incompatible") }
+        onNotify(if (failed == 0) "已重新加载插件" else "有 $failed 个插件未能加载")
     }
 
-    suspend fun rollbackHostPlugins(): HostPluginSnapshot {
-        check(runtime.hubAvailable) { "运行环境未就绪" }
-        val res = runtime.hubRequest("plugins/rollback", JSONObject(), timeoutMs = 15_000)
-        val snap = HostPluginSnapshot.fromJson(res)
-        hostPluginsFlow.value = snap
-        onNotify("已回滚至上次正常插件快照")
-        return snap
-    }
-
-    suspend fun reloadHostPlugins(): HostPluginSnapshot {
-        check(runtime.hubAvailable) { "运行环境未就绪" }
-        val res = runtime.hubRequest("plugins/reload", JSONObject(), timeoutMs = 15_000)
-        val snap = HostPluginSnapshot.fromJson(res)
-        hostPluginsFlow.value = snap
-        onNotify("已重载宿主插件 · ${snap.generationId}")
-        return snap
-    }
-
-    suspend fun reloadSingleHostPlugin(pluginId: String): HostPluginSnapshot {
-        check(runtime.hubAvailable) { "运行环境未就绪" }
-        val res = runtime.hubRequest("plugins/reloadPlugin", jsonOf("pluginId" to pluginId), timeoutMs = 15_000)
-        val snapObj = res.optJSONObject("snapshot")
-        val snap = if (snapObj != null) HostPluginSnapshot.fromJson(snapObj) else refreshHostPlugins()
-        hostPluginsFlow.value = snap
-        onNotify("已重载插件 $pluginId")
-        return snap
-    }
+    suspend fun reloadSingleHostPlugin(pluginId: String): HostPluginSnapshot =
+        hostPluginRequest("reloadPlugin", jsonOf("pluginId" to pluginId)).also {
+            onNotify(it.pluginOutcome(pluginId, "已重载"))
+        }
 
     suspend fun listHostPluginSnapshots(pluginId: String): List<HostPluginSourceSnapshot> {
         check(runtime.hubAvailable) { "运行环境未就绪" }
@@ -650,29 +661,19 @@ class ExtensionRepository(
         return res.arr("snapshots").objects().map(HostPluginSourceSnapshot::fromJson)
     }
 
-    suspend fun rollbackHostPluginSnapshot(pluginId: String, snapshotId: String? = null): HostPluginSnapshot {
+    suspend fun rollbackHostPluginSnapshot(
+        pluginId: String, snapshotId: String? = null, generation: String = hostPlugins.value.generationId,
+    ): HostPluginSnapshot {
         check(runtime.hubAvailable) { "运行环境未就绪" }
-        val params = jsonOf("pluginId" to pluginId)
+        val params = jsonOf("pluginId" to pluginId, "expectedGenerationId" to generation)
         if (!snapshotId.isNullOrBlank()) params.put("snapshotId", snapshotId)
-        val res = runtime.hubRequest("plugins/rollbackSnapshot", params, timeoutMs = 15_000)
-        requireRollbackSuccess(res)
-        val snapObj = res.optJSONObject("snapshot")
-        val snap = if (snapObj != null) HostPluginSnapshot.fromJson(snapObj) else refreshHostPlugins()
-        hostPluginsFlow.value = snap
-        val restored = res.optString("restoredVersion")
-        onNotify(if (restored.isNotBlank()) "已回滚插件源码至 v$restored" else "已回滚插件源码快照")
-        return snap
+        return hostPluginRequest("rollbackSnapshot", params).also { onNotify(it.pluginOutcome(pluginId, "已恢复快照")) }
     }
 
-    suspend fun restoreBuiltinHostPlugin(pluginId: String): HostPluginSnapshot {
-        check(runtime.hubAvailable) { "运行环境未就绪" }
-        val res = runtime.hubRequest("plugins/restoreBuiltin", jsonOf("pluginId" to pluginId), timeoutMs = 15_000)
-        val snapObj = res.optJSONObject("snapshot")
-        val snap = if (snapObj != null) HostPluginSnapshot.fromJson(snapObj) else refreshHostPlugins()
-        hostPluginsFlow.value = snap
-        onNotify("已恢复原版内置插件")
-        return snap
-    }
+    suspend fun restoreBuiltinHostPlugin(pluginId: String): HostPluginSnapshot =
+        hostPluginRequest("restoreBuiltin", jsonOf("pluginId" to pluginId)).also {
+            onNotify(it.pluginOutcome(pluginId, "已恢复内置版本"))
+        }
 
     suspend fun createLocalHostPlugin(
         id: String,
@@ -680,32 +681,20 @@ class ExtensionRepository(
         description: String,
         executionTier: String = "worker-isolated",
         template: String = "basic",
-    ): HostPluginSnapshot {
-        check(runtime.hubAvailable) { "运行环境未就绪" }
-        val res = runtime.hubRequest(
-            "plugins/createLocal",
-            jsonOf(
-                "id" to id.trim(),
-                "name" to name.trim(),
-                "description" to description.trim(),
-                "executionTier" to executionTier,
-                "template" to template,
-            ),
-            timeoutMs = 15_000,
-        )
-        val snap = HostPluginSnapshot.fromJson(res)
-        hostPluginsFlow.value = snap
-        onNotify("已创建并激活本地插件：$name")
-        return snap
-    }
+    ): HostPluginSnapshot = hostPluginRequest("createLocal", jsonOf(
+        "id" to id.trim(), "name" to name.trim(), "description" to description.trim(),
+        "executionTier" to executionTier, "template" to template,
+    )).also { onNotify(it.pluginOutcome(id.trim(), "已创建")) }
 
-    suspend fun removeLocalHostPlugin(pluginId: String): HostPluginSnapshot {
-        check(runtime.hubAvailable) { "运行环境未就绪" }
-        val res = runtime.hubRequest("plugins/removeLocal", jsonOf("pluginId" to pluginId), timeoutMs = 15_000)
-        val snap = HostPluginSnapshot.fromJson(res)
-        hostPluginsFlow.value = snap
-        onNotify("已卸载本地插件")
-        return snap
+    suspend fun removeLocalHostPlugin(pluginId: String): HostPluginSnapshot =
+        hostPluginRequest("removeLocal", jsonOf("pluginId" to pluginId)).also { onNotify("已卸载本地插件") }
+
+    private suspend fun requestLivePlugin(method: String, params: JSONObject, timeoutMs: Long): JSONObject {
+        val generation = hostPlugins.value.generationId
+        check(generation.isNotBlank() && runtime.hubAvailable) { "插件尚未加载" }
+        val result = runtime.hubRequest(method, params.put("expectedGenerationId", generation), timeoutMs)
+        check(generation == hostPlugins.value.generationId) { "插件已变化，请重新打开页面" }
+        return result
     }
 
     suspend fun runHostPluginCommand(
@@ -715,8 +704,7 @@ class ExtensionRepository(
         cwd: String? = null,
         sessionId: String? = null,
     ): HostPluginCommandResult {
-        check(runtime.hubAvailable) { "运行环境未就绪" }
-        val res = runtime.hubRequest(
+        val res = requestLivePlugin(
             "plugins/runCommand",
             jsonOf("pluginId" to pluginId, "command" to command, "args" to args, "cwd" to cwd, "sessionId" to sessionId),
             timeoutMs = 20_000,
@@ -737,8 +725,7 @@ class ExtensionRepository(
         cwd: String? = null,
         params: JSONObject = JSONObject(),
     ): HostPluginSduiPayload {
-        check(runtime.hubAvailable) { "运行环境未就绪" }
-        val res = runtime.hubRequest(
+        val res = requestLivePlugin(
             "plugins/renderSurface",
             jsonOf(
                 "pluginId" to pluginId,
@@ -757,8 +744,7 @@ class ExtensionRepository(
         cwd: String? = null,
         context: JSONObject = JSONObject(),
     ): HostPluginSduiPayload {
-        check(runtime.hubAvailable) { "运行环境未就绪" }
-        val res = runtime.hubRequest(
+        val res = requestLivePlugin(
             "plugins/renderSlot",
             jsonOf(
                 "pluginId" to pluginId,
@@ -773,14 +759,12 @@ class ExtensionRepository(
 
     suspend fun resetStudioOverride(fileName: String) {
         check(runtime.hubAvailable) { "运行环境未就绪" }
-        runtime.hubRequest("plugins/studioOverride", jsonOf("action" to "reset", "fileName" to fileName), timeoutMs = 10_000)
-        refreshHostPlugins()
+        hostPluginRequest("studioOverride", jsonOf("action" to "reset", "fileName" to fileName), timeoutMs = 10_000)
         onNotify("已恢复原版工作台资源：$fileName")
     }
 
     suspend fun renderHostPluginPanel(pluginId: String, panelId: String, cwd: String? = null): ChatArtifact {
-        check(runtime.hubAvailable) { "运行环境未就绪" }
-        val res = runtime.hubRequest(
+        val res = requestLivePlugin(
             "plugins/renderPanel",
             jsonOf("pluginId" to pluginId, "panelId" to panelId, "cwd" to (cwd ?: settings.state.value.defaultCwd)),
             timeoutMs = 20_000,

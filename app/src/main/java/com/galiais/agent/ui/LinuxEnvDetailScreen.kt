@@ -1,6 +1,5 @@
 package com.galiais.agent.ui
 
-import com.galiais.agent.ui.ds.SolTextRole
 import android.content.ClipData
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -17,10 +16,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -31,16 +30,24 @@ import androidx.compose.ui.platform.toClipEntry
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.LinuxBindMount
 import com.galiais.agent.engine.LinuxDistroCatalog
 import com.galiais.agent.engine.LinuxEnvConfig
+import com.galiais.agent.engine.LinuxEnvRuntimeState
 import com.galiais.agent.engine.LinuxManagedService
-import com.galiais.agent.ui.ds.solVerticalScrollFade
 import com.galiais.agent.engine.RUNTIME_MODE_PROOT
 import com.galiais.agent.engine.linuxLoginHint
 import com.galiais.agent.engine.linuxLoginName
+import com.galiais.agent.ui.ds.SolTextRole
+import com.galiais.agent.ui.ds.solVerticalScrollFade
+import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun LinuxEnvDetailScreen(
@@ -50,8 +57,7 @@ fun LinuxEnvDetailScreen(
     onBack: () -> Unit,
     onOpenEnvTerminal: (String) -> Unit,
 ) {
-    val settings by app.settings.state.collectAsState()
-    val envStates by app.linuxEnvs.states.collectAsState()
+    val settings by app.settings.state.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboard.current
     val persisted = settings.linuxEnv(envId)
@@ -59,7 +65,10 @@ fun LinuxEnvDetailScreen(
         androidx.compose.runtime.LaunchedEffect(envId) { onBack() }
         return
     }
-    val runtimeState = envStates[envId]
+    ObserveLinuxEnvironments(app, envId)
+    val runtimeState by remember(app, envId) {
+        app.linuxEnvs.states.map { it[envId] ?: LinuxEnvRuntimeState(envId) }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = app.linuxEnvs.states.value[envId] ?: LinuxEnvRuntimeState(envId))
 
     var draft by remember(envId) { mutableStateOf(persisted) }
     androidx.compose.runtime.LaunchedEffect(persisted.isDefault) {
@@ -129,10 +138,14 @@ fun LinuxEnvDetailScreen(
         title = draft.name,
         onBack = onBack,
         snackbar = snackbar,
+        loading = runtimeState.measuring,
         scrollable = false,
         contentPadding = PaddingValues(0.dp),
         actions = {
-            IconButton(onClick = { onOpenEnvTerminal(draft.id) }) {
+            IconButton(onClick = { app.linuxEnvs.refreshState(envId) }) {
+                SolIcon(GaliaisIcons.Refresh, contentDescription = "刷新状态", tint = G.ink, modifier = Modifier.size(19.dp))
+            }
+            IconButton(enabled = runtimeState.installed || runtimeState.phase == "running", onClick = { onOpenEnvTerminal(draft.id) }) {
                 SolIcon(GaliaisIcons.Terminal, contentDescription = "打开终端", tint = G.ink, modifier = Modifier.size(19.dp))
             }
             IconButton(onClick = ::saveAll) {
@@ -162,10 +175,7 @@ fun LinuxEnvDetailScreen(
                         0 -> LinuxEnvOverviewTab(
                             app = app,
                             draft = draft,
-                            phase = runtimeState?.phase ?: "stopped",
-                            diskBytes = runtimeState?.diskBytes ?: 0L,
-                            workspaceBytes = runtimeState?.workspaceBytes ?: 0L,
-                            cacheBytes = runtimeState?.cacheBytes ?: 0L,
+                            state = runtimeState,
                             onDraftChange = { draft = it },
                             onSave = ::saveAll,
                             onCopyRecipe = {
@@ -179,9 +189,7 @@ fun LinuxEnvDetailScreen(
                         1 -> LinuxEnvMountsTab(
                             app = app,
                             draft = draft,
-                            diskBytes = runtimeState?.diskBytes ?: 0L,
-                            workspaceBytes = runtimeState?.workspaceBytes ?: 0L,
-                            cacheBytes = runtimeState?.cacheBytes ?: 0L,
+                            state = runtimeState,
                             newHost = newMountHost,
                             onNewHost = { newMountHost = it },
                             newGuest = newMountGuest,
@@ -242,7 +250,7 @@ fun LinuxEnvDetailScreen(
     if (confirmDelete) {
         GaliaisConfirmDialog(
             title = "删除「${draft.name}」",
-            message = "将终止环境内的进程，卸载挂载点，再永久删除根文件系统和本地快照。外部目录和其他分身不受影响。",
+            message = "将停止环境并永久删除环境文件和本地快照。关联分身改用主环境，外部文件保留。",
             confirmText = "确认删除",
             danger = true,
             onConfirm = {
@@ -261,24 +269,26 @@ fun LinuxEnvDetailScreen(
 private fun LinuxEnvOverviewTab(
     app: GaliaisApplication,
     draft: LinuxEnvConfig,
-    phase: String,
-    diskBytes: Long,
-    workspaceBytes: Long,
-    cacheBytes: Long,
+    state: LinuxEnvRuntimeState,
     onDraftChange: (LinuxEnvConfig) -> Unit,
     onSave: () -> Unit,
     onCopyRecipe: () -> Unit,
     onRequestDelete: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    var snapshotRevision by remember(draft.id) { mutableIntStateOf(0) }
-    var snapshots by remember(draft.id) { mutableStateOf(emptyList<java.io.File>()) }
+    var snapshots by remember(draft.id) { mutableStateOf(emptyList<Pair<java.io.File, Long>>()) }
+    var snapshotError by remember(draft.id) { mutableStateOf(false) }
     var pendingRestore by remember(draft.id) { mutableStateOf<java.io.File?>(null) }
-    val activeTask by app.linuxEnvs.activeTask.collectAsState()
-    androidx.compose.runtime.LaunchedEffect(draft.id, activeTask, snapshotRevision) {
-        if (activeTask == null) snapshots = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            app.linuxEnvs.listSnapshots(draft.id)
-        }
+    val activeTask by app.linuxEnvs.activeTask.collectAsStateWithLifecycle()
+    androidx.compose.runtime.LaunchedEffect(draft.id, state.snapshotRevision) {
+        try {
+            snapshots = withContext(Dispatchers.IO) {
+                app.linuxEnvs.listSnapshots(draft.id).take(5).map { it to it.length() }
+            }
+            snapshotError = false
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) { snapshotError = true }
     }
     pendingRestore?.let { file ->
         GaliaisConfirmDialog(
@@ -294,21 +304,20 @@ private fun LinuxEnvOverviewTab(
             },
         )
     }
-    val backendLabel = if (draft.backend == RUNTIME_MODE_PROOT) "免 Root PRoot" else "Root chroot"
+    val backendLabel = if (draft.backend == RUNTIME_MODE_PROOT) "PRoot" else "Root"
+    val size = state.storageLabel()
 
     CrispCard {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(draft.distroLabel, style = SolTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = G.ink)
-                    Text("$backendLabel · 占用 ${formatEnvSize(diskBytes)}", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+                    Text(listOf(backendLabel, draft.arch, size).filter { it.isNotBlank() }.joinToString(" · "),
+                        style = SolTheme.typography.bodySmall, color = G.inkMuted)
                 }
-                TagPill(
-                    text = if (phase == "running") "运行中" else "已停止",
-                    fg = if (phase == "running") G.success else G.inkMuted,
-                    bg = if (phase == "running") G.successTint else G.surfaceSubtle,
-                )
+                LinuxStatusBadge(state)
             }
+            if (state.lastError.isNotBlank()) Text(state.lastError, style = SolTheme.typography.bodySmall, color = G.danger)
             GaliaisTextField(
                 value = draft.name,
                 onValueChange = { onDraftChange(draft.copy(name = it)) },
@@ -318,20 +327,11 @@ private fun LinuxEnvOverviewTab(
                 colors = galiaisTextFieldColors(),
                 modifier = Modifier.fillMaxWidth(),
             )
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                LinuxPowerButton(app, draft, state)
                 CompactActionButton(
-                    text = if (phase == "running") "停止" else "启动",
-                    icon = if (phase == "running") GaliaisIcons.Stop else GaliaisIcons.Play,
-                    primary = phase != "running",
-                    onClick = {
-                        scope.launch {
-                            runCatching { if (phase == "running") app.linuxEnvs.stopEnv(draft.id) else app.linuxEnvs.startEnv(draft.id) }
-                                .onFailure { app.conversations.notify("操作失败：${it.message}") }
-                        }
-                    },
-                )
-                CompactActionButton(
-                    text = "克隆副本",
+                    text = "克隆",
+                    enabled = state.installed,
                     icon = GaliaisIcons.Copy,
                     onClick = {
                         scope.launch {
@@ -354,56 +354,57 @@ private fun LinuxEnvOverviewTab(
         }
     }
 
-    SectionLabel("资源与存储监控")
+    SectionLabel("资源与存储")
+    val resources by produceState<HostResources?>(null, draft.id, state.phase) {
+        value = withContext(Dispatchers.IO) { readHostResources() }
+    }
+    val diskBytes = state.diskBytes
+    val workspaceBytes = state.workspaceBytes
+    val cacheBytes = state.cacheBytes
     CrispCard {
-        val memInfo = remember(phase) {
-            runCatching {
-                val txt = java.io.File("/proc/meminfo").readText()
-                val totalKb = Regex("""MemTotal:\s+(\d+)""").find(txt)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
-                val availKb = Regex("""MemAvailable:\s+(\d+)""").find(txt)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
-                val usedKb = (totalKb - availKb).coerceAtLeast(0L)
-                Triple(usedKb, totalKb, if (totalKb > 0L) usedKb.toFloat() / totalKb.toFloat() else 0f)
-            }.getOrDefault(Triple(0L, 0L, 0f))
-        }
-        val loadAvg = remember(phase) {
-            runCatching {
-                java.io.File("/proc/loadavg").readText().trim().split(' ').take(3).mapNotNull { it.toDoubleOrNull() }
-            }.getOrDefault(emptyList())
-        }
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
-                NativeGaugeChart(
-                    value = memInfo.third,
-                    label = "宿主内存",
-                    valueText = "${(memInfo.third * 100).toInt()}%",
-                    color = if (memInfo.third >= 0.85f) G.danger else G.accent,
-                )
-                val totalStorage = (diskBytes + workspaceBytes + cacheBytes).coerceAtLeast(1L)
-                val cacheRatio = (cacheBytes.toFloat() / totalStorage.toFloat()).coerceIn(0f, 1f)
-                NativeGaugeChart(
-                    value = cacheRatio,
-                    label = "缓存占比",
-                    valueText = formatEnvSize(cacheBytes),
-                    color = G.warning,
-                )
-            }
-            if (loadAvg.size >= 2) {
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text("近 1、5、15 分钟负载 · ${loadAvg.joinToString(" · ") { String.format(java.util.Locale.ROOT, "%.2f", it) }}", style = SolTextRole.CodeCaption.style(), color = G.inkMuted)
-                    NativeSparkline(values = loadAvg.reversed(), color = G.success, height = 26.dp)
+                resources?.memoryRatio?.let { ratio ->
+                    NativeGaugeChart(value = ratio, label = "设备内存", valueText = "${(ratio * 100).toInt()}%",
+                        color = if (ratio >= 0.85f) G.danger else G.accent)
+                }
+                if (state.measuredAt != null) {
+                    val cacheRatio = state.cacheRatio()
+                    NativeGaugeChart(
+                        value = cacheRatio,
+                        label = "缓存占比", valueText = "${(cacheRatio * 100).roundToInt()}%", color = G.warning,
+                    )
                 }
             }
-            val storageSlices = remember(diskBytes, workspaceBytes, cacheBytes) {
-                listOf(
-                    NativePieSlice("rootfs", "系统 RootFS", (diskBytes - workspaceBytes - cacheBytes).coerceAtLeast(0L).toDouble()),
-                    NativePieSlice("workspace", "工作区数据", workspaceBytes.toDouble()),
-                    NativePieSlice("cache", "包与构建缓存", cacheBytes.toDouble()),
-                ).filter { it.value > 0.0 }
+            val loadAvg = resources?.load.orEmpty()
+            if (loadAvg.size == 3) {
+                Text("设备负载 · 1、5、15 分钟", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+                Text(loadAvg.joinToString(" · ") { String.format(java.util.Locale.ROOT, "%.2f", it) },
+                    style = SolTextRole.CodeCaption.style(), color = G.ink)
+                NativeSparkline(values = loadAvg.reversed(), color = G.success, height = 26.dp)
             }
-            if (storageSlices.size >= 2) {
-                Hairline()
-                NativeDonutChart(slices = storageSlices, centerLabel = "存储", size = 104.dp)
+            if (resources != null && resources?.memoryRatio == null && loadAvg.isEmpty()) {
+                Text("设备资源信息不可用", style = SolTheme.typography.bodySmall, color = G.inkMuted)
             }
+            if (state.measuredAt != null) {
+                val storageSlices = remember(diskBytes, workspaceBytes, cacheBytes) {
+                    listOf(
+                        NativePieSlice("rootfs", "系统与其他", (diskBytes - workspaceBytes - cacheBytes).coerceAtLeast(0L).toDouble()),
+                        NativePieSlice("workspace", "工作区", workspaceBytes.toDouble()),
+                        NativePieSlice("cache", "缓存", cacheBytes.toDouble()),
+                    ).filter { it.value > 0.0 }
+                }
+                if (storageSlices.size >= 2) {
+                    Hairline()
+                    val total = formatEnvSize(diskBytes)
+                    NativeDonutChart(
+                        slices = storageSlices, totalText = total.substringBefore(' '),
+                        centerLabel = total.substringAfter(' '), size = 112.dp,
+                    )
+                }
+                Text(state.storageLabel(details = true), style = SolTheme.typography.bodySmall, color = G.inkMuted)
+            }
+            if (state.partial) Text("部分目录无法读取，统计仅含可访问的文件", style = SolTheme.typography.bodySmall, color = G.warning)
         }
     }
 
@@ -414,8 +415,8 @@ private fun LinuxEnvOverviewTab(
                 GaliaisTextField(
                     value = draft.idleSleepMinutes.toString(),
                     onValueChange = { onDraftChange(draft.copy(idleSleepMinutes = it.toIntOrNull() ?: 0)) },
-                    label = { Text("闲置休眠时长") },
-                    placeholder = { Text("单位分钟，填 0 保持常驻") },
+                    label = { Text("闲置时长 · 分钟") },
+                    placeholder = { Text("填 0 关闭自动休眠") },
                     singleLine = true,
                     shape = D.fieldShape,
                     colors = galiaisTextFieldColors(),
@@ -424,8 +425,8 @@ private fun LinuxEnvOverviewTab(
                 Hairline()
             }
             SettingsToggleRow(
-                title = "定时自动快照备份",
-                subtitle = "应用运行期间按周期检查，超过保留份数后移除最旧快照",
+                title = "自动创建快照",
+                subtitle = "仅在应用运行时检查。超过保留份数后删除最旧快照。",
                 checked = draft.backup.enabled,
                 onCheckedChange = { onDraftChange(draft.copy(backup = draft.backup.copy(enabled = it))) },
             )
@@ -439,26 +440,28 @@ private fun LinuxEnvOverviewTab(
                     onCheckedChange = { onDraftChange(draft.copy(backup = draft.backup.copy(wifiOnly = it))) },
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GaliaisTextField(value = draft.backup.intervalHours.toString(), onValueChange = { onDraftChange(draft.copy(backup = draft.backup.copy(intervalHours = it.toIntOrNull() ?: 24))) }, label = { Text("间隔小时") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.weight(1f))
+                    GaliaisTextField(value = draft.backup.intervalHours.toString(), onValueChange = { onDraftChange(draft.copy(backup = draft.backup.copy(intervalHours = it.toIntOrNull() ?: 24))) }, label = { Text("间隔 · 小时") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.weight(1f))
                     GaliaisTextField(value = draft.backup.maxKeep.toString(), onValueChange = { onDraftChange(draft.copy(backup = draft.backup.copy(maxKeep = it.toIntOrNull() ?: 3))) }, label = { Text("保留份数") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.weight(1f))
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 PrimaryPillButton(
-                    text = "导出快照",
+                    text = "创建快照",
+                    enabled = state.installed && activeTask == null,
                     icon = GaliaisIcons.Download,
-                    onClick = { scope.launch { runCatching { app.linuxEnvs.exportSnapshot(draft.id) }.onSuccess { snapshotRevision++ }.onFailure { app.conversations.notify("导出失败：${it.message}") } } },
+                    onClick = { scope.launch { runCatching { app.linuxEnvs.exportSnapshot(draft.id) }.onFailure { app.conversations.notify("导出失败：${it.message}") } } },
                     modifier = Modifier.weight(1f),
                 )
                 SecondaryPillButton(text = "复制配方", icon = GaliaisIcons.Share, onClick = onCopyRecipe)
             }
+            if (snapshotError) Text("无法读取快照列表", style = SolTheme.typography.bodySmall, color = G.warning)
             if (snapshots.isNotEmpty()) {
                 Hairline()
-                snapshots.take(5).forEach { file ->
+                snapshots.forEach { (file, bytes) ->
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text(file.name, style = SolTheme.typography.bodySmall, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(formatEnvSize(file.length()), style = SolTheme.typography.labelSmall, color = G.inkMuted)
+                            Text(formatEnvSize(bytes), style = SolTheme.typography.labelSmall, color = G.inkMuted)
                         }
                         if (!draft.isPrimaryDefault) {
                             CompactActionButton(text = "恢复", tonal = true, onClick = {
@@ -468,18 +471,13 @@ private fun LinuxEnvOverviewTab(
                     }
                 }
             }
-            Text(
-                "存储分布：总计 ${formatEnvSize(diskBytes)} · 工作区 ${formatEnvSize(workspaceBytes)} · 缓存 ${formatEnvSize(cacheBytes)}",
-                style = SolTheme.typography.bodySmall,
-                color = G.inkMuted,
-            )
             PrimaryPillButton("保存配置", onClick = onSave, modifier = Modifier.fillMaxWidth())
         }
     }
 
     if (!draft.isPrimaryDefault) {
         SecondaryPillButton(
-            text = "安全卸载并删除环境",
+            text = "删除环境",
             danger = true,
             icon = GaliaisIcons.Trash,
             onClick = onRequestDelete,
@@ -487,6 +485,26 @@ private fun LinuxEnvOverviewTab(
         )
     }
 }
+
+private data class HostResources(val memoryRatio: Float?, val load: List<Double>)
+
+private fun readHostResources(): HostResources {
+    val memory = runCatching {
+        val txt = java.io.File("/proc/meminfo").readText()
+        fun kb(key: String) = txt.lineSequence().first { it.startsWith("$key:") }.substringAfter(':').trim().substringBefore(' ').toLong()
+        val total = kb("MemTotal")
+        val available = kb("MemAvailable")
+        check(total > 0 && available in 0..total)
+        (total - available).toFloat() / total
+    }.getOrNull()
+    val load = runCatching {
+        java.io.File("/proc/loadavg").readText().trim().split(' ').take(3).map { it.toDouble() }
+    }.getOrDefault(emptyList())
+    return HostResources(memory, load)
+}
+
+internal fun LinuxEnvRuntimeState.cacheRatio() =
+    if (diskBytes > 0) (cacheBytes.toFloat() / diskBytes).coerceIn(0f, 1f) else 0f
 
 internal fun formatEnvSize(bytes: Long): String = when {
     bytes >= 1024L * 1024 * 1024 -> String.format(java.util.Locale.ROOT, "%.2f GB", bytes / (1024.0 * 1024 * 1024))
@@ -499,9 +517,7 @@ internal fun formatEnvSize(bytes: Long): String = when {
 private fun LinuxEnvMountsTab(
     app: GaliaisApplication,
     draft: LinuxEnvConfig,
-    diskBytes: Long,
-    workspaceBytes: Long,
-    cacheBytes: Long,
+    state: LinuxEnvRuntimeState,
     newHost: String,
     onNewHost: (String) -> Unit,
     newGuest: String,
@@ -511,25 +527,32 @@ private fun LinuxEnvMountsTab(
     onDraftChange: (LinuxEnvConfig) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    SectionLabel("存储统计与清理")
+    SectionLabel("存储与清理")
     CrispCard {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(
-                "RootFS ${formatEnvSize(diskBytes)} · 工作区 ${formatEnvSize(workspaceBytes)} · 缓存 ${formatEnvSize(cacheBytes)}",
+                state.storageLabel(details = true).ifBlank { state.statusLabel() },
                 style = SolTheme.typography.bodyMedium,
                 color = G.ink,
             )
-            Text("统计自动跳过外部绑定挂载目录，避免重复计算。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+            Text("不计外部挂载目录。清理仅移除软件包缓存。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
             CompactActionButton(
-                text = "清理包缓存与临时目录",
+                text = "清理软件包缓存",
+                enabled = state.installed,
                 icon = GaliaisIcons.Eraser,
                 tonal = true,
-                onClick = { scope.launch { runCatching { app.linuxEnvs.clearEnvCache(draft.id) } } },
+                onClick = {
+                    scope.launch {
+                        try { app.linuxEnvs.clearEnvCache(draft.id) }
+                        catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                        catch (e: Exception) { app.conversations.notify(e.message ?: "缓存清理失败") }
+                    }
+                },
             )
         }
     }
 
-    SectionLabel("添加绑定挂载")
+    SectionLabel("添加挂载")
     CrispCard {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -553,13 +576,13 @@ private fun LinuxEnvMountsTab(
                 )
             }
             Hairline()
-            GaliaisTextField(value = newHost, onValueChange = onNewHost, label = { Text("宿主机路径") }, placeholder = { Text("如 /sdcard/Download") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), textStyle = SolTheme.typography.bodyMedium.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth())
-            GaliaisTextField(value = newGuest, onValueChange = onNewGuest, label = { Text("容器内路径") }, placeholder = { Text("如 /mnt/download") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), textStyle = SolTheme.typography.bodyMedium.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth())
+            GaliaisTextField(value = newHost, onValueChange = onNewHost, label = { Text("设备路径") }, placeholder = { Text("如 /sdcard/Download") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), textStyle = SolTheme.typography.bodyMedium.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth())
+            GaliaisTextField(value = newGuest, onValueChange = onNewGuest, label = { Text("环境内路径") }, placeholder = { Text("如 /mnt/download") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), textStyle = SolTheme.typography.bodyMedium.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth())
             if (draft.backend == RUNTIME_MODE_PROOT) {
                 Text("PRoot 仅支持读写挂载。需要内核级只读保护时请选择 Root 模式。")
             } else SettingsToggleRow(
                 title = "只读挂载",
-                subtitle = "禁止容器内向该路径写入或删除文件",
+                subtitle = "禁止在环境内修改或删除此目录中的文件",
                 checked = newRo,
                 onCheckedChange = onNewRo,
             )
@@ -646,8 +669,8 @@ private fun LinuxEnvNetworkTab(
             GaliaisTextField(value = hostsText, onValueChange = onHostsText, label = { Text("/etc/hosts 条目") }, placeholder = { Text("每行一条，如 127.0.0.1 dev.local") }, minLines = 3, maxLines = 6, shape = D.fieldShape, colors = galiaisTextFieldColors(), textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth())
             Hairline()
             SettingsToggleRow(
-                title = "独立 SSHD 服务",
-                subtitle = "应用后仅监听本机，使用 SSH 公钥登录。请预先配置授权公钥和主机密钥。",
+                title = "SSH 服务",
+                subtitle = "仅监听本机。请先配置授权公钥和主机密钥。",
                 checked = draft.network.sshdEnabled,
                 onCheckedChange = { onDraftChange(draft.copy(network = draft.network.copy(sshdEnabled = it))) },
             )
@@ -681,7 +704,7 @@ private fun LinuxEnvKernelTab(
             Hairline()
             SettingsToggleRow(
                 title = "免密 sudo",
-                subtitle = "允许默认用户执行提权命令时免输入密码",
+                subtitle = "默认用户执行 sudo 时无需密码",
                 checked = draft.tuning.sudoNoPasswd,
                 onCheckedChange = { onDraftChange(draft.copy(tuning = draft.tuning.copy(sudoNoPasswd = it))) },
             )
@@ -820,7 +843,7 @@ private fun LinuxEnvDistroOpsTab(
             Hairline()
             GaliaisTextField(value = pkgInput, onValueChange = onPkgInput, label = { Text("软件包名") }, placeholder = { Text("多个包名用空格分隔，如 git curl python3") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.fillMaxWidth())
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf("update" to "刷新索引", "install" to "安装", "remove" to "卸载", "upgrade" to "升级全部软件包", "clean" to "清理缓存").forEach { (act, label) ->
+                listOf("update" to "刷新索引", "install" to "安装", "remove" to "卸载", "upgrade" to "升级全部软件包", "clean" to "清理软件包缓存").forEach { (act, label) ->
                     CompactActionButton(
                         text = label,
                         tonal = act == "install",
@@ -848,17 +871,17 @@ private fun LinuxEnvDistroOpsTab(
         }
     }
 
-    SectionLabel("环境变量与启动 Hook")
+    SectionLabel("环境变量与启动脚本")
     CrispCard {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            GaliaisTextField(value = envVarsText, onValueChange = onEnvVarsText, label = { Text("独立环境变量") }, placeholder = { Text("每行一项，格式为 KEY=VALUE") }, minLines = 3, maxLines = 6, shape = D.fieldShape, colors = galiaisTextFieldColors(), textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth())
+            GaliaisTextField(value = envVarsText, onValueChange = onEnvVarsText, label = { Text("环境变量") }, placeholder = { Text("每行一项，格式为 KEY=VALUE") }, minLines = 3, maxLines = 6, shape = D.fieldShape, colors = galiaisTextFieldColors(), textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth())
             GaliaisTextField(value = draft.distroOps.preStartHook, onValueChange = { onDraftChange(draft.copy(distroOps = draft.distroOps.copy(preStartHook = it))) }, label = { Text("启动前脚本") }, minLines = 2, maxLines = 4, shape = D.fieldShape, colors = galiaisTextFieldColors(), textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth())
             GaliaisTextField(value = draft.distroOps.postStartHook, onValueChange = { onDraftChange(draft.copy(distroOps = draft.distroOps.copy(postStartHook = it))) }, label = { Text("启动后脚本") }, minLines = 2, maxLines = 4, shape = D.fieldShape, colors = galiaisTextFieldColors(), textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth())
             PrimaryPillButton("保存环境变量与脚本", onClick = onSave, modifier = Modifier.fillMaxWidth())
         }
     }
 
-    SectionLabel("后台托管服务")
+    SectionLabel("后台服务")
     CrispCard {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

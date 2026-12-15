@@ -129,20 +129,20 @@ fun GeneralSettingsScreen(
                 )
                 Hairline()
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("多环境与克隆切换方式", style = SolTheme.typography.titleSmall, color = G.ink)
+                    Text("会话筛选方式", style = SolTheme.typography.titleSmall, color = G.ink)
                     Text(
                         if (settings.workspaceUiMode == com.galiais.agent.engine.WORKSPACE_UI_MODE_SWITCHER) {
-                            "顶部下拉切换当前环境，列表仅显示所选环境的会话"
+                            "从下拉菜单选择分身或 Linux 环境"
                         } else {
-                            "列表顶部以胶囊快速筛选克隆与发行版，支持随时切换查看全部"
+                            "在列表顶部按分身或 Linux 环境筛选"
                         },
                         style = SolTheme.typography.bodySmall,
                         color = G.inkMuted,
                     )
                     SegmentedPillBar(
                         options = listOf(
-                            com.galiais.agent.engine.WORKSPACE_UI_MODE_PILLS to "筛选胶囊",
-                            com.galiais.agent.engine.WORKSPACE_UI_MODE_SWITCHER to "全局切换器",
+                            com.galiais.agent.engine.WORKSPACE_UI_MODE_PILLS to "标签栏",
+                            com.galiais.agent.engine.WORKSPACE_UI_MODE_SWITCHER to "下拉菜单",
                         ),
                         selected = settings.workspaceUiMode,
                         onSelect = app.settings::setWorkspaceUiMode,

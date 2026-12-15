@@ -1,5 +1,14 @@
 package com.galiais.agent.ui.ds
 
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.*
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.ui.focus.onFocusChanged
+import com.galiais.sol.solMoveIndex
+
 import com.galiais.agent.ui.SolTheme
 import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.animation.AnimatedVisibility
@@ -200,9 +209,35 @@ fun SolCommandPalette(
     var query by remember { mutableStateOf("") }
     val grouped = remember(items, query) { filterSolCommands(items, query) }
 
+    val results = remember(grouped) { grouped.values.flatten() }
+    val indices = remember(results) { results.mapIndexed { i, item -> item.id to i }.toMap() }
+    val targets = remember(indices) { List(results.size) { FocusRequester() } }
+    val search = remember { FocusRequester() }
+    val keyboard = LocalInputModeManager.current.inputMode == InputMode.Keyboard
+    var focusedRow by remember(query) { mutableStateOf<String?>(null) }
+    var submitted by remember { mutableStateOf(false) }
+    fun execute(cmd: SolCommandItem) {
+        if (submitted) return
+        submitted = true
+        haptics.confirm()
+        onDismiss()
+        cmd.onExecute()
+    }
     GaliaisModalHostDispatch(onDismissRequest = onDismiss) { requestDismiss ->
+        LaunchedEffect(Unit) { if (keyboard) search.requestFocus() }
         Box(
             modifier = modifier
+                .onPreviewKeyEvent { event ->
+                    if (event.key != Key.DirectionDown && event.key != Key.DirectionUp) return@onPreviewKeyEvent false
+                    if (results.isEmpty()) return@onPreviewKeyEvent false
+                    if (event.type == KeyEventType.KeyDown) {
+                        val index = results.indexOfFirst { it.id == focusedRow }
+                        val next = solMoveIndex(index, if (event.key == Key.DirectionUp) -1 else 1, results.map { true })
+                        if (index == 0 && event.key == Key.DirectionUp) search.requestFocus()
+                        else targets[next].requestFocus()
+                    }
+                    true
+                }
                 .fillMaxWidth()
                 .padding(horizontal = d.space(SolSpacing.Lg), vertical = d.space(SolSpacing.Xl)),
         ) {
@@ -226,7 +261,15 @@ fun SolCommandPalette(
                             leadingIcon = GaliaisIcons.Search,
                             clearable = true,
                             singleLine = true,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.weight(1f).focusRequester(search)
+                                .onFocusChanged { if (it.hasFocus) focusedRow = null }
+                                .onKeyEvent { event ->
+                                    if (event.key != Key.Enter || results.isEmpty()) false else {
+                                        if (event.type == KeyEventType.KeyDown && event.nativeKeyEvent.repeatCount == 0) execute(results.first())
+                                        true
+                                    }
+                                },
+                            keyboardActions = androidx.compose.foundation.text.KeyboardActions(onDone = { results.firstOrNull()?.let(::execute) }),
                         )
                         SolIconButton(
                             icon = GaliaisIcons.Close,
@@ -263,14 +306,15 @@ fun SolCommandPalette(
                                     ),
                                 )
                                 cmds.forEach { cmd ->
+                                    val source = remember(cmd.id) { MutableInteractionSource() }
+                                    val index = indices.getValue(cmd.id)
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clickable(role = Role.Button) {
-                                                haptics.confirm()
-                                                onDismiss()
-                                                cmd.onExecute()
-                                            }
+                                            .focusRequester(targets[index])
+                                            .onFocusChanged { if (it.isFocused) focusedRow = cmd.id }
+                                            .solFocusIndicator(source, d.menuRowShape, g.ink, true)
+                                            .clickable(interactionSource = source, indication = null, role = Role.Button) { execute(cmd) }
                                             .padding(horizontal = d.space(14.dp), vertical = d.space(9.dp)),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(SolSpacing.Sm),

@@ -16,6 +16,7 @@ abstract class RuntimeAssetsTask : DefaultTask() {
     @get:InputFile abstract val generator: RegularFileProperty
     @get:InputFile abstract val helper: RegularFileProperty
     @get:InputDirectory abstract val runtime: DirectoryProperty
+    @get:Input abstract val abis: Property<String>
     @get:InputDirectory abstract val pcAgentNative: DirectoryProperty
     @get:InputFile abstract val officialPlan: RegularFileProperty
     @get:InputFiles abstract val terminalArchives: ConfigurableFileCollection
@@ -25,7 +26,7 @@ abstract class RuntimeAssetsTask : DefaultTask() {
     @TaskAction fun generate() {
         val nodeCmd = if (System.getProperty("os.name").lowercase().contains("win")) "node.exe" else "node"
         operations.exec {
-            commandLine(nodeCmd, generator.get().asFile, runtime.get().asFile, officialPlan.get().asFile.parentFile, outputDirectory.get().asFile)
+            commandLine(nodeCmd, generator.get().asFile, runtime.get().asFile, officialPlan.get().asFile.parentFile, outputDirectory.get().asFile, abis.get())
         }
     }
 }
@@ -35,6 +36,7 @@ val requestedAbis = (findProperty("galiaisAbis") as? String)
     ?.split(",")
     ?.map { it.trim() }
     ?.filter { it.isNotEmpty() }
+    ?.distinct()
     ?.takeIf { it.isNotEmpty() }
     ?: listOf("arm64-v8a", "x86_64")
 
@@ -95,6 +97,7 @@ val prepareRuntimeAssets by tasks.registering(RuntimeAssetsTask::class) {
     generator.set(rootProject.layout.projectDirectory.file("tools/runtime-assets.cjs"))
     helper.set(rootProject.layout.projectDirectory.file("tools/component-manifest.cjs"))
     runtime.set(rootProject.layout.projectDirectory.dir("runtime"))
+    abis.set(requestedAbis.joinToString(","))
     pcAgentNative.set(rootProject.layout.projectDirectory.dir("pc-agent-native"))
     officialPlan.set(rootProject.layout.projectDirectory.file("downloads/runtime/$planArchive"))
     terminalArchives.from((componentConfig["terminal"] as? List<*>)?.map { raw ->
@@ -139,6 +142,7 @@ android {
         minSdk = 28
         targetSdk = 35
         val appName = rootProject.name
+        manifestPlaceholders["panelPackage"] = "com.galiais.agent.panel"
         buildConfigField("String", "APP_NAME", groovy.json.JsonOutput.toJson(appName))
         resValue("string", "app_name", appName)
         resValue("string", "runtime_tile_label", "$appName 环境")
@@ -154,6 +158,7 @@ android {
             buildConfigField("String", "BUNDLED_${id.uppercase()}_VERSION", groovy.json.JsonOutput.toJson(version))
         }
     }
+    sourceSets.getByName("main").kotlin.directories.add("../panel/protocol")
     splits {
         abi {
             isEnable = true
@@ -193,8 +198,10 @@ android {
             buildConfigField("boolean", "DESIGN_TOOLS", designTools.toString())
             if (deviceAcceptance) {
                 applicationIdSuffix = ".acceptance"
+                manifestPlaceholders["panelPackage"] = "com.galiais.agent.panel.acceptance"
             } else if (designTools) {
                 applicationIdSuffix = ".design"
+                manifestPlaceholders["panelPackage"] = "com.galiais.agent.panel.design"
             }
             // 普通安装包按实际调用裁剪。开发调试和设备验收默认保留完整代码。
             val selfBuildAot = providers.gradleProperty("galiaisAot").orNull?.toBooleanStrictOrNull()
@@ -350,6 +357,7 @@ androidComponents.onVariants { variant ->
 }
 
 dependencies {
+    implementation(project(":sol-core"))
     val composeBom = platform("androidx.compose:compose-bom:2026.06.01")
     implementation(composeBom)
     implementation("androidx.compose.ui:ui")

@@ -124,6 +124,7 @@ internal fun SolActionSurface(
                 if (!state.interactive) disabled()
                 if (state.loading) stateDescription = "处理中"
             }
+            .solFocusIndicator(interaction, shape, colors.content, state.interactive)
             .then(behavior)
             .then(visualModifier)
             .solPressScale(interaction, enabled = state.interactive, pressedScale = pressedScale)

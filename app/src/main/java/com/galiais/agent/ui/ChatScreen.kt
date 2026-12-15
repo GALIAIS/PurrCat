@@ -1690,11 +1690,7 @@ fun ChatScreen(
         }
     }
     val inlineSlashMatches = remember(draft, allSlashCommands, state?.running) {
-        if (state?.running == true || !draft.startsWith("/") || draft.contains(' ') || draft.contains('\n')) emptyList()
-        else {
-            val q = draft.removePrefix("/").lowercase()
-            allSlashCommands.filter { q.isEmpty() || it.name.lowercase().contains(q) || it.description.lowercase().contains(q) }.take(8)
-        }
+        filterInlineSlashCommands(draft, allSlashCommands, state?.running == true)
     }
     val atToken = remember(draft, cwd, state?.running) {
         if (cwd == null || state.running) null
@@ -2014,12 +2010,19 @@ fun ChatScreen(
 
     fun submitQueue() {
         val queuedText = composer.value.text.trim()
-        if (queuedText.isEmpty() || attachments.isNotEmpty() || composer.document != null || !composerState.canQueue) return
+        val queuedDoc = composer.document
+        val queuedPics = if (queuedDoc != null) emptyList() else attachments.toList()
+        if ((queuedText.isEmpty() && queuedPics.isEmpty() && queuedDoc == null) || !composerState.canQueue) return
         haptics.confirm()
         if (openGoalCommand()) return
         replaceDraft("")
         app.settings.setConversationDraft(key.route, "")
-        app.conversations.enqueue(key, queuedText)
+        if (queuedDoc != null) {
+            composer.document = null
+        } else if (queuedPics.isNotEmpty()) {
+            attachments.clear()
+        }
+        app.conversations.enqueue(key, queuedText, queuedPics, queuedDoc)
     }
 
     fun copyMarkdownArchive() {
@@ -2052,7 +2055,7 @@ fun ChatScreen(
     fun runSlashCommand(cmd: SlashCommand) {
         if (cmd.localAction == "goal") {
             if (!openGoalCommand()) {
-                if (composer.value.text.startsWith("/") && !composer.value.text.any { it.isWhitespace() }) replaceDraft("")
+                if (parseInlineSlashQuery(composer.value.text) != null) replaceDraft("")
                 sessionUi.goalArgument = ""
             }
             return
@@ -2197,8 +2200,9 @@ fun ChatScreen(
             return
         }
         if (openGoalCommand()) return
-        if (pics.isEmpty() && composer.document == null && text.startsWith("/") && !text.contains('\n')) {
-            val parts = text.removePrefix("/").trim().split(Regex("\\s+"), limit = 2)
+        val normalizedSlashText = if (text.startsWith('／')) "/" + text.substring(1) else text
+        if (pics.isEmpty() && composer.document == null && normalizedSlashText.startsWith("/") && !normalizedSlashText.contains('\n')) {
+            val parts = normalizedSlashText.removePrefix("/").trim().split(Regex("\\s+"), limit = 2)
             val cmdName = parts.firstOrNull().orEmpty().lowercase()
             val cmdArg = parts.getOrNull(1)?.trim().orEmpty()
             val builtInMatch = builtInSlashCommands(key.engine).firstOrNull {
@@ -2271,9 +2275,10 @@ fun ChatScreen(
                             )
                         }
                         val runningNativeSubagentCount = remember(state?.running, state?.items) {
-                            if (state?.running == true) {
-                                state.items.count { it is TimelineItem.ToolCall && it.status == ItemStatus.RUNNING && isNativeSubagentToolCall(it) }
-                            } else 0
+                            countRunningNativeSubagents(
+                                items = state?.items.orEmpty(),
+                                sessionRunning = state?.running == true,
+                            )
                         }
                         val activeAgentsBadgeCount = activeDelegations.size + runningNativeSubagentCount
                         if (activeAgentsBadgeCount > 0) {
@@ -2477,7 +2482,10 @@ fun ChatScreen(
                 }
             }
             var dockHeightPx by remember(key) { mutableIntStateOf(initialDockGuess) }
+            var suggestionHeightPx by remember(key) { mutableIntStateOf(0) }
             val composerBottomPadDp = with(density) { dockHeightPx.toDp() }
+            // Clip above the whole dock, but keep temporary suggestions out of the list's scroll range.
+            val timelineBottomPadDp = with(density) { (dockHeightPx - suggestionHeightPx).coerceAtLeast(0).toDp() }
             val reducedMotion = LocalReducedMotion.current
             val revealAlpha by animateFloatAsState(
                 targetValue = if (timelineUi.initialPositioned) 1f else 0f,
@@ -2717,7 +2725,7 @@ fun ChatScreen(
                             listRevealAlphaProvider = listRevealAlphaProvider,
                             pullOffsetProvider = pullOffsetProvider,
                             userScrollDetector = userScrollDetector,
-                            composerBottomPadDp = composerBottomPadDp,
+                            composerBottomPadDp = timelineBottomPadDp,
                             isEmptyConversation = isEmptyConv,
                             showAllLoadedCap = showAllLoadedCap,
                             searchMatch = if (sessionUi.showMessageSearch && timelineUi.initialPositioned) messageSearchMatches.getOrNull(sessionUi.activeSearchMatchIdx) else null,
@@ -2788,6 +2796,7 @@ fun ChatScreen(
                 }
                 val canSteer = composerState.canSendPrimary && composerState.primaryAction == ComposerPrimaryAction.STEER
                 val showDeliveryBar = canSteer || composerState.canQueue
+                val showInlinePopup = requests.isEmpty() && (inlineSlashMatches.isNotEmpty() || ui.inlineFileMatches.isNotEmpty())
                 val showLatest = showScrollDown || timelineUi.showPositionRetry
                 val scrollToLatest: () -> Unit = {
                     clearAnchor()
@@ -2799,7 +2808,7 @@ fun ChatScreen(
                 }
                 if (!showDeliveryBar) {
                     androidx.compose.animation.AnimatedVisibility(
-                        visible = showLatest,
+                        visible = showLatest && (!showInlinePopup || maxHeight >= composerBottomPadDp + FLOATING_SCROLL_SPACE_DP.dp),
                         enter = GaliaisMotion.fabEnter,
                         exit = GaliaisMotion.fabExit,
                         modifier = Modifier.align(Alignment.BottomCenter)
@@ -2809,105 +2818,13 @@ fun ChatScreen(
                     }
                 }
 
-                // 底部透明浮层区：/ 与 @ 悬浮窗、实时预览条悬浮于输入框正上方且不触发 LazyColumn 尺寸重测；输入框后方完全透明。
+                // 实时预览不参与底栏测量。命令和文件候选紧邻编辑器。
                 Column(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .padding(horizontal = (readingSidePad - 14.dp).coerceAtLeast(0.dp)),
                 ) {
-                    val showInlinePopup = requests.isEmpty() && (inlineSlashMatches.isNotEmpty() || ui.inlineFileMatches.isNotEmpty())
-                    var renderedSlash by remember { mutableStateOf<List<SlashCommand>>(emptyList()) }
-                    var renderedFiles by remember { mutableStateOf<List<FuzzyMatch>>(emptyList()) }
-                    if (inlineSlashMatches.isNotEmpty()) {
-                        renderedSlash = inlineSlashMatches
-                        renderedFiles = emptyList()
-                    } else if (ui.inlineFileMatches.isNotEmpty()) {
-                        renderedSlash = emptyList()
-                        renderedFiles = ui.inlineFileMatches
-                    }
-                    AnimatedVisibility(
-                        visible = showInlinePopup,
-                        enter = slideInVertically(tween(130, easing = GaliaisMotion.NavEasing)) { it / 6 } + fadeIn(tween(110)),
-                        exit = fadeOut(tween(90)),
-                    ) {
-                        val popupBg = when (D.cardStyle) {
-                            "elevated", "filled", "grouped_expressive" -> G.surfaceElevated
-                            else -> G.surface
-                        }
-                        val isHardware = D.cardStyle == "hardware_tactile"
-                        Surface(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 2.dp),
-                            shape = D.popupShape,
-                            color = G.surfaceElevated,
-                            border = BorderStroke(
-                                if (isHardware) D.borderWidth else 0.9.dp,
-                                G.borderStrong.copy(alpha = if (G.dark) 0.78f else 0.68f),
-                            ),
-                            shadowElevation = 0.dp,
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(max = 240.dp)
-                                    .verticalScroll(rememberScrollState())
-                                    .padding(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(2.dp),
-                            ) {
-                                if (renderedSlash.isNotEmpty()) {
-                                    renderedSlash.forEach { cmd ->
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clip(D.shape(10.dp))
-                                                .clickable { runSlashCommand(cmd) }
-                                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        ) {
-                                            SolIcon(slashCommandIcon(cmd), contentDescription = null, tint = G.accent, modifier = Modifier.size(15.dp))
-                                            TagPill("/${cmd.name}", fg = G.onAccentContainer, bg = G.accentContainer)
-                                            Text(
-                                                cmd.description.ifBlank { "执行 /${cmd.name}" },
-                                                style = SolTheme.typography.bodySmall,
-                                                color = G.inkMuted,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f),
-                                            )
-                                        }
-                                    }
-                                } else if (cwd != null && renderedFiles.isNotEmpty()) {
-                                    renderedFiles.forEach { m ->
-                                        val rel = m.path.removePrefix(cwd.trimEnd('/') + "/")
-                                        val isDir = rel.endsWith("/")
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clip(D.shape(10.dp))
-                                                .clickable {
-                                                    val suffix = if (isDir) "" else " "
-                                                    replaceDraft(draft.replace(AT_REPLACE_RE, "@$rel$suffix"))
-                                                    if (!isDir) ui.inlineFileMatches = emptyList()
-                                                }
-                                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        ) {
-                                            SolIcon(
-                                                if (isDir) GaliaisIcons.Folder else GaliaisIcons.FileLines,
-                                                contentDescription = null,
-                                                tint = if (isDir) G.accent else G.inkMuted,
-                                                modifier = Modifier.size(15.dp),
-                                            )
-                                            Text(rel, style = SolTextRole.Code.style(), color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
                     // 非纯文本模式下：检测到公式/图表/代码块/Markdown 结构时自动展示实时渲染预览条
                     val fallbackLimit = settings.editorPlainFallbackThreshold
                     val overPlainLimit = fallbackLimit > 0 && draft.length > fallbackLimit
@@ -2945,7 +2862,7 @@ fun ChatScreen(
                                     if (kotlin.math.abs(it.height - dockHeightPx) > 1) dockHeightPx = it.height
                                     if (it.height > 0) {
                                         timelineUi.dockMeasured = true
-                                        if (requests.isEmpty()) {
+                                        if (requests.isEmpty() && suggestionHeightPx == 0) {
                                             if (showLivePlan) lastKnownChatLivePlanDockHeightPx = it.height
                                             else lastKnownChatDockHeightPx = it.height
                                         }
@@ -3167,11 +3084,23 @@ fun ChatScreen(
                                     onSteer = ::submitSteer,
                                     onScrollToLatest = scrollToLatest.takeIf { showLatest },
                                     onRecallQueued = { item ->
-                                        if (item.editable && draft.isBlank() && attachments.isEmpty() && composer.document == null) {
+                                        val canRestoreLocally = item.editable &&
+                                            draft.isBlank() &&
+                                            attachments.isEmpty() &&
+                                            composer.document == null &&
+                                            (item.imageCount == 0 || item.attachments.isNotEmpty())
+                                        if (canRestoreLocally) {
                                             scope.launch {
                                                 runCatching { app.conversations.deleteQueuedMessage(key, item.id) }
                                                     .onSuccess {
                                                         replaceDraft(item.text)
+                                                        if (item.attachments.isNotEmpty()) {
+                                                            attachments.clear()
+                                                            attachments.addAll(item.attachments)
+                                                        }
+                                                        if (item.document != null) {
+                                                            composer.document = item.document
+                                                        }
                                                         composerFocus.requestFocus()
                                                     }
                                                     .onFailure { app.conversations.notify("回填排队消息失败：${it.message}") }
@@ -3232,9 +3161,31 @@ fun ChatScreen(
                         onOpenPanel = { pid, art -> sessionUi.studioEntry = StudioArtifactEntry(art, pid) },
                         onInjectPrompt = { txt -> replaceDraft(if (draft.isBlank()) txt else "$draft\n$txt") },
                     )
+                    // Measure the input and controls first. Only the candidates shrink with the keyboard.
+                    Box(
+                        Modifier.fillMaxWidth().weight(1f, fill = false).clipToBounds()
+                            .onSizeChanged { suggestionHeightPx = it.height },
+                    ) {
+                        ChatInlineSuggestions(
+                            visible = showInlinePopup,
+                            commands = inlineSlashMatches,
+                            files = ui.inlineFileMatches,
+                            cwd = cwd,
+                            floatingScrollControl = showLatest && !showDeliveryBar,
+                            onCommand = ::runSlashCommand,
+                            onFile = { rel, isDir ->
+                                val suffix = if (isDir) "" else " "
+                                replaceDraft(draft.replace(AT_REPLACE_RE, "@$rel$suffix"))
+                                if (!isDir) ui.inlineFileMatches = emptyList()
+                            },
+                            modifier = Modifier.fillMaxWidth().padding(bottom = INLINE_SUGGESTION_GAP_DP.dp)
+                                .testTag("chat-inline-slash-popup"),
+                        )
+                    }
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .testTag("chat-editor-card")
                             .analyticalGlassShadow(
                                 cornerRadius = D.radius(22.dp),
                                 blurRadius = 14.dp,
@@ -3526,13 +3477,24 @@ fun ChatScreen(
                                                         onClick = { ui.attachMenu = false; sessionUi.goalArgument = "" },
                                                     )
                                                 }
-                                                if (idle) {
+                                                GaliaisMenuRow(
+                                                    title = "快捷指令",
+                                                    subtitle = "输入 / 执行会话与工具指令",
+                                                    icon = GaliaisIcons.Slash,
+                                                    onClick = { ui.attachMenu = false; ui.showSlash = true },
+                                                )
+                                                if (key.engine.isClaudeFamily && !isEditingMode) {
                                                     GaliaisMenuRow(
-                                                        title = "快捷指令",
-                                                        subtitle = "输入 / 执行会话与工具指令",
-                                                        icon = GaliaisIcons.Slash,
-                                                        onClick = { ui.attachMenu = false; ui.showSlash = true },
+                                                        title = "附加 PDF / 文档",
+                                                        subtitle = if (idle) "添加到草稿，确认后发送" else "添加到草稿，本轮后排队发送",
+                                                        icon = GaliaisIcons.FilePlus,
+                                                        onClick = {
+                                                            ui.attachMenu = false
+                                                            documentPicker.launch(arrayOf("application/pdf", "text/*"))
+                                                        },
                                                     )
+                                                }
+                                                if (idle) {
                                                     GaliaisMenuRow(
                                                         title = "可视化与产物模板",
                                                         subtitle = "架构图、原型、SVG 与 LaTeX 模板",
@@ -3545,17 +3507,6 @@ fun ChatScreen(
                                                         icon = GaliaisIcons.FileLines,
                                                         onClick = { ui.attachMenu = false; ui.showLatexScratchpad = true },
                                                     )
-                                                    if (key.engine.isClaudeFamily && !isEditingMode) {
-                                                        GaliaisMenuRow(
-                                                            title = "附加 PDF / 文档",
-                                                            subtitle = "添加到草稿，确认后发送",
-                                                            icon = GaliaisIcons.FilePlus,
-                                                            onClick = {
-                                                                ui.attachMenu = false
-                                                                documentPicker.launch(arrayOf("application/pdf", "text/*"))
-                                                            },
-                                                        )
-                                                    }
                                                 }
                                                 if (conversationArtifacts.isNotEmpty() || hasEarlierHistory) {
                                                     GaliaisMenuRow(
@@ -3666,9 +3617,10 @@ fun ChatScreen(
                                             val effReviewer = state?.approvalsReviewer ?: settings.approvalsReviewer
                                             val effMode = effectiveCodexCollaborationMode(state?.collaborationMode, settings.codexCollaborationMode)
                                             val isPlan = effMode == "plan"
-                                            val isFullAccess = effPolicy == "never"
+                                            val restricted = state?.codexSandboxMode?.let { it != "danger-full-access" } == true
+                                            val isFullAccess = effPolicy == "never" && !restricted
                                             val isAuto = (effReviewer == "auto_review" || effReviewer == "guardian_subagent") && !isFullAccess
-                                            val permText = codexPermissionModeLabel(effPolicy, effReviewer)
+                                            val permText = codexPermissionModeLabel(effPolicy, effReviewer, state?.codexSandboxMode)
                                             val permIcon = when {
                                                 isPlan -> GaliaisIcons.ListCheck
                                                 isFullAccess -> GaliaisIcons.AlertTriangle
@@ -3746,11 +3698,12 @@ fun ChatScreen(
                                                         Triple("untrusted" to "user", "严格审批", "除只读命令外均询问"),
                                                         Triple("on-request" to "auto_review", "AI 自动审校", "自动分类判定风险"),
                                                         Triple("on-request" to "guardian_subagent", "Guardian 子代理", "独立风险评估子代理审校"),
-                                                        Triple("never" to "user", "完全访问", "跳过询问直接执行"),
+                                                        if (restricted) Triple("never" to "user", "仅自动放行", "仅执行沙箱内已授权的操作")
+                                                        else Triple("never" to "user", "完全访问", "跳过询问直接执行"),
                                                     ).forEach { (pair, label, desc) ->
                                                         val active = effPolicy == pair.first && effReviewer == pair.second
                                                         val rowIcon = when {
-                                                            pair.first == "never" -> GaliaisIcons.AlertTriangle
+                                                            pair.first == "never" && !restricted -> GaliaisIcons.AlertTriangle
                                                             pair.second == "auto_review" || pair.second == "guardian_subagent" -> GaliaisIcons.Sparkles
                                                             else -> GaliaisIcons.ShieldCheck
                                                         }
@@ -3759,7 +3712,7 @@ fun ChatScreen(
                                                             subtitle = desc,
                                                             icon = rowIcon,
                                                             selected = active,
-                                                            tintOverride = if (pair.first == "never") G.warning else Color.Unspecified,
+                                                            tintOverride = if (pair.first == "never" && !restricted) G.warning else Color.Unspecified,
                                                             onClick = {
                                                                 app.conversations.setCodexApproval(key, pair.first, pair.second)
                                                                 ui.permissionMenu = false
@@ -4213,6 +4166,7 @@ fun ChatScreen(
             permissionMode = state?.permissionMode ?: "default",
             codexApprovalPolicy = state?.approvalPolicy ?: settings.approvalPolicy,
             codexApprovalsReviewer = state?.approvalsReviewer ?: settings.approvalsReviewer,
+            codexSandboxMode = state?.codexSandboxMode,
             onSelectProvider = select@{ pid, m ->
                 if (sessionUi.switchingProvider) return@select
                 sessionUi.switchingProvider = true
@@ -4275,6 +4229,7 @@ fun ChatScreen(
                 runSlashCommand(cmd)
             },
             onDismiss = { ui.showSlash = false },
+            running = state?.running == true,
         )
     }
 
@@ -4645,6 +4600,111 @@ fun ChatScreen(
         onSubmitMessage = ::submitMessage,
         onSubmitSteer = ::submitSteer,
     )
+}
+
+@Composable
+private fun ChatInlineSuggestions(
+    visible: Boolean,
+    commands: List<SlashCommand>,
+    files: List<FuzzyMatch>,
+    cwd: String?,
+    floatingScrollControl: Boolean,
+    onCommand: (SlashCommand) -> Unit,
+    onFile: (String, Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var lastRenderedSlash by remember { mutableStateOf<List<SlashCommand>>(emptyList()) }
+    var lastRenderedFiles by remember { mutableStateOf<List<FuzzyMatch>>(emptyList()) }
+    androidx.compose.runtime.SideEffect {
+        if (commands.isNotEmpty()) {
+            lastRenderedSlash = commands
+            lastRenderedFiles = emptyList()
+        } else if (files.isNotEmpty()) {
+            lastRenderedSlash = emptyList()
+            lastRenderedFiles = files
+        }
+    }
+    val renderedSlash = when {
+        commands.isNotEmpty() -> commands
+        files.isNotEmpty() -> emptyList()
+        else -> lastRenderedSlash
+    }
+    val renderedFiles = when {
+        commands.isNotEmpty() -> emptyList()
+        files.isNotEmpty() -> files
+        else -> lastRenderedFiles
+    }
+    AnimatedExpandable(expanded = visible) {
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val panelHeight = inlineSuggestionHeightDp(maxHeight.value, floatingScrollControl).dp
+            val isHardware = D.cardStyle == "hardware_tactile"
+            Surface(
+                modifier = modifier.heightIn(max = panelHeight),
+                shape = D.popupShape,
+                color = G.surfaceElevated,
+                border = BorderStroke(
+                    if (isHardware) D.borderWidth else 0.9.dp,
+                    G.borderStrong.copy(alpha = if (G.dark) 0.78f else 0.68f),
+                ),
+                shadowElevation = 0.dp,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    if (renderedSlash.isNotEmpty()) {
+                        renderedSlash.forEach { cmd ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(D.shape(10.dp))
+                                    .clickable(enabled = visible) { onCommand(cmd) }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                SolIcon(slashCommandIcon(cmd), contentDescription = null, tint = G.accent, modifier = Modifier.size(15.dp))
+                                TagPill("/${cmd.name}", fg = G.onAccentContainer, bg = G.accentContainer)
+                                Text(
+                                    cmd.description.ifBlank { "执行 /${cmd.name}" },
+                                    style = SolTheme.typography.bodySmall,
+                                    color = G.inkMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                    } else if (cwd != null && renderedFiles.isNotEmpty()) {
+                        renderedFiles.forEach { m ->
+                            val rel = m.path.removePrefix(cwd.trimEnd('/') + "/")
+                            val isDir = rel.endsWith("/")
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(D.shape(10.dp))
+                                    .clickable(enabled = visible) { onFile(rel, isDir) }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                SolIcon(
+                                    if (isDir) GaliaisIcons.Folder else GaliaisIcons.FileLines,
+                                    contentDescription = null,
+                                    tint = if (isDir) G.accent else G.inkMuted,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Text(rel, style = SolTextRole.Code.style(), color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable

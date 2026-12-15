@@ -102,9 +102,9 @@ function testWatchdog() {
     assert.equal(decode.length, 2);
     assert.equal(decode[0], decode[1]);
     const harness = [
-        install, status, "WORK_DIR=$PWD STATUS_FILE=$PWD/status TX_ID=t TARGET_VERSION=1",
+        install, status, "WORK_DIR=$PWD STATUS_FILE=$PWD/status TX_ID=t TARGET_VERSION=1 user_id=12",
         "now_ms() { echo 1; }", "regular_or_absent() { :; }", "log_line() { :; }",
-        "pm() { case $1 in install-create) echo '[123]' ;; install-commit) \"$commit\" ;; *) cat >/dev/null ;; esac; }",
+        "pm() { case $1 in install-create|install) [ \"$2\" = --user ] && [ \"$3\" = 12 ] || return 1 ;; esac; case $1 in install-create) echo '[123]' ;; install-commit) \"$commit\" ;; *) cat >/dev/null ;; esac; }",
         "echo apk > file.apk", "echo dm > file.dm", "commit=$1",
         'install_out=$(pm_install_with_optional_dm file.apk file.dm -r -t)', decode[0],
         "write_status healthy true false ok", "cat status"

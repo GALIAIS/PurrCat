@@ -28,6 +28,12 @@ try {
   write("gradlew", `set -eu
 printf '%s\\n' "$@" > args
 case "$*" in
+  *:panel:assembleDebug*)
+    dir=panel/build/outputs/apk/debug
+    mkdir -p "$dir"
+    echo '{"elements":[{"filters":[],"outputFile":"panel.apk"}]}' > "$dir/output-metadata.json"
+    head -c 2048 /dev/zero > "$dir/panel.apk"
+    exit 0 ;;
   *:app:assembleDebug*) variant=debug ;;
   *:app:assembleRelease*) variant=release ;;
   *) exit 9 ;;
@@ -53,6 +59,20 @@ head -c 2048 /dev/zero > "$dir/app.apk"
     assert.equal(result.applied, undefined);
     return fs.readFileSync(path.join(home, "args"), "utf8").trim().split("\n");
   }
+  const panel = await kernel.manageSelfBuild({action:"build",source:"agent",target:"panel",variant:"debug"});
+  assert.equal(panel.apkPath, path.join(home,"panel/build/outputs/apk/debug/panel.apk"));
+  const panelArgs = fs.readFileSync(path.join(home,"args"),"utf8");
+  assert.match(panelArgs, /:panel:assembleDebug/);
+  assert.doesNotMatch(panelArgs, /:app:assemble/);
+  assert.match(panelArgs, /:app:testDebugUnitTest/);
+  await assert.rejects(kernel.manageSelfBuild({action:"build",target:"unknown"}), /构建目标/);
+  let selected;
+  await kernel.manageSelfBuild({action:"build_and_apply", source:"ui", target:"panel", variant:"debug",
+    onHostInstallApk: async (apk,opts) => { selected = {apk,...opts}; return {ok:true,mode:"panel"}; }});
+  assert.equal(selected.apk, panel.apkPath);
+  assert.equal(selected.target, "panel");
+  assert.match(selected.expectedSha256, /^[0-9a-f]{64}$/);
+  assert.equal(selected.expectedSha256, panel.sha256);
   const normal = await build("debug");
   assert.ok(normal.includes(":app:testDebugUnitTest"));
   assert.ok(!normal.includes("-PgaliaisR8=false"));

@@ -68,7 +68,7 @@ fun SessionCopyDialog(
 
     GaliaisSheetScaffold(
         title = "复制会话到其他环境",
-        subtitle = "原会话保持只读，不受任何修改",
+        subtitle = "复制不会修改原会话",
         onDismiss = { if (!busy) onDismiss() },
         footer = {
             SecondaryPillButton("取消", enabled = !busy, onClick = onDismiss)

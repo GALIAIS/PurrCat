@@ -786,7 +786,7 @@ private fun QueuedFollowUpRow(
 ) {
     val haptics = rememberGaliaisHaptics()
     val deleteInteraction = remember { MutableInteractionSource() }
-    val preview = remember(item.text) { item.text.replace('\n', ' ').trim() }
+    val preview = remember(item) { item.displayPreview }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -830,7 +830,7 @@ private fun QueuedFollowUpRow(
                 modifier = Modifier.weight(1f),
             )
         }
-        if (isRunning && canSteerMode) {
+        if (isRunning && canSteerMode && item.canSteerNow) {
             SolButton(
                 text = "引导",
                 onClick = onSteerNow,

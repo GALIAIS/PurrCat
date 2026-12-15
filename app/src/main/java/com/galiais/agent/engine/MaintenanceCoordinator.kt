@@ -50,7 +50,8 @@ class MaintenanceCoordinator internal constructor(private val repo: Conversation
             repo.runtime.hubEvents.collect { packet ->
                 if (packet.optString("method") == "maintenance/changed") {
                     val id = packet.obj("params")?.str("id") ?: return@collect
-                    background { event(id) }
+                    if (id.startsWith("bot:")) background { repo.bots.onCommitEvent(id.removePrefix("bot:")) }
+                    else background { event(id) }
                 }
             }
         }
@@ -98,11 +99,14 @@ class MaintenanceCoordinator internal constructor(private val repo: Conversation
             .onFailure { repo.notify("无法安排系统巡检，运行环境就绪后将补检") }
     }
 
+    internal fun refreshWatches() = watch()
+
     private fun watch() {
         watcher?.cancel()
         if (!connected) return
         watcher = background {
-            val list = records.value.filter { it.active(now()) && it.plan.onCommit }.map { it.plan.fileParams().put("id", it.plan.id) }
+            val list = records.value.filter { it.active(now()) && it.plan.onCommit }.map { it.plan.fileParams().put("id", it.plan.id) } +
+                repo.bots.commitWatchSpecs()
             val response = repo.runtime.hubRequest("maintenance/watch", jsonOf("projects" to JSONArray(list)), 60_000)
             if (response.arr("unavailable").length() != 0) repo.notify("部分项目无法监听提交，将按计划巡检")
         }

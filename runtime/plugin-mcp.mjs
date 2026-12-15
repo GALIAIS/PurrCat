@@ -30,6 +30,8 @@ export const PLUGIN_MCP_TOOLS = [
         id: {type: "string", description: "插件 ID 由小写字母、数字、点、短横线和下划线组成，例如 local.git.summary"},
         name: {type: "string", description: "插件展示名称"},
         description: {type: "string", description: "插件功能简介"},
+        template: {type: "string", enum: ["basic", "sdui", "hook", "translator", "flow", "bot"]},
+        executionTier: {type: "string", enum: ["trusted-in-process", "worker-isolated", "process-isolated"]},
       },
       required: ["id", "name"],
       additionalProperties: false,
@@ -58,6 +60,7 @@ export const PLUGIN_MCP_TOOLS = [
         pluginId: {type: "string", description: "目标插件 ID，允许更新本地、社区和非 core 内置插件"},
         manifest: {type: "object", description: "完整 galiais-plugin.json 对象"},
         files: {type: "object", description: "相对路径到源码文本的映射，须包含 entrypoint 指定的入口文件"},
+        expectedGenerationId: {type: "string", description: "读取源码时返回的 generationId，版本变化时拒绝覆盖"},
         note: {type: "string", description: "写入快照元数据的变更说明"},
         dryRun: {type: "boolean", description: "为 true 时仅执行预检不落盘"},
       },
@@ -92,6 +95,16 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
+    name: "galiais_plugin_metrics",
+    description: "查看插件激活时间、调用耗时、错误、服务端点和可调试的 RPC 方法。",
+    inputSchema: {
+      type: "object",
+      properties: {pluginId: {type: "string", description: "目标插件 ID"}},
+      required: ["pluginId"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "galiais_plugin_logs",
     description: "获取指定插件最近运行日志、当前状态、激活错误与授权能力明细。",
     inputSchema: {
@@ -118,7 +131,8 @@ export const PLUGIN_MCP_TOOLS = [
       type: "object",
       properties: {
         pluginId: {type: "string", description: "目标插件 ID"},
-        snapshotId: {type: "string", description: "可选；指定历史快照 ID，留空则回滚至最新快照"},
+        snapshotId: {type: "string", description: "指定历史快照 ID，留空恢复最新快照"},
+        expectedGenerationId: {type: "string", description: "插件运行代次"},
         restoreBuiltin: {type: "boolean", description: "为 true 时移除内置插件的磁盘覆写并恢复原版"},
       },
       required: ["pluginId"],
@@ -907,6 +921,7 @@ export const TOOL_ACTION_MAP = Object.freeze({
   galiais_plugin_reload: "reload",
   galiais_plugin_test: "test",
   galiais_plugin_logs: "logs",
+  galiais_plugin_metrics: "metrics",
   galiais_plugin_snapshots: "snapshots",
   galiais_plugin_rollback: "rollback",
   galiais_plugin_install_deps: "installDeps",

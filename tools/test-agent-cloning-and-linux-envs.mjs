@@ -49,7 +49,7 @@ try {
     cwd: "/home/agent/workspace",
     updatedAt: Date.now(),
     messages: [
-      {id: "u1", role: "user", text: "请帮我设计多 Linux 环境管理方案", ts: 1000},
+      {id: "u1", role: "user", text: "请帮我设计Linux 管理方案", ts: 1000},
       {id: "a1", role: "assistant", text: "建议采用 Root chroot + PRoot 统一抽象与短 ID 目录。", ts: 2000},
     ],
   };
@@ -153,7 +153,7 @@ try {
       profilesRoot,
     });
     assert.equal(bridgeCopy.actualMode, "context_bridge");
-    assert.ok(bridgeCopy.bridgePrompt.includes("多 Linux 环境管理方案"));
+    assert.ok(bridgeCopy.bridgePrompt.includes("Linux 管理方案"));
   });
 
   await test("会话复制只检查所用引擎，拒绝被替换的会话目录", async () => {
@@ -174,7 +174,7 @@ try {
     await withAlias(sessions, () => assert.rejects(profileMgr.copySessionAcrossProfiles(args)));
   });
 
-  if (process.platform === "linux") await test("PRoot 只为主运行环境挂载分身，独立环境保留已选共享目录", async () => {
+  if (process.platform === "linux") await test("PRoot 只为主环境挂载分身，独立环境保留已选共享目录", async () => {
     const {execFileSync} = await import("node:child_process");
     const {fileURLToPath} = await import("node:url");
     const base = path.join(tmpRoot,"launcher");

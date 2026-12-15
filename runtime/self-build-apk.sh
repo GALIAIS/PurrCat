@@ -160,6 +160,9 @@ hydrate_offline_assets() {
     if [ -n "$native_src" ]; then
         native_abi="$(host_abi "$(detect_arch)")"
         for abi in "${requested_abis[@]}"; do
+            abi="${abi#"${abi%%[![:space:]]*}"}"
+            abi="${abi%"${abi##*[![:space:]]}"}"
+            [ -n "$abi" ] || continue
             [ "$abi" = "$native_abi" ] || continue
             hydrate_native_assets "$repo" "$native_src" "$abi"
             break
@@ -288,8 +291,56 @@ EOF
         "$(json_escape "$SIGNING_PROPERTIES")" "$(json_escape "$ks")" "$(json_escape "$fp")"
 }
 
+# Preserve the original positional repository argument. Both setup commands
+# also accept the build target and ABI list used by the subsequent build.
+parse_setup_args() {
+    repo_arg="" target="app" abis=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --target) target="${2:?}"; shift 2 ;;
+            --abis|--abi) abis="${2:?}"; shift 2 ;;
+            --repo) repo_arg="${2:?}"; shift 2 ;;
+            --*) echo "未知初始化参数 $1" >&2; return 1 ;;
+            *) repo_arg="$1"; shift ;;
+        esac
+    done
+    case "$target" in app|panel) ;; *) echo "构建目标无效" >&2; return 1 ;; esac
+    if [ "$target" = app ] && [ -z "$abis" ]; then abis="$(host_abi "$(detect_arch)")"; fi
+}
+
+# Match tools/runtime-assets.cjs. Native cc cannot build another architecture.
+missing_guard_compilers() {
+    local repo="$1" target="$2" abis="$3" native abi triple package
+    local -a requested packages=()
+    [ "$target" = app ] && [ -n "$repo" ] && [ -f "$repo/runtime/plugin-sandbox.c" ] || return 0
+    if command -v clang >/dev/null && command -v ld.lld >/dev/null; then return 0; fi
+    native="$(host_abi "$(detect_arch)")"
+    IFS=, read -r -a requested <<< "$abis"
+    for abi in "${requested[@]}"; do
+        abi="${abi#"${abi%%[![:space:]]*}"}"
+        abi="${abi%"${abi##*[![:space:]]}"}"
+        [ -n "$abi" ] || continue
+        case "$abi" in
+            arm64-v8a) triple=aarch64-linux-gnu; package=gcc-aarch64-linux-gnu ;;
+            x86_64) triple=x86_64-linux-gnu; package=gcc-x86-64-linux-gnu ;;
+            *) echo "不支持的插件隔离架构 $abi" >&2; return 1 ;;
+        esac
+        if command -v "$triple-gcc" >/dev/null; then continue; fi
+        if [ "$abi" = "$native" ]; then
+            if command -v cc >/dev/null || command -v gcc >/dev/null; then continue; fi
+            package=gcc
+        fi
+        case " ${packages[*]} " in
+            *" $package "*) ;;
+            *) packages+=("$package") ;;
+        esac
+    done
+    printf '%s' "${packages[*]}"
+}
+
 cmd_status() {
-    local repo_arg="${1:-}"
+    local repo_arg target abis missing_compilers compiler
+    parse_setup_args "$@"
     local arch java_home java_ver android_home aapt2_bin repo_dir
     arch="$(detect_arch)"
     java_home="$(detect_java_home || true)"
@@ -336,6 +387,8 @@ cmd_status() {
         add_missing "arm64-aapt2"
     fi
     [ "$repo_ok" = "true" ] || add_missing "galiais-git-repo"
+    missing_compilers="$(missing_guard_compilers "$repo_dir" "$target" "$abis")"
+    for compiler in $missing_compilers; do add_missing "$compiler"; done
     [ "$keystore_ok" = "true" ] || add_missing "原版本签名配置"
 
     local ready="true"
@@ -386,15 +439,19 @@ cmd_status() {
 }
 
 cmd_bootstrap() {
-    local repo_arg="${1:-}"
-    local android_home
+    local repo_arg target abis repo_dir android_home missing_compilers
+    local -a compilers
+    parse_setup_args "$@"
+    repo_dir="$(detect_repo_dir "$repo_arg" || true)"
+    missing_compilers="$(missing_guard_compilers "$repo_dir" "$target" "$abis")"
+    read -r -a compilers <<< "$missing_compilers"
     android_home="$(detect_android_home)"
     mkdir -p "$android_home" "$HOME_DIR/.android"
 
     if [ "$(id -u)" = "0" ] && command -v apt-get >/dev/null 2>&1; then
         export DEBIAN_FRONTEND=noninteractive
         apt-get -o APT::Sandbox::User=root update -y
-        apt-get -o APT::Sandbox::User=root install -y --no-install-recommends openjdk-17-jdk-headless unzip curl ca-certificates
+        apt-get -o APT::Sandbox::User=root install -y --no-install-recommends openjdk-17-jdk-headless unzip curl ca-certificates "${compilers[@]}"
     fi
 
     # ARM64 环境自动安装原生 aarch64-glibc aapt2（用于 AGP android.aapt2FromMavenOverride，文件名必须为 aapt2）
@@ -453,13 +510,11 @@ cmd_bootstrap() {
         fi
     fi
 
-    local repo_dir
-    repo_dir="$(detect_repo_dir "$repo_arg" || true)"
     if [ -n "$repo_dir" ]; then
-        hydrate_offline_assets "$repo_dir" "arm64-v8a"
+        if [ "$target" = app ]; then hydrate_offline_assets "$repo_dir" "$abis"; fi
         update_sdk_dir "$repo_dir" "$android_home"
     fi
-    cmd_status "$repo_arg"
+    cmd_status "$@"
 }
 
 host_abi() {
@@ -478,7 +533,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const [dir, abi] = process.argv.slice(2);
 const {elements} = JSON.parse(fs.readFileSync(path.join(dir, "output-metadata.json")));
-const matches = elements.filter(e => e.filters?.some(f => f.filterType === "ABI" && f.value === abi));
+const matches = elements.filter(e => abi === "panel" ? e.filters?.length === 0 : e.filters?.some(f => f.filterType === "ABI" && f.value === abi));
 if (matches.length !== 1) throw new Error("无法唯一匹配 APK ABI " + abi);
 const file = matches[0].outputFile;
 if (file !== path.basename(file) || !file.endsWith(".apk")) throw new Error("APK 文件名无效");
@@ -490,19 +545,21 @@ cmd_build() {
     local repo_arg=""
     local skip_tests="false" fast="false" started=$SECONDS
     local variant="debug"
-    local abis="" target_abi=""
+    local abis="" target_abi="" target="app"
     while [ $# -gt 0 ]; do
         case "$1" in
             --repo) repo_arg="${2:-}"; shift 2 ;;
             --skip-tests) skip_tests="true"; shift ;;
             --fast) fast="true"; shift ;;
             --variant) variant="${2:-debug}"; shift 2 ;;
+            --target) target="${2:?}"; shift 2 ;;
             --abi) target_abi="${2:?}"; shift 2 ;;
             --abis) abis="${2:?}"; shift 2 ;;
             *) shift ;;
         esac
     done
 
+    case "$target" in app|panel) ;; *) echo "构建目标无效" >&2; return 1 ;; esac
     case "$variant" in
         debug) ;;
         release) [ "$fast" = false ] || { echo "ERROR: 快速构建仅适用于 Debug" >&2; return 1; } ;;
@@ -539,7 +596,17 @@ cmd_build() {
         case "$abis" in ""|*,*) target_abi="$(host_abi "$arch")" ;; *) target_abi="$abis" ;; esac
     fi
     abis="${abis:-$target_abi}"
-    hydrate_offline_assets "$repo_dir" "$abis"
+    if [ "$target" = panel ]; then
+        target_abi=panel
+    else
+        local missing_compilers
+        missing_compilers="$(missing_guard_compilers "$repo_dir" "$target" "$abis")"
+        if [ -n "$missing_compilers" ]; then
+            echo "缺少插件隔离组件编译器 $missing_compilers，请初始化构建工具链" >&2
+            return 1
+        fi
+        hydrate_offline_assets "$repo_dir" "$abis"
+    fi
     update_sdk_dir "$repo_dir" "$android_home"
 
     export JAVA_HOME="$java_home"
@@ -598,7 +665,9 @@ cmd_build() {
             tasks+=(":app:testDebugUnitTest")
         fi
     fi
-    if [ "$variant" = "release" ]; then
+    if [ "$target" = panel ]; then
+        tasks+=(":panel:assemble${variant^}")
+    elif [ "$variant" = "release" ]; then
         tasks+=(":app:assembleRelease")
     else
         tasks+=(":app:assembleDebug")
@@ -612,7 +681,7 @@ cmd_build() {
     wait "$client"
     trap - INT TERM
 
-    local apk_dir="$repo_dir/app/build/outputs/apk/$variant"
+    local apk_dir="$repo_dir/$target/build/outputs/apk/$variant"
     local out_apk
     out_apk="$(select_apk "$apk_dir" "$target_abi")" || exit 1
     [ -f "$out_apk" ] || { echo "ERROR: 编译完成但未找到产物 APK：$out_apk" >&2; exit 1; }
@@ -626,17 +695,23 @@ cmd_build() {
 
 cmd_apply() {
     local apk=""
+    local target="app"
     local confirmed="false"
     while [ $# -gt 0 ]; do
         case "$1" in
             --yes) confirmed="true"; shift ;;
+            --target) target="${2:?}"; shift 2 ;;
             *) [ -z "$apk" ] && apk="$1"; shift ;;
         esac
     done
+    case "$target" in
+        app|panel) ;;
+        *) echo "ERROR: 无效目标：$target（支持 app 或 panel）" >&2; exit 1 ;;
+    esac
     [ "$confirmed" = "true" ] || { echo "ERROR: 安全护栏：安装并重启 App 必须显式传入 --yes" >&2; exit 1; }
     [ -n "$apk" ] && [ -f "$apk" ] || { echo "ERROR: 无效 APK 路径：$apk" >&2; exit 1; }
 
-    node "$SCRIPT_DIR/galiais-cli.mjs" self-build apply --apk "$apk" --confirm
+    node "$SCRIPT_DIR/galiais-cli.mjs" self-build apply --target "$target" --apk "$apk" --confirm
 }
 
 cmd_rollback() {
@@ -655,14 +730,14 @@ cmd_rollback() {
 sub="${1:-status}"
 shift || true
 case "$sub" in
-    status) cmd_status "${1:-}" ;;
+    status) cmd_status "$@" ;;
     init-signing) cmd_init_signing "$@" ;;
-    bootstrap) cmd_bootstrap "${1:-}" ;;
+    bootstrap) cmd_bootstrap "$@" ;;
     build) cmd_build "$@" ;;
     apply) cmd_apply "$@" ;;
     rollback) cmd_rollback "$@" ;;
     *)
-        echo "Usage: $0 {status [repo] | init-signing [--keystore path] | bootstrap [repo] | build [--repo dir] [--fast] [--skip-tests] [--variant debug|release] [--abis arm64-v8a] | apply <apk> --yes | rollback --yes}" >&2
+        echo "Usage: $0 {status [repo] [--target app|panel] [--abis list] | init-signing [--keystore path] | bootstrap [repo] [--target app|panel] [--abis list] | build [--target app|panel] [--repo dir] [--fast] [--skip-tests] [--variant debug|release] [--abis list] | apply <apk> [--target app|panel] --yes | rollback --yes}" >&2
         exit 1
         ;;
 esac

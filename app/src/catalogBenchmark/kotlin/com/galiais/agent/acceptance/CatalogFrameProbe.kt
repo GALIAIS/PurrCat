@@ -84,6 +84,7 @@ class CatalogFrameProbe(
         // Choreographer drives the real window without a Compose test clock.
         val intent = Intent(instrumentation.targetContext, ChatAcceptanceActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        instrumentation.requireMainImeIdle()
         val activity = instrumentation.startActivitySync(intent) as ChatAcceptanceActivity
         try {
             val ready = CountDownLatch(1)

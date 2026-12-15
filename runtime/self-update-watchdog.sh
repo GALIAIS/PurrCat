@@ -11,13 +11,15 @@ case ":${PATH:-}:" in
 esac
 export PATH
 
-PKG="com.galiais.agent"
-ACTIVITY="com.galiais.agent/.MainActivity"
-WORK_DIR="/data/adb/galiais-self-update"
+script_dir=$(cd "$(dirname "$0")" && pwd)
+base="${GALIAIS_APP_FILES:?缺少应用目录}"
+. "$script_dir/host-identity.sh"
+ACTIVITY="$PKG/com.galiais.agent.MainActivity"
+WORK_DIR="/data/adb/galiais-self-update$host_suffix"
 BACKUP_APK="$WORK_DIR/last-known-good.apk"
 STATUS_FILE="$WORK_DIR/status.json"
 LOG_FILE="$WORK_DIR/watchdog.log"
-HEARTBEAT_FILE="${GALIAIS_APP_FILES:-/data/user/0/$PKG/files}/self-update-healthy.json"
+HEARTBEAT_FILE="$base/self-update-healthy.json"
 LOCK_DIR="$WORK_DIR/update.lock"
 TIMEOUT_SEC="${GALIAIS_WATCHDOG_TIMEOUT:-20}"
 case "$TIMEOUT_SEC" in
@@ -209,11 +211,11 @@ backup_current_apk() {
     mkdir "$BACKUP_STAGE" || { LAST_ERR="无法创建备份暂存目录"; return 1; }
     # 通过匿名管道捕获 pm/cmd 输出并关闭锁 fd 9，避免将 /data/adb (adb_data_file) FD
     # 跨 Binder 传入 system_server 触发 SELinux avc denied。
-    paths_out=$({ pm path "$PKG" </dev/null 2>&1; } 9<&-) || paths_out=""
+    paths_out=$({ pm path --user "$user_id" "$PKG" </dev/null 2>&1; } 9<&-) || paths_out=""
     case "$paths_out" in
         *package:/*) ;;
         *)
-            paths_alt=$({ cmd package path "$PKG" </dev/null 2>&1; } 9<&-) || paths_alt=""
+            paths_alt=$({ cmd package path --user "$user_id" "$PKG" </dev/null 2>&1; } 9<&-) || paths_alt=""
             case "$paths_alt" in
                 *package:/*) paths_out="$paths_alt" ;;
                 *)
@@ -315,7 +317,7 @@ restore_backup() (
     dir=$(dirname "$1")
     if [ "$dir" = "$WORK_DIR" ]; then pm_install_stream "$1" -r -d -t; exit; fi
     cd "$dir" && sha256sum -c manifest.sha256 || exit 1
-    out=$({ pm install-create -r -d -t </dev/null 2>&1; } 9<&-) || { printf '%s\n' "$out"; exit 1; }
+    out=$({ pm install-create --user "$user_id" -r -d -t </dev/null 2>&1; } 9<&-) || { printf '%s\n' "$out"; exit 1; }
     sid=$(printf '%s' "$out" | sed -n 's/.*\[\([0-9][0-9]*\)\].*/\1/p' | head -n 1)
     [ -n "$sid" ] || { printf '%s\n' "$out"; exit 1; }
     trap '({ pm install-abandon "$sid" </dev/null >/dev/null 2>&1; } 9<&-) || true' EXIT
@@ -337,7 +339,7 @@ restore_backup() (
             ({ pm install-abandon "$sid" </dev/null >/dev/null 2>&1; } 9<&-) || true
             trap - EXIT
             sz=$(stat -c %s "$dir/base.apk" 2>/dev/null || wc -c < "$dir/base.apk")
-            fb_out=$({ cat "$dir/base.apk" | pm install -r -d -t -S "$sz" 2>&1; } 9<&-) || { printf '%s\n' "$fb_out"; exit 1; }
+            fb_out=$({ cat "$dir/base.apk" | pm install --user "$user_id" -r -d -t -S "$sz" 2>&1; } 9<&-) || { printf '%s\n' "$fb_out"; exit 1; }
             printf '%s\n' "$fb_out"
             case "$fb_out" in *Failure*|*FAILURE*|*INSTALL_FAILED*|*Exception*|*Error:*) exit 1 ;; esac
             exit 0
@@ -356,7 +358,7 @@ pm_install_stream() {
     apk_size=$(stat -c %s "$apk_file" 2>/dev/null || wc -c < "$apk_file")
     [ -n "$apk_size" ] && [ "$apk_size" -gt 0 ] || return 1
     # 通过匿名管道流式喂给 pm install，防止将 /data/adb (adb_data_file) FD 传给 system_server。
-    stream_out=$({ cat "$apk_file" | pm install "$@" -S "$apk_size" 2>&1; } 9<&-) || {
+    stream_out=$({ cat "$apk_file" | pm install --user "$user_id" "$@" -S "$apk_size" 2>&1; } 9<&-) || {
         printf '%s\n' "$stream_out"
         return 1
     }
@@ -379,7 +381,7 @@ pm_install_with_optional_dm() {
     if [ -n "$dm_file" ] && [ -s "$dm_file" ]; then
         apk_size=$(stat -c %s "$apk_file" 2>/dev/null || wc -c < "$apk_file")
         dm_size=$(stat -c %s "$dm_file" 2>/dev/null || wc -c < "$dm_file")
-        create_out=$({ pm install-create "$@" </dev/null 2>&1; } 9<&- || true)
+        create_out=$({ pm install-create --user "$user_id" "$@" </dev/null 2>&1; } 9<&- || true)
         sid=$(printf '%s' "$create_out" | sed -n 's/.*\[\([0-9][0-9]*\)\].*/\1/p' | head -n 1)
         if [ -n "$sid" ]; then
             write_ok=1
@@ -444,7 +446,7 @@ launch_and_verify() {
     while [ "$am_attempt" -lt 3 ]; do
         am_attempt=$((am_attempt + 1))
         am_ok=1
-        am_out=$({ am start -S -n "$ACTIVITY" --es galiaisUpdateTx "$TX_ID" </dev/null 2>&1; } 9<&-) || am_ok=0
+        am_out=$({ am start --user "$user_id" -n "$ACTIVITY" --es galiaisUpdateTx "$TX_ID" </dev/null 2>&1; } 9<&-) || am_ok=0
         case "$am_out" in *Error*|*Exception*|*SecurityException*|*Failure*) am_ok=0 ;; esac
         if [ -n "$am_out" ] && [ -n "${LOG_FILE:-}" ]; then
             printf '%s\n' "$am_out" >>"$LOG_FILE" 2>/dev/null || true
@@ -628,7 +630,7 @@ read_log_tail_escaped() {
 }
 
 relaunch_app_safe() {
-    _r_out=$({ am start -n "$ACTIVITY" </dev/null 2>&1; } 9<&- || true)
+    _r_out=$({ am start --user "$user_id" -n "$ACTIVITY" </dev/null 2>&1; } 9<&- || true)
     [ -n "$_r_out" ] && log_line "relaunch: $_r_out"
 }
 

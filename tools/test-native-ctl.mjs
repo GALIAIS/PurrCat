@@ -785,6 +785,9 @@ async function testFullAuditP0Regressions() {
       assert.equal(sbCall.action, "selfBuild");
       assert.equal(sbCall.params.skipTests, true, "--skip-tests must map to params.skipTests=true");
 
+      await runCliWithInput(["self-build", "build", "--target", "panel"]);
+      assert.equal(seenCalls.at(-1).params.target, "panel");
+
       await runCliWithInput(["job", "start", "--json", "{\"action\":\"delegateRun\",\"task\":\"via-job\"}"], null, {
         GALIAIS_DELEGATE_TOKEN: "dtok-2",
       });

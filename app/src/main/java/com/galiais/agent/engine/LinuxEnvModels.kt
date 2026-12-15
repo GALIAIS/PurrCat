@@ -369,7 +369,7 @@ data class LinuxBackupPolicy(
 }
 
 /**
- * 一等公民：独立多 Linux 发行版环境完整配置模型。
+ * Linux 环境配置。
  * 短 ID 约束（"default" 或 4-12 位小写字母数字）确保 Android 侧 Unix socket 路径严格小于 108 字节上限。
  */
 @Immutable
@@ -490,7 +490,7 @@ data class LinuxEnvConfig(
 
         fun defaultPrimary(backend: String = RUNTIME_MODE_ROOT): LinuxEnvConfig = LinuxEnvConfig(
             id = DEFAULT_LINUX_ENV_ID,
-            name = "默认主环境",
+            name = "主环境",
             distroId = "ubuntu",
             distroVersion = "24.04",
             distroLabel = "Ubuntu 24.04 LTS",
@@ -552,6 +552,12 @@ data class LinuxEnvRuntimeState(
     /** "stopped" | "starting" | "running" | "sleeping" | "installing" | "error" */
     val phase: String = "stopped",
     val installed: Boolean = false,
+    val checked: Boolean = false,
+    val measuring: Boolean = false,
+    val measuredAt: Long? = null,
+    val snapshotRevision: Long = 0,
+    val partial: Boolean = false,
+    val storageError: String = "",
     val diskBytes: Long = 0L,
     val cacheBytes: Long = 0L,
     val workspaceBytes: Long = 0L,

@@ -1759,8 +1759,9 @@ fun InWindowPopoverHost(
     content: @Composable BoxScope.() -> Unit,
 ) {
     val view = LocalView.current
+    val parentModalHost = LocalInWindowModalHost.current
     val host = remember(view) { InWindowPopoverHostState(view) }
-    val modalHost = remember(view) { InWindowModalHostState(view) }
+    val modalHost = remember(view, parentModalHost) { InWindowModalHostState(view, parent = parentModalHost) }
     CompositionLocalProvider(
         LocalInWindowPopoverHost provides host,
         LocalInWindowModalHost provides modalHost,

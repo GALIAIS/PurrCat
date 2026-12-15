@@ -43,6 +43,7 @@ import com.galiais.agent.EnvironmentStatus
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.VmRuntimeService
 import com.galiais.agent.engine.AgentCatalog
+import com.galiais.agent.engine.DEFAULT_LINUX_ENV_ID
 import com.galiais.agent.engine.DownloadNetworkConfig
 import com.galiais.agent.engine.EngineKind
 import com.galiais.agent.engine.ProviderHealthSnapshot
@@ -292,12 +293,10 @@ fun RuntimeSettingsScreen(
             runtimeReady = runtime.ready,
         )
 
-        val defaultEnv = remember(settings.linuxEnvs) { settings.defaultLinuxEnv() }
         SectionLabel("运行组件")
         ArchitectureCard(
             env = env,
-            distroLabel = defaultEnv.distroLabel,
-            totalEnvCount = settings.linuxEnvs.size,
+            distroLabel = settings.linuxEnv(DEFAULT_LINUX_ENV_ID)?.distroLabel ?: "Ubuntu 24.04 LTS",
             onOpenLinuxEnvs = onOpenLinuxEnvs,
         )
 
@@ -756,12 +755,11 @@ fun RuntimeSettingsScreen(
 @Composable
 private fun ArchitectureCard(
     env: EnvironmentStatus,
-    distroLabel: String = "Ubuntu 24.04",
-    totalEnvCount: Int = 1,
+    distroLabel: String,
     onOpenLinuxEnvs: (() -> Unit)? = null,
 ) {
     val isProot = env.mode == RUNTIME_MODE_PROOT
-    val archName = if (com.galiais.agent.RuntimeArtifacts.isArm64) "ARM64" else "x86_64"
+    val archName = if (android.os.Build.SUPPORTED_ABIS.firstOrNull() == "arm64-v8a") "ARM64" else "x86_64"
     CrispCard {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
@@ -777,7 +775,7 @@ private fun ArchitectureCard(
                 )
                 if (onOpenLinuxEnvs != null) {
                     CompactActionButton(
-                        text = if (totalEnvCount > 1) "切换发行版 · $totalEnvCount" else "多发行版管理",
+                        text = LINUX_MANAGEMENT_TITLE,
                         tonal = true,
                         onClick = onOpenLinuxEnvs,
                     )

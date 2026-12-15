@@ -52,7 +52,7 @@ internal fun publishLocalTree(anchor: File, stage: File, target: File) {
     if (hadTarget) deleteManagedTree(anchor, backup)
 }
 
-/** 本地 Linux 根环境（Root chroot 或免 Root PRoot）+ QEMU 虚拟机的安装状态与真实磁盘占用快照。 */
+/** 本地 Linux 根环境（Root chroot 或免 Root PRoot）的安装状态与真实磁盘占用快照。 */
 data class EnvironmentStatus(
     val mode: String = RUNTIME_MODE_ROOT,
     val chrootInstalled: Boolean = false,
@@ -204,13 +204,22 @@ class LinuxRuntime(private val context: Context, val mode: String = RUNTIME_MODE
     private fun symlinkOrFileExists(file: File): Boolean =
         runCatching { Os.lstat(file.absolutePath); true }.getOrDefault(false)
 
+    internal fun muxChannels(): Set<String> = buildSet {
+        addAll(listOf("gateway", "codex", "claude", "agent-hub"))
+        muxDir.list()?.forEach { file ->
+            val id = file.substringBeforeLast('.')
+            if (file.substringAfterLast('.') in setOf("sock", "pid", "generation") &&
+                id.matches(Regex("(?:codex-cx|claude-c[cl])_[a-z0-9_-]{1,29}"))) add(id)
+        }
+    }
+
     fun hasAnyMuxArtifacts(): Boolean =
-        listOf("gateway", "codex", "claude", "agent-hub").any { channel ->
+        muxChannels().any { channel ->
             listOf("sock", "pid", "generation").any { ext -> symlinkOrFileExists(File(muxDir, "$channel.$ext")) }
         }
 
     fun daemonGenerationMatches(generation: String): Boolean =
-        listOf("gateway", "codex", "claude", "agent-hub").all { channel ->
+        muxChannels().all { channel ->
             val hasChannel = symlinkOrFileExists(File(muxDir, "$channel.sock")) ||
                 symlinkOrFileExists(File(muxDir, "$channel.generation"))
             !hasChannel || runCatching {

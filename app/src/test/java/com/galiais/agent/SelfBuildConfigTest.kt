@@ -4,6 +4,15 @@ import com.galiais.agent.engine.SELF_BUILD_CONFIRM_AUTO
 import com.galiais.agent.engine.SELF_BUILD_CONFIRM_DIALOG
 import com.galiais.agent.engine.SELF_BUILD_CONFIRM_MANUAL
 import com.galiais.agent.engine.SelfBuildConfig
+import com.galiais.agent.engine.ConversationKey
+import com.galiais.agent.engine.ConversationState
+import com.galiais.agent.engine.ConversationSummary
+import com.galiais.agent.engine.EngineKind
+import com.galiais.agent.engine.TimelineItem
+import com.galiais.agent.engine.mobile.UpdateTarget
+import com.galiais.agent.engine.mobile.verifiedTarget
+import com.galiais.bridge.PanelProtocol
+import org.json.JSONObject
 import com.galiais.agent.engine.mobile.DeferredInstallPhase
 import com.galiais.agent.engine.mobile.PendingSelfBuildInstall
 import com.galiais.agent.engine.mobile.SelfBuildInstallCoordinator
@@ -23,6 +32,95 @@ import org.junit.Test
 import java.util.concurrent.CopyOnWriteArrayList
 
 class SelfBuildConfigTest {
+    @Test fun confirmationRaceKeepsVerifiedCandidateUntilNextIdleWindow() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val busy = MutableStateFlow(false)
+            val attempts = CopyOnWriteArrayList<String>()
+            val cleanup = CopyOnWriteArrayList<String>()
+            val coordinator = SelfBuildInstallCoordinator(scope, busy, 30L, executeInstall = { install ->
+                attempts.add(install.candidateSha256)
+                if (attempts.size == 1) {
+                    busy.value = true
+                    throw com.galiais.agent.engine.mobile.CoreBecameBusy()
+                }
+            }, onCleanupStaged = { cleanup.add(it) })
+            coordinator.schedule(sampleInstall(confirm = true).copy(candidateSha256 = "ab".repeat(32)))
+            kotlinx.coroutines.withTimeout(3000) {
+                while (coordinator.pendingInstall.value?.phase != DeferredInstallPhase.WAITING_FOR_IDLE) delay(5)
+                assertEquals(1, attempts.size)
+                busy.value = false
+                while (coordinator.pendingInstall.value != null) delay(5)
+            }
+            assertEquals(listOf("ab".repeat(32), "ab".repeat(32)), attempts)
+            assertTrue(cleanup.isEmpty())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test fun panelRequiresCompatibleProtocolPackageAndSigner() {
+        UpdateTarget.PANEL.verifySelection("panel", "same", "same")
+        assertThrows(IllegalArgumentException::class.java) { UpdateTarget.PANEL.verifySelection("app", "", "a") }
+        assertThrows(IllegalArgumentException::class.java) { UpdateTarget.CORE.verifySelection("panel", "", "a") }
+        assertThrows(IllegalArgumentException::class.java) { UpdateTarget.CORE.verifySelection("app", "a", "b") }
+        for (suffix in listOf("", ".acceptance", ".design")) {
+            val core = "com.galiais.agent$suffix"
+            val panel = "com.galiais.agent.panel$suffix"
+            assertEquals(core, PanelProtocol.corePackage(panel))
+            assertEquals(panel, PanelProtocol.panelPackage(core))
+            val keys = setOf("official")
+            assertEquals(UpdateTarget.CORE, verifiedTarget(core, core, 1, keys, keys))
+            assertEquals(UpdateTarget.PANEL, verifiedTarget(core, panel, 1, keys, keys))
+            assertThrows(IllegalArgumentException::class.java) { verifiedTarget(core, panel, 0, keys, keys) }
+            assertThrows(IllegalArgumentException::class.java) { verifiedTarget(core, panel, 2, keys, keys) }
+            assertThrows(IllegalArgumentException::class.java) { verifiedTarget(core, panel, 1, keys, setOf("other")) }
+            assertThrows(IllegalArgumentException::class.java) { verifiedTarget(core, panel, 1, emptySet(), emptySet()) }
+            assertThrows(IllegalStateException::class.java) { verifiedTarget(core, panel + ".other", 1, keys, keys) }
+        }
+    }
+
+    @Test fun panelSnapshotIsBoundedAndDoesNotExposePrivateToolInput() {
+        val key = ConversationKey(EngineKind.CODEX, "x/y")
+        val summary = ConversationSummary(key, "demo", "preview", null, 42)
+        val items = (1..300).map { TimelineItem.AgentMessage(it.toString(), "\u0000".repeat(6000)) } +
+            TimelineItem.ToolCall("log", "copy", "secret payload", null, com.galiais.agent.engine.ItemStatus.RUNNING) +
+            TimelineItem.AgentMessage("last", "newest")
+        val active = ConversationState(summary, items = items, loaded = true, running = true, activeTurnId = "original")
+        val list = JSONObject(panelSnapshot(listOf(active), "", true, emptySet()))
+        assertEquals(key.route, list.getJSONArray("rows").getJSONObject(0).getString("route"))
+        val raw = panelSnapshot(listOf(active), key.route, true, setOf(key))
+        assertTrue(raw.length < 48000)
+        assertFalse(raw.contains("secret payload"))
+        val view = JSONObject(raw)
+        assertEquals("newest", view.getJSONArray("rows").getJSONObject(0).getString("text"))
+        assertTrue(view.getBoolean("running"))
+        assertFalse(view.getBoolean("canSend"))
+        assertTrue(view.getBoolean("approval"))
+        assertEquals("original", active.activeTurnId)
+        val idle = active.copy(activeTurnId = null, running = false, items = emptyList())
+        assertTrue(JSONObject(panelSnapshot(listOf(idle), key.route, true, emptySet())).getBoolean("canSend"))
+        assertFalse(JSONObject(panelSnapshot(listOf(idle), key.route, false, emptySet())).getBoolean("canSend"))
+    }
+
+    @Test fun replayRequiresSuccessfulHandlingAndDoesNotConsumeDuplicatesTwice() = runBlocking {
+        val cursor = ReplayCursor()
+        val receipts = mutableListOf<Long>()
+        fun event(seq: Long) = DeliveredEvent("""{"galiaisDelivery":{"epoch":"engine-1","seq":$seq}}""") {
+            receipts.add(it.getLong("seq"))
+        }
+        var applied = 0
+        cursor.consume(event(2)) { applied++ }
+        cursor.consume(event(2)) { applied++ }
+        assertTrue(runCatching { cursor.consume(event(3)) { error("consumer failed") } }.isFailure)
+        assertTrue(runCatching { cursor.consume(event(4)) { applied++ } }.isFailure)
+        assertEquals(listOf(2L, 2L), receipts)
+        cursor.consume(event(3)) { applied++ }
+        cursor.consume(event(4)) { applied++ }
+        assertEquals(3, applied)
+        assertEquals(listOf(2L, 2L, 3L, 4L), receipts)
+    }
+
 
     private fun sampleInstall(id: String = "inst-1", staged: String = "/tmp/$id.apk", confirm: Boolean = false) =
         PendingSelfBuildInstall(

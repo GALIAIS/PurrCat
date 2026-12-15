@@ -20,6 +20,8 @@ import com.galiais.agent.engine.mobile.MOBILE_BACKEND_AUTO
 import com.galiais.agent.engine.mobile.MOBILE_BACKEND_ROOT
 import com.galiais.agent.engine.mobile.MOBILE_BACKEND_SHIZUKU
 import com.galiais.agent.engine.mobile.MOBILE_SAFETY_STRICT
+import com.galiais.agent.engine.mobile.MainDisplayIme
+import com.galiais.agent.engine.mobile.focusedPackageOnDisplay
 import com.galiais.agent.engine.mobile.MobileBackendKind
 import com.galiais.agent.engine.mobile.MobileStopAnchor
 import com.galiais.agent.engine.mobile.MobileStopArea
@@ -355,5 +357,161 @@ class MobileUseAndParityTest {
         assertNotNull(MobileUseLogic.checkDangerousHostCommand("dd if=/dev/zero of=/dev/block/sda"))
         assertNotNull(MobileUseLogic.checkDangerousHostCommand("reboot bootloader"))
         assertNull(MobileUseLogic.checkDangerousHostCommand("dumpsys battery"))
+    }
+
+    @Test
+    fun mainImeStillVisibleDuringInputMethodTransitions() {
+        assertTrue(MobileUseLogic.parseInputMethodShown("mInputShown=false\nmImeWindowVis=0x3"))
+        assertTrue(MobileUseLogic.parseInputMethodShown("mInputShown=false\nmInputShown=true"))
+        assertTrue(MobileUseLogic.parseInputMethodShown("mImeWindowVis=0 mShowRequested=true"))
+        assertTrue(MobileUseLogic.parseInputMethodShown("mImeWindowVis=10"))
+    }
+
+    @Test
+    fun secondaryActionsCanOpenEditorsEvenWithoutInjectingTouch() = kotlinx.coroutines.runBlocking {
+        for (action in listOf("tap", "type")) {
+            assertTrue(MobileUseLogic.mayDisruptMainDisplayImeOnSecondary(action))
+            val state = MainDisplayIme.read(accessibilityVisible = { false }) {
+                "mInputShown=false\nDisplay: mDisplayId=0\nInsetsSource id=3 type=ime visible=true"
+            }
+            assertFalse(MobileUseLogic.waitUntilMainImeIdle(timeoutMs = 0, isImeVisible = { state }))
+        }
+    }
+
+    @Test
+    fun imeVisibilityIsScopedToTheMainWindowAndCannotBeInferredFromFailures() = kotlinx.coroutines.runBlocking {
+        val main = "Display: mDisplayId=0 (organized)\n"
+        val other = "Display: mDisplayId=12\n"
+        val hidden = "type=ime frame=[0,0][0,0] visibleFrame=[0,1473][1080,2376] visible=false\nmImeShowing=false\n"
+        val visible = "type=ime visible=true\nmImeShowing=true\n"
+        assertEquals(false, MainDisplayIme.visible(other + visible + main + hidden + other + visible))
+        assertEquals(true, MainDisplayIme.visible(main + visible + other + hidden))
+        assertEquals(true, MainDisplayIme.visible(main + hidden + "mImeShowing=true"))
+        assertEquals(true, MainDisplayIme.visible(main + hidden + "showImePostLayout scheduled"))
+        assertEquals(true, MainDisplayIme.visible("mInputShown=true\n" + main + hidden))
+        assertEquals(false, MainDisplayIme.visible("mCurTokenDisplayId=0 mImeWindowVis=0 mIsInputViewShown=true"))
+        assertNull(MainDisplayIme.visible("mCurTokenDisplayId=12 mImeWindowVis=0"))
+        assertNull(MainDisplayIme.visible(other + hidden))
+        assertNull(MainDisplayIme.visible(main + "type=navigationBars visible=true"))
+        assertNull(MainDisplayIme.visible("mImeWindowVis=bad mInputShown=unknown mShowRequested=false"))
+        assertNull(MainDisplayIme.read { "" })
+        assertNull(MainDisplayIme.read { error("permission denied") })
+        assertEquals(true, MainDisplayIme.read({ error("disconnected") }) { main + visible })
+        assertEquals(true, MainDisplayIme.read({ true }) { error("must not probe") })
+        assertEquals(false, MainDisplayIme.read({ false }) { main + hidden })
+    }
+
+    @Test
+    fun resumedInputChecksFocusFromTheSameDisplaySnapshot() {
+        val before = """
+            Display: mDisplayId=11
+            mFocusedApp=ActivityRecord{1 u0 test.fallback/.Editor}
+            mCurrentFocus=Window{2 u0 test.expected/.Editor}
+            Display: mDisplayId=0
+            mCurrentFocus=Window{3 u0 test.main/.Chat}
+            type=ime visible=true
+        """.trimIndent()
+        assertEquals(true, MainDisplayIme.visible(before))
+        val after = before.replace("visible=true", "visible=false").replace("test.expected", "test.changed")
+        assertEquals(false, MainDisplayIme.visible(after))
+        assertEquals("test.changed", focusedPackageOnDisplay(after, 11))
+        assertEquals("test.main", focusedPackageOnDisplay(after, 0))
+        assertEquals("", focusedPackageOnDisplay(after, 1))
+        assertEquals("test.fallback", focusedPackageOnDisplay(after.replace("mCurrentFocus=", ""), 11))
+    }
+
+    @Test
+    fun waitingForImeRejectsFlickerTimeoutAndCancellation() = kotlinx.coroutines.runBlocking {
+        var clock = 0L
+        var notices = 0
+        val samples = listOf(true, false, true, false, null, false, false).iterator()
+        assertTrue(MobileUseLogic.waitUntilMainImeIdle(
+            timeoutMs = 800, pollIntervalMs = 100, nowMs = { clock },
+            isImeVisible = { samples.next() }, sleep = { clock += it }, onWaiting = { notices++ },
+        ))
+        assertEquals(600L, clock)
+        assertEquals(1, notices)
+        assertFalse(samples.hasNext())
+        assertFalse(MobileUseLogic.waitUntilMainImeIdle(
+            timeoutMs = 300, pollIntervalMs = 100, nowMs = { clock },
+            isImeVisible = { null }, sleep = { clock += it },
+        ))
+        assertEquals(900L, clock)
+        assertFalse(MobileUseLogic.waitUntilMainImeIdle(
+            timeoutMs = 200, nowMs = { clock }, isImeVisible = { clock += 201; false },
+        ))
+        var stopped = false
+        val cancelled = runCatching {
+            MobileUseLogic.waitUntilMainImeIdle(
+                isImeVisible = { stopped = true; false },
+                onCheckActive = { if (stopped) throw kotlinx.coroutines.CancellationException("stop") },
+            )
+        }
+        assertTrue(cancelled.exceptionOrNull() is kotlinx.coroutines.CancellationException)
+        val probe = runCatching { MainDisplayIme.read { throw kotlinx.coroutines.CancellationException("stop") } }
+        assertTrue(probe.exceptionOrNull() is kotlinx.coroutines.CancellationException)
+    }
+
+    @Test
+    fun secondaryDisplayYieldsWhileMainDisplayImeIsVisibleAndAllowsNonDisruptiveOps() = kotlinx.coroutines.runBlocking {
+        // 1. 解析 dumpsys input_method 状态
+        assertTrue(MobileUseLogic.parseInputMethodShown("  mInputShown=true mIsInputViewShown=true"))
+        assertFalse(MobileUseLogic.parseInputMethodShown("  mInputShown=false mIsInputViewShown=false"))
+        assertTrue(MobileUseLogic.parseInputMethodShown("  mImeWindowVis=0x3"))
+        assertFalse(MobileUseLogic.parseInputMethodShown("  mImeWindowVis=0x1"))
+        assertFalse(MobileUseLogic.parseInputMethodShown(""))
+
+        // 2. 区分会触发单实例 IMMS 隐藏主屏键盘的副屏操作与零干扰操作
+        assertFalse(MobileUseLogic.mayDisruptMainDisplayImeOnSecondary("screenshot"))
+        assertFalse(MobileUseLogic.mayDisruptMainDisplayImeOnSecondary("ui_tree"))
+        assertFalse(MobileUseLogic.mayDisruptMainDisplayImeOnSecondary("app", operation = "foreground"))
+        assertTrue(MobileUseLogic.mayDisruptMainDisplayImeOnSecondary("type"))
+        assertTrue(MobileUseLogic.mayDisruptMainDisplayImeOnSecondary("tap"))
+
+        assertTrue(MobileUseLogic.mayDisruptMainDisplayImeOnSecondary("app", operation = "launch"))
+        assertTrue(MobileUseLogic.mayDisruptMainDisplayImeOnSecondary(" TAP "))
+        assertTrue(MobileUseLogic.mayDisruptMainDisplayImeOnSecondary("swipe"))
+        assertTrue(MobileUseLogic.mayDisruptMainDisplayImeOnSecondary("key"))
+        assertTrue(MobileUseLogic.mayDisruptMainDisplayImeOnSecondary(" TYPE "))
+        assertTrue(MobileUseLogic.mayDisruptMainDisplayImeOnSecondary("app", operation = "close_display"))
+
+        // 3. 主屏键盘未展开时 0ms 直通
+        var sleeps = 0
+        assertTrue(
+            MobileUseLogic.waitUntilMainImeIdle(
+                timeoutMs = 1_000L,
+                pollIntervalMs = 100L,
+                isImeVisible = { false },
+                sleep = { sleeps++ },
+            ),
+        )
+        assertEquals(0, sleeps)
+
+        // 4. 主屏键盘展开时礼让等待，连续两次确认收起后放行
+        var clock = 0L
+        var checks = 0
+        assertTrue(
+            MobileUseLogic.waitUntilMainImeIdle(
+                timeoutMs = 1_000L,
+                pollIntervalMs = 200L,
+                nowMs = { clock },
+                isImeVisible = { checks++ < 3 },
+                sleep = { dt -> clock += dt },
+            ),
+        )
+        assertEquals(800L, clock)
+
+        // 5. 超时仍在使用输入法时返回 false，避免强行关闭用户键盘
+        clock = 0L
+        assertFalse(
+            MobileUseLogic.waitUntilMainImeIdle(
+                timeoutMs = 500L,
+                pollIntervalMs = 200L,
+                nowMs = { clock },
+                isImeVisible = { true },
+                sleep = { dt -> clock += dt },
+            ),
+        )
+        assertEquals(500L, clock)
     }
 }

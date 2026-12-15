@@ -1,14 +1,16 @@
 // PurrCat Host 插件微内核（借鉴 Cordis Generation 生命周期 + Community Fabric Capability Broker）。
 // 职责：静态 Manifest 校验、能力协商与授权、资源归属（effect/dispose）、故障隔离、安全模式与 Last-Known-Good 回滚。
+import {pluginConnections, registerFlows, exposeBridge, eventPublisher, measure} from "./plugin-operations.mjs";
 import {unknownActionMessage} from "./galiais-ctl-client.mjs";
 import {migratePluginManifest} from "./agent-migration.mjs";
 import fs from "node:fs/promises";
+import {isUtf8} from "node:buffer";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import {execFile} from "node:child_process";
 import {promisify} from "node:util";
-import {randomBytes, randomUUID, timingSafeEqual} from "node:crypto";
+import {createHash, randomBytes, randomUUID, timingSafeEqual} from "node:crypto";
 import {pathToFileURL, fileURLToPath} from "node:url";
 import {scanStaticSecurity} from "./ai-reviewer.mjs";
 import {spawnIsolatedPluginWorker} from "./plugin-worker-host.mjs";
@@ -64,9 +66,14 @@ export const ALLOWED_STUDIO_OVERRIDE_FILES = Object.freeze([
 const ALLOWED_SDUI_TYPES = new Set([
   "column", "row", "flow", "card", "section", "divider", "spacer",
   "text", "badge", "metric", "progress", "kv", "code", "list",
-  "button", "toggle", "input",
+  "button", "toggle", "input", "container", "field", "form_item", "actions", "tag", "action", "switch", "textarea",
+  "checkbox", "number", "number_field", "avatar", "task", "tool", "sources", "citations",
+  "chart", "table", "tabs", "accordion", "collapsible", "stepper", "timeline", "swimlane",
+  "graph", "dag", "slider", "select", "segmented", "chips", "radio", "combobox", "multi_select",
+  "checklist", "tree", "diff", "callout", "alert", "meter", "context_meter", "banner", "kbd",
+  "empty", "skeleton", "breadcrumb", "agent_branches", "checkpoints", "trace", "waterfall", "flowchart", "grid",
 ]);
-const ALLOWED_SDUI_ACTIONS = new Set(["rpc", "command", "panel", "surface", "navigate", "prompt", "copy", "refresh"]);
+const ALLOWED_SDUI_ACTIONS = new Set(["rpc", "command", "panel", "surface", "navigate", "prompt", "copy", "refresh", "set", "reset", "notify", "submit"]);
 const NPM_PKG_SPEC_RE = /^(?:@[a-z0-9][a-z0-9._-]{0,63}\/)?[a-z0-9][a-z0-9._-]{0,63}(?:@[a-zA-Z0-9._^~>=<+-]{1,32})?$/;
 const SNAPSHOT_ID_RE = /^[0-9]{10,16}-[a-f0-9]{6,16}$/;
 
@@ -79,6 +86,11 @@ export const KNOWN_CAPABILITIES = Object.freeze([
   "commands",
   "rpc",
   "events.observe",
+  "events.publish",
+  "bridge.provide",
+  "bridge.call",
+  "bot.observe",
+  "bot.driver",
   "ui.panel",
   "ui.composerAction",
   "ui.sdui",
@@ -101,13 +113,16 @@ export const HOST_DESCRIPTOR = Object.freeze({
   manifestVersion: "1.0.0",
   executionTier: "trusted-in-process",
   capabilities: KNOWN_CAPABILITIES,
-  note: "Host 内核插件运行于同进程受信任 Node.js 环境；capability 用于兼容协商、用户授权与审计，不宣称操作系统级沙箱隔离。",
+  executionTiers: ["trusted-in-process", "worker-isolated", "process-isolated"],
+  note: "受限进程要求系统调用过滤。主线程和独立线程共享宿主系统权限。",
 });
 
 const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9._-]{1,63}$/;
-const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/;
+const SEMVER_RE = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*)?$/;
+const MAX_PLUGIN_EFFECTS = 256;
 const STORAGE_MAX_BYTES = 256 * 1024;
 const ACTIVATE_TIMEOUT_MS = 8_000;
+const IN_MUTATION = Symbol("plugin mutation");
 
 async function readJsonSafe(file, fallback) {
   try {
@@ -116,6 +131,19 @@ async function readJsonSafe(file, fallback) {
     if (err?.code === "ENOENT") return fallback;
     throw err;
   }
+}
+
+function validPluginState(value) {
+  const isMap = v => v && typeof v === "object" && !Array.isArray(v);
+  return isMap(value) && (value.safeMode === undefined || typeof value.safeMode === "boolean") &&
+    isMap(value.enabled) && Object.values(value.enabled).every(flag => typeof flag === "boolean") &&
+    isMap(value.grantedCaps) && Object.values(value.grantedCaps).every(caps =>
+      Array.isArray(caps) && caps.every(cap => typeof cap === "string"));
+}
+
+async function preserveDamagedState(file) {
+  const original = await fs.readFile(file);
+  await fs.writeFile(file + ".damaged-" + randomUUID(), original, {flag: "wx", mode: 0o600});
 }
 
 async function writeJsonAtomic(file, data, mode = 0o600) {
@@ -157,7 +185,7 @@ function isWithinRealRoot(candidateReal, rootReal) {
 
 async function resolveContainedRealPath(targetPath, rootPath, errorMessage) {
   const rootReal = await canonicalizePath(rootPath);
-  const candidateReal = await canonicalizePath(targetPath);
+  const candidateReal = await canonicalizePath(path.resolve(rootPath, targetPath));
   if (!isWithinRealRoot(candidateReal, rootReal)) {
     throw new Error(errorMessage);
   }
@@ -218,8 +246,29 @@ export function validatePluginManifest(raw, {allowCore = false} = {}) {
       })).filter(p => p.id && p.title && (!p.htmlFile || (!path.isAbsolute(p.htmlFile) && !p.htmlFile.split("/").includes(".."))))
     : [];
 
-  const tierRaw = String(raw.executionTier || "trusted-in-process").trim();
-  const executionTier = (kind !== "core" && tierRaw === "worker-isolated") ? "worker-isolated" : "trusted-in-process";
+  // Older declarative plugins omitted capabilities. Surface these contributions in the review.
+  for (const [entries, cap] of [[commands, "commands"], [panels, "ui.panel"]]) {
+    if (entries.length && !required.includes(cap) && !optional.includes(cap)) required.push(cap);
+  }
+
+  const tierRaw = raw.executionTier === undefined ? "trusted-in-process" : String(raw.executionTier).trim();
+  if (!["worker-isolated", "process-isolated", "trusted-in-process"].includes(tierRaw)) errors.push("不支持的运行方式 " + tierRaw);
+  const executionTier = kind === "core" ? "trusted-in-process" : tierRaw;
+  if (executionTier === "process-isolated" && entrypoint && !/\.m?js$/.test(entrypoint)) {
+    errors.push("受限进程的入口必须使用 .js 或 .mjs");
+  }
+  const connections = pluginConnections(raw, errors);
+  const declared = new Set([...required, ...optional]);
+  if (required.includes("bot.driver") && (!required.includes("agent.driver") ||
+      required.some(cap => !ALWAYS_GRANTED_CAPABILITIES.has(cap) && !["agent.driver", "bot.driver"].includes(cap)))) {
+    errors.push("Bot 驱动只允许声明 agent.driver 和 bot.driver 为必需业务权限");
+  }
+  if (connections.flows.length && (!declared.has("events.observe") || !declared.has("bridge.call"))) {
+    errors.push("插件流程需声明 events.observe 和 bridge.call");
+  }
+  if (connections.flows.some(f => f.when.startsWith("bot.")) && !declared.has("bot.observe")) {
+    errors.push("Bot 流程需声明 bot.observe");
+  }
 
   return {
     ok: errors.length === 0,
@@ -238,6 +287,8 @@ export function validatePluginManifest(raw, {allowCore = false} = {}) {
       capabilities: {required, optional},
       settingsSchema,
       contributes: {commands, panels},
+      ...connections,
+      dependencies: raw.dependencies ?? {},
     } : null,
   };
 }
@@ -261,32 +312,48 @@ export function validateSduiTree(tree) {
       errors.push(`${loc}.action.type 不受支持：${act.type}`);
     }
   };
-  const walk = (node, depth, loc) => {
-    nodeCount += 1;
-    if (nodeCount > 240) { errors.push("SDUI 节点总数超过 240 上限"); return; }
-    if (depth > 10) { errors.push(`${loc} 嵌套深度超过 10 层上限`); return; }
-    if (!node || typeof node !== "object" || Array.isArray(node)) { errors.push(`${loc} 必须是节点对象`); return; }
-    const t = String(node.type || "");
-    if (!ALLOWED_SDUI_TYPES.has(t)) {
-      errors.push(`${loc} 存在未知节点类型：${t || "空"}`);
-      return;
-    }
-    checkAction(node.action, loc);
-    if (t === "list" && Array.isArray(node.items)) {
-      node.items.forEach((it, idx) => checkAction(it?.action, `${loc}.items[${idx}]`));
-    }
-    if (Array.isArray(node.children)) {
-      node.children.forEach((c, idx) => walk(c, depth + 1, `${loc}.children[${idx}]`));
+  const walkArray = (entries, depth, loc, kind = "node") => {
+    if (!Array.isArray(entries)) return;
+    for (let i = 0; i < entries.length && nodeCount <= 240; i++) {
+      const entry = entries[i];
+      const here = loc + "[" + i + "]";
+      if (++nodeCount > 240) { errors.push("SDUI 节点总数超过 240 上限"); break; }
+      if (depth > 10) { errors.push(here + " 嵌套深度超过 10 层上限"); break; }
+      if (kind === "item" && (!entry || typeof entry !== "object" || Array.isArray(entry))) continue;
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        errors.push(here + " 必须是节点对象");
+        continue;
+      }
+      checkAction(entry.action, here);
+      if (kind === "item") continue;
+      if (kind === "branch" || kind === "tab") {
+        walkArray(entry.children, depth + 1, here + ".children", kind === "branch" ? "branch" : "node");
+        continue;
+      }
+      const type = entry.type;
+      if (!ALLOWED_SDUI_TYPES.has(type)) {
+        errors.push(here + " 存在未知节点类型：" + (type || "空"));
+        continue;
+      }
+      if (entry.rewindAction) checkAction(entry.rewindAction, here + ".rewindAction");
+      walkArray(entry.children, depth + 1, here + ".children", type === "tree" ? "branch" : "node");
+      walkArray(entry.items, depth + 1, here + ".items", type === "tree" ? "branch" : "item");
+      if (type === "tabs") walkArray(entry.tabs, depth + 1, here + ".tabs", "tab");
+      for (const key of ["steps", "sources", "rows", "nodes", "spans", "options"]) {
+        walkArray(entry[key], depth + 1, here + "." + key, "item");
+      }
     }
   };
-  nodes.forEach((n, i) => walk(n, 1, `nodes[${i}]`));
+  walkArray(nodes, 1, "nodes");
   return {ok: errors.length === 0, errors, warnings, nodeCount};
 }
 
 /** 能力协商（Fail-Closed）：required 能力缺失或未获授权时直接拒载，不伪装成功。 */
 export function negotiateCapabilities(manifest, grantedSet = null) {
   const supported = new Set(HOST_DESCRIPTOR.capabilities);
-  if (manifest?.executionTier === "worker-isolated") {
+  if (manifest?.executionTier !== "process-isolated") supported.delete("bot.driver");
+  if (manifest?.executionTier === "process-isolated") supported.delete("deps.npm");
+  if (["worker-isolated", "process-isolated"].includes(manifest?.executionTier)) {
     // 跨进程 Worker 无法直接传递同进程对象服务引用，协商阶段按 fail-closed 拦截
     supported.delete("services.provide");
     supported.delete("services.consume");
@@ -392,6 +459,21 @@ export class PluginKernel {
     this.translators = new Map();     // translatorId -> {pluginId, id, name, description, baseProtocol, toUpstream, fromUpstream}
   }
 
+  // Both the Android hub and the local control server can write the same plugin state.
+  // Keep the whole swap, activation and possible rollback together. Reads and commands stay live.
+  #mutationTail = Promise.resolve();
+
+  #mutate(operation) {
+    const result = this.#mutationTail.then(operation);
+    this.#mutationTail = result.catch(() => {});
+    return result;
+  }
+
+  #advanceGeneration() {
+    this.generationSeq += 1;
+    this.generationId = `gen-${this.generationSeq}-${randomUUID().slice(0, 8)}`;
+  }
+
   registerBuiltin(rawManifest, activate) {
     const checked = validatePluginManifest(rawManifest, {allowCore: true});
     if (!checked.ok) throw new Error(`内置插件清单无效：${checked.errors.join("; ")}`);
@@ -400,21 +482,34 @@ export class PluginKernel {
     this.builtinMap.set(checked.manifest.id, entry);
   }
 
-  async loadState() {
-    const raw = await readJsonSafe(this.stateFile, null);
+  async loadState({boot = false} = {}) {
+    let raw;
+    try {
+      raw = await readJsonSafe(this.stateFile, undefined);
+      if (raw !== undefined && !validPluginState(raw)) throw new Error("插件状态格式错误");
+      this.stateError = null;
+    } catch (error) {
+      if (!boot) throw error;
+      this.stateError = "无法读取插件状态。已暂停全部扩展，原文件已保留。可恢复上次正常状态，或退出安全模式后重新授权。";
+      raw = {safeMode: true, enabled: {}, grantedCaps: {}};
+    }
     this.state = {
       safeMode: Boolean(raw?.safeMode),
-      enabled: raw?.enabled && typeof raw.enabled === "object" ? {...raw.enabled} : {},
-      grantedCaps: raw?.grantedCaps && typeof raw.grantedCaps === "object" ? {...raw.grantedCaps} : {},
+      enabled: {...raw?.enabled},
+      grantedCaps: {...raw?.grantedCaps},
       updatedAt: Number(raw?.updatedAt || 0),
     };
-    const lkg = await readJsonSafe(this.lkgFile, null);
-    this.hasLastKnownGood = Boolean(lkg && typeof lkg === "object");
+    // An optional recovery point must never prevent normal initialization.
+    const lkg = await readJsonSafe(this.lkgFile, undefined).catch(() => null);
+    this.hasLastKnownGood = Boolean(validPluginState(lkg));
+    this.damagedLastKnownGood = lkg !== undefined && !this.hasLastKnownGood;
   }
 
   async saveState() {
+    if (this.stateError) await preserveDamagedState(this.stateFile);
     this.state.updatedAt = Date.now();
     await writeJsonAtomic(this.stateFile, this.state);
+    this.stateError = null;
   }
 
   async commitLastKnownGood() {
@@ -425,7 +520,9 @@ export class PluginKernel {
       committedAt: Date.now(),
       generationSeq: this.generationSeq,
     };
+    if (this.damagedLastKnownGood) await preserveDamagedState(this.lkgFile);
     await writeJsonAtomic(this.lkgFile, snapshot);
+    this.damagedLastKnownGood = false;
     this.hasLastKnownGood = true;
   }
 
@@ -451,8 +548,9 @@ export class PluginKernel {
         continue;
       }
       const checked = validatePluginManifest(raw, {allowCore: false});
-      if (!checked.ok) {
-        discovered.push({dir, invalid: true, id: raw?.id || entry.name, error: checked.errors.join("; ")});
+      if (!checked.ok || checked.manifest.id !== entry.name) {
+        discovered.push({dir, invalid: true, id: entry.name,
+          error: checked.ok ? "清单中的插件 ID 与目录名不一致" : checked.errors.join("、")});
       } else {
         discovered.push({dir, invalid: false, manifest: checked.manifest});
       }
@@ -460,23 +558,29 @@ export class PluginKernel {
     return discovered;
   }
 
-  async boot() {
-    await this.dispose();
-    await this.loadState();
-    this.generationSeq += 1;
-    this.generationId = `gen-${this.generationSeq}-${randomUUID().slice(0, 8)}`;
+  boot() {
+    return this.#mutate(() => this.#boot());
+  }
+
+  async #boot() {
+    await this.#dispose();
+    await this.loadState({boot: true});
+    this.#advanceGeneration();
+    const enabledAtBoot = manifest => {
+      if (manifest.kind === "core") return true;
+      if (this.stateError) {
+        this.state.enabled[manifest.id] = false;
+        this.state.grantedCaps[manifest.id] = [];
+      }
+      return this.state.enabled[manifest.id] ?? true;
+    };
 
     // 1. 先注册内置 core 与 builtin 插件（core 永远启用，保证宿主基本盘）
     for (const item of this.builtins) {
       const m = item.manifest;
-      const defaultEnabled = m.kind === "core" ? true : (this.state.enabled[m.id] ?? true);
-      const rec = this.#createRecord(m, {dir: null, activate: item.activate, enabled: m.kind === "core" ? true : defaultEnabled});
+      const rec = this.#createRecord(m, {dir: null, activate: item.activate, enabled: enabledAtBoot(m)});
       this.records.set(m.id, rec);
-      if (rec.enabled && (!this.state.safeMode || m.kind === "core")) {
-        await this.#activateRecord(rec);
-      } else if (this.state.safeMode && m.kind !== "core") {
-        rec.status = "safe_mode_skipped";
-      }
+      await this.#activateRecord(rec);
     }
 
     // 2. 扫描磁盘第三方/本地插件（安全模式下只做静态发现不激活）
@@ -485,6 +589,7 @@ export class PluginKernel {
     for (const item of diskList) {
       if (item.invalid) {
         userFailureCount += 1;
+        if (this.records.has(item.id)) continue;
         this.records.set(item.id, {
           manifest: {
             id: item.id, name: item.id, version: "0.0.0", description: "", kind: "local",
@@ -510,15 +615,11 @@ export class PluginKernel {
           continue;
         }
       }
-      const enabled = this.state.enabled[m.id] ?? true;
+      const enabled = enabledAtBoot(m);
       const rec = this.#createRecord(m, {dir: item.dir, activate: null, enabled, overriddenBuiltin});
       this.records.set(m.id, rec);
-      if (this.state.safeMode) {
-        rec.status = "safe_mode_skipped";
-      } else if (enabled) {
-        await this.#activateRecord(rec);
-        if (rec.status === "failed") userFailureCount += 1;
-      }
+      await this.#activateRecord(rec);
+      if (rec.status === "failed") userFailureCount += 1;
     }
     await this.#refreshSnapshotCounts().catch(() => {});
     await this.#refreshStudioOverrides().catch(() => {});
@@ -563,7 +664,18 @@ export class PluginKernel {
     const kernel = this;
     const storageFile = path.join(this.dataRoot, `${pluginId}.json`);
     const registerEffect = (cleanup, label = "cleanup") => {
-      if (typeof cleanup === "function") rec.effects.push({cleanup, label});
+      if (typeof cleanup !== "function") return;
+      if (label.includes(":")) {
+        const idx = rec.effects.findIndex(e => e.label === label);
+        if (idx >= 0) {
+          rec.effects[idx] = {cleanup, label};
+          return;
+        }
+      }
+      if (rec.manifest.kind !== "core" && rec.effects.length >= MAX_PLUGIN_EFFECTS) {
+        throw new Error(`插件 ${pluginId} 注册数量超过上限（${MAX_PLUGIN_EFFECTS}）`);
+      }
+      rec.effects.push({cleanup, label});
     };
 
     const ctx = {
@@ -655,17 +767,25 @@ export class PluginKernel {
           const clean = String(method || "").trim();
           if (!/^[a-zA-Z0-9._-]{1,48}$/.test(clean) || typeof handler !== "function") throw new Error(`非法 RPC 注册：${method}`);
           const full = `plugin.${pluginId}.${clean}`;
+          const existing = kernel.rpcs.get(full);
+          if (existing && existing.pluginId !== pluginId) throw new Error("插件 RPC 名称冲突 " + full);
           kernel.rpcs.set(full, {pluginId, handler});
           registerEffect(() => kernel.rpcs.delete(full), `rpc:${full}`);
         },
       });
     }
 
-    if (granted.has("events.observe")) {
-      ctx.events = Object.freeze({
-        observe(topic, listener) {
+    if (granted.has("bridge.call") || granted.has("bridge.provide")) {
+      ctx.bridge = exposeBridge(this, rec, granted, registerEffect, withTimeout);
+    }
+    if (granted.has("events.observe") || granted.has("events.publish")) {
+      const events = {};
+      if (granted.has("events.publish")) events.publish = eventPublisher(this, rec);
+      if (granted.has("events.observe")) {
+        events.observe = (topic, listener) => {
           const t = String(topic || "").trim();
           if (!t || typeof listener !== "function") return () => {};
+          if (t.startsWith("bot.") && !granted.has("bot.observe")) throw new Error("缺少 bot.observe 权限");
           let set = kernel.observers.get(t);
           if (!set) { set = new Set(); kernel.observers.set(t, set); }
           const entry = {pluginId, fn: listener};
@@ -673,9 +793,11 @@ export class PluginKernel {
           const off = () => set.delete(entry);
           registerEffect(off, `observe:${t}`);
           return off;
-        },
-      });
+        };
+      }
+      ctx.events = Object.freeze(events);
     }
+    registerFlows(this, rec, ctx);
 
     if (granted.has("ui.panel")) {
       ctx.panels = Object.freeze({
@@ -706,7 +828,7 @@ export class PluginKernel {
           }, `service:${name}`);
         },
         get(name) {
-          if (!granted.has("services.consume") && !granted.has("services.provide")) return undefined;
+          if (!granted.has("services.consume") && kernel.services.get(name)?.pluginId !== pluginId) return undefined;
           return kernel.services.get(name)?.impl;
         },
       });
@@ -757,7 +879,7 @@ export class PluginKernel {
         wsApi.readDir = async targetDir => {
           const realTarget = await resolveContainedRealPath(
             targetDir || workspaceRoot,
-            homeRoot,
+            workspaceRoot,
             "禁止读取工作区外的路径，包括指向外部的符号链接",
           );
           const list = await fs.readdir(realTarget, {withFileTypes: true});
@@ -766,13 +888,14 @@ export class PluginKernel {
         wsApi.readText = async (filePath, maxBytes = 128 * 1024) => {
           const realTarget = await resolveContainedRealPath(
             filePath,
-            homeRoot,
+            workspaceRoot,
             "禁止读取工作区外的路径，包括指向外部的符号链接",
           );
           const limit = Math.max(1, Math.min(2 * 1024 * 1024, Number(maxBytes) || 128 * 1024));
-          const fh = await fs.open(realTarget, "r");
+          const fh = await fs.open(realTarget, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
           try {
             const st = await fh.stat();
+            if (!st.isFile() || st.nlink !== 1) throw new Error("只允许读取无硬链接的普通文件");
             const toRead = Math.min(st.size, limit);
             if (toRead <= 0) return "";
             const buf = Buffer.allocUnsafe(toRead);
@@ -799,7 +922,11 @@ export class PluginKernel {
             workspaceRoot,
             "workspace.write 只能写入 ~/workspace 内的真实路径，禁止通过符号链接越界",
           );
-          await fs.writeFile(realTarget, content, "utf8");
+          const st = await fs.lstat(realTarget).catch(err => {
+            if (err.code !== "ENOENT") throw err;
+          });
+          if (st && (!st.isFile() || st.nlink !== 1)) throw new Error("只允许写入无硬链接的普通文件");
+          await atomicWriteTextFile(realTarget, content, {preserveMetadata: false});
           return {ok: true, path: realTarget, bytes: Buffer.byteLength(content, "utf8")};
         };
       }
@@ -812,6 +939,7 @@ export class PluginKernel {
         uiApi.registerSurface = spec => {
           const sid = String(spec?.id || "").trim();
           if (!sid) throw new Error("原生页面 surface.id 不能为空");
+          if (typeof spec?.render !== "function") throw new Error(`原生页面 ${sid} 必须提供 render 函数`);
           const key = `${pluginId}:${sid}`;
           kernel.surfaces.set(key, {
             pluginId,
@@ -875,12 +1003,14 @@ export class PluginKernel {
         register(spec) {
           const driverId = String(spec?.id || "").trim().toLowerCase();
           if (!/^[a-z0-9][a-z0-9._-]{1,47}$/.test(driverId)) throw new Error(`无效 Agent 驱动 ID：${driverId}`);
+          const owner = kernel.drivers.get(driverId)?.pluginId;
+          if (owner && owner !== pluginId) throw new Error(`Agent 驱动 ${driverId} 已由插件 ${owner} 注册`);
           const entry = {
             pluginId,
             id: driverId,
             name: String(spec?.name || driverId).trim(),
             protocol: String(spec?.protocol || (typeof spec?.execute === "function" ? "plugin-driver" : "acp")).trim(),
-            builtin: Boolean(spec?.builtin),
+            builtin: rec.manifest.kind === "core" && Boolean(spec?.builtin),
             description: String(spec?.description || "").trim(),
             executable: typeof spec?.execute === "function",
             execute: typeof spec?.execute === "function" ? spec.execute : null,
@@ -888,7 +1018,7 @@ export class PluginKernel {
           };
           kernel.drivers.set(driverId, entry);
           registerEffect(() => {
-            if (kernel.drivers.get(driverId)?.pluginId === pluginId) kernel.drivers.delete(driverId);
+            if (kernel.drivers.get(driverId) === entry) kernel.drivers.delete(driverId);
           }, `driver:${driverId}`);
         },
         list() {
@@ -936,6 +1066,9 @@ export class PluginKernel {
     const workerObserverOffs = new Map();
     const workerHandle = spawnIsolatedPluginWorker({
       pluginId,
+      executionTier: m.executionTier,
+      pluginRoot: await fs.realpath(rec.dir),
+      onSourceDigest: digest => { rec.sourceDigest = digest; },
       entryUrl: modUrl,
       hostInfo: ctx.host,
       grantedCapabilities: grantedList,
@@ -952,6 +1085,9 @@ export class PluginKernel {
         }
       },
       onHostCall: async (op, payload) => {
+        if (ctx.signal.aborted) throw new Error("插件已停用");
+        if (op === "bridge.call" && ctx.bridge?.call) return await ctx.bridge.call(payload.pluginId, payload.name, payload.data);
+        if (op === "events.publish" && ctx.events?.publish) return await ctx.events.publish(payload.topic, payload.data);
         if (op === "storage.get") return ctx.storage ? await ctx.storage.get(payload.key) : undefined;
         if (op === "storage.set") { if (!ctx.storage) throw new Error("缺少 storage.local 权限"); return await ctx.storage.set(payload.key, payload.value); }
         if (op === "storage.delete") { if (!ctx.storage) throw new Error("缺少 storage.local 权限"); return await ctx.storage.delete(payload.key); }
@@ -972,6 +1108,7 @@ export class PluginKernel {
         }
       },
       onRegister: (kind, spec) => {
+        if (ctx.signal.aborted) return;
         if (kind === "command" && ctx.commands) {
           ctx.commands.register(spec.name, {
             description: spec.description,
@@ -988,7 +1125,7 @@ export class PluginKernel {
         } else if (kind === "surface" && ctx.ui?.registerSurface) {
           ctx.ui.registerSurface({
             id: spec.id, title: spec.title, description: spec.description,
-            render: sCtx => workerHandle.invoke("renderSurface", {surfaceId: spec.id, ctx: sCtx}, 10_000),
+            render: spec.hasRender ? sCtx => workerHandle.invoke("renderSurface", {surfaceId: spec.id, ctx: sCtx}, 10_000) : null,
           });
         } else if (kind === "slot" && ctx.ui?.registerSlot) {
           ctx.ui.registerSlot({
@@ -996,7 +1133,8 @@ export class PluginKernel {
             render: spec.hasRender ? (sCtx => workerHandle.invoke("renderSlot", {slotId: spec.id, ctx: sCtx}, 8_000)) : null,
           });
         } else if (kind === "rpc" && ctx.rpc) {
-          ctx.rpc.register(spec.method, params => workerHandle.invoke("invokeRpc", {method: spec.method, params}, 15_000));
+          ctx.rpc.register(spec.method, spec.hasHandler
+            ? params => workerHandle.invoke("invokeRpc", {method: spec.method, params}, 15_000) : null);
         } else if (kind === "hook" && ctx.hooks) {
           if (spec.stage === "beforePrompt") {
             const off = ctx.hooks.onBeforePrompt(async payload => {
@@ -1011,10 +1149,12 @@ export class PluginKernel {
             });
             workerHookOffs.set(`afterResponse:${spec.hookId}`, off);
           }
-        } else if (kind === "observer" && ctx.events) {
-          const off = ctx.events.observe(spec.topic, ev => {
-            void workerHandle.invoke("dispatchEvent", {observerId: spec.observerId, event: ev}, 3_000).catch(() => {});
-          });
+        } else if (kind === "bridge" && ctx.bridge?.provide) {
+          ctx.bridge.provide(spec.name, spec.hasHandler
+            ? (data, {callerId}) => workerHandle.invoke("bridgeCall", {name: spec.name, data, callerId}, 5_000) : null);
+        } else if (kind === "observer" && ctx.events?.observe) {
+          const off = ctx.events.observe(spec.topic, ev =>
+            workerHandle.invoke("dispatchEvent", {observerId: spec.observerId, event: ev}, 3_000));
           workerObserverOffs.set(spec.observerId, off);
         } else if (kind === "driver" && ctx.drivers) {
           ctx.drivers.register({
@@ -1033,9 +1173,13 @@ export class PluginKernel {
         } else if (kind === "translator" && ctx.providers) {
           ctx.providers.registerTranslator({
             ...spec,
-            toUpstream: (request, context) => workerHandle.invoke("translateRequest", {translatorId: spec.id, request, context}, 5_000),
-            fromUpstream: (response, context) => workerHandle.invoke("translateResponse", {translatorId: spec.id, response, context}, 5_000),
+            toUpstream: spec.hasRequest
+              ? (request, context) => workerHandle.invoke("translateRequest", {translatorId: spec.id, request, context}, 5_000) : null,
+            fromUpstream: spec.hasResponse
+              ? (response, context) => workerHandle.invoke("translateResponse", {translatorId: spec.id, response, context}, 5_000) : null,
           });
+        } else {
+          throw new Error(`当前插件未获授权或不支持此注册类型：${kind}`);
         }
       },
     });
@@ -1096,8 +1240,40 @@ export class PluginKernel {
     return {stageDir, stagedEntry};
   }
 
-  async #activateRecord(rec) {
+  #activateRecord(rec) {
+    return measure(rec, "activate", () => this.#activate(rec));
+  }
+
+  metrics(pluginId) {
+    const rec = this.records.get(pluginId);
+    if (!rec) throw new Error("未找到插件");
+    return {pluginId, status: rec.status, generationId: this.generationId, activationMs: 0, calls: 0,
+      errors: 0, lastMs: 0, maxMs: 0, totalMs: 0, recent: [], ...structuredClone(rec.metrics),
+      recentLogs: rec.logs.slice(-20),
+      rpcMethods: [...this.rpcs].filter(([, entry]) => entry.pluginId === pluginId)
+        .map(([name]) => name.slice(("plugin." + pluginId + ".").length)),
+      endpoints: [...(rec.endpoints?.keys() || [])]};
+  }
+
+  async #activate(rec) {
     const m = rec.manifest;
+    // The settings editor is available even for disabled plugins and in safe mode.
+    try {
+      await this.#loadPluginSettings(rec);
+    } catch {
+      rec.status = "failed";
+      rec.error = "无法读取插件配置，原文件已保留";
+      this.#pushLog(rec, "error", rec.error);
+      return;
+    }
+    if (this.state.safeMode && m.kind !== "core") {
+      rec.status = "safe_mode_skipped";
+      return;
+    }
+    if (!rec.enabled) {
+      rec.status = "disabled";
+      return;
+    }
     const savedGrant = Array.isArray(this.state.grantedCaps[m.id]) ? new Set(this.state.grantedCaps[m.id]) : null;
     const neg = negotiateCapabilities(m, m.kind === "core" ? null : savedGrant);
     rec.grantedCapabilities = neg.granted;
@@ -1114,15 +1290,14 @@ export class PluginKernel {
     rec.abortController = new AbortController();
     rec.effects = [];
     rec.error = null;
-    await this.#loadPluginSettings(rec);
 
     // 注册静态声明的 commands 与 panels（即便插件没有 JS 代码也能作为纯声明式插件工作）
-    for (const cmd of m.contributes.commands) {
+    for (const cmd of neg.granted.includes("commands") ? m.contributes.commands : []) {
       const key = `${m.id}:${cmd.name}`;
       this.commands.set(key, {pluginId: m.id, ...cmd, handler: null});
       rec.effects.push({cleanup: () => this.commands.delete(key), label: `manifest-cmd:${cmd.name}`});
     }
-    for (const p of m.contributes.panels) {
+    for (const p of neg.granted.includes("ui.panel") ? m.contributes.panels : []) {
       const key = `${m.id}:${p.id}`;
       this.panels.set(key, {pluginId: m.id, ...p, render: null});
       rec.effects.push({cleanup: () => this.panels.delete(key), label: `manifest-panel:${p.id}`});
@@ -1135,10 +1310,10 @@ export class PluginKernel {
         const dirReal = await fs.realpath(rec.dir);
         const entryReal = await fs.realpath(entryAbs);
         if (!entryReal.startsWith(dirReal + path.sep)) throw new Error("插件入口符号链接越界，已拒绝加载");
-        if (m.executionTier === "worker-isolated") {
+        if (m.executionTier === "worker-isolated" || m.executionTier === "process-isolated") {
           await this.#activateInWorker(rec, entryReal, neg.granted);
           rec.status = "active";
-          this.#pushLog(rec, "info", `已在隔离线程 ${this.generationId} 中激活`);
+          this.#pushLog(rec, "info", m.executionTier === "process-isolated" ? "已在受限进程中激活" : "已在独立线程中激活");
           return;
         }
         const entryRel = path.relative(dirReal, entryReal);
@@ -1151,8 +1326,8 @@ export class PluginKernel {
         const mod = await withTimeout(import(modUrl), this.activateTimeoutMs, `导入插件 ${m.id}`);
         activateFn = mod.activate || mod.apply || mod.default?.activate || mod.default;
       }
+      const ctx = this.#buildContext(rec, neg.granted);
       if (typeof activateFn === "function") {
-        const ctx = this.#buildContext(rec, neg.granted);
         const ret = await withTimeout(Promise.resolve(activateFn(ctx)), this.activateTimeoutMs, `激活插件 ${m.id}`);
         if (typeof ret === "function") rec.effects.push({cleanup: ret, label: "activate-return"});
       }
@@ -1184,7 +1359,11 @@ export class PluginKernel {
     if (rec.status === "active") rec.status = "disabled";
   }
 
-  async dispose() {
+  dispose() {
+    return this.#mutate(() => this.#dispose());
+  }
+
+  async #dispose() {
     for (const set of this.activeDriverRuns.values()) {
       for (const ac of set) {
         try { ac.abort(new Error("插件内核已关闭")); } catch {}
@@ -1281,14 +1460,26 @@ export class PluginKernel {
     }
   }
 
-  async togglePlugin(pluginId, enabled) {
+  togglePlugin(pluginId, enabled) {
+    return this.#mutate(() => this.#togglePlugin(pluginId, enabled));
+  }
+
+  async #togglePlugin(pluginId, enabled) {
     const rec = this.records.get(pluginId);
     if (!rec) throw new Error(`未找到插件：${pluginId}`);
     if (rec.manifest.kind === "core") throw new Error("核心内核插件不可停用");
     const want = Boolean(enabled);
-    rec.enabled = want;
+    if (want && rec.status === "invalid") throw new Error(rec.error || "插件清单无效");
+    const previous = this.state.enabled[pluginId];
     this.state.enabled[pluginId] = want;
-    await this.saveState();
+    try { await this.saveState(); }
+    catch (error) {
+      if (previous === undefined) delete this.state.enabled[pluginId];
+      else this.state.enabled[pluginId] = previous;
+      throw error;
+    }
+    rec.enabled = want;
+    this.#advanceGeneration();
     if (want) {
       if (this.state.safeMode) {
         rec.status = "safe_mode_skipped";
@@ -1305,58 +1496,118 @@ export class PluginKernel {
     return this.snapshot();
   }
 
-  async updateSettings(pluginId, nextSettings) {
+  updateSettings(pluginId, nextSettings, expectedGenerationId) {
+    return this.#mutate(() => {
+      if (expectedGenerationId !== undefined && expectedGenerationId !== this.generationId) {
+        throw new Error("插件已变化，请重新打开配置");
+      }
+      return this.#updateSettings(pluginId, nextSettings);
+    });
+  }
+
+  async #updateSettings(pluginId, nextSettings) {
     const rec = this.records.get(pluginId);
     if (!rec) throw new Error(`未找到插件：${pluginId}`);
     if (!nextSettings || typeof nextSettings !== "object" || Array.isArray(nextSettings)) {
       throw new Error("插件配置必须是 JSON 对象");
     }
-    const merged = {...defaultSettingsFromSchema(rec.manifest.settingsSchema), ...nextSettings};
+    // Native forms send only the visible fields. Preserve values owned by other plugin versions.
+    const merged = {...rec.settings, ...nextSettings};
     await writeJsonAtomic(path.join(this.configRoot, `${pluginId}.json`), merged);
     rec.settings = merged;
+    const warn = err => this.#pushLog(rec, "warn", `配置变更回调异常：${err?.message || err}`);
     for (const fn of [...rec.settingsListeners]) {
-      try { fn({...merged}); } catch (err) { this.#pushLog(rec, "warn", `配置变更回调异常：${err?.message || err}`); }
+      try { Promise.resolve(fn({...merged})).catch(warn); }
+      catch (err) { warn(err); }
     }
     return {ok: true, settings: merged};
   }
 
-  async updateGrants(pluginId, grantedCapabilities) {
+  updateGrants(pluginId, grantedCapabilities, expectedGenerationId) {
+    return this.#mutate(() => {
+      if (expectedGenerationId !== undefined && expectedGenerationId !== this.generationId) {
+        throw new Error("插件已变化，请重新打开权限设置");
+      }
+      return this.#updateGrants(pluginId, grantedCapabilities);
+    });
+  }
+
+  async #updateGrants(pluginId, grantedCapabilities) {
     const rec = this.records.get(pluginId);
     if (!rec) throw new Error(`未找到插件：${pluginId}`);
     if (rec.manifest.kind === "core") throw new Error("核心内核插件无需修改授权");
-    this.state.grantedCaps[pluginId] = [...new Set([...ALWAYS_GRANTED_CAPABILITIES, ...(grantedCapabilities || []).map(String)])];
-    await this.saveState();
+    if (!Array.isArray(grantedCapabilities) || grantedCapabilities.some(cap => typeof cap !== "string")) {
+      throw new Error("插件授权必须为能力名称列表");
+    }
+    const previous = this.state.grantedCaps[pluginId];
+    this.state.grantedCaps[pluginId] = negotiateCapabilities(rec.manifest, new Set(grantedCapabilities)).granted;
+    try { await this.saveState(); }
+    catch (error) {
+      if (previous === undefined) delete this.state.grantedCaps[pluginId];
+      else this.state.grantedCaps[pluginId] = previous;
+      throw error;
+    }
+    this.#advanceGeneration();
     if (rec.enabled && !this.state.safeMode) {
       await this.deactivate(pluginId);
       await this.#activateRecord(rec);
     }
+    this.onNotify("plugins/changed", {generationId: this.generationId, pluginId, status: rec.status});
     return this.snapshot();
   }
 
-  async setSafeMode(enabled) {
+  setSafeMode(enabled) {
+    return this.#mutate(() => this.#setSafeMode(enabled));
+  }
+
+  async #setSafeMode(enabled) {
+    const previous = this.state.safeMode;
     this.state.safeMode = Boolean(enabled);
-    await this.saveState();
-    const snap = await this.boot();
+    try { await this.saveState(); }
+    catch (error) { this.state.safeMode = previous; throw error; }
+    const snap = await this.#boot();
     this.onNotify("plugins/changed", {generationId: this.generationId, generationSeq: this.generationSeq, safeMode: this.state.safeMode});
     return snap;
   }
 
-  async rollbackLastKnownGood() {
+  rollbackLastKnownGood() {
+    return this.#mutate(() => this.#rollbackLastKnownGood());
+  }
+
+  async #rollbackLastKnownGood() {
     const lkg = await readJsonSafe(this.lkgFile, null);
-    if (!lkg) throw new Error("暂无可回滚的 Last-Known-Good 插件快照");
-    this.state = {
-      safeMode: false,
-      enabled: lkg.enabled && typeof lkg.enabled === "object" ? {...lkg.enabled} : {},
-      grantedCaps: lkg.grantedCaps && typeof lkg.grantedCaps === "object" ? {...lkg.grantedCaps} : {},
-      updatedAt: Date.now(),
-    };
-    await this.saveState();
-    const snap = await this.boot();
+    if (!validPluginState(lkg)) throw new Error("没有可恢复的有效插件状态");
+    const previous = this.state;
+    this.state = {safeMode: false, enabled: {...lkg.enabled}, grantedCaps: {...lkg.grantedCaps}, updatedAt: Date.now()};
+    try { await this.saveState(); }
+    catch (error) { this.state = previous; throw error; }
+    const snap = await this.#boot();
     this.onNotify("plugins/changed", {generationId: this.generationId, generationSeq: this.generationSeq, rolledBack: true});
     return snap;
   }
 
-  async runCommand({pluginId, command, args = "", cwd = null, sessionId = null}) {
+  async #withLivePlugin({pluginId, expectedGenerationId}, operation, work) {
+    const id = String(pluginId || "").trim();
+    const original = this.records.get(id);
+    const check = () => {
+      if ((expectedGenerationId !== undefined && expectedGenerationId !== this.generationId) ||
+          !original || original !== this.records.get(id) || original.status !== "active") {
+        throw new Error("插件已变化或未运行，请重新打开页面");
+      }
+    };
+    check();
+    return measure(original, operation, async () => {
+      const result = await work();
+      check();
+      return result;
+    });
+  }
+
+  runCommand(input) {
+    return this.#withLivePlugin(input, "runCommand", () => this.#runCommand(input));
+  }
+
+  async #runCommand({pluginId, command, args = "", cwd = null, sessionId = null}) {
     const key = `${pluginId}:${String(command || "").replace(/^\/+/, "")}`;
     const entry = this.commands.get(key);
     if (!entry) throw new Error(`未找到插件命令：${key}`);
@@ -1373,7 +1624,11 @@ export class PluginKernel {
     return {kind: "notice", message: `命令 /${entry.name} 已执行`};
   }
 
-  async renderPanel({pluginId, panelId, cwd = null}) {
+  renderPanel(input) {
+    return this.#withLivePlugin(input, "renderPanel", () => this.#renderPanel(input));
+  }
+
+  async #renderPanel({pluginId, panelId, cwd = null}) {
     const key = `${pluginId}:${panelId}`;
     const panel = this.panels.get(key);
     if (!panel) throw new Error(`未找到插件面板：${key}`);
@@ -1398,24 +1653,53 @@ export class PluginKernel {
     throw new Error("面板未提供渲染器或静态 HTML");
   }
 
+  // IDs and method names can both contain dots. Verify the actual registration, not a string prefix.
+  async invokeOwnedRpc({pluginId, method, params, expectedGenerationId}) {
+    const full = "plugin." + pluginId + "." + method;
+    const entry = this.rpcs.get(full);
+    const check = () => {
+      if (!expectedGenerationId || expectedGenerationId !== this.generationId) {
+        throw new Error("插件已变化，请重新打开页面");
+      }
+      const rec = this.records.get(pluginId);
+      if (!entry || entry.pluginId !== pluginId || this.rpcs.get(full) !== entry ||
+          rec?.status !== "active" || !rec.grantedCapabilities.includes("rpc")) {
+        throw new Error("当前插件未注册此 RPC");
+      }
+    };
+    check();
+    const hit = await this.invokeRpc(full, params);
+    check();
+    return hit.result;
+  }
+
   async invokeRpc(method, params) {
     const entry = this.rpcs.get(method);
     if (!entry) return {handled: false};
-    const result = await withTimeout(Promise.resolve(entry.handler(params || {})), 20_000, `调用插件 RPC ${method}`);
+    const result = await measure(this.records.get(entry.pluginId), "rpc", () =>
+      withTimeout(Promise.resolve(entry.handler(params || {})), 20_000, `调用插件 RPC ${method}`));
     return {handled: true, result};
   }
 
-  async createLocalPlugin({id, name, description = "", executionTier = "worker-isolated", template = "basic"}) {
+  createLocalPlugin(params) {
+    return this.#mutate(() => this.#createLocalPlugin(params));
+  }
+
+  async #createLocalPlugin({id, name, description = "", executionTier = "worker-isolated", template = "basic"}) {
     const cleanId = String(id || "").trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
     if (!PLUGIN_ID_RE.test(cleanId)) throw new Error("插件 ID 必须为 2 至 64 个字符，仅限小写字母、数字、点、短横线和下划线");
     if (this.records.has(cleanId)) throw new Error(`插件 ID 已存在：${cleanId}`);
     const cleanName = String(name || cleanId).trim().slice(0, 60);
-    const tier = executionTier === "trusted-in-process" ? "trusted-in-process" : "worker-isolated";
-    const tpl = ["basic", "sdui", "hook", "translator"].includes(template) ? template : "basic";
+    if (!["trusted-in-process", "worker-isolated", "process-isolated"].includes(executionTier)) throw new Error("不支持的运行方式");
+    const tier = template === "bot" ? "process-isolated" : executionTier;
+    if (!["basic", "sdui", "hook", "translator", "bot", "flow"].includes(template)) throw new Error("不支持的插件模板");
+    const tpl = template;
     const dir = path.join(this.pluginsRoot, cleanId);
-    await fs.mkdir(dir, {recursive: true});
+    if (await fs.lstat(dir).catch(err => { if (err.code !== "ENOENT") throw err; })) {
+      throw new Error(`插件目录已存在：${cleanId}`);
+    }
 
-    const cmdName = cleanId.split(".").pop().replace(/[^a-z0-9_-]/g, "").slice(0, 24) || "hello";
+    const cmdName = cleanId.split(".").pop().replace(/[^a-z0-9_-]/g, "").replace(/^[^a-z0-9]+/, "").slice(0, 24) || "hello";
     let capabilities = {
       required: ["commands", "settings.schema", "ui.panel", "storage.local"],
       optional: ["events.observe"],
@@ -1430,7 +1714,45 @@ export class PluginKernel {
     };
     let entryCode = "";
 
-    if (tpl === "sdui") {
+    let connections = {};
+    if (tpl === "bot") {
+      capabilities = {required: ["agent.driver", "bot.driver"], optional: []};
+      settingsSchema = {};
+      const driverId = "bot-" + cleanId.replace(/\.{2,}/g, "-").slice(0, 34) + "-" + createHash("sha256").update(cleanId).digest("hex").slice(0, 8);
+      entryCode = [
+        "export function activate(ctx) {",
+        "  ctx.drivers.register({",
+        "    id: " + JSON.stringify(driverId) + ", name: " + JSON.stringify(cleanName) + ",",
+        '    listModels: () => [{id: "stats", label: "文本统计"}, {id: "tasks", label: "提取待办"}],',
+        "    execute({prompt, model}) {",
+        "      const lines = prompt.split(/\\r?\\n/).map(s => s.trim()).filter(Boolean);",
+        '      if (model === "tasks") {',
+        '        const tasks = lines.filter(s => /^(?:[-*] +\\[ \\]|待办[：:]|TODO\\b)/i.test(s));',
+        '        return [...new Set(tasks)].join("\\n") || "未找到待办项";',
+        "      }",
+        '      return "共 " + lines.length + " 行非空文本，" + Array.from(prompt).length + " 个字符";',
+        "    },",
+        "  });",
+        "}",
+        "",
+      ].join("\n");
+    } else if (tpl === "flow") {
+      capabilities = {required: ["commands", "events.observe", "bridge.call", "bridge.provide"], optional: []};
+      connections = {bridgeTargets: [cleanId], bridgeClients: [cleanId],
+        flows: [{when: "session.completed", steps: [{pluginId: cleanId, name: "count"}]}]};
+      settingsSchema = {};
+      entryCode = [
+        "export function activate(ctx) {",
+        "  let count = 0;",
+        '  ctx.bridge.provide("count", () => ++count);',
+        "  ctx.commands.register(" + JSON.stringify(cmdName) + ", {",
+        '    description: "本次启动后完成的会话回合数",',
+        '    handler: () => ({kind: "notice", message: "已完成 " + count + " 个回合"}),',
+        "  });",
+        "}",
+        "",
+      ].join("\n");
+    } else if (tpl === "sdui") {
       capabilities = {required: ["ui.sdui", "ui.slot", "rpc", "storage.local"], optional: ["settings.schema"]};
       settingsSchema = {
         type: "object",
@@ -1561,19 +1883,23 @@ export class PluginKernel {
       description: String(description || "本地 PurrCat 扩展插件").trim(),
       kind: "local",
       executionTier: tier,
+      ...connections,
       entrypoint: "index.mjs",
       capabilities,
       settingsSchema,
     };
 
-    await writeJsonAtomic(path.join(dir, MANIFEST_FILENAME), manifest, 0o644);
-    await fs.writeFile(path.join(dir, "index.mjs"), entryCode, {encoding: "utf8", mode: 0o644});
-    this.state.enabled[cleanId] = true;
-    await this.saveState();
-    return await this.boot();
+    const initialGrants = tier === "process-isolated"
+      ? [...new Set([...(capabilities.required || []), ...(capabilities.optional || [])])]
+      : undefined;
+    return this.#installPluginBundle({manifest, files: {"index.mjs": entryCode}, grantedCapabilities: initialGrants});
   }
 
-  async removeLocalPlugin(pluginId) {
+  removeLocalPlugin(pluginId) {
+    return this.#mutate(() => this.#removeLocalPlugin(pluginId));
+  }
+
+  async #removeLocalPlugin(pluginId) {
     const cleanId = String(pluginId || "").trim();
     if (!PLUGIN_ID_RE.test(cleanId)) throw new Error(`无效插件 ID：${pluginId}`);
     const rec = this.records.get(cleanId);
@@ -1595,62 +1921,96 @@ export class PluginKernel {
     delete this.state.enabled[cleanId];
     delete this.state.grantedCaps[cleanId];
     await this.saveState();
-    const snap = await this.boot();
-    this.onNotify("plugins/changed", {generationId: this.generationId, generationSeq: this.generationSeq, pluginId: cleanId, removed: true});
-    return snap;
+    this.snapshotCounts.delete(cleanId);
+    await this.reloadPlugin(cleanId, IN_MUTATION);
+    return this.snapshot();
   }
 
-  /** 导入本地/JSON Host 插件包（静态清单 + 恶意代码安全门禁 + 防路径穿越写入 + 热激活）。 */
-  async installPluginBundle({manifest: rawManifest, files = {}}) {
-    const checked = validatePluginManifest({...rawManifest, kind: "local"}, {allowCore: false});
-    if (!checked.ok) throw new Error(`插件清单校验失败：${checked.errors.join("; ")}`);
+  #capabilityState(manifest) {
+    const saved = this.state.grantedCaps[manifest.id];
+    const grant = negotiateCapabilities(manifest,
+      manifest.kind !== "core" && Array.isArray(saved) ? new Set(saved) : null);
+    return {
+      configuredCapabilities: grant.granted,
+      unsupportedCapabilities: [
+        ...grant.missingRequired,
+        ...grant.degradedOptional.filter(c => c.reason === "unsupported").map(c => c.capability),
+      ],
+    };
+  }
+
+  // Report only normalized metadata. Never echo sources, settings or logs to the review sheet.
+  previewPluginBundle({manifest, files = {}}) {
+    return this.#mutate(async () => {
+      const checked = await this.validatePluginCandidate({manifest, files});
+      if (!checked.ok) throw new Error(checked.errors.join("\n"));
+      const m = checked.normalizedManifest;
+      const current = this.records.get(m.id);
+      if (this.builtinMap.has(m.id) || current?.manifest.kind === "builtin") throw new Error("不能替换内置插件");
+      const caps = negotiateCapabilities(m);
+      if (!caps.compatible) throw new Error(`不支持必需能力 ${caps.missingRequired.join("、")}`);
+      const {id, name, version, description, author, executionTier, capabilities, entrypoint} = m;
+      return {
+        manifest: {id, name, version, description, author, executionTier, capabilities, entrypoint,
+          bridgeTargets: m.bridgeTargets, bridgeClients: m.bridgeClients, flows: m.flows},
+        previous: current ? {
+          version: current.manifest.version, enabled: current.enabled,
+          ...this.#capabilityState(current.manifest),
+        } : null,
+        expectedGenerationId: this.generationId,
+        safeMode: this.state.safeMode,
+        unsupportedCapabilities: caps.degradedOptional.map(c => c.capability),
+        warnings: checked.warnings,
+        fileCount: Object.keys(checked.cleanFiles).length,
+      };
+    });
+  }
+
+  /** Android imports and local templates use the same preflight, staged swap and recovery as source updates. */
+  installPluginBundle(params) {
+    return this.#mutate(() => this.#installPluginBundle(params));
+  }
+
+  async #installPluginBundle({manifest, files = {}, grantedCapabilities, expectedGenerationId}) {
+    if (expectedGenerationId !== undefined && expectedGenerationId !== this.generationId) {
+      throw new Error("插件已变化，请重新预览并确认安装");
+    }
+    const checked = validatePluginManifest(manifest, {allowCore: false});
+    if (!checked.ok) throw new Error(`插件清单校验失败：${checked.errors.join("；")}`);
     const m = checked.manifest;
-    if (this.records.get(m.id)?.manifest?.kind === "core" || this.records.get(m.id)?.manifest?.kind === "builtin") {
+    if (this.builtinMap.has(m.id) || this.records.get(m.id)?.manifest?.kind === "builtin") {
       throw new Error(`禁止覆盖核心或内置插件：${m.id}`);
     }
-    const sec = scanStaticSecurity({id: m.id, kind: "host_plugin", name: m.name, version: m.version, payload: {manifest: m, files}});
-    const blockers = (sec.findings || []).filter(f => f.severity === "critical" || f.severity === "high");
-    if (blockers.length > 0) {
-      throw new Error(`静态安全检查未通过 · ${blockers.map(b => `${b.ruleId}: ${b.title}`).join("; ")}`);
+    if (grantedCapabilities !== undefined &&
+        (!Array.isArray(grantedCapabilities) || grantedCapabilities.some(cap => typeof cap !== "string"))) {
+      throw new Error("插件授权必须为能力名称列表");
     }
-    const dir = path.join(this.pluginsRoot, m.id);
-    await fs.rm(dir, {recursive: true, force: true});
-    await fs.mkdir(dir, {recursive: true});
-    await writeJsonAtomic(path.join(dir, MANIFEST_FILENAME), {...rawManifest, id: m.id, kind: "local"}, 0o644);
-    for (const [relRaw, content] of Object.entries(files || {})) {
-      const rel = String(relRaw || "").replace(/\\/g, "/").replace(/^\/+/, "");
-      if (!rel || rel.split("/").includes("..") || rel === MANIFEST_FILENAME) continue;
-      const abs = path.resolve(dir, rel);
-      if (!abs.startsWith(path.resolve(dir) + path.sep)) throw new Error(`插件文件越界：${rel}`);
-      await fs.mkdir(path.dirname(abs), {recursive: true});
-      await fs.writeFile(abs, String(content ?? ""), {encoding: "utf8", mode: 0o644});
+    const requested = grantedCapabilities ?? this.state.grantedCaps[m.id];
+    const grants = negotiateCapabilities(m, Array.isArray(requested) ? new Set(requested) : null);
+    if (!grants.compatible) {
+      throw new Error(`缺少必需能力：${[...grants.missingRequired, ...grants.deniedRequired].join("、")}`);
     }
-    this.state.enabled[m.id] = true;
-    await this.saveState();
-    return await this.boot();
+    const result = await this.#applyPluginSourceUpdate({pluginId: m.id, manifest, files, note: "导入前自动快照"},
+      grantedCapabilities === undefined ? undefined : grants.granted);
+    if (!result.ok) {
+      const prefix = result.validation?.errors.some(e => e.startsWith("[安全拦截:")) ? "静态安全检查未通过 · " : "";
+      const recovery = result.rollbackError ? "。恢复失败，" + result.rollbackError : "";
+      throw new Error(prefix + result.error + recovery);
+    }
+    return result.snapshot;
   }
 
   /** 将已安装的本地/社区 Host 插件导出为标准可上传分享包（用于提交至共享资源仓库 AI 审查）。 */
-  async exportPluginBundle(pluginId) {
+  exportPluginBundle(pluginId) {
+    return this.#mutate(() => this.#exportPluginBundle(pluginId));
+  }
+
+  async #exportPluginBundle(pluginId) {
     const rec = this.records.get(pluginId);
     if (!rec || !rec.dir) throw new Error(`未找到可导出的本地插件：${pluginId}`);
     const manifest = JSON.parse(await fs.readFile(path.join(rec.dir, MANIFEST_FILENAME), "utf8"));
-    const files = {};
-    async function walk(curDir, prefix = "") {
-      const entries = await fs.readdir(curDir, {withFileTypes: true});
-      for (const e of entries) {
-        const rel = prefix ? `${prefix}/${e.name}` : e.name;
-        const abs = path.join(curDir, e.name);
-        if (e.isDirectory()) {
-          if (e.name === "node_modules" || e.name.startsWith(".")) continue;
-          await walk(abs, rel);
-        } else if (e.isFile() && rel !== MANIFEST_FILENAME) {
-          const text = await fs.readFile(abs, "utf8");
-          if (Buffer.byteLength(text, "utf8") <= 128 * 1024) files[rel] = text;
-        }
-      }
-    }
-    await walk(rec.dir);
+    const files = await this.#readDirFiles(rec.dir);
+    if (Buffer.byteLength(JSON.stringify({manifest, files})) > 7 * 1024 * 1024) throw new Error("插件包不能超过 7 MB");
     return {
       id: rec.manifest.id,
       kind: "host_plugin",
@@ -1674,18 +2034,24 @@ export class PluginKernel {
 
   async #readDirFiles(dir) {
     const files = {};
+    let count = 0;
     async function walk(cur, prefix = "") {
-      const entries = await fs.readdir(cur, {withFileTypes: true}).catch(() => []);
+      const entries = await fs.readdir(cur, {withFileTypes: true});
       for (const e of entries) {
-        const rel = prefix ? `${prefix}/${e.name}` : e.name;
+        const rel = prefix ? prefix + "/" + e.name : e.name;
+        if (rel === MANIFEST_FILENAME || rel === "package-lock.json" || e.name === "node_modules" || e.name === ".git") continue;
         const abs = path.join(cur, e.name);
         if (e.isDirectory()) {
-          if (e.name === "node_modules" || e.name.startsWith(".")) continue;
           await walk(abs, rel);
-        } else if (e.isFile() && rel !== MANIFEST_FILENAME) {
-          const buf = await fs.readFile(abs);
-          if (buf.length <= 256 * 1024) files[rel] = buf.toString("utf8");
+          continue;
         }
+        if (!e.isFile()) throw new Error("无法备份非普通文件 " + rel);
+        if (++count > 32) throw new Error("插件最多包含 32 个文件");
+        if ((await fs.stat(abs)).size > 256 * 1024) throw new Error("文件超过 256 KB 上限 " + rel);
+        const buf = await fs.readFile(abs);
+        if (!isUtf8(buf)) throw new Error("仅支持 UTF-8 文本文件 " + rel);
+        if (rel === "__proto__") throw new Error("非法文件名 " + rel);
+        files[rel] = buf.toString("utf8");
       }
     }
     await walk(dir);
@@ -1693,7 +2059,14 @@ export class PluginKernel {
   }
 
   /** 读取磁盘插件完整 Manifest 与全部源码文件，供 Agent 检查与增量升级。 */
-  async readPluginSource(pluginId) {
+  readPluginSource(pluginId, expectedGenerationId) {
+    return this.#mutate(async () => {
+      if (expectedGenerationId !== undefined && expectedGenerationId !== this.generationId) throw new Error("插件已变化，请重新载入源码");
+      return {...await this.#readPluginSource(pluginId), generationId: this.generationId};
+    });
+  }
+
+  async #readPluginSource(pluginId) {
     const cleanId = String(pluginId || "").trim();
     const rec = this.records.get(cleanId);
     if (!rec) throw new Error(`未找到插件：${cleanId}`);
@@ -1763,16 +2136,15 @@ export class PluginKernel {
     const dir = path.join(this.pluginsRoot, cleanId);
     const exists = await fs.stat(dir).then(s => s.isDirectory()).catch(() => false);
     if (!exists) return null;
-    const manifestRaw = await readJsonSafe(path.join(dir, MANIFEST_FILENAME), null);
+    const manifestRaw = JSON.parse(await fs.readFile(path.join(dir, MANIFEST_FILENAME), "utf8"));
+    if (!manifestRaw || manifestRaw.id !== cleanId) throw new Error("无法备份插件清单 " + cleanId);
     const files = await this.#readDirFiles(dir);
     const createdAt = Date.now();
     const snapId = `${createdAt}-${randomUUID().slice(0, 6)}`;
     const snapDir = path.join(this.snapshotsRoot, cleanId, snapId);
     const filesDir = path.join(snapDir, "files");
     await fs.mkdir(filesDir, {recursive: true});
-    if (manifestRaw) {
-      await writeJsonAtomic(path.join(filesDir, MANIFEST_FILENAME), manifestRaw, 0o644);
-    }
+    await writeJsonAtomic(path.join(filesDir, MANIFEST_FILENAME), manifestRaw, 0o644);
     for (const [rel, content] of Object.entries(files)) {
       const abs = path.resolve(filesDir, rel);
       if (!abs.startsWith(path.resolve(filesDir) + path.sep)) continue;
@@ -1785,7 +2157,7 @@ export class PluginKernel {
       version: String(manifestRaw?.version || "0.0.0"),
       createdAt,
       note: String(note || "自动快照").slice(0, 140),
-      fileCount: Object.keys(files).length + (manifestRaw ? 1 : 0),
+      fileCount: Object.keys(files).length + 1,
     }, 0o644);
 
     // 清理超量旧快照，保留最近 10 份
@@ -1824,8 +2196,12 @@ export class PluginKernel {
 
     const cleanFiles = {};
     for (const [rawRel, rawContent] of fileEntries) {
-      const rel = String(rawRel || "").replace(/\\/g, "/").replace(/^\/+/, "");
-      if (!rel || rel.split("/").includes("..") || rel === MANIFEST_FILENAME) {
+      const input = String(rawRel || "").replace(/\\/g, "/");
+      const rel = path.posix.normalize(input);
+      if (!input || path.win32.isAbsolute(input) || input.split("/").includes("..") ||
+          rel === "." || rel.endsWith("/") || rel === "__proto__" || rel === "package-lock.json" ||
+          rel.split("/").some(part => part === "node_modules" || part === ".git") ||
+          rel.toLowerCase() === MANIFEST_FILENAME || Object.hasOwn(cleanFiles, rel)) {
         errors.push(`非法文件路径：${rawRel}`);
         continue;
       }
@@ -1837,7 +2213,7 @@ export class PluginKernel {
       cleanFiles[rel] = text;
     }
 
-    if (mCheck.manifest?.entrypoint && !Object.prototype.hasOwnProperty.call(cleanFiles, mCheck.manifest.entrypoint)) {
+    if (mCheck.manifest?.entrypoint && !Object.hasOwn(cleanFiles, path.posix.normalize(mCheck.manifest.entrypoint))) {
       errors.push(`缺少声明的入口文件：${mCheck.manifest.entrypoint}`);
     }
 
@@ -1849,7 +2225,7 @@ export class PluginKernel {
       version: String(effectiveRaw.version || "1.0.0"),
       description: String(effectiveRaw.description || ""),
       payload: {manifest: effectiveRaw, files: cleanFiles},
-    });
+    }, {maxBytes: 7 * 1024 * 1024});
     for (const f of sec.findings || []) {
       if (f.severity === "critical" || f.severity === "high") {
         errors.push(`[安全拦截:${f.ruleId}] ${f.title} · ${f.location}`);
@@ -1892,66 +2268,48 @@ export class PluginKernel {
   }
 
   /** 单插件增量热重载：仅反激活并重新导入目标插件，不干扰其他正常插件与运行中会话。 */
-  async reloadPlugin(pluginId) {
+  reloadPlugin(pluginId, context) {
+    return context === IN_MUTATION ? this.#reloadPlugin(pluginId) : this.#mutate(() => this.#reloadPlugin(pluginId));
+  }
+
+  async #reloadPlugin(pluginId) {
     const cleanId = String(pluginId || "").trim();
     if (!PLUGIN_ID_RE.test(cleanId)) throw new Error(`无效插件 ID：${pluginId}`);
     const existing = this.records.get(cleanId);
-    if (existing?.manifest?.kind === "core") throw new Error("核心内核插件不可单独热重载");
-
-    await this.loadState();
-    this.generationSeq += 1;
-    this.generationId = `gen-${this.generationSeq}-${randomUUID().slice(0, 8)}`;
-
-    if (existing) await this.#runEffects(existing);
-
-    const diskDir = path.join(this.pluginsRoot, cleanId);
-    const manifestPath = path.join(diskDir, MANIFEST_FILENAME);
-    const hasDisk = await fs.stat(manifestPath).then(s => s.isFile()).catch(() => false);
     const builtinEntry = this.builtinMap.get(cleanId);
-
+    if (builtinEntry?.manifest.kind === "core" || existing?.manifest?.kind === "core") {
+      throw new Error("核心内核插件不可单独热重载");
+    }
+    // Parse before tearing down the running instance. A malformed on-disk edit must not
+    // leave an apparently active plugin with an empty registration table.
+    const diskDir = path.join(this.pluginsRoot, cleanId);
+    const raw = await readJsonSafe(path.join(diskDir, MANIFEST_FILENAME), undefined);
+    if (!this.stateError) await this.loadState();
     let rec;
-    if (hasDisk) {
-      const raw = JSON.parse(await fs.readFile(manifestPath, "utf8"));
+    if (raw !== undefined) {
       const checked = validatePluginManifest(raw, {allowCore: false});
-      if (!checked.ok) {
-        rec = {
-          manifest: {
-            id: cleanId, name: cleanId, version: "0.0.0", description: "", kind: "local",
-            executionTier: "trusted-in-process", capabilities: {required: [], optional: []},
-            settingsSchema: null, contributes: {commands: [], panels: []},
-          },
-          dir: diskDir, enabled: false, overriddenBuiltin: Boolean(builtinEntry),
-          status: "invalid", error: checked.errors.join("; "),
-          grantedCapabilities: [], degradedOptional: [], logs: [], effects: [], settings: {},
-          settingsListeners: new Set(), abortController: null,
-        };
-      } else {
-        const enabled = this.state.enabled[cleanId] ?? true;
-        rec = this.#createRecord(checked.manifest, {
-          dir: diskDir, activate: null, enabled, overriddenBuiltin: Boolean(builtinEntry),
-        });
-      }
+      if (!checked.ok) throw new Error(`插件清单校验失败：${checked.errors.join("；")}`);
+      if (checked.manifest.id !== cleanId) throw new Error("清单中的插件 ID 与当前插件不一致");
+      rec = this.#createRecord(checked.manifest, {
+        dir: diskDir, activate: null, enabled: this.state.enabled[cleanId] ?? true, overriddenBuiltin: Boolean(builtinEntry),
+      });
     } else if (builtinEntry) {
       const enabled = this.state.enabled[cleanId] ?? true;
       rec = this.#createRecord(builtinEntry.manifest, {
         dir: null, activate: builtinEntry.activate, enabled, overriddenBuiltin: false,
       });
-    } else {
+    }
+
+    this.#advanceGeneration();
+    if (existing) await this.#runEffects(existing);
+    if (!rec) {
       this.records.delete(cleanId);
       this.onNotify("plugins/changed", {generationId: this.generationId, generationSeq: this.generationSeq, pluginId: cleanId, removed: true});
       return {plugin: null, generationId: this.generationId, generationSeq: this.generationSeq};
     }
 
     this.records.set(cleanId, rec);
-    if (rec.status !== "invalid") {
-      if (this.state.safeMode) {
-        rec.status = "safe_mode_skipped";
-      } else if (rec.enabled) {
-        await this.#activateRecord(rec);
-      } else {
-        rec.status = "disabled";
-      }
-    }
+    await this.#activateRecord(rec);
     await this.listSourceSnapshots(cleanId).catch(() => {});
     if (!this.state.safeMode && rec.status === "active") {
       await this.commitLastKnownGood().catch(() => {});
@@ -1978,6 +2336,8 @@ export class PluginKernel {
         await fs.rename(dir, backupDir);
         movedOldToBackup = true;
       }
+      // A null stage selects the packaged builtin. Keep the old directory until it starts.
+      if (stageDir === null) return {backupDir, movedIntoDir};
       await fs.rename(stageDir, dir);
       movedStageToDir = true;
       if (backupDir) {
@@ -2005,7 +2365,7 @@ export class PluginKernel {
       if (movedOldToBackup) {
         await fs.rename(backupDir, dir).catch(e => restoreErrors.push(`恢复备份目录失败：${e?.message || e}`));
       }
-      await fs.rm(stageDir, {recursive: true, force: true}).catch(() => {});
+      if (stageDir !== null) await fs.rm(stageDir, {recursive: true, force: true}).catch(() => {});
       const err = new Error(swapErr?.message || String(swapErr));
       err.rollbackSucceeded = restoreErrors.length === 0;
       err.rollbackError = restoreErrors.length ? restoreErrors.join("；") : null;
@@ -2013,14 +2373,17 @@ export class PluginKernel {
     }
   }
 
-  async #activateStagedPlugin(id, dir, stageDir, options, enable) {
+  async #activateStagedPlugin(id, dir, stageDir, options, persistState, grants) {
     const previousEnabled = this.state.enabled[id];
+    const previousGrants = this.state.grantedCaps[id];
+    const previousStatus = this.records.get(id)?.status;
     const expectedStatus = enabled => this.state.safeMode ? "safe_mode_skipped" : enabled ? "active" : "disabled";
-    const reloadChecked = async (enabled, present = true) => {
-      const result = await this.reloadPlugin(id);
+    const reloadChecked = async (enabled, present = true, allowStatus = null) => {
+      const result = await this.reloadPlugin(id, IN_MUTATION);
       const expected = present ? expectedStatus(enabled) : undefined;
-      if (result.plugin?.status !== expected) {
-        const error = new Error(result.plugin?.error || "插件状态异常：" + (result.plugin?.status ?? "missing"));
+      const actual = result.plugin?.status;
+      if (actual !== expected && (!allowStatus || actual !== allowStatus)) {
+        const error = new Error(result.plugin?.error || "插件状态异常：" + (actual ?? "missing"));
         error.logs = result.plugin?.recentLogs || [];
         throw error;
       }
@@ -2030,11 +2393,13 @@ export class PluginKernel {
     let swap;
     try {
       swap = await this.#atomicSwapPluginDir(dir, stageDir, options);
-      if (enable) {
-        this.state.enabled[id] = true;
+      if (persistState) {
+        this.state.enabled[id] = previousEnabled ?? true;
+        if (grants !== undefined) this.state.grantedCaps[id] = grants;
         await this.saveState();
       }
-      const result = await reloadChecked(enable || (previousEnabled ?? true));
+      const allowSameIncompatible = grants === undefined && previousStatus === "incompatible" ? "incompatible" : null;
+      const result = await reloadChecked(previousEnabled ?? true, true, allowSameIncompatible);
       if (swap.backupDir) await fs.rm(swap.backupDir, {recursive: true, force: true}).catch(() => {});
       return {ok: true, rolledBack: false, ...result,
         ...(result.plugin.status === "safe_mode_skipped" ? {safeModeSkipped: true} : {})};
@@ -2044,19 +2409,22 @@ export class PluginKernel {
       let directoryRestored = false;
       try {
         for (const name of swap.movedIntoDir) await fs.rename(path.join(dir, name), path.join(swap.backupDir, name));
-        await fs.rename(dir, stageDir);
+        if (stageDir !== null) await fs.rename(dir, stageDir);
         if (swap.backupDir) await fs.rename(swap.backupDir, dir);
         directoryRestored = true;
-        await fs.rm(stageDir, {recursive: true, force: true});
+        if (stageDir !== null) await fs.rm(stageDir, {recursive: true, force: true});
       } catch (err) { errors.push("还原目录失败：" + err.message); }
-      if (enable) {
+      if (persistState) {
+        if (previousGrants === undefined) delete this.state.grantedCaps[id];
+        else this.state.grantedCaps[id] = previousGrants;
         if (previousEnabled === undefined) delete this.state.enabled[id];
         else this.state.enabled[id] = previousEnabled;
         try { await this.saveState(); }
         catch (err) { errors.push("还原启用状态失败：" + err.message); }
       }
       if (directoryRestored) {
-        try { await reloadChecked(previousEnabled ?? true, options.existedBefore || this.builtinMap.has(id)); }
+        const restoreAllow = (previousStatus === "incompatible" || previousStatus === "failed") ? previousStatus : null;
+        try { await reloadChecked(previousEnabled ?? true, options.existedBefore || this.builtinMap.has(id), restoreAllow); }
         catch (err) { errors.push("重新加载原版本失败：" + err.message); }
       }
       return {ok: false, error: error.message || String(error), logs: error.logs || [],
@@ -2065,7 +2433,12 @@ export class PluginKernel {
   }
 
   /** Agent 自升级原子流水线：预检 → 归档源码快照 → 完整写暂存目录 → 原子目录切换 → 单插件增量热重载 → 激活失败真回滚并如实报告结果。 */
-  async applyPluginSourceUpdate({pluginId, manifest: rawManifest, files = {}, note = "", dryRun = false}) {
+  applyPluginSourceUpdate(params) {
+    return this.#mutate(() => this.#applyPluginSourceUpdate(params));
+  }
+
+  async #applyPluginSourceUpdate({pluginId, manifest: rawManifest, files = {}, note = "", dryRun = false, expectedGenerationId}, grants) {
+    if (expectedGenerationId !== undefined && this.generationId !== expectedGenerationId) throw new Error("插件已变化，请重新载入源码");
     const cleanId = String(pluginId || rawManifest?.id || "").trim();
     const validation = await this.validatePluginCandidate({pluginId: cleanId, manifest: rawManifest, files});
     if (!validation.ok) {
@@ -2073,6 +2446,22 @@ export class PluginKernel {
     }
     if (dryRun) {
       return {ok: true, dryRun: true, rolledBack: false, validation};
+    }
+    const previous = this.records.get(cleanId)?.manifest;
+    const next = validation.normalizedManifest;
+    const policyKeys = ["capabilities", "bridgeClients", "bridgeTargets", "flows", "dependencies"];
+    const policyChanged = Boolean(previous) && policyKeys.some(k => JSON.stringify(previous[k]) !== JSON.stringify(next[k]));
+    if (expectedGenerationId !== undefined) {
+      if (!previous || rawManifest.id !== cleanId || previous.executionTier !== next.executionTier || policyChanged) {
+        throw new Error("运行方式或授权已变化，请从插件中心重新导入并确认");
+      }
+    } else if (grants === undefined && previous && previous.executionTier === "process-isolated") {
+      if (next.executionTier !== "process-isolated") {
+        throw new Error("隔离插件不可通过源码更新提升运行层级，请从插件中心重新导入并确认");
+      }
+      if (Array.isArray(this.state.grantedCaps[cleanId]) && policyChanged) {
+        throw new Error("隔离插件的授权配置不可通过源码更新修改，请从插件中心重新导入并确认");
+      }
     }
 
     await fs.mkdir(this.pluginsRoot, {recursive: true});
@@ -2112,12 +2501,19 @@ export class PluginKernel {
     }
 
     const result = await this.#activateStagedPlugin(cleanId, dir, stageDir,
-      {existedBefore, preservePackageJson: !hasExplicitPkgJson}, true);
+      {existedBefore, preservePackageJson: !hasExplicitPkgJson}, true, grants);
     return {...result, snapshotId, validation};
   }
 
   /** 将插件源码恢复至指定历史快照并立即增量热重载（先写暂存目录再原子切换，保留已安装的 node_modules）。 */
-  async rollbackSourceSnapshot(pluginId, snapshotId = null) {
+  rollbackSourceSnapshot(pluginId, snapshotId, expectedGenerationId) {
+    return this.#mutate(() => {
+      if (expectedGenerationId !== undefined && expectedGenerationId !== this.generationId) throw new Error("插件已变化，请重新检查快照");
+      return this.#rollbackSourceSnapshot(pluginId, snapshotId);
+    });
+  }
+
+  async #rollbackSourceSnapshot(pluginId, snapshotId = null) {
     const cleanId = String(pluginId || "").trim();
     if (!PLUGIN_ID_RE.test(cleanId)) throw new Error(`无效插件 ID：${pluginId}`);
     if (snapshotId !== null && snapshotId !== undefined && String(snapshotId).trim() !== "" && !SNAPSHOT_ID_RE.test(String(snapshotId).trim())) {
@@ -2145,23 +2541,30 @@ export class PluginKernel {
   }
 
   /** 移除非 core 内置插件的磁盘覆写目录并恢复 APK 原版内置插件。 */
-  async restoreBuiltinPlugin(pluginId) {
+  restoreBuiltinPlugin(pluginId) {
+    return this.#mutate(() => this.#restoreBuiltinPlugin(pluginId));
+  }
+
+  async #restoreBuiltinPlugin(pluginId) {
     const cleanId = String(pluginId || "").trim();
     if (!this.builtinMap.has(cleanId) || this.builtinMap.get(cleanId)?.manifest?.kind === "core") {
       throw new Error(`插件 ${cleanId} 不是可恢复的内置可选插件`);
     }
     const dir = path.join(this.pluginsRoot, cleanId);
-    const existed = await fs.stat(dir).then(s => s.isDirectory()).catch(() => false);
-    if (existed) {
-      await this.createSourceSnapshot(cleanId, "恢复内置原版前自动备份").catch(() => {});
-      await fs.rm(dir, {recursive: true, force: true});
+    const existedBefore = await fs.stat(dir).then(s => s.isDirectory()).catch(err => {
+      if (err.code !== "ENOENT") throw err;
+      return false;
+    });
+    if (existedBefore) await this.createSourceSnapshot(cleanId, "恢复内置原版前自动备份");
+    const result = await this.#activateStagedPlugin(cleanId, dir, null, {existedBefore}, false);
+    if (!result.ok) {
+      throw new Error(result.rollbackError ? result.error + "。恢复失败，" + result.rollbackError : result.error);
     }
-    const reloaded = await this.reloadPlugin(cleanId);
-    return {ok: true, plugin: reloaded.plugin, snapshot: reloaded.snapshot};
+    return result;
   }
 
   /** 现场烟测插件命令、面板渲染或自定义 RPC，供 Agent 改完立刻自验。 */
-  async testPlugin({pluginId, kind = "command", target = "", args = "", params = {}, cwd = null}) {
+  async testPlugin({pluginId, expectedGenerationId = this.generationId, kind = "command", target = "", args = "", params = {}, cwd = null}) {
     const cleanId = String(pluginId || "").trim();
     const rec = this.records.get(cleanId);
     if (!rec) throw new Error(`未找到插件：${cleanId}`);
@@ -2174,17 +2577,16 @@ export class PluginKernel {
       if (kind === "panel") {
         const panelId = target || [...this.panels.values()].find(p => p.pluginId === cleanId)?.id;
         if (!panelId) throw new Error("插件未注册任何面板");
-        result = await this.renderPanel({pluginId: cleanId, panelId, cwd});
+        result = await this.renderPanel({pluginId: cleanId, panelId, cwd, expectedGenerationId});
         result = {title: result.title, kind: result.kind, contentLength: result.content.length, preview: result.content.slice(0, 4000)};
       } else if (kind === "rpc") {
-        const method = target.startsWith("plugin.") ? target : `plugin.${cleanId}.${target}`;
-        const hit = await this.invokeRpc(method, params || {});
-        if (!hit.handled) throw new Error(`未注册的 RPC：${method}`);
-        result = hit.result;
+        const prefix = "plugin." + cleanId + ".";
+        const method = target.startsWith(prefix) ? target.slice(prefix.length) : target;
+        result = await this.invokeOwnedRpc({pluginId: cleanId, method, params, expectedGenerationId});
       } else {
         const cmdName = String(target || [...this.commands.values()].find(c => c.pluginId === cleanId)?.name || "").replace(/^\/+/, "");
         if (!cmdName) throw new Error("插件未注册任何命令");
-        result = await this.runCommand({pluginId: cleanId, command: cmdName, args, cwd});
+        result = await this.runCommand({pluginId: cleanId, command: cmdName, args, cwd, expectedGenerationId});
       }
       return {ok: true, kind, target, durationMs: Date.now() - started, result, recentLogs: rec.logs.slice(-10)};
     } catch (err) {
@@ -2203,7 +2605,11 @@ export class PluginKernel {
   }
 
   /** 渲染插件声明式原生 Compose SDUI 页面，并进行严格 AST 安全校验。 */
-  async renderSurface({pluginId, surfaceId, cwd = null, params = {}}) {
+  renderSurface(input) {
+    return this.#withLivePlugin(input, "renderSurface", () => this.#renderSurface(input));
+  }
+
+  async #renderSurface({pluginId, surfaceId, cwd = null, params = {}}) {
     const cleanId = String(pluginId || "").trim();
     const key = `${cleanId}:${String(surfaceId || "").trim()}`;
     const entry = this.surfaces.get(key);
@@ -2226,7 +2632,11 @@ export class PluginKernel {
   }
 
   /** 渲染动态原生槽位（例如 home.banner 卡片，返回 null 或空 nodes 时宿主自动隐藏）。 */
-  async renderSlot({pluginId, slotId, cwd = null, context = {}}) {
+  renderSlot(input) {
+    return this.#withLivePlugin(input, "renderSlot", () => this.#renderSlot(input));
+  }
+
+  async #renderSlot({pluginId, slotId, cwd = null, context = {}}) {
     const cleanId = String(pluginId || "").trim();
     const key = `${cleanId}:${String(slotId || "").trim()}`;
     const entry = this.uiSlots.get(key);
@@ -2254,13 +2664,13 @@ export class PluginKernel {
   }
 
   /** 烟测插件原生 SDUI 页面，校验全部节点与动作契约。 */
-  async testPluginSdui({pluginId, surfaceId = "", cwd = null, params = {}}) {
+  async testPluginSdui({pluginId, expectedGenerationId = this.generationId, surfaceId = "", cwd = null, params = {}}) {
     const cleanId = String(pluginId || "").trim();
     const sid = String(surfaceId || "").trim() || [...this.surfaces.values()].find(s => s.pluginId === cleanId)?.id;
     if (!sid) return {ok: false, error: `插件 ${cleanId} 未注册任何原生 SDUI 页面`};
     const started = Date.now();
     try {
-      const rendered = await this.renderSurface({pluginId: cleanId, surfaceId: sid, cwd, params});
+      const rendered = await this.renderSurface({pluginId: cleanId, surfaceId: sid, cwd, params, expectedGenerationId});
       return {ok: true, durationMs: Date.now() - started, ...rendered};
     } catch (err) {
       return {ok: false, durationMs: Date.now() - started, error: err?.message || String(err)};
@@ -2268,12 +2678,32 @@ export class PluginKernel {
   }
 
   /** 调用插件注册的可执行动态 Agent 驱动（支持实时流式 chunk / thought / tool / plan 以及中途取消）。 */
-  async invokePluginDriver({driverId, sessionId = "", prompt = "", cwd = null, model = null, history = [], onEvent = null, signal = null}) {
+  botDriverBinding(driverId) {
+    if (typeof driverId !== "string" || driverId.includes("..") ||
+        /^(?:codex$|claude$|antigravity$|pi$|agent-hub$|(?:cx|cc|cl|ag|pi)_)/.test(driverId)) return null;
+    const entry = this.drivers.get(driverId);
+    const rec = this.records.get(entry?.pluginId);
+    if (!entry?.executable || entry.builtin || !rec?.enabled || this.state.safeMode || rec.status !== "active" ||
+        !rec.sourceDigest || rec.manifest.executionTier !== "process-isolated" || rec.abortController?.signal.aborted !== false) return null;
+    const caps = rec.grantedCapabilities;
+    if (!caps.includes("agent.driver") || !caps.includes("bot.driver") ||
+        caps.some(cap => !ALWAYS_GRANTED_CAPABILITIES.has(cap) && cap !== "agent.driver" && cap !== "bot.driver")) return null;
+    const identity = [entry.pluginId, driverId, rec.sourceDigest, rec.manifest.version, [...caps].sort()];
+    return entry.pluginId + ":" + createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+  }
+
+  invokePluginDriver(input) {
+    const driver = this.drivers.get(String(input.driverId || "").trim().toLowerCase());
+    return measure(this.records.get(driver?.pluginId), "driver", () => this.#invokePluginDriver(input));
+  }
+
+  async #invokePluginDriver({driverId, botBinding, sessionId = "", prompt = "", cwd = null, model = null, history = [], onEvent = null, signal = null}) {
     const cleanId = String(driverId || "").trim().toLowerCase();
     const entry = this.drivers.get(cleanId);
     if (!entry || typeof entry.execute !== "function") {
       throw new Error(`未找到可执行动态 Agent 驱动：${cleanId}`);
     }
+    if (botBinding != null && this.botDriverBinding(cleanId) !== botBinding) throw new Error("Bot 驱动已变化，请重新选择插件");
     const runKey = `${cleanId}:${String(sessionId || "")}`;
     const runAbort = new AbortController();
     let runSet = this.activeDriverRuns.get(runKey);
@@ -2367,7 +2797,7 @@ export class PluginKernel {
     const tid = String(translatorId || "").trim().toLowerCase();
     const tr = this.translators.get(tid);
     if (!tr || typeof tr.toUpstream !== "function") throw new Error(`未找到协议转换器：${tid}`);
-    return await withTimeout(Promise.resolve(tr.toUpstream(request, context)), 5_000, `协议请求转换 ${tid}`);
+    return await measure(this.records.get(tr.pluginId), "translateRequest", () => withTimeout(Promise.resolve(tr.toUpstream(request, context)), 5_000, `协议请求转换 ${tid}`));
   }
 
   async translateProviderResponse({translatorId, response, context = {}}) {
@@ -2375,7 +2805,7 @@ export class PluginKernel {
     const tr = this.translators.get(tid);
     if (!tr) throw new Error(`未找到协议转换器：${tid}`);
     if (typeof tr.fromUpstream !== "function") return response;
-    return await withTimeout(Promise.resolve(tr.fromUpstream(response, context)), 5_000, `协议响应转换 ${tid}`);
+    return await measure(this.records.get(tr.pluginId), "translateResponse", () => withTimeout(Promise.resolve(tr.fromUpstream(response, context)), 5_000, `协议响应转换 ${tid}`));
   }
 
   /** 烟测动态 Agent 驱动或协议转换器。 */
@@ -2400,13 +2830,6 @@ export class PluginKernel {
   /** 受控单插件 npm 依赖安装（严格校验包名 + 强制 --ignore-scripts 防安装期恶意脚本 + 遵循镜像源设置）。 */
   async installPluginDependencies({pluginId, packages = [], dryRun = false}) {
     const cleanId = String(pluginId || "").trim();
-    const rec = this.records.get(cleanId);
-    if (!rec || !rec.dir || rec.manifest.kind === "core") {
-      throw new Error(`仅可为磁盘本地/社区/覆写插件安装依赖：${cleanId}`);
-    }
-    if (!rec.grantedCapabilities.includes("deps.npm")) {
-      throw new Error(`插件 ${cleanId} 未获得 deps.npm 有效授权，拒绝安装依赖`);
-    }
     const cleanPkgs = [];
     for (const raw of (Array.isArray(packages) ? packages : [])) {
       const spec = String(raw || "").trim();
@@ -2415,31 +2838,48 @@ export class PluginKernel {
     }
     if (cleanPkgs.length === 0) throw new Error("请至少指定一个 npm 包名");
     if (cleanPkgs.length > 12) throw new Error("单次最多安装 12 个依赖包");
-    if (dryRun) return {ok: true, dryRun: true, pluginId: cleanId, packages: cleanPkgs, dir: rec.dir};
-
-    const pkgJsonPath = path.join(rec.dir, "package.json");
-    const hasPkgJson = await fs.stat(pkgJsonPath).then(s => s.isFile()).catch(() => false);
-    if (!hasPkgJson) {
-      await writeJsonAtomic(pkgJsonPath, {name: cleanId.replace(/[^a-z0-9._-]/g, "-"), private: true, type: "module"}, 0o644);
+    if (dryRun) {
+      const rec = this.records.get(cleanId);
+      if (!rec || !rec.dir || rec.manifest.kind === "core") {
+        throw new Error(`仅可为磁盘本地/社区/覆写插件安装依赖：${cleanId}`);
+      }
+      if (!rec.grantedCapabilities.includes("deps.npm")) {
+        throw new Error(`插件 ${cleanId} 未获得 deps.npm 有效授权，拒绝安装依赖`);
+      }
+      return {ok: true, dryRun: true, pluginId: cleanId, packages: cleanPkgs, dir: rec.dir};
     }
-    const netCfg = await readDownloadNetwork().catch(() => null);
-    const env = {...process.env, ...(netCfg ? downloadEnvironment(netCfg, process.env) : {})};
-    const npmBin = process.platform === "win32" ? "npm.cmd" : "/opt/galiais-codex/usr/lib/chatgpt/resources/npm";
-    const resolvedNpm = (process.platform !== "win32" && !(await fs.stat(npmBin).then(s => s.isFile()).catch(() => false))) ? "npm" : npmBin;
-    const started = Date.now();
-    const {stdout, stderr} = await execFileAsync(
-      resolvedNpm,
-      ["install", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund", ...cleanPkgs],
-      {cwd: rec.dir, env, timeout: 60_000, maxBuffer: 2 * 1024 * 1024},
-    );
-    this.#pushLog(rec, "info", `已安装依赖：${cleanPkgs.join(", ")}`);
-    return {
-      ok: true,
-      pluginId: cleanId,
-      packages: cleanPkgs,
-      durationMs: Date.now() - started,
-      output: String(stdout || stderr || "").trim().slice(0, 1000),
-    };
+    return this.#mutate(async () => {
+      const rec = this.records.get(cleanId);
+      if (!rec || !rec.dir || rec.manifest.kind === "core") {
+        throw new Error(`仅可为磁盘本地/社区/覆写插件安装依赖：${cleanId}`);
+      }
+      if (!rec.grantedCapabilities.includes("deps.npm")) {
+        throw new Error(`插件 ${cleanId} 未获得 deps.npm 有效授权，拒绝安装依赖`);
+      }
+      const pkgJsonPath = path.join(rec.dir, "package.json");
+      const hasPkgJson = await fs.stat(pkgJsonPath).then(s => s.isFile()).catch(() => false);
+      if (!hasPkgJson) {
+        await writeJsonAtomic(pkgJsonPath, {name: cleanId.replace(/[^a-z0-9._-]/g, "-"), private: true, type: "module"}, 0o644);
+      }
+      const netCfg = await readDownloadNetwork().catch(() => null);
+      const env = {...process.env, ...(netCfg ? downloadEnvironment(netCfg, process.env) : {})};
+      const npmBin = process.platform === "win32" ? "npm.cmd" : "/opt/galiais-codex/usr/lib/chatgpt/resources/npm";
+      const resolvedNpm = (process.platform !== "win32" && !(await fs.stat(npmBin).then(s => s.isFile()).catch(() => false))) ? "npm" : npmBin;
+      const started = Date.now();
+      const {stdout, stderr} = await execFileAsync(
+        resolvedNpm,
+        ["install", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund", ...cleanPkgs],
+        {cwd: rec.dir, env, timeout: 60_000, maxBuffer: 2 * 1024 * 1024},
+      );
+      this.#pushLog(rec, "info", `已安装依赖：${cleanPkgs.join(", ")}`);
+      return {
+        ok: true,
+        pluginId: cleanId,
+        packages: cleanPkgs,
+        durationMs: Date.now() - started,
+        output: String(stdout || stderr || "").trim().slice(0, 1000),
+      };
+    });
   }
 
   /** 规范化并校验本机 ARM64 APK 自迭代配置（默认关闭 enabled=false）。 */
@@ -2537,6 +2977,8 @@ export class PluginKernel {
     variant = "",
     abis = "",
     skipTests = undefined,
+    target = "app",
+    expectedSha256 = "",
     apkPath = "",
     confirmInstall = false,
     confirmRollback = false,
@@ -2592,7 +3034,7 @@ export class PluginKernel {
             : "本机构建当前已关闭。请在「设置 → 本机构建 APK」中启用本机构建与更新",
         };
       }
-      const args = [scriptPath, "status", ...(effectiveRepo ? [effectiveRepo] : [])];
+      const args = [scriptPath, "status", ...(effectiveRepo ? [effectiveRepo] : []), "--target", target, "--abis", effectiveAbis];
       const {stdout} = await execFileAsync("bash", args, {
         env: buildEnv,
         timeout: 15_000,
@@ -2626,7 +3068,7 @@ export class PluginKernel {
       }
       if (process.platform === "win32") throw new Error("self-build-apk.sh 仅在 Android 端 Linux 容器内执行");
       const started = Date.now();
-      const {stdout, stderr} = await execFileAsync("bash", [scriptPath, "bootstrap", effectiveRepo], {
+      const {stdout, stderr} = await execFileAsync("bash", [scriptPath, "bootstrap", effectiveRepo, "--target", target, "--abis", effectiveAbis], {
         env: buildEnv,
         timeout: 8 * 60 * 1000,
         maxBuffer: 4 * 1024 * 1024,
@@ -2654,7 +3096,9 @@ export class PluginKernel {
 
     const runLocalBuild = async () => {
       if (process.platform === "win32") throw new Error("self-build-apk.sh 仅在 Android 端 Linux 容器内执行");
+      if (!["app", "panel"].includes(target)) throw new Error("构建目标须为 app 或 panel");
       const args = [scriptPath, "build", "--variant", effectiveVariant, "--abis", effectiveAbis];
+      if (target === "panel") args.push("--target", "panel");
       if (effectiveVariant === "debug" && cfg.fastDebugBuild) args.push("--fast");
       if (effectiveRepo) args.push("--repo", effectiveRepo);
       if (effectiveSkipTests) args.push("--skip-tests");
@@ -2675,7 +3119,8 @@ export class PluginKernel {
       };
     };
 
-    const runHostApply = async (targetApkPath, {requireConfirmation = false, details = "", deferUntilIdle = false} = {}) => {
+    const runHostApply = async (targetApkPath, {requireConfirmation = false, details = "", deferUntilIdle = false, sha256 = expectedSha256} = {}) => {
+      if (!["app", "panel"].includes(target)) throw new Error("构建目标须为 app 或 panel");
       const cleanApk = String(targetApkPath || "").trim();
       if (!cleanApk || !cleanApk.endsWith(".apk")) throw new Error("必须提供有效的 .apk 文件路径");
       const realApk = await fs.realpath(cleanApk).catch(() => null);
@@ -2684,7 +3129,7 @@ export class PluginKernel {
       if (!st?.isFile()) throw new Error(`候选路径不是有效文件：${cleanApk}`);
       if (process.platform === "win32") throw new Error("自动安装仅支持 Android Root 环境");
       if (typeof onHostInstallApk !== "function") throw new Error("Android 安装服务未连接，请重新连接应用");
-      return await onHostInstallApk(realApk, {requireConfirmation, details, deferUntilIdle});
+      return await onHostInstallApk(realApk, {requireConfirmation, details, deferUntilIdle, target, expectedSha256:sha256});
     };
 
     if (act === "build") {
@@ -2717,13 +3162,14 @@ export class PluginKernel {
       const sizeMb = buildRes.size ? `${(Number(buildRes.size) / (1024 * 1024)).toFixed(1)} MB` : "";
       const durSec = Math.max(1, Math.round((buildRes.durationMs || 0) / 1000));
       const summaryLine = [path.basename(String(buildRes.apkPath || "app.apk")), sizeMb, `编译 ${durSec}s`].filter(Boolean).join(" · ");
-      const watchdogHint = cfg.watchdogEnabled
+      const watchdogHint = target === "panel" ? "仅更新独立会话界面，主程序继续运行。" : cfg.watchdogEnabled
         ? `已启用启动保护。若 ${cfg.watchdogTimeoutSec} 秒内未收到首帧心跳，将自动回滚至上一稳定版本。`
         : "启动保护已关闭，安装后应用将重启。";
       const requireConfirmation = source === "agent" && cfg.installConfirmMode === "dialog";
       const deferUntilIdle = source === "agent";
       try {
         const applyRes = await runHostApply(buildRes.apkPath, {
+          sha256: buildRes.sha256,
           requireConfirmation,
           details: `${summaryLine}\n${watchdogHint}`,
           deferUntilIdle,
@@ -2731,7 +3177,7 @@ export class PluginKernel {
         const isDeferred = applyRes?.deferred === true || applyRes?.deferredUntilTurnIdle === true;
         return {
           ...buildRes,
-          applied: !isDeferred,
+          applied: !isDeferred && applyRes?.mode !== "android_system_installer",
           deferredUntilTurnIdle: isDeferred,
           applyResult: applyRes,
           message: applyRes?.message || (isDeferred
@@ -2757,11 +3203,11 @@ export class PluginKernel {
         throw new Error("未允许 Agent 触发本机 APK 安装。请在「设置 → 本机构建 APK」中开启「允许 Agent 触发安装」");
       }
       if (cfg.installConfirmMode !== "auto" && confirmInstall !== true) {
-        throw new Error("安装 APK 将重启 PurrCat 并中断当前会话。用户明确确认后方可传入 confirmInstall: true");
+        throw new Error("请确认安装后传入 confirmInstall: true");
       }
       const requireConfirmation = source === "agent" && cfg.installConfirmMode === "dialog";
       const deferUntilIdle = source === "agent";
-      const watchdogHint = cfg.watchdogEnabled
+      const watchdogHint = target === "panel" ? "仅更新独立会话界面，主程序继续运行。" : cfg.watchdogEnabled
         ? `已启用启动保护。若 ${cfg.watchdogTimeoutSec} 秒内未收到首帧心跳，将自动回滚至上一稳定版本。`
         : "启动保护已关闭，安装后应用将重启。";
       return await runHostApply(apkPath, {
@@ -2922,6 +3368,8 @@ export class PluginKernel {
         enabled: rec.enabled,
         error: rec.error,
         dirPath: rec.dir || "",
+        entrypoint: m.entrypoint || "",
+        ...this.#capabilityState(m),
         snapshotCount: this.snapshotCounts.get(m.id) || 0,
         capabilities: m.capabilities,
         grantedCapabilities: rec.grantedCapabilities,
@@ -2943,12 +3391,13 @@ export class PluginKernel {
       generationId: this.generationId,
       generationSeq: this.generationSeq,
       safeMode: this.state.safeMode,
+      stateError: this.stateError || null,
       hasLastKnownGood: this.hasLastKnownGood,
       agentControlAvailable: Boolean(this.agentControlAvailable),
       pluginsRoot: this.pluginsRoot,
       studioOverridesRoot: this.studioOverridesRoot,
       studioOverrides: [...this.studioOverrides],
-      drivers: [...this.drivers.values()].map(({execute: _e, listModels: _m, ...rest}) => rest),
+      drivers: [...this.drivers.values()].map(({execute: _e, listModels: _m, ...rest}) => ({...rest, botBinding: this.botDriverBinding(rest.id)})),
       translators: [...this.translators.values()].map(({toUpstream: _t, fromUpstream: _f, ...rest}) => rest),
       surfaces: [...this.surfaces.values()].map(({render: _r, ...rest}) => rest),
       uiSlots: [...this.uiSlots.values()].map(({render, ...rest}) => ({...rest, hasRender: typeof render === "function"})),
@@ -3014,13 +3463,15 @@ export async function startPluginControlServer(kernel, options = {}) {
       case "list":
         return kernel.snapshot();
       case "read":
-        return await kernel.readPluginSource(params.pluginId);
+        return await kernel.readPluginSource(params.pluginId, params.expectedGenerationId);
       case "scaffold":
         return await serialize("plugin", async () => {
           const snap = await kernel.createLocalPlugin({
             id: params.id,
             name: params.name,
             description: params.description || "",
+            template: params.template,
+            executionTier: params.executionTier,
           });
           const cleanId = String(params.id || "").trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
           return {
@@ -3048,6 +3499,8 @@ export async function startPluginControlServer(kernel, options = {}) {
         });
       case "test":
         return await kernel.testPlugin(params);
+      case "metrics":
+        return kernel.metrics(params.pluginId);
       case "logs": {
         const snap = kernel.snapshot();
         const found = snap.plugins.find(p => p.id === String(params.pluginId || "").trim());
@@ -3074,7 +3527,7 @@ export async function startPluginControlServer(kernel, options = {}) {
             const res = await kernel.restoreBuiltinPlugin(params.pluginId);
             return {ok: true, restoredBuiltin: true, plugin: res.plugin};
           }
-          const res = await kernel.rollbackSourceSnapshot(params.pluginId, params.snapshotId || null);
+          const res = await kernel.rollbackSourceSnapshot(params.pluginId, params.snapshotId || null, params.expectedGenerationId);
           if (!res.ok) return res;
           return {ok: true, snapshotId: res.snapshotId, restoredVersion: res.restoredVersion, plugin: res.plugin};
         });

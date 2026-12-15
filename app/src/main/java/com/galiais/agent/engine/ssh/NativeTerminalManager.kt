@@ -812,7 +812,7 @@ class NativeTerminalManager(
     fun openLocal(cwd: String, cols: Int = 80, rows: Int = 24): LiveTerminalSession =
         startLocal(cwd, cols, rows, null, null, null)
 
-    /** 在指定非默认 Linux 发行版环境（通过本地回环 PTY 桥接器）内打开统一多标签原生终端。 */
+    /** 通过本机 PTY 桥接器打开独立环境终端。 */
     fun openLocalEnv(
         cwd: String,
         linuxEnvId: String,

@@ -7,11 +7,105 @@ import {readProfileConfigFile, writeProfileConfigFile} from "../runtime/profile-
 import {claudeSessionMcp, createAgentConfigStore} from "../runtime/agent-config.mjs";
 import toml from "../runtime/vendor-smol-toml.cjs";
 
+async function testGatewayRewrites(home) {
+  const mux = path.join(home, ".galiais/mux");
+  const file = path.join(home, ".codex/config.toml");
+  const a = {agentId:"codex", cwd:path.join(home, "a")};
+  const b = {...a, cwd:path.join(home, "b")};
+  for (const dir of [mux, path.dirname(file), a.cwd, b.cwd]) await fs.mkdir(dir, {recursive:true});
+  const write = async (target, text, time) => {
+    await fs.writeFile(target, text);
+    await fs.utimes(target, time, time);
+  };
+  const prior = process.env.GALIAIS_MUX_DIR;
+  process.env.GALIAIS_MUX_DIR = mux;
+  try {
+    const store = createAgentConfigStore(home);
+    const config = '[projects."/project"]\ntrust_level = "trusted"\n' +
+      '[mcp_servers.demo]\ncommand = "example"\nargs = ["a", "b"]\n' +
+      '[model_providers.galiais]\nbase_url = "http://127.0.0.1:1234/codex"\n';
+    await write(file, config, 1700000000);
+    await write(path.join(mux, "codex.pid"), "100", 1700000100);
+    const initial = await store.revision(a);
+    assert.equal(initial.newerConfig || initial.newerSkills, false);
+    await write(file, config, 1700000434);
+    assert.deepEqual(await store.revision(a), initial, "replacing identical TOML must not request a restart or MCP reload");
+    const synced = config.replace(":1234", ":1235").replace('command = "example"\nargs = ["a", "b"]',
+      'args = ["a", "b"]\ncommand = "example"');
+    await write(file, synced, 1700000450);
+    assert.deepEqual(await store.revision(b), initial, "gateway sync must not notify another workspace");
+    assert.deepEqual(await createAgentConfigStore(home).revision(a), initial, "reconnecting must not replay a gateway edit");
+    await write(file, 'model = "custom"\n' + synced, 1700000450);
+    const changed = await store.revision(b);
+    assert.notEqual(changed.startup, initial.startup);
+    assert.equal(changed.newerConfig, true);
+    assert.equal(changed.newerSkills, false);
+    await write(file, synced.replace('["a", "b"]', '["b", "a"]'), 1700000450);
+    const tools = await store.revision(a);
+    assert.equal(tools.startup, initial.startup);
+    assert.notEqual(tools.mcp, initial.mcp);
+    assert.equal(tools.newerConfig, false);
+    assert.equal(tools.newerSkills, true);
+
+    const skill = path.join(home, ".agents/skills/demo/SKILL.md");
+    await fs.mkdir(path.dirname(skill), {recursive:true});
+    await write(skill, "initial", 1700000000);
+    await store.recordCodexLaunch("codex");
+    await fs.writeFile(path.join(mux, "codex.pid"), String(process.pid));
+    const launched = await store.revision(a);
+    assert.notEqual(launched.generation, initial.generation);
+    assert.equal(launched.newerConfig || launched.newerSkills, false);
+    // Codex installs its own bundled skills as part of initializing a fresh CODEX_HOME.
+    const install = async base => {
+      const dir = path.join(base, ".codex/skills/.system");
+      await fs.mkdir(path.join(dir, "demo"), {recursive:true});
+      await fs.writeFile(path.join(dir, "demo/SKILL.md"), "builtin");
+      await fs.writeFile(path.join(dir, ".codex-system-skills.marker"), "fixture");
+      return dir;
+    };
+    const system = await install(home);
+    assert.deepEqual(await store.revision(a), launched, "Codex's own startup install is already loaded");
+    await fs.unlink(path.join(system, ".codex-system-skills.marker"));
+    assert.equal((await store.revision(a)).newerSkills, true);
+    await fs.writeFile(path.join(system, ".codex-system-skills.marker"), "fixture");
+    const localSystem = await install(a.cwd);
+    assert.equal((await store.revision(a)).project.newerSkills, true);
+    assert.deepEqual(await store.revision(b), launched);
+    await fs.rm(localSystem, {recursive:true});
+    await write(skill, "initial", Date.now() / 1000 + 10);
+    assert.deepEqual(await createAgentConfigStore(home).revision(b), launched);
+    await write(skill, "updated", 1700000000);
+    const updated = await createAgentConfigStore(home).revision(a);
+    assert.equal(updated.newerConfig, false);
+    assert.equal(updated.newerSkills, true);
+    await write(skill, "initial", 1700000000);
+    await write(path.join(a.cwd, "AGENTS.md"), "local", 1700000000);
+    const local = await store.revision(a);
+    assert.equal(local.project.newerConfig, true);
+    assert.equal(local.global.newerConfig, false);
+    assert.deepEqual(await store.revision(b), launched);
+    await fs.unlink(path.join(a.cwd, "AGENTS.md"));
+    assert.deepEqual(await store.revision(a), launched);
+    await write(file, synced + '\n[model_providers.personal]\nname = "custom"\n', 1700000000);
+    assert.equal((await store.revision(a)).newerConfig, true);
+    await write(path.join(mux, "codex.pid"), "200", 1700001000);
+    const replacement = await store.revision(a);
+    assert.notEqual(replacement.generation, launched.generation);
+    assert.equal(replacement.newerConfig || replacement.newerSkills, false);
+    await fs.writeFile(path.join(mux, "codex.revision"), "{");
+    assert.deepEqual(await store.revision(a), replacement);
+  } finally {
+    if (prior === undefined) delete process.env.GALIAIS_MUX_DIR;
+    else process.env.GALIAIS_MUX_DIR = prior;
+  }
+}
+
 export async function testAgentConfig() {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "galiais-config-test-"));
   const profilesRoot = path.join(home, "profiles");
   const store = createAgentConfigStore(home, {profilesRoot});
   try {
+    await testGatewayRewrites(path.join(home, "gateway"));
     const cwd = path.join(home, "workspace");
     await fs.mkdir(cwd);
     for (const agentId of ["codex", "claude", "antigravity"]) {
@@ -73,7 +167,12 @@ export async function testAgentConfig() {
     await fs.writeFile(skill,"example");
     const installed = await store.revision({...clone,cwd});
     assert.notEqual(installed.skills, changed.skills);
+    // Equal-size writes can share timestamps on Android. A metadata-only change must be stable.
+    const fixedTime = new Date("2025-02-01T02:03:04.000Z");
+    await fs.utimes(skill, fixedTime, fixedTime);
+    assert.equal((await store.revision({...clone,cwd})).skills, installed.skills);
     await fs.writeFile(skill,"updated");
+    await fs.utimes(skill, fixedTime, fixedTime);
     assert.notEqual((await store.revision({...clone,cwd})).skills, installed.skills);
     await fs.rm(path.dirname(skill), {recursive:true});
     assert.equal((await store.revision({...clone,cwd})).skills, changed.skills);

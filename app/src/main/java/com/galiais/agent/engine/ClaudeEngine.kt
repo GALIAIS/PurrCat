@@ -149,13 +149,13 @@ class ClaudeEngine(
 
     private suspend fun listSessions(includeArchived: Boolean): List<ConversationSummary> {
         val summaries = linkedMapOf<ConversationKey, ConversationSummary>()
+        val busyIds = mutableSetOf<String>()
         var offset = 0
         while (true) {
             val resp = call("session/list", jsonOf("limit" to 100, "offset" to offset))
             if (offset == 0 && resp.has("activeSessions")) {
                 val activeList = resp.arr("activeSessions").objects()
                 val activeIds = mutableSetOf<String>()
-                val busyIds = mutableSetOf<String>()
                 for (a in activeList) {
                     val sid = a.str("sessionId") ?: continue
                     activeIds += sid
@@ -174,6 +174,7 @@ class ClaudeEngine(
                 if (!includeArchived && archived) continue
                 val item = ConversationSummary(
                     key = key(info.getString("sessionId")),
+                    running = info.getString("sessionId") in busyIds,
                     title = sessionTitle(info) ?: "未命名会话",
                     preview = info.optString("firstPrompt"),
                     cwd = info.str("cwd"),
@@ -1019,11 +1020,13 @@ class ClaudeEngine(
         }
     }
 
-    override suspend fun runTask(key: ConversationKey, text: String): String {
+    override suspend fun runTask(key: ConversationKey, text: String): String = runTask(key, text, emptyList())
+
+    override suspend fun runTask(key: ConversationKey, text: String, attachments: List<ImageAttachment>): String {
         check(key.id !in turnWaiters) { "该会话已有任务正在等待完成" }
         val waiter = CompletableDeferred<String>()
         turnWaiters[key.id] = waiter
-        try { send(key, text); return waiter.await() } finally { turnWaiters.remove(key.id, waiter) }
+        try { send(key, text, attachments); return waiter.await() } finally { turnWaiters.remove(key.id, waiter) }
     }
 
     override fun cancelPreparation(key: ConversationKey) { pendingSubmits[key]?.requestCancel() }
@@ -3484,7 +3487,9 @@ class ClaudeEngine(
         }
         when (event.method) {
             "galiais/requestResolved" -> params.opt("id")?.let { repo.removeRequest(kind, it) }
-            "claude/message" -> sessionKey?.let { handleMessage(it, params.optJSONObject("message") ?: return, live = true) }
+            "claude/message" -> sessionKey?.let {
+                handleMessage(it, params.optJSONObject("message") ?: return, live = !params.optBoolean("remoteReplay"))
+            }
             "claude/sessionClosed", "claude/sessionError" -> sessionKey?.let { key ->
                 connected -= key.id
                 streaming.remove(key.id)

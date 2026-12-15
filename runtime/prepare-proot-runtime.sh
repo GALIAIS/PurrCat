@@ -2,7 +2,7 @@
 # 全离线免 Root (PRoot) 环境极速装配脚本：直接关联内置原生二进制，零网络下载、零 apt-get。
 set -eu
 umask 022
-base="${GALIAIS_APP_FILES:-/data/user/0/com.galiais.agent/files}"
+base="${GALIAIS_APP_FILES:?缺少应用目录}"
 nlib="${GALIAIS_NATIVE_LIB:?missing GALIAIS_NATIVE_LIB}"
 root="$base/linux-proot"
 source="$base/vm-runtime"

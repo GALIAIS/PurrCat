@@ -2,6 +2,7 @@ package com.galiais.agent.engine.mobile
 
 import com.galiais.agent.engine.galiaisPreferences
 import com.galiais.agent.BuildConfig.APP_NAME
+import com.galiais.bridge.PanelProtocol
 import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -50,6 +51,26 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
+
+internal fun focusedPackageOnDisplay(dump: String, id: Int): String {
+    var selected = false
+    var focusedAppFallback = ""
+    val pkgRegex = Regex("""\bu\d+ ([A-Za-z0-9_.]+)/""")
+    for (line in dump.lineSequence()) {
+        if (line.trimStart().startsWith("Display: mDisplayId=")) {
+            if (selected) break
+            selected = line.trimStart().substringAfter("mDisplayId=").takeWhile(Char::isDigit) == id.toString()
+        }
+        if (!selected) continue
+        if (line.contains("mCurrentFocus=")) {
+            val current = pkgRegex.find(line)?.groupValues?.get(1).orEmpty()
+            if (current.isNotEmpty()) return current
+        } else if (focusedAppFallback.isEmpty() && line.contains("mFocusedApp=")) {
+            focusedAppFallback = pkgRegex.find(line)?.groupValues?.get(1).orEmpty()
+        }
+    }
+    return focusedAppFallback
+}
 
 internal fun persistMobileShot(root: File, cache: File, jpeg: ByteArray): Pair<String?, File> {
     val guestDir = "/home/agent/.galiais/mobile-shots"
@@ -110,6 +131,7 @@ internal suspend fun rotateRecordings(directory: File, newest: File, remove: sus
 internal suspend fun <T> withRecordingCleanup(cleanup: suspend () -> Unit, record: suspend () -> T): T =
     try { record() } finally { withContext(NonCancellable) { cleanup() } }
 
+const val PANEL_INSTALL_APPROVAL_ACTION = "更新独立会话界面"
 const val SELF_BUILD_INSTALL_APPROVAL_ACTION = "安装自编译 APK"
 
 private const val MAX_BASELINE_PROFILE_BYTES = 16L * 1024 * 1024
@@ -265,6 +287,7 @@ class MobileUseEngine(
                 guestApkPath = pending.guestApkPath,
                 requireConfirmation = pending.requireConfirmation,
                 details = pending.details,
+                expectedDigest = pending.candidateSha256,
             )
         },
         onCleanupStaged = { stagedLeases.discard(File(it)) },
@@ -272,7 +295,11 @@ class MobileUseEngine(
     )
     val pendingSelfBuildInstall: StateFlow<PendingSelfBuildInstall?> = selfBuildCoordinator.pendingInstall
 
-    fun triggerPendingSelfBuildInstallNow(id: String? = null): Boolean = selfBuildCoordinator.installNow(id)
+    private fun coreBusy() = agentBusyFlow.value ||
+        (app as? com.galiais.agent.GaliaisApplication)?.conversations?.updateBlocked() == true
+
+    fun triggerPendingSelfBuildInstallNow(id: String? = null): Boolean =
+        !coreBusy() && selfBuildCoordinator.installNow(id)
 
     fun cancelPendingSelfBuildInstall(reason: String? = null, id: String? = null): Boolean =
         selfBuildCoordinator.cancel(reason = reason, id = id)
@@ -446,11 +473,15 @@ class MobileUseEngine(
         }
     }
 
-    private suspend fun ensureMutationAllowed(backend: MobileBackendKind) {
+    private suspend fun ensureMutationAllowed(backend: MobileBackendKind, checkInput: Boolean = true) {
         ensureOperationActive()
         val expected = guardedForeground
+        // Root and Shizuku call this before each command, including each step of clear/type/submit.
+        // Verify the target in the same window snapshot that releases the waiting command.
         if (expected != null || !operationForeground || enforceHardDenyOnCurrentOp) {
-            val actualPkg = detectForegroundPackage(backend)
+            val actualPkg = if (checkInput && !operationForeground && expected != null) {
+                awaitMainDisplayImeIdle(backend, inspectDisplay = requireNotNull(privateDisplay).id).orEmpty()
+            } else detectForegroundPackage(backend)
             MobileUseSecurityPolicy.assertNotHardDenied(
                 actualPkg,
                 context = if (operationForeground) "主屏自动化操控" else "独立副屏自动化操控",
@@ -552,6 +583,7 @@ class MobileUseEngine(
                 if (!operationForeground) {
                     if (act == "app" && opLower == "close_display") {
                         check(params.optInt("displayId", -1) == privateDisplay?.id) { "副屏已关闭或更换" }
+                        awaitMainDisplayImeIdle(backend, showGuard = false)
                         closeDisplay()
                         return@withActiveDriver JSONObject().put("ok", true)
                     }
@@ -816,20 +848,24 @@ class MobileUseEngine(
         check(MobileDisplaySession.supported(backend)) {
             "独立副屏需要 Android 14 及以上和已授权的 Root 或 Shizuku"
         }
-        val launch = act == "app" && params.optString("operation") == "launch"
+        val operation = params.optString("operation").trim().lowercase()
+        val launch = act == "app" && operation == "launch"
         if (!launch) check(privateDisplay != null && params.optInt("displayId", -1) == privateDisplay?.id) {
             "请使用启动目标应用时返回的 displayId，副屏关闭后需重新启动应用"
         }
         val pkg = if (launch) resolveLaunchPackage(params) else displayPackage ?: error("请先在副屏启动目标应用")
         MobileUseSecurityPolicy.assertNotHardDenied(pkg, context = "独立副屏操控")
-        if (!launch) MobileUseSecurityPolicy.assertNotHardDenied(detectForegroundPackage(backend), context = "独立副屏操控")
         if (cfg.safetyMode != MOBILE_SAFETY_UNRESTRICTED && (cfg.safetyMode == MOBILE_SAFETY_STRICT || MobileUseLogic.isSensitivePackage(pkg, cfg.customSensitivePackages))) {
+            if (!launch) MobileUseSecurityPolicy.assertNotHardDenied(detectForegroundPackage(backend), context = "独立副屏操控")
+            // The approval dialog itself can take focus, even for a read-only request.
+            awaitMainDisplayImeIdle(backend, showGuard = false)
             requestUserConfirmation(Approval(UUID.randomUUID().toString(), actionDisplayLabel(act, params), pkg, "操作独立副屏中的 $pkg", returnToApp = false))
         }
         ensureOperationActive()
         // Approval owns the guard until its finally block runs.
         if (showGuard) guardUi.showActive("副屏 · $activeActionLabel", config.showOverlayPill, MobileStopMode.SECONDARY)
         if (launch) {
+            awaitMainDisplayImeIdle(backend)
             val component = app.packageManager.getLaunchIntentForPackage(pkg)?.component ?: error("目标应用缺少启动入口")
             val tasks = privilegedExec(backend, "dumpsys activity activities") ?: error("无法检查目标应用的任务")
             check(tasks.exitCode == 0 && tasks.stdout.contains("Display #0")) { "无法确认任务所在屏幕" }
@@ -840,15 +876,19 @@ class MobileUseEngine(
                     error("目标应用在其他屏幕已有任务，请先关闭该任务或选择其他应用")
             }
             if (displayPackage != null && displayPackage != pkg) closeDisplay()
-            if (privateDisplay == null) {
+            val create = privateDisplay == null
+            if (create) {
                 val session = MobileDisplaySession.start(backend, app.applicationInfo.sourceDir) { command ->
                     check(privilegedExec(backend, command)?.exitCode == 0) { "启动副屏服务失败" }
                 }
                 privateDisplay = session
             }
+            var launching = false
             try {
-                ensureOperationActive()
+                // Creating the host can take seconds. Do not reuse the pre-creation sample.
+                awaitMainDisplayImeIdle(backend)
                 val id = requireNotNull(privateDisplay).id
+                launching = true
                 val start = privilegedExec(backend, "am start -W --display $id -f 0x18000000 -n ${shQuote(component.flattenToString())}")
                 check(start?.exitCode == 0 && !start.stdout.contains("Error:")) { "副屏启动失败：${start?.stdout?.take(240).orEmpty()}" }
                 check(withTimeoutOrNull(5000) {
@@ -858,11 +898,14 @@ class MobileUseEngine(
                 displayPackage = pkg
                 lastUiNodes = emptyList()
                 return JSONObject().put("ok", true).put("displayId", id).put("packageName", pkg)
-            } catch (e: Throwable) { closeDisplay(); throw e }
+            } catch (e: Throwable) {
+                if (create || launching) closeDisplay()
+                throw e
+            }
         }
         val display = privateDisplay ?: error("副屏已关闭，请重新启动目标应用")
         guardedForeground = pkg
-        ensureMutationAllowed(backend)
+        ensureMutationAllowed(backend, checkInput = MobileUseLogic.mayDisruptMainDisplayImeOnSecondary(act, operation))
         authorizedReadPackages = setOf(pkg)
         val input = "input -d ${display.id}"
         val result = when (act) {
@@ -879,16 +922,17 @@ class MobileUseEngine(
             }
             "type" -> {
                 val text = params.getString("text")
+                val submit = params.optBoolean("submit")
                 val svc = GaliaisAccessibilityService.instance
                 if (svc != null) {
-                    check(svc.performTextInput(text, params.optBoolean("clearFirst"), params.optBoolean("submit"),
+                    check(svc.performTextInput(text, params.optBoolean("clearFirst"), submit,
                         ::ensureOperationActive, display.id, pkg)) { "副屏没有可编辑的输入框" }
                 } else {
                     require(text.isNotEmpty() && text.all { it.code in 32..126 } && !text.contains("%s")) { "副屏输入此文本需要开启 $APP_NAME 无障碍服务" }
                     val commands = buildList {
                         if (params.optBoolean("clearFirst")) { add("$input keycombination 113 29"); add("$input keyevent 67") }
                         add("$input text ${shQuote(text.replace(" ", "%s"))}")
-                        if (params.optBoolean("submit")) add("$input keyevent 66")
+                        if (submit) add("$input keyevent 66")
                     }
                     for (cmd in commands) check(privilegedExec(backend, cmd, mutating = true)?.exitCode == 0) { "副屏输入失败" }
                 }
@@ -904,6 +948,41 @@ class MobileUseEngine(
             else -> error("副屏不支持此操作")
         }
         return result.put("displayId", display.id)
+    }
+
+    private suspend fun awaitMainDisplayImeIdle(
+        backend: MobileBackendKind,
+        showGuard: Boolean = true,
+        inspectDisplay: Int? = null,
+    ): String? {
+        val probe = if (inspectDisplay == null) MainDisplayIme.PROBE else MainDisplayIme.PROBE_WITH_FOCUS
+        var snapshot: String? = null
+        var waiting = false
+        var visible: Boolean? = null
+        val idle = MobileUseLogic.waitUntilMainImeIdle(
+            isImeVisible = {
+                visible = MainDisplayIme.read(
+                    accessibilityVisible = { GaliaisAccessibilityService.instance?.isMainDisplayImeVisible() == true },
+                    snapshot = {
+                        snapshot = privilegedExec(backend, probe, timeoutSec = 3)?.takeIf { it.exitCode == 0 }?.stdout
+                        snapshot
+                    },
+                )
+                visible
+            },
+            onCheckActive = ::ensureOperationActive,
+            onWaiting = {
+                if (showGuard) {
+                    waiting = true
+                    guardUi.showActive("副屏 · 等待主屏键盘收起", config.showOverlayPill, MobileStopMode.SECONDARY)
+                }
+            },
+        )
+        check(idle) {
+            if (visible == null) "无法确认主屏键盘状态，副屏操作已暂停" else "主屏正在输入，副屏操作已暂停"
+        }
+        if (waiting) guardUi.showActive("副屏 · ${activeActionLabel.orEmpty()}", config.showOverlayPill, MobileStopMode.SECONDARY)
+        return inspectDisplay?.let { focusedPackageOnDisplay(snapshot.orEmpty(), it) }
     }
 
     private fun inputCommand(): String = if (operationForeground) "input" else "input -d ${requireNotNull(privateDisplay).id}"
@@ -1035,23 +1114,7 @@ class MobileUseEngine(
         if (privateTarget || backend in setOf(MobileBackendKind.ROOT, MobileBackendKind.SHIZUKU)) {
             val id = if (privateTarget) privateDisplay?.id ?: return "" else 0
             val dump = privilegedExec(backend, "dumpsys window displays") ?: return ""
-            var selected = false
-            var focusedAppFallback = ""
-            val pkgRegex = Regex("""\bu\d+ ([A-Za-z0-9_.]+)/""")
-            for (line in dump.stdout.lineSequence()) {
-                if (line.trimStart().startsWith("Display: mDisplayId=")) {
-                    if (selected) break
-                    selected = line.trimStart().substringAfter("mDisplayId=").takeWhile(Char::isDigit) == id.toString()
-                }
-                if (!selected) continue
-                if (line.contains("mCurrentFocus=")) {
-                    val current = pkgRegex.find(line)?.groupValues?.get(1).orEmpty()
-                    if (current.isNotEmpty()) return current
-                } else if (focusedAppFallback.isEmpty() && line.contains("mFocusedApp=")) {
-                    focusedAppFallback = pkgRegex.find(line)?.groupValues?.get(1).orEmpty()
-                }
-            }
-            return focusedAppFallback
+            return focusedPackageOnDisplay(dump.stdout, id)
         }
         return GaliaisAccessibilityService.instance?.currentForegroundPackage().orEmpty()
     }
@@ -1451,14 +1514,30 @@ class MobileUseEngine(
                 }
             }
             MobileBackendKind.ROOT, MobileBackendKind.SHIZUKU -> {
-                val cmd = when {
-                    doubleTap -> "${inputCommand()} tap $tx $ty && ${inputCommand()} tap $tx $ty"
-                    longPress -> "${inputCommand()} swipe $tx $ty $tx $ty $durationMs"
-                    else -> "${inputCommand()} tap $tx $ty"
+                val secondaryNode = matchedNode?.takeIf { !operationForeground && !longPress && !doubleTap && !it.editable }
+                val service = GaliaisAccessibilityService.instance
+                val a11yClicked = if (secondaryNode != null && service != null) {
+                    // A tree lookup can outlive the initial check. Never fall back after a rejected guard.
+                    ensureMutationAllowed(backend)
+                    service.performNodeAction(
+                        target = secondaryNode,
+                        beforeAction = ::ensureOperationActive,
+                        displayId = requireNotNull(privateDisplay).id,
+                        targetPackage = displayPackage,
+                    )
+                } else false
+                if (a11yClicked) {
+                    true
+                } else {
+                    val cmd = when {
+                        doubleTap -> "${inputCommand()} tap $tx $ty && ${inputCommand()} tap $tx $ty"
+                        longPress -> "${inputCommand()} swipe $tx $ty $tx $ty $durationMs"
+                        else -> "${inputCommand()} tap $tx $ty"
+                    }
+                    val res = privilegedExec(backend, cmd, timeoutSec = 15, mutating = true)
+                    if (res == null || res.exitCode != 0) throw IllegalStateException("${backend.label} 点击失败：${res?.stdout}")
+                    true
                 }
-                val res = privilegedExec(backend, cmd, timeoutSec = 15, mutating = true)
-                if (res == null || res.exitCode != 0) throw IllegalStateException("${backend.label} 点击失败：${res?.stdout}")
-                true
             }
             MobileBackendKind.NONE -> throw IllegalStateException("手机操控驱动未就绪")
         }
@@ -1804,13 +1883,22 @@ class MobileUseEngine(
                     cand
                 }
                 require(src.isFile && src.canRead()) { "未找到 APK 文件：$apkPath" }
+                @Suppress("DEPRECATION")
+                fun checkExternalTarget(staged: File) {
+                    val pkg = app.packageManager.getPackageArchiveInfo(staged.absolutePath, 0)?.packageName
+                    require(!pkg.isNullOrBlank()) { "无法识别 APK 包名" }
+                    require(pkg != app.packageName && pkg != PanelProtocol.panelPackage(app.packageName)) {
+                        "请通过本机构建入口更新主程序或会话界面"
+                    }
+                }
                 val hasPriv = backend == MobileBackendKind.ROOT || backend == MobileBackendKind.SHIZUKU
                 if (hasPriv && params.optBoolean("silent", true)) {
                     val tmpApk = "/data/local/tmp/galiais-inst-${System.currentTimeMillis()}.apk"
                     val staged = File(File(app.cacheDir, "self-build-apks").apply { mkdirs() }, "inst-${System.currentTimeMillis()}.apk")
                     src.copyTo(staged, overwrite = true)
-                    staged.setReadable(true, false)
                     try {
+                        checkExternalTarget(staged)
+                        staged.setReadable(true, false)
                         // 移除 -g，防止静默安装时自动授予全部危险运行时权限
                         val cmd = "cp -f ${shQuote(staged.absolutePath)} ${shQuote(tmpApk)} && pm install -r ${shQuote(tmpApk)}; __rc=\$?; rm -f ${shQuote(tmpApk)}; (exit \$__rc)"
                         val res = privilegedExec(backend, cmd, timeoutSec = 90, mutating = true)
@@ -1823,8 +1911,14 @@ class MobileUseEngine(
                     }
                 }
                 val stageDir = File(app.cacheDir, "self-build-apks").apply { mkdirs() }
-                val staged = File(stageDir, src.name)
-                src.copyTo(staged, overwrite = true)
+                val staged = File(stageDir, "galiais-${UUID.randomUUID()}.apk")
+                try {
+                    src.copyTo(staged)
+                    checkExternalTarget(staged)
+                } catch (failure: Exception) {
+                    staged.delete()
+                    throw failure
+                }
                 val uri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", staged)
                 val intent = Intent(Intent.ACTION_VIEW).apply {
                     setDataAndType(uri, "application/vnd.android.package-archive")
@@ -1969,6 +2063,7 @@ class MobileUseEngine(
     }
 
     suspend fun rollbackSelfBuildApk(requireConfirmation: Boolean = false): JSONObject = withContext(Dispatchers.IO) {
+        check(!coreBusy()) { "任务结束后才能回滚主程序" }
         selfBuildCoordinator.cancel()
         selfUpdateMutex.withLock {
             check(settings.state.value.selfBuild.enabled) { "本机 APK 自构建已关闭" }
@@ -1979,6 +2074,7 @@ class MobileUseEngine(
                         "安装上一版本并重启应用，当前任务将中断。", returnToApp = false))
                 }
             }
+            check(!coreBusy()) { "任务结束后才能回滚主程序" }
             val result = fileManager.rootDaemon.exec(
                 RuntimeKeepAliveManager.trustedHostScriptCommand(app, "self-update-watchdog.sh", listOf("--spawn-rollback")),
                 retryOnDisconnect = false,
@@ -2000,6 +2096,8 @@ class MobileUseEngine(
         requireConfirmation: Boolean = false,
         details: String? = null,
         deferUntilIdle: Boolean = false,
+        target: String = "app",
+        expectedSha256: String = "",
     ): JSONObject = withContext(Dispatchers.IO) {
         val cfg = settings.state.value.selfBuild
         check(cfg.enabled) { "本机 APK 自构建已关闭" }
@@ -2015,43 +2113,48 @@ class MobileUseEngine(
         stagedLeases.acquire(staged)
         try {
             src.copyTo(staged)
-            verifyStagedSelfBuildApk(staged)
+            val verified = verifyStagedSelfBuildApk(staged)
+            verified.target.verifySelection(target, expectedSha256, verified.candidateSha256)
+            if (verified.target == UpdateTarget.PANEL) {
+                return@withContext executeVerifiedStagedApk(staged, clean, requireConfirmation,
+                    "仅更新独立会话界面，主程序和任务继续运行。", verified)
+            }
             runCatching { buildBaselineDexMetadata(staged, stagedDm) }
             val resolvedDetails = details?.takeIf { it.isNotBlank() } ?: buildDefaultSelfBuildDetails(clean, src.length(), cfg)
-            if (deferUntilIdle && agentBusyFlow.value) {
-                val pending = PendingSelfBuildInstall(
-                    id = UUID.randomUUID().toString(),
-                    guestApkPath = clean,
-                    stagedApkPath = staged.absolutePath,
-                    fileName = File(clean).name,
-                    requireConfirmation = requireConfirmation,
-                    details = resolvedDetails,
-                    phase = DeferredInstallPhase.WAITING_FOR_IDLE,
-                )
-                selfBuildCoordinator.schedule(pending)
-                return@withContext JSONObject()
-                    .put("ok", true)
-                    .put("deferred", true)
-                    .put("deferredUntilTurnIdle", true)
-                    .put("requireConfirmation", requireConfirmation)
-                    .put("apkPath", clean)
-                    .put("stagedPath", staged.absolutePath)
-                    .put(
-                        "message",
-                        if (requireConfirmation) {
-                            "已编译并通过签名校验，将在本轮回复结束后弹出安装确认窗口；请正常完成本轮总结回复。"
-                        } else {
-                            "编译和签名校验已完成。应用将在本轮回复结束后自动安装并重启，请先完成本轮总结。"
-                        },
-                    )
+            if (!coreBusy() && !deferUntilIdle) {
+                selfBuildCoordinator.cancel()
+                try {
+                    return@withContext executeVerifiedStagedApk(staged, clean, requireConfirmation, resolvedDetails, verified)
+                } catch (_: CoreBecameBusy) {
+                    // Work started while the user was confirming. Keep the same verified candidate.
+                }
             }
-            selfBuildCoordinator.cancel()
-            return@withContext executeVerifiedStagedApk(
-                staged = staged,
+            val pending = PendingSelfBuildInstall(
+                id = UUID.randomUUID().toString(),
                 guestApkPath = clean,
+                stagedApkPath = staged.absolutePath,
+                fileName = File(clean).name,
                 requireConfirmation = requireConfirmation,
                 details = resolvedDetails,
+                phase = DeferredInstallPhase.WAITING_FOR_IDLE,
+                candidateSha256 = verified.candidateSha256,
             )
+            selfBuildCoordinator.schedule(pending)
+            return@withContext JSONObject()
+                .put("ok", true)
+                .put("deferred", true)
+                .put("deferredUntilTurnIdle", true)
+                .put("requireConfirmation", requireConfirmation)
+                .put("apkPath", clean)
+                .put("stagedPath", staged.absolutePath)
+                .put(
+                    "message",
+                    if (requireConfirmation) {
+                        "主程序已通过校验，任务结束后将请求确认安装。"
+                    } else {
+                        "主程序已通过校验，任务结束后将自动安装。"
+                    },
+                )
         } catch (error: Exception) {
             stagedLeases.discard(staged)
             throw error
@@ -2059,6 +2162,7 @@ class MobileUseEngine(
     }
 
     private data class VerifiedSelfBuildApk(
+        val target: UpdateTarget,
         val candidateVersionCode: Long,
         val installedVersionCode: Long,
         val candidateSha256: String,
@@ -2067,12 +2171,11 @@ class MobileUseEngine(
     private fun verifyStagedSelfBuildApk(staged: File): VerifiedSelfBuildApk {
         val pm = app.packageManager
         val candidate = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            pm.getPackageArchiveInfo(staged.absolutePath, PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong()))
+            pm.getPackageArchiveInfo(staged.absolutePath, PackageManager.PackageInfoFlags.of((PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_META_DATA).toLong()))
         } else {
             @Suppress("DEPRECATION")
-            pm.getPackageArchiveInfo(staged.absolutePath, PackageManager.GET_SIGNING_CERTIFICATES)
+            pm.getPackageArchiveInfo(staged.absolutePath, PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_META_DATA)
         } ?: error("无法解析候选 APK，请重新构建")
-        check(candidate.packageName == app.packageName) { "候选 APK 包名不匹配" }
         val installed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             pm.getPackageInfo(app.packageName, PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong()))
         } else {
@@ -2081,10 +2184,10 @@ class MobileUseEngine(
         }
         val installedSigners = installed.signingInfo?.apkContentsSigners?.map { it.toCharsString() }?.toSet().orEmpty()
         val candidateSigners = candidate.signingInfo?.apkContentsSigners?.map { it.toCharsString() }?.toSet().orEmpty()
-        check(installedSigners.isNotEmpty() && installedSigners == candidateSigners) {
-            "APK 签名与已安装版本不匹配。请使用原签名密钥重新构建。"
-        }
+        val target = verifiedTarget(app.packageName, candidate.packageName,
+            candidate.applicationInfo?.metaData?.getInt(PanelProtocol.METADATA) ?: 0, installedSigners, candidateSigners)
         return VerifiedSelfBuildApk(
+            target = target,
             candidateVersionCode = candidate.longVersionCode,
             installedVersionCode = installed.longVersionCode,
             candidateSha256 = computeFileSha256Hex(staged),
@@ -2108,6 +2211,8 @@ class MobileUseEngine(
         guestApkPath: String,
         requireConfirmation: Boolean,
         details: String?,
+        initial: VerifiedSelfBuildApk? = null,
+        expectedDigest: String = initial?.candidateSha256.orEmpty(),
     ): JSONObject = withContext(Dispatchers.IO) {
         selfUpdateMutex.withLock {
             val cfg = settings.state.value.selfBuild
@@ -2115,14 +2220,15 @@ class MobileUseEngine(
             check(staged.isFile) { "待安装 APK 暂存文件已失效，请重新触发安装" }
             var handedOff = false
             try {
+                val panel = initial?.target == UpdateTarget.PANEL
                 if (requireConfirmation) {
                     val resolvedDetails = details?.takeIf { it.isNotBlank() } ?: buildDefaultSelfBuildDetails(guestApkPath, staged.length(), cfg)
                     opMutex.withLock {
                         requestUserConfirmation(
                             Approval(
                                 id = UUID.randomUUID().toString(),
-                                action = SELF_BUILD_INSTALL_APPROVAL_ACTION,
-                                packageName = app.packageName,
+                                action = if (panel) PANEL_INSTALL_APPROVAL_ACTION else SELF_BUILD_INSTALL_APPROVAL_ACTION,
+                                packageName = if (panel) PanelProtocol.panelPackage(app.packageName) else app.packageName,
                                 details = resolvedDetails,
                                 returnToApp = false,
                             ),
@@ -2130,8 +2236,23 @@ class MobileUseEngine(
                         )
                     }
                 }
+                val verified = if (initial == null || requireConfirmation) verifyStagedSelfBuildApk(staged) else initial
+                check((verified.target == UpdateTarget.PANEL) == panel &&
+                    expectedDigest.isNotEmpty() && expectedDigest == verified.candidateSha256) { "安装包已发生变化，请重新校验" }
+                if (panel && runtimeMode != RUNTIME_MODE_PROOT) {
+                    val peer = PanelProtocol.panelPackage(app.packageName)
+                    val uid = app.applicationInfo.uid
+                    val command = "cat ${shQuote(staged.absolutePath)} | pm install --user ${uid / 100000} -r -t -S ${staged.length()} -"
+                    val output = fileManager.rootDaemon.exec(androidHostCommand(command), retryOnDisconnect = false, timeoutMs = 90_000L)
+                    check(output.exitCode == 0 && output.stdout.lineSequence().any { it.trim() == "Success" }) {
+                        "会话界面安装结果未确认，请检查系统安装记录"
+                    }
+                    check(PanelProtocol.trusted(app.packageManager, app.packageName, peer)) { "会话界面身份校验失败" }
+                    stagedLeases.discard(staged)
+                    return@withLock JSONObject().put("ok", true).put("mode", "panel").put("packageName", peer)
+                        .put("message", "会话界面已安装，主程序继续运行")
+                }
                 if (runtimeMode != RUNTIME_MODE_PROOT) {
-                    val verified = verifyStagedSelfBuildApk(staged)
                     val extraEnv = linkedMapOf(
                         "GALIAIS_TARGET_VERSION" to verified.candidateVersionCode.toString(),
                         "GALIAIS_CURRENT_VERSION" to verified.installedVersionCode.toString(),
@@ -2154,6 +2275,7 @@ class MobileUseEngine(
                         arguments = listOf("--spawn", staged.absolutePath),
                         extraEnv = extraEnv,
                     )
+                    if (coreBusy()) throw CoreBecameBusy()
                     stagedLeases.handOff(staged)
                     handedOff = true
                     val result = fileManager.rootDaemon.exec(command, retryOnDisconnect = false)
@@ -2175,6 +2297,7 @@ class MobileUseEngine(
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
                 withContext(Dispatchers.Main) {
+                    if (!panel && coreBusy()) throw CoreBecameBusy()
                     stagedLeases.handOff(staged)
                     try {
                         app.startActivity(intent)
@@ -2188,7 +2311,7 @@ class MobileUseEngine(
                     .put("apkPath", guestApkPath).put("stagedPath", staged.absolutePath)
                     .put("message", "已调起系统安装器，请确认更新")
             } catch (error: Exception) {
-                if (!handedOff) stagedLeases.discard(staged)
+                if (!handedOff && error !is CoreBecameBusy) stagedLeases.discard(staged)
                 throw error
             }
         }

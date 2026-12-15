@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {MuxReplay, mayRedeliver} from "../runtime/mux-replay.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -754,6 +755,17 @@ EOF
     mkdir -p "$adb_dir" "$modules_dir" "$host_dir"
     : > "$host_dir/chroot-keepalive.sh"
     : > "$host_dir/run-linux.sh"
+    : > "$host_dir/host-identity.sh"
+
+    # Case 0: symlinked host-identity.sh must be rejected by verify_host_entries
+    stat() {
+      case "$2" in %u) echo 0 ;; %g) echo 0 ;; %a) echo 700 ;; %u:%g:%a) echo "0:0:700" ;; esac
+    }
+    rm -f "$host_dir/host-identity.sh"
+    ln -s "$host_dir/chroot-keepalive.sh" "$host_dir/host-identity.sh"
+    if verify_host_entries 2>/dev/null; then echo "EXPECTED_HOST_ID_SYMLINK_FAIL"; exit 1; fi
+    rm -f "$host_dir/host-identity.sh"
+    : > "$host_dir/host-identity.sh"
 
     # Case A: no legacy boot script or module -> returns 0 even if /data/adb is world-writable
     stat() {
@@ -800,8 +812,149 @@ EOF
   assert.equal(migrateOut, "MIGRATE_OK");
 }
 
+async function testUpdateReplay() {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pc-replay-"));
+  const backend = path.join(home, "fixture.cjs");
+  const socket = path.join(home, "test.sock");
+  fs.writeFileSync(backend, `
+    const send = obj => console.log(JSON.stringify(obj));
+    require("node:readline").createInterface({input:process.stdin}).on("line", line => {
+      const msg = JSON.parse(line);
+      if (msg.method === "initialize") send({id:msg.id, result:{pid:process.pid}});
+      if (msg.method === "turn/start") {
+        send({id:msg.id,result:{}});
+        send({method:"turn/started",params:{threadId:"a",turnId:"turn-1"}});
+        send({method:"mobileUse/execute",id:"host-1"});
+        setTimeout(() => {
+          for (let i=0;i<2200;i++) send({method:"item/delta",params:{i}});
+          send({method:"turn/completed",params:{threadId:"a",turnId:"turn-1"}});
+          require("node:fs").writeFileSync(process.env.HOME+"/finished","1");
+        }, 250);
+      }
+      if (msg.id === "host-1" && msg.error) send({method:"fixture/unknown",params:{code:msg.error.code}});
+    });
+  `);
+  const env = {HOME:home,PATH:process.env.PATH,GALIAIS_MUX_DIR:home,GALIAIS_MUX_TEST_SCRIPT:backend,GALIAIS_RUNTIME_GENERATION:"old"};
+  const mux = path.join(ROOT, "runtime/guest-mux.mjs");
+  const daemon = spawn(process.execPath, [mux, "--daemon", "test"], {env, stdio:"ignore"});
+  let c;
+  async function connect() {
+    c = await connectMux(socket);
+    c.send({id:1,method:"initialize",params:{galiaisReplay:1}});
+    return (await c.waitForMsg(m => m.id === 1, "initialize")).result.pid;
+  }
+  try {
+    await waitFor(() => fs.existsSync(socket));
+    const pid = await connect();
+    c.send({id:2,method:"turn/start",params:{threadId:"a"}});
+    await c.waitForMsg(m => m.id === "host-1");
+    c.close();
+    await waitFor(() => fs.existsSync(path.join(home,"finished")));
+    await sleep(100);
+    assert.equal(await connect(), pid);
+    const end = await c.waitForMsg(m => m.method === "turn/completed");
+    assert.equal(c.messages.filter(m => m.method === "item/delta").length, 2200);
+    assert.equal(c.messages.some(m => m.id === "host-1"), false, "ambiguous operation must not run twice");
+    await c.waitForMsg(m => m.method === "fixture/unknown" && m.params.code === -32009);
+    c.close();
+    assert.equal(await connect(), pid);
+    const repeated = await c.waitForMsg(m => m.method === "turn/completed");
+    assert.deepEqual(repeated.galiaisDelivery, end.galiaisDelivery);
+    assert.ok(end.galiaisDelivery.seq > 0);
+    const delivered = c.messages.filter(m => m.galiaisDelivery);
+    assert.deepEqual(delivered.filter(m => m.method === "item/delta").map(m => m.params.i), Array.from({length:2200},(_,i)=>i));
+    c.send({method:"galiais/ack",params:delivered.at(-1).galiaisDelivery});
+    c.send({id:4,method:"galiais/powerState",params:{}});
+    assert.equal((await c.waitForMsg(m => m.id === 4)).result.unconfirmed, 0);
+    c.close();
+    assert.equal(await connect(), pid);
+    c.send({id:5,method:"galiais/powerState",params:{}});
+    await c.waitForMsg(m => m.id === 5);
+    assert.equal(c.messages.some(m => m.method === "turn/completed"), false);
+    const replacement = spawn(process.execPath, [mux,"test"], {env:{...env,GALIAIS_RUNTIME_GENERATION:"new"},stdio:"ignore",timeout:4000});
+    assert.equal(await new Promise(resolve => replacement.once("exit", resolve)), 1);
+    assert.equal(daemon.exitCode,null);
+  } finally {
+    c?.close();
+    if (daemon.exitCode === null && daemon.signalCode === null) {
+      daemon.kill();
+      await new Promise(resolve => daemon.once("exit",resolve));
+    }
+    fs.rmSync(home,{force:true,recursive:true});
+  }
+}
+
+function testReplayWindow() {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pc-replay-window-"));
+  const replay = new MuxReplay(home);
+  const received = [];
+  const send = line => { received.push(JSON.parse(line).galiaisDelivery.seq); return true; };
+  try {
+    replay.reconnect(96);
+    for (let i = 1; i <= 201; i++) assert.ok(replay.append(JSON.stringify({method:"item/delta",params:{i}})));
+    assert.deepEqual(fs.readdirSync(home), []);
+    replay.pump(send);
+    assert.equal(received.length, 96);
+    replay.ack({epoch:"wrong",seq:96});
+    replay.ack({epoch:replay.epoch,seq:97});
+    assert.equal(replay.size, 201);
+    replay.ack({epoch:replay.epoch,seq:70});
+    replay.reconnect(96);
+    replay.pump(send);
+    assert.deepEqual(received.slice(96), Array.from({length:96}, (_,i) => i + 71));
+    replay.ack({epoch:replay.epoch,seq:166});
+    replay.pump(send);
+    assert.equal(received.at(-1),201);
+    replay.ack({epoch:replay.epoch,seq:201});
+    assert.equal(replay.size,0);
+    assert.equal(replay.fd,null);
+    replay.markGap("test");
+    replay.markGap("test");
+    assert.equal(replay.size,1);
+    replay.pump(send);
+    replay.reconnect(96);
+    replay.pump(line => {
+      const msg = JSON.parse(line);
+      assert.equal(msg.method,"galiais/replayGap");
+      assert.equal(msg.galiaisDelivery.seq,202);
+      return true;
+    });
+    replay.ack({epoch:replay.epoch,seq:202});
+    assert.equal(replay.size,0);
+    assert.ok(mayRedeliver("agent/requestElicitation"));
+    assert.equal(mayRedeliver("mobileUse/execute"),false);
+  } finally {
+    replay.close();
+    fs.rmSync(home,{force:true,recursive:true});
+  }
+}
+
+function testGuardIsolationBetweenPackages() {
+  const scriptPath = path.join(ROOT, "runtime/chroot-keepalive.sh");
+  const out = execFileSync("sh", ["-c", `
+    set -eu
+    GALIAIS_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
+    host_dir="/data/local/galiais-keepalive"
+    base="/data/user/0/com.galiais.agent/files"
+    PKG="com.galiais.agent"
+    host_suffix=""
+    is_guard_cmdline "/system/bin/sh /data/local/galiais-keepalive/chroot-keepalive.sh --guard-loop" && echo "P_OWN"
+    is_guard_cmdline "/system/bin/sh /data/local/galiais-keepalive-com.galiais.agent.acceptance-10200/chroot-keepalive.sh --guard-loop" && echo "P_LEAK" || echo "P_SAFE"
+    host_dir="/data/local/galiais-keepalive-com.galiais.agent.acceptance-10200"
+    base="/data/user/0/com.galiais.agent.acceptance/files"
+    PKG="com.galiais.agent.acceptance"
+    host_suffix="-com.galiais.agent.acceptance-10200"
+    is_guard_cmdline "/system/bin/sh /data/local/galiais-keepalive-com.galiais.agent.acceptance-10200/chroot-keepalive.sh --guard-loop" && echo "A_OWN"
+    is_guard_cmdline "/system/bin/sh /data/local/galiais-keepalive/chroot-keepalive.sh --guard-loop" && echo "A_LEAK" || echo "A_SAFE"
+  `], {encoding: "utf8"}).trim().split(/\r?\n/);
+  assert.deepEqual(out, ["P_OWN", "P_SAFE", "A_OWN", "A_SAFE"]);
+}
+
 async function main() {
+  testReplayWindow();
+  await testUpdateReplay();
   testShellAndManifestContracts();
+  testGuardIsolationBetweenPackages();
   await testKeepAliveFunctionsDirectly();
   await testGuestMuxPowerGuardAndAutoHeal();
   await testGuestMuxClaudeSessionsAndInitError();

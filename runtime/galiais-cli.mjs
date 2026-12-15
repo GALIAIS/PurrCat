@@ -27,8 +27,8 @@ const USAGE = `PurrCat 宿主控制命令
       --agent <antigravity|codex|claude|...>  筛选/指定引擎
       --tail <N> | --offset <N> --limit <N>   消息范围，默认 --tail 24
       --max-chars <N> --query <关键词> --include-tools --include-thoughts --raw
-  galiais self-build <status|build|apply|build-and-apply|rollback|cleanup> [--variant debug|release] [--apk <path>] [--skip-tests]
-  galiais plugin <list|read|scaffold|validate|apply|reload|test|logs|snapshots|rollback|install-deps|test-sdui|test-driver|studio-override> [--json '{...}'|--json-file <path>|--stdin]
+  galiais self-build <status|build|apply|build-and-apply|rollback|cleanup> [--target app|panel] [--variant debug|release] [--apk <path>] [--skip-tests]
+  galiais plugin <list|read|scaffold|validate|apply|reload|test|logs|metrics|snapshots|rollback|install-deps|test-sdui|test-driver|studio-override> [--json '{...}'|--json-file <path>|--stdin]
   galiais mobile <status|screenshot|ui-tree|tap|swipe|type|key|app|clipboard|device|intent|notification|files|host> [--json '{...}']
       ${MOBILE_HOST_USAGE}
       Root 驱动可直接运行 Android Root 命令。Shizuku 使用授权 UID，Linux 权限独立。
@@ -105,6 +105,7 @@ const PLUGIN_SUB_MAP = Object.freeze({
   reload: "reload",
   test: "test",
   logs: "logs",
+  metrics: "metrics",
   snapshots: "snapshots",
   rollback: "rollback",
   "install-deps": "installDeps",
@@ -367,6 +368,7 @@ export async function runGaliaisCli(argv = process.argv.slice(2), env = process.
     const params = {
       ...payload,
       action: sbAction,
+      ...(flags.target ? {target: String(flags.target)} : {}),
       ...(flags.repo ? {repoDir: String(flags.repo)} : {}),
       ...(flags.abis ? {abis: String(flags.abis)} : {}),
       ...(flags.variant ? {variant: String(flags.variant)} : {}),

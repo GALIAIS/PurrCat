@@ -6,7 +6,6 @@ import android.view.KeyEvent
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
-import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -39,7 +38,7 @@ class ChatAcceptanceTest {
             DeviceEvidence.write("${description.methodName}-failure.txt", error.stackTraceToString().toByteArray(), "text/plain")
         }
     }
-    @get:Rule(order = 0) val compose = createAndroidComposeRule<ChatAcceptanceActivity>()
+    @get:Rule(order = 0) val compose = mainScreenComposeRule()
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
     private lateinit var app: GaliaisApplication
     private lateinit var fixture: ProtocolFixture
@@ -55,6 +54,56 @@ class ChatAcceptanceTest {
     @Test fun codexApprovalAndPlan() = verify(EngineKind.CODEX)
     @Test fun claudeApprovalAndPlan() = verify(EngineKind.CLAUDE)
     @Test fun antigravityApprovalAndPlan() = verify(EngineKind.of("antigravity"))
+
+    @Test fun secondaryLaunchWaitsWithoutDismissingTheActiveKeyboard() {
+        val activity = compose.activity
+        check(activity.packageName == "com.galiais.agent.acceptance")
+        lateinit var editor: android.widget.EditText
+        compose.runOnUiThread {
+            editor = android.widget.EditText(activity).apply { setText("keep draft") }
+            activity.setContentView(editor)
+            check(editor.display.displayId == android.view.Display.DEFAULT_DISPLAY && editor.requestFocus())
+            androidx.core.view.WindowCompat.getInsetsController(activity.window, editor)
+                .show(WindowInsetsCompat.Type.ime())
+        }
+        fun keyboardVisible() = ViewCompat.getRootWindowInsets(editor)?.isVisible(WindowInsetsCompat.Type.ime()) == true
+        compose.waitUntil(5_000) {
+            compose.runOnUiThread { editor.hasWindowFocus() && editor.isFocused && keyboardVisible() }
+        }
+        var interrupted = false
+        val monitor = android.view.ViewTreeObserver.OnPreDrawListener {
+            if (!editor.hasWindowFocus() || !editor.isFocused || !keyboardVisible()) interrupted = true
+            true
+        }
+        compose.runOnUiThread { editor.viewTreeObserver.addOnPreDrawListener(monitor) }
+        try {
+            assertEquals(true, kotlinx.coroutines.runBlocking { instrumentation.readMainImeForAcceptance() })
+            val blocked = assertThrows(IllegalStateException::class.java) {
+                IsolatedTestDisplay(imeTimeoutMs = 900L).use { fail("secondary window opened while typing") }
+            }
+            assertTrue(blocked.message.orEmpty().contains("main keyboard"))
+            compose.runOnUiThread {
+                assertFalse("keyboard or focus changed during the probe", interrupted)
+                assertTrue(editor.hasWindowFocus() && editor.isFocused && keyboardVisible())
+                assertEquals("keep draft", editor.text.toString())
+            }
+        } finally {
+            compose.runOnUiThread { editor.viewTreeObserver.removeOnPreDrawListener(monitor) }
+        }
+        // Only dismiss the keyboard attached to the test's own editor, then check recovery.
+        compose.runOnUiThread {
+            check(editor.hasWindowFocus() && editor.isFocused)
+            androidx.core.view.WindowCompat.getInsetsController(activity.window, editor)
+                .hide(WindowInsetsCompat.Type.ime())
+        }
+        compose.waitUntil(5_000) { compose.runOnUiThread { !keyboardVisible() } }
+        instrumentation.requireMainImeIdle()
+        assertEquals(false, kotlinx.coroutines.runBlocking { instrumentation.readMainImeForAcceptance() })
+        IsolatedTestDisplay().use { display ->
+            assertEquals(display.displayId, display.activity.window.decorView.display.displayId)
+            assertTrue(display.displayId > 0)
+        }
+    }
 
     @Test fun restoredCodexControlCallsReachTheSameHubExactlyOnce() {
         app = compose.activity.application as GaliaisApplication

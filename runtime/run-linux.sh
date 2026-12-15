@@ -1,12 +1,9 @@
 #!/system/bin/sh
-# Root 原生直跑执行器：支持默认主环境与任意多发行版 chroot，零 QEMU 开销。
+# Root 原生直跑执行器：支持主环境与独立环境的 chroot，零 QEMU 开销。
 set -eu
 script_dir=$(cd "$(dirname "$0")" && pwd)
 base="${GALIAIS_APP_FILES:-$(dirname "$script_dir")}"
-case "$base" in
-    /data/user/*/com.galiais.agent/files|/data/data/com.galiais.agent/files) ;;
-    *) base=/data/user/0/com.galiais.agent/files ;;
-esac
+. "$script_dir/host-identity.sh"
 env_id="${GALIAIS_ENV_ID:-default}"
 case "$env_id" in *[!a-z0-9]*|?|??|???) echo "环境编号无效" >&2; exit 126 ;; esac
 test "${#env_id}" -le 12 || exit 126
@@ -24,11 +21,11 @@ ensure_trusted_perl() {
         x86_64) abi=x86_64; triplet=x86_64-linux-gnu; loader=ld-linux-x86-64.so.2 ;;
         *) echo "不支持该架构的宿主降权程序" >&2; exit 126 ;;
     esac
-    apk=$(/system/bin/cmd package path com.galiais.agent | sed -n '1s/^package://p')
+    apk=$(/system/bin/cmd package path --user "$user_id" "$PKG" | sed -n '1s/^package://p')
     test -n "$apk" && test -f "$apk" || { echo "无法定位已安装的可信 APK" >&2; exit 126; }
     payload="$(dirname "$apk")/lib/$abi/libpayload_rootfs.so"
     test -f "$payload" || { echo "安装包缺少可信宿主降权组件" >&2; exit 126; }
-    cache=/data/local/galiais-credentials
+    cache="/data/local/galiais-credentials$host_suffix"
     test ! -L /data/local && test "$(stat -c %u /data/local)" = 0 || { echo "不可信的宿主缓存目录" >&2; exit 126; }
     _dl_gid=$(stat -c %g /data/local 2>/dev/null || echo 0)
     mode=$(stat -c %a /data/local)
@@ -367,7 +364,7 @@ setup_mounts() {
         echo "请先停止此环境以卸载旧分身目录" >&2
         exit 126
     fi
-    # 仅主运行环境自动挂载分身。
+    # 仅主环境自动挂载分身。
     if test "$env_id" = default && test "${GALIAIS_PACKAGE_ADMIN:-0}" != 1; then
         mkdir -p "$base/ap"
         test ! -L "$base/ap" && test ! -L "$root/opt/galiais-profiles" || { echo "分身目录不可为链接" >&2; exit 126; }

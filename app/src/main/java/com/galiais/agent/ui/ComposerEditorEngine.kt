@@ -457,6 +457,7 @@ internal fun ExpandedComposerDialog(
         } else VisualTransformation.None
     }
 
+    val dialogOrder = remember { nextModalLayerOrder() }
     Dialog(
         onDismissRequest = dismissEditor,
         properties = DialogProperties(
@@ -465,6 +466,7 @@ internal fun ExpandedComposerDialog(
             decorFitsSystemWindows = false,
         ),
     ) {
+        InWindowModalHost(layerOrder = dialogOrder) {
         SyncFullscreenDialogWindow(G.canvas)
         Surface(
             modifier = Modifier
@@ -612,6 +614,7 @@ internal fun ExpandedComposerDialog(
                     PrimaryPillButton(primaryActionLabel, enabled = canSend, onClick = { dismissEditor(); onSend() })
                 }
             }
+        }
         }
     }
 }

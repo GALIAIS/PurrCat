@@ -577,6 +577,9 @@ data class HostPluginInfo(
     val translators: List<HostPluginTranslator> = emptyList(),
     val services: List<String> = emptyList(),
     val recentLogs: List<HostPluginLog> = emptyList(),
+    val entrypoint: String? = null,
+    val configuredCapabilities: List<String> = grantedCapabilities,
+    val unsupportedCapabilities: List<String> = emptyList(),
 ) {
     val isCore: Boolean get() = kind == "core"
     val isWorkerIsolated: Boolean get() = executionTier == "worker-isolated"
@@ -606,6 +609,11 @@ data class HostPluginInfo(
                 requiredCapabilities = caps?.arr("required")?.strings().orEmpty(),
                 optionalCapabilities = caps?.arr("optional")?.strings().orEmpty(),
                 grantedCapabilities = obj.arr("grantedCapabilities").strings(),
+                configuredCapabilities = (obj.optJSONArray("configuredCapabilities") ?: obj.arr("grantedCapabilities")).strings(),
+                unsupportedCapabilities = obj.arr("unsupportedCapabilities").strings(),
+                entrypoint = obj.str("entrypoint")?.takeIf {
+                    it.isNotBlank() && !it.startsWith("/") && it.split('/').none { part -> part == ".." }
+                },
                 settingsFields = fields,
                 settingsValues = settingsObj,
                 commands = obj.arr("commands").objects().map { c ->
@@ -656,6 +664,7 @@ data class HostAgentDriver(
     val executable: Boolean = false,
     val description: String = "",
     val pluginId: String = "",
+    val botBinding: String? = null,
 )
 
 @Immutable
@@ -674,16 +683,27 @@ data class HostPluginSnapshot(
     val uiSlots: List<HostPluginUiSlot> = emptyList(),
     val composerActions: List<HostPluginComposerAction> = emptyList(),
     val plugins: List<HostPluginInfo> = emptyList(),
+    val stateError: String? = null,
 ) {
     val corePlugins: List<HostPluginInfo> = plugins.filter { it.isCore }
     val extensionPlugins: List<HostPluginInfo> = plugins.filterNot { it.isCore }
     val activeCount: Int = plugins.count { it.status == "active" }
+
+    val botDrivers: List<HostAgentDriver> = if (safeMode) emptyList() else drivers.filter { driver ->
+        driver.executable && !driver.builtin && driver.botBinding?.substringBefore(':') == driver.pluginId &&
+            driver.botBinding.substringAfter(':', "").matches(Regex("[0-9a-f]{64}")) &&
+            AgentCatalog.find(driver.id) == null && !AgentCatalog.isClonedProfile(driver.id) &&
+            plugins.any { it.id == driver.pluginId && it.enabled && it.status == "active" &&
+                it.executionTier == "process-isolated" && (it.grantedCapabilities - hostPluginBaseGrants).toSet() ==
+                    setOf("agent.driver", "bot.driver") }
+    }
 
     companion object {
         fun fromJson(obj: JSONObject): HostPluginSnapshot = HostPluginSnapshot(
             generationId = obj.optString("generationId"),
             generationSeq = obj.optInt("generationSeq", 0),
             safeMode = obj.optBoolean("safeMode", false),
+            stateError = obj.str("stateError"),
             hasLastKnownGood = obj.optBoolean("hasLastKnownGood", false),
             agentControlAvailable = obj.optBoolean("agentControlAvailable", false),
             executionTier = obj.optJSONObject("hostDescriptor")?.optString("executionTier", "trusted-in-process") ?: "trusted-in-process",
@@ -698,6 +718,7 @@ data class HostPluginSnapshot(
                     executable = d.optBoolean("executable", false),
                     description = d.optString("description"),
                     pluginId = d.optString("pluginId"),
+                    botBinding = d.str("botBinding"),
                 )
             }.filter { it.id.isNotBlank() },
             translators = obj.arr("translators").objects().map { t ->

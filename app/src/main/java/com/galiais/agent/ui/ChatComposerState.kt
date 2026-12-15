@@ -124,6 +124,16 @@ internal data class ApprovalDockBudget(
     val guaranteedApprovalHeightDp: Float,
 )
 
+internal const val INLINE_SUGGESTION_GAP_DP = 6f
+internal const val FLOATING_SCROLL_SPACE_DP = 40f + 10f
+
+/** The running delivery bar already measures its own scroll button. */
+internal fun inlineSuggestionHeightDp(remainingDp: Float, floatingScrollControl: Boolean): Float {
+    val room = (remainingDp - INLINE_SUGGESTION_GAP_DP).coerceAtLeast(0f)
+    val reserve = if (floatingScrollControl && room >= FLOATING_SCROLL_SPACE_DP + 48f) FLOATING_SCROLL_SPACE_DP else 0f
+    return (room - reserve).coerceAtMost(240f)
+}
+
 /** Cap the other dock sections proportionally so approvals always have room to scroll. */
 internal fun computeApprovalDockBudget(
     availableHeightDp: Float,
@@ -217,7 +227,7 @@ fun computeComposerState(
         canEditDraft = !pluginDriverMissing,
         canSendPrimary = reason == SendBlockReason.NONE,
         canQueue = (reason == SendBlockReason.NONE || reason == SendBlockReason.RUNNING_NO_STEER) &&
-            running && !editingPreviousMessage && hasText && !hasImages && !hasDocument,
+            running && !editingPreviousMessage && (hasText || hasImages || hasDocument),
         primaryAction = action,
         primaryLabel = when {
             editingPreviousMessage -> "重发"

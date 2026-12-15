@@ -302,7 +302,13 @@ fun ArtifactStudioSheet(
     // Older single-panel callers supply the owner of their sole host-created artifact.
     val source = if (artifactSources.isEmpty()) artifacts.singleOrNull()?.let { StudioArtifactEntry(it, pluginId) }
         else artifactSources.singleOrNull { it.artifact === current }
-    val currentPluginId = source?.pluginFor(current)?.takeIf { editableContent == current.content }
+    val openedGeneration = remember { hostPlugins.generationId }
+    val openedCwd = remember { cwd }
+    val bridgeOwner = source?.pluginFor(current)?.takeIf { editableContent == current.content }?.let { pid ->
+        hostPlugins.pluginSurfaceKey(snapshot.value, pid, "", cwd)
+            .takeIf { it.canInvokeRpc(openedGeneration, openedCwd) }
+    }
+    val currentPluginId = bridgeOwner?.pluginId
     val recovery = remember(current.id, editableContent) { PreviewRecovery() }
     val latestRecovery by rememberUpdatedState(recovery)
     val latestPluginId by rememberUpdatedState(currentPluginId)
@@ -415,6 +421,7 @@ fun ArtifactStudioSheet(
         }
     }
 
+    val dialogOrder = remember { nextModalLayerOrder() }
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(
@@ -423,6 +430,7 @@ fun ArtifactStudioSheet(
             decorFitsSystemWindows = false,
         ),
     ) {
+        InWindowModalHost(layerOrder = dialogOrder) {
         SyncFullscreenDialogWindow(cCanvas)
         var moreActionsMenu by remember { mutableStateOf(false) }
         Surface(
@@ -645,7 +653,7 @@ fun ArtifactStudioSheet(
                                             },
                                             "GaliaisStudioNative",
                                         )
-                                        if (currentPluginId != null) addJavascriptInterface(
+                                        if (bridgeOwner != null) addJavascriptInterface(
                                             object {
                                                 @JavascriptInterface
                                                 fun onPluginRpc(token: String?, reqId: String?, method: String?, paramsJson: String?) {
@@ -657,7 +665,7 @@ fun ArtifactStudioSheet(
                                                         if (webViewHolder.view !== this@apply) return@launch
                                                         var ok = false
                                                         val payload = try {
-                                                            val result = app.runtime.hubRequest("plugin.$pid.$method", JSONObject(paramsJson), timeoutMs = 15_000)
+                                                            val result = bridgeOwner.invokeRpc(app, method, JSONObject(paramsJson))
                                                             ok = true
                                                             result.toString()
                                                         } catch (e: kotlinx.coroutines.CancellationException) {
@@ -1063,6 +1071,7 @@ fun ArtifactStudioSheet(
                     }
                 }
             })
+        }
         }
     }
     if (showOutline) {

@@ -170,28 +170,8 @@ fun ConversationListScreen(
     val homeBannerSlots = remember(hostPlugins) { app.extensions.activePluginUiSlots("home.banner") }
     val homeFooterSlots = remember(hostPlugins) { app.extensions.activePluginUiSlots("home.footer") }
     var homeBannerRefreshSeq by remember { mutableStateOf(0) }
-    var visibleHomeBanners by remember { mutableStateOf<List<Triple<String, String, com.galiais.agent.engine.HostPluginSduiPayload>>>(emptyList()) }
-    var visibleHomeFooters by remember { mutableStateOf<List<Triple<String, String, com.galiais.agent.engine.HostPluginSduiPayload>>>(emptyList()) }
-    LaunchedEffect(runtime.ready, homeBannerSlots, hostPlugins.generationId, settings.defaultCwd, homeBannerRefreshSeq) {
-        if (!runtime.ready || homeBannerSlots.isEmpty()) {
-            visibleHomeBanners = emptyList()
-            return@LaunchedEffect
-        }
-        visibleHomeBanners = homeBannerSlots.mapNotNull { slot ->
-            val p = runCatching { app.extensions.renderHostPluginSlot(slot.pluginId, slot.id, settings.defaultCwd) }.getOrNull()
-            if (p != null && !p.hidden && p.nodes.isNotEmpty()) Triple(slot.pluginId, slot.id, p) else null
-        }
-    }
-    LaunchedEffect(runtime.ready, homeFooterSlots, hostPlugins.generationId, settings.defaultCwd, homeBannerRefreshSeq) {
-        if (!runtime.ready || homeFooterSlots.isEmpty()) {
-            visibleHomeFooters = emptyList()
-            return@LaunchedEffect
-        }
-        visibleHomeFooters = homeFooterSlots.mapNotNull { slot ->
-            val p = runCatching { app.extensions.renderHostPluginSlot(slot.pluginId, slot.id, settings.defaultCwd) }.getOrNull()
-            if (p != null && !p.hidden && p.nodes.isNotEmpty()) Triple(slot.pluginId, slot.id, p) else null
-        }
-    }
+    val visibleHomeBanners = rememberPluginCards(app, homeBannerSlots, settings.defaultCwd, homeBannerRefreshSeq)
+    val visibleHomeFooters = rememberPluginCards(app, homeFooterSlots, settings.defaultCwd, homeBannerRefreshSeq)
     var exportingDir by remember { mutableStateOf<String?>(null) }
     var searching by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
@@ -289,8 +269,11 @@ fun ConversationListScreen(
     }
     val pendingKeys = remember(requests) { requests.mapNotNull { it.conversation }.toSet() }
     val botState by app.conversations.bots.state.collectAsState()
-    val botSessions = remember(botState.space?.rounds) {
-        botState.space?.rounds.orEmpty().asSequence().flatMap { it.steps }.mapNotNull { it.key }.toSet()
+    val botSessions = remember(botState.space) {
+        botState.space?.allTrackedBotSessions().orEmpty()
+    }
+    val botBusyCount = remember(botState.space?.rounds) {
+        botState.space?.rounds?.count { it.active } ?: 0
     }
     // Keep the regular inbox compact. Requests, explicit searches and filters still expose raw sessions.
     val scopedSummaries = remember(summaries, settings.activeWorkspaceScope, settings.agentProfiles, settings.linuxEnvs,
@@ -424,6 +407,13 @@ fun ConversationListScreen(
                             text = "编排 $activeTickets",
                             onClick = { superAgentBoardCwd = settings.defaultCwd; showSuperAgentBoard = true },
                             danger = needsAct,
+                        )
+                    }
+                    if (botBusyCount > 0 && onOpenBots != null) {
+                        CompactActionButton(
+                            text = "Bot $botBusyCount",
+                            onClick = onOpenBots,
+                            icon = GaliaisIcons.Bot,
                         )
                     }
                 }
@@ -954,30 +944,14 @@ fun ConversationListScreen(
             onOpenSettings = onOpenSuperAgentSettings,
         )
     }
-    openingPluginSurface?.let { (pid, sid) ->
-        PluginSduiSheet(
-            app = app,
-            pluginId = pid,
-            surfaceId = sid,
-            cwd = settings.defaultCwd,
-            onOpenPanel = { panelPid, art ->
-                openingPluginSurface = null
-                openingPluginPanel = panelPid to art
-            },
-            onOpenSurface = { nextPid, nextSid -> openingPluginSurface = nextPid to nextSid },
-            onDismiss = { openingPluginSurface = null },
-        )
-    }
-    openingPluginPanel?.let { (pid, art) ->
-        ArtifactStudioSheet(
-            app = app,
-            artifacts = listOf(art),
-            initialArtifactId = art.id,
-            cwd = settings.defaultCwd,
-            pluginId = pid,
-            onDismiss = { openingPluginPanel = null },
-        )
-    }
+    PluginSlotOverlayHost(
+        app = app,
+        cwd = settings.defaultCwd,
+        openingSurface = openingPluginSurface,
+        openingPanel = openingPluginPanel,
+        onOpenSurface = { openingPluginSurface = it },
+        onOpenPanel = { openingPluginPanel = it },
+    )
     copyingTarget?.let { target ->
         SessionCopyDialog(
             app = app,
@@ -1092,12 +1066,12 @@ fun RuntimeBadge(runtime: RuntimeSnapshot) {
         runtime.ready -> listOf("运行中", StatusVisual.SUCCESS, G.success, G.successTint)
         runtime.standby -> listOf("待命中", StatusVisual.PENDING, G.accent, G.accentContainer)
         runtime.state == "error" -> listOf("运行异常", StatusVisual.DANGER, G.danger, G.dangerTint)
-        runtime.maintenance -> listOf("维护中", StatusVisual.WARNING, G.warning, G.warningTint)
+        runtime.maintenance -> listOf(runtime.surface.label, StatusVisual.WARNING, G.warning, G.warningTint)
         runtime.state == "stopping" -> listOf("停止中", StatusVisual.RUNNING, G.warning, G.warningTint)
         runtime.busy && runtime.firstTimeSetup && pct != null -> listOf("配置 $pct%", StatusVisual.RUNNING, G.accent, G.accentContainer)
         runtime.busy && pct != null -> listOf("启动 $pct%", StatusVisual.RUNNING, G.warning, G.warningTint)
-        runtime.busy -> listOf("启动中", StatusVisual.RUNNING, G.warning, G.warningTint)
-        else -> listOf("已停止", StatusVisual.STOPPED, G.inkSubtle, G.surfaceSubtle)
+        runtime.busy -> listOf(runtime.surface.label, StatusVisual.RUNNING, G.warning, G.warningTint)
+        else -> listOf(runtime.surface.label, StatusVisual.STOPPED, G.inkSubtle, G.surfaceSubtle)
     }
     val badgeColor = color as Color
     StatusBadge(
@@ -1701,7 +1675,7 @@ private fun NewConversationSheet(
             }
 
             if (external != null) {
-                Text("默认 Linux 环境 · 原文件 · $external", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+                Text("主环境 · 原文件 · $external", style = SolTheme.typography.bodySmall, color = G.inkMuted)
             } else if (settings.linuxEnvs.size > 1) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("会话分组与终端环境", style = SolTheme.typography.labelMedium, color = G.inkMuted)

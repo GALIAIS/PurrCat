@@ -76,6 +76,21 @@ internal class HubTurnTracker {
         return true
     }
 
+    /** A delayed history page cannot take ownership away from a newer live submission. */
+    @Synchronized
+    fun restoreRunning(key: ConversationKey, running: Boolean, turnId: String?): Boolean {
+        if (!running || turnId.isNullOrBlank()) return running
+        if ((key to turnId) in settledTurnIds) return false
+        val current = activeTurnIds[key]
+        if (current != null) return current == turnId
+        if (waiters.containsKey(key)) return false
+        activeTurnIds[key] = turnId
+        return true
+    }
+
+    @Synchronized
+    fun hasActiveTurn(key: ConversationKey): Boolean = activeTurnIds.containsKey(key)
+
     @Synchronized
     fun clearAccepted(key: ConversationKey) {
         acceptedMessageIds.remove(key)
@@ -267,8 +282,17 @@ class AgentHubController(val repo: ConversationRepository) {
             runtime.onTcpOverflow = portForwarder::abortOverloadedConnection
             repo.scope.launch {
                 runtime.hubEvents.collect { packet ->
-                    try { handleHubPacket(packet) }
-                    catch (e: Exception) { Log.w("GALIAIS", "处理 Agent Hub 事件失败", e) }
+                    try {
+                        runtime.replayCursor.consume(packet) {
+                            if (packet.optString("method") == "galiais/replayGap") repo.notify("离线事件不完整，请重新加载会话历史")
+                            else handleHubPacket(packet)
+                        }
+                    }
+                    catch (e: Exception) {
+                        if (e is kotlinx.coroutines.CancellationException) throw e
+                        Log.w("GALIAIS", "处理 Agent Hub 事件失败", e)
+                        (packet as? com.galiais.agent.DeliveredEvent)?.fail?.invoke(e.message ?: "处理离线事件失败，请重新连接")
+                    }
                 }
             }
             repo.scope.launch(Dispatchers.IO) {
@@ -340,13 +364,14 @@ class AgentHubController(val repo: ConversationRepository) {
             val parentId = s.str("parentSessionId")?.takeIf { it.isNotBlank() && it != id }
             val explicitParentKind = ConversationParentKind.fromWire(s.str("parentKind"))
             val resolvedParentKind = explicitParentKind ?: if (parentId != null && delegatedHint) ConversationParentKind.DELEGATION else null
+            val key = ConversationKey(engineKind, id)
             ConversationSummary(
-                key = ConversationKey(engineKind, id),
+                key = key,
                 title = s.str("title") ?: "新会话",
                 preview = s.optString("preview"),
                 cwd = s.str("cwd") ?: DEFAULT_WORKSPACE,
                 updatedAt = normalizeTime(s.optLong("updatedAt", System.currentTimeMillis())),
-                running = s.optBoolean("running"),
+                running = turnTracker.restoreRunning(key, s.optBoolean("running"), s.str("activeTurnId")) || turnTracker.hasActiveTurn(key),
                 parent = parentId?.let { ConversationKey(engineKind, it) },
                 parentKind = resolvedParentKind,
             ).asIndependentCopy()
@@ -1962,6 +1987,8 @@ class AgentHubController(val repo: ConversationRepository) {
                         "selfBuild/hostCleanup" -> mobile.cleanupSelfBuildWatchdog()
                         else -> mobile.installSelfBuildApk(
                             guestApkPath = apkPath,
+                            target = params.optString("target", "app"),
+                            expectedSha256 = params.optString("expectedSha256"),
                             requireConfirmation = params.optBoolean("requireConfirmation", false),
                             details = params.str("details"),
                             deferUntilIdle = params.optBoolean("deferUntilIdle", false),
@@ -2351,6 +2378,15 @@ class AgentHubController(val repo: ConversationRepository) {
                 if (line.isNotBlank()) cloneLogsFlow.value = (cloneLogsFlow.value + line).takeLast(120)
             }
 
+            "plugins/updateResults" -> {
+                val results = params.arr("results").objects()
+                val updated = results.count { it.optString("status") == "updated" }
+                val failed = results.count { it.optString("status") == "failed" }
+                if (updated + failed > 0) repo.notify(listOfNotNull(
+                    "已更新 $updated 个插件".takeIf { updated > 0 },
+                    "$failed 个插件更新失败，请查看插件市场".takeIf { failed > 0 },
+                ).joinToString(" · "))
+            }
             "plugins/changed" -> {
                 repo.scope.launch {
                     runCatching { repo.extensions.refreshHostPlugins() }
@@ -3209,13 +3245,14 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
             val parentId = s.str("parentSessionId")?.takeIf { it.isNotBlank() && it != id }
             val explicitParentKind = ConversationParentKind.fromWire(s.str("parentKind"))
             val resolvedParentKind = explicitParentKind ?: if (parentId != null && delegatedHint) ConversationParentKind.DELEGATION else null
+            val key = ConversationKey(kind, id)
             ConversationSummary(
-                key = ConversationKey(kind, id),
+                key = key,
                 title = s.str("title") ?: "新会话",
                 preview = s.optString("preview"),
                 cwd = s.str("cwd") ?: DEFAULT_WORKSPACE,
                 updatedAt = normalizeTime(s.optLong("updatedAt", System.currentTimeMillis())),
-                running = s.optBoolean("running"),
+                running = hub.turnTracker.restoreRunning(key, s.optBoolean("running"), s.str("activeTurnId")) || hub.turnTracker.hasActiveTurn(key),
                 parent = parentId?.let { ConversationKey(kind, it) },
                 parentKind = resolvedParentKind,
             ).asIndependentCopy()
@@ -3263,7 +3300,8 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
                 plan = if (before?.plan !== state.plan) state.plan else if (session.has("plan") || restoredSteps.isNotEmpty()) restoredSteps else state.plan,
                 planExplanation = if (before?.plan !== state.plan) state.planExplanation else if (session.has("plan")) restoredPlanExpl else restoredPlanExpl ?: state.planExplanation,
                 loaded = true,
-                running = if (before?.running != state.running) state.running else session.optBoolean("running"),
+                running = if (before?.running != state.running) state.running else
+                    hub.turnTracker.restoreRunning(key, session.optBoolean("running"), session.str("activeTurnId")) || hub.turnTracker.hasActiveTurn(key),
                 providerId = providerId,
                 model = model,
                 effort = if (providerId != null) session.str("effort") else resolvedEffort,
@@ -3435,6 +3473,8 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
         require(options.effort == null || defaultEffort == options.effort) { "当前模型不支持所选推理强度" }
         val res = runtime.hubRequest("sessions/create", jsonOf(
             "agentId" to kind.id,
+            "botBinding" to options.botBinding,
+            "botSession" to options.botSession,
             "cwd" to normCwd,
             "model" to resolvedModel,
             "mode" to defaultMode,
@@ -3521,11 +3561,13 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
         }
     }
 
-    override suspend fun runTask(key: ConversationKey, text: String): String {
+    override suspend fun runTask(key: ConversationKey, text: String): String = runTask(key, text, emptyList())
+
+    override suspend fun runTask(key: ConversationKey, text: String, attachments: List<ImageAttachment>): String {
         val waiter = CompletableDeferred<HubTurnOutcome>()
         check(hub.turnTracker.registerWaiter(key, waiter)) { "该会话已有任务正在等待完成" }
         try {
-            val immediate = startTurn(key, text, emptyList())
+            val immediate = startTurn(key, text, attachments)
             val outcome = immediate ?: waiter.await()
             check(outcome.stopReason == "end_turn") { "${kind.label} 任务未完成：${outcome.stopReason}" }
             if (isSoftAgentErrorMessage(outcome.text)) {

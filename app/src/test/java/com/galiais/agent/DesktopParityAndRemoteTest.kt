@@ -39,6 +39,86 @@ import org.junit.Test
 
 class DesktopParityAndRemoteTest {
     @Test
+    fun codexPairingRecognizesOfficialQrAndRejectsInvalidOrExpiredCodes() {
+        val url = "https://chatgpt.com/codex/pair?pairing_code=cli.abc_123"
+        val json = """{"pairingCode":"cli.abc_123","manualPairingCode":"ABCD-EFGH","environmentId":"env_1","expiresAt":4102444800}"""
+        val pair = RemoteQrParser.parse(json) as ParsedRemoteQr.OpenWeb
+        assertEquals(url, pair.webUrl)
+        assertEquals(pair, RemoteQrParser.parse(url))
+        assertFalse(pair.label.contains("cli.abc_123") || pair.detail.contains("cli.abc_123"))
+        listOf(json.replace("4102444800", "1"), "$url&pairing_code=x", "$url&redirect=https://example.org",
+            "$url#fragment", url.replace("chatgpt.com", "chatgpt.com.example.org"), "https://chatgpt.com/codex/pair").forEach { bad ->
+            assertTrue(runCatching { RemoteQrParser.parse(bad) }.isFailure)
+        }
+    }
+
+    @Test
+    fun desktopSwitchRevertsBusyAndFailedRestartsWithoutClaimingRecovery() = kotlinx.coroutines.runBlocking {
+        val writes = mutableListOf<String>()
+        var calls = 0
+        suspend fun switch(reload: () -> JSONObject) {
+            com.galiais.agent.engine.switchDesktopRoute("codex", "old", "new",
+                write = { target, expected -> writes += "$expected->$target" },
+                reload = { calls++; reload() })
+        }
+        val busy = runCatching { switch { JSONObject().put("busy", true) } }.exceptionOrNull()
+        assertTrue(busy?.message.orEmpty().contains("正在处理任务"))
+        assertEquals(1, calls)
+        assertEquals(listOf("old->new", "new->old"), writes)
+        writes.clear()
+        calls = 0
+        val failed = runCatching {
+            switch { if (calls == 1) error("offline") else JSONObject().put("info", JSONObject()) }
+        }.exceptionOrNull()
+        assertTrue(failed?.message.orEmpty().contains("已恢复原连接"))
+        assertEquals(2, calls)
+        assertEquals(listOf("old->new", "new->old"), writes)
+        val lost = runCatching { switch { error("offline") } }.exceptionOrNull()
+        assertTrue(lost?.message.orEmpty().contains("无法确认"))
+        writes.clear()
+        for (engine in listOf("claude", "antigravity")) {
+            com.galiais.agent.engine.switchDesktopRoute(engine, "", "desktop",
+                write = { target, _ -> writes += target }, reload = { error("Unexpected Codex restart") })
+        }
+        assertEquals(listOf("desktop", "desktop"), writes)
+    }
+
+    @Test
+    fun desktopDraftSeparatesAccountAuthAndRetainsExplicitEdits() {
+        val cfg = RemoteEndpointConfig(id = "home", engine = "claude", kind = RemoteEndpointKind.CLAUDE_CCR,
+            name = "Home", sessionId = "cse_hello", accountAuth = true, updatedAt = 123L)
+        assertEquals("https://api.anthropic.com", cfg.validated().url)
+        assertTrue(runCatching { cfg.copy(url = "https://example.invalid").validated() }.isFailure)
+        assertTrue(runCatching { cfg.copy(sessionId = "bad").validated() }.isFailure)
+        val ssh = cfg.copy(kind = RemoteEndpointKind.CLAUDE_SSH, sshHost = "devbox", accountAuth = false)
+        val changes = ssh.validated().toUpsertJson()
+        assertEquals(123L, changes.getLong("expectedUpdatedAt"))
+        assertEquals("", changes.getString("remoteCwd"))
+        assertFalse(changes.has("bearerToken"))
+        assertTrue(runCatching { ssh.copy(sshPort = 0).validated() }.isFailure)
+        assertTrue(runCatching { ssh.copy(sshHost = "a b").validated() }.isFailure)
+        assertFalse(RemoteEndpointKind.ANTIGRAVITY_DESKTOP_HOST.executable)
+        assertFalse(RemoteEndpointKind.ANTIGRAVITY_REMOTE_CONTROL.executable)
+    }
+
+    @Test
+    fun desktopLinksKeepRoutingAndExtractSecretsWithoutChangingTheRequest() {
+        val raw = "wss://pc.example/a%2Fb/?channel=x%26y&auth=pair%2Bkey&channel=z&flag"
+        val direct = (RemoteQrParser.parse(raw) as ParsedRemoteQr.UpsertEndpoint).endpoint
+        val wrapped = (RemoteQrParser.parse(JSONObject().put("kind", "codex_ws").put("url", raw).toString())
+            as ParsedRemoteQr.UpsertEndpoint).endpoint
+        for (ep in listOf(direct, wrapped)) {
+            assertEquals("wss://pc.example/a%2Fb/?channel=x%26y&channel=z&flag", ep.url)
+            assertEquals("pair+key", ep.bearerToken)
+            assertFalse(ep.name.contains("pair"))
+        }
+        for (bad in listOf("wss://user:pass@pc.test", "ws://pc.test:99999", "ssh://user@pc.test:99999",
+            "ws://pc.test?auth=a&token=b", "ssh://user@pc.test?engine=unknown")) {
+            assertTrue(runCatching { RemoteQrParser.parse(bad) }.isFailure)
+        }
+    }
+
+    @Test
     fun mobileUiTreeDiffComputesIncrementalDeltaAndFallsBackOnAppSwitch() {
         val diff = MobileUiTreeDiff()
         val base = listOf(

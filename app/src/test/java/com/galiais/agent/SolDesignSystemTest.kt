@@ -3,9 +3,12 @@ package com.galiais.agent
 import androidx.compose.ui.unit.dp
 import com.galiais.agent.engine.ThemeConfig
 import com.galiais.agent.engine.ThemePresetCatalog
+import com.galiais.agent.ui.ActiveModalChildWindow
 import com.galiais.agent.ui.ColorEngine
+import com.galiais.agent.ui.InWindowModalHostState
 import com.galiais.agent.ui.designOf
 import com.galiais.agent.ui.galiaisColors
+import com.galiais.agent.ui.nextModalLayerOrder
 import com.galiais.agent.ui.resolveAgentAccentAndTint
 import com.galiais.agent.ui.ds.SolControlSpec
 import com.galiais.agent.ui.ds.computeVariableSlidingIndicatorBoundsPx
@@ -69,6 +72,8 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -918,5 +923,130 @@ class SolDesignSystemTest {
         val scrTabPerfSrc = componentsSrc.substringAfter("fun <T> GaliaisScrollableTabBar(").substringBefore("fun GaliaisSwitch(")
         assertFalse("Components.kt must not import CompositingStrategy", componentsSrc.contains("import androidx.compose.ui.graphics.CompositingStrategy"))
         assertFalse("GaliaisScrollableTabBar must avoid offscreen GPU FBO", scrTabPerfSrc.contains("compositingStrategy"))
+    }
+
+    @Test
+    fun modalHostStateRoutesDialogsAboveActiveChildSheetsAndDialogs() {
+        val mainView = Any()
+        val sheet1View = Any()
+        val sheet2View = Any()
+        val nestedSheetView = Any()
+        val rawDialogView = Any()
+
+        val rootHost = InWindowModalHostState(mainView)
+        val chatHost = InWindowModalHostState(mainView, parent = rootHost)
+        assertSame("Nested same-window hosts must share one windowRoot", rootHost, chatHost.windowRoot())
+
+        val orderBeforeSheet = nextModalLayerOrder()
+        assertSame(rootHost, rootHost.resolveActiveTargetHostFor(orderBeforeSheet))
+        assertSame(chatHost, chatHost.resolveActiveTargetHostFor(orderBeforeSheet))
+
+        // Sheet 1 opens inside nested chatHost (same mainView); global dialogs on rootHost must see it.
+        val sheet1Order = nextModalLayerOrder()
+        val sheet1Host = InWindowModalHostState(sheet1View, parent = chatHost)
+        val sheet1Child = ActiveModalChildWindow.Hosted(sheet1Host, sheet1Order)
+        chatHost.registerChildDialog(sheet1Child)
+
+        val siblingDialogOrder = nextModalLayerOrder()
+        assertSame(
+            "Dialog opened after sheet must forward into active sheet host",
+            sheet1Host,
+            rootHost.resolveActiveTargetHostFor(siblingDialogOrder),
+        )
+        assertSame(
+            "Dialog opened before sheet must not jump in front of newer sheet",
+            rootHost,
+            rootHost.resolveActiveTargetHostFor(orderBeforeSheet),
+        )
+
+        // Nested sheet inside sheet 1 must recursively become the topmost target.
+        val nestedOrder = nextModalLayerOrder()
+        val nestedHost = InWindowModalHostState(nestedSheetView, parent = sheet1Host)
+        val nestedChild = ActiveModalChildWindow.Hosted(nestedHost, nestedOrder)
+        sheet1Host.registerChildDialog(nestedChild)
+
+        val modalAboveNested = nextModalLayerOrder()
+        assertSame(nestedHost, rootHost.resolveActiveTargetHostFor(modalAboveNested))
+
+        // Closing nested sheet restores forwarding to sheet 1.
+        sheet1Host.unregisterChildDialog(nestedChild)
+        assertSame(sheet1Host, rootHost.resolveActiveTargetHostFor(modalAboveNested))
+
+        // Second sibling sheet takes precedence over sheet 1; unregistering falls back cleanly.
+        val sheet2Order = nextModalLayerOrder()
+        val sheet2Host = InWindowModalHostState(sheet2View, parent = rootHost)
+        val sheet2Child = ActiveModalChildWindow.Hosted(sheet2Host, sheet2Order)
+        rootHost.registerChildDialog(sheet2Child)
+
+        val modalAboveSheet2 = nextModalLayerOrder()
+        assertSame(sheet2Host, rootHost.resolveActiveTargetHostFor(modalAboveSheet2))
+
+        rootHost.unregisterChildDialog(sheet2Child)
+        assertSame(sheet1Host, rootHost.resolveActiveTargetHostFor(modalAboveSheet2))
+
+        // Unhosted entry on the SAME windowView as an already Hosted child is superseded by Hosted.
+        val redundantUnhosted = ActiveModalChildWindow.Unhosted(sheet1View, nextModalLayerOrder())
+        rootHost.registerChildDialog(redundantUnhosted)
+        assertSame(sheet1Host, rootHost.resolveActiveTargetHostFor(nextModalLayerOrder()))
+        rootHost.unregisterChildDialog(redundantUnhosted)
+
+        // Truly unhosted raw Dialog window forces fallback (null -> separate Android Dialog window above it).
+        val unhostedChild = ActiveModalChildWindow.Unhosted(rawDialogView, nextModalLayerOrder())
+        rootHost.registerChildDialog(unhostedChild)
+        assertNull(
+            "Unhosted child Dialog covering the window must force separate fallback Dialog",
+            rootHost.resolveActiveTargetHostFor(nextModalLayerOrder()),
+        )
+
+        rootHost.unregisterChildDialog(unhostedChild)
+        chatHost.unregisterChildDialog(sheet1Child)
+        assertSame(rootHost, rootHost.resolveActiveTargetHostFor(nextModalLayerOrder()))
+    }
+
+    @Test
+    fun everyUiDialogWindowMountsInWindowModalHostAndRecycleBinOwnsConfirm() {
+        val root = repoRoot()
+        val uiDir = File(root, "app/src/main/java/com/galiais/agent/ui")
+        val rawDialogRegex = Regex("""(?<![A-Za-z0-9_])Dialog\s*\(""")
+        val dialogFiles = mutableListOf<String>()
+
+        for (file in uiDir.walkTopDown().filter { it.isFile && it.extension == "kt" }.sortedBy { it.path }) {
+            val lines = file.readLines()
+            lines.forEachIndexed { idx, line ->
+                val trimmed = line.trim()
+                if (trimmed.startsWith("//") || trimmed.startsWith("*")) return@forEachIndexed
+                if (!rawDialogRegex.containsMatchIn(line)) return@forEachIndexed
+                dialogFiles += "${file.name}:${idx + 1}"
+                val window = lines.subList(idx, minOf(lines.size, idx + 14)).joinToString("\n")
+                assertTrue(
+                    "${file.name}:${idx + 1} Dialog(...) must mount InWindowModalHost so modals above it never render behind",
+                    window.contains("InWindowModalHost(") || window.contains("InWindowModalHost {"),
+                )
+            }
+        }
+        assertTrue("Expected UI Dialog call sites to be audited", dialogFiles.size >= 15)
+
+        val componentsSrc = File(uiDir, "Components.kt").readText()
+        assertTrue(
+            "InWindowPopoverHost must link nested modalHost to parentModalHost",
+            componentsSrc.contains("InWindowModalHostState(view, parent = parentModalHost)"),
+        )
+        val sheetSrc = File(uiDir, "SolModalSheet.kt").readText()
+        assertTrue(
+            "GaliaisSheet must unregister from active dialog routing while dismissing",
+            sheetSrc.contains("registerAsActiveDialog = !dismissing"),
+        )
+        val fileDialogsSrc = File(uiDir, "files/FileDialogs.kt").readText()
+        val trashSheetBody = fileDialogsSrc
+            .substringAfter("fun FileBookmarksAndTrashSheet(")
+            .substringBefore("fun DiskUsageAnalyzerSheet(")
+        val sheetOpenIdx = trashSheetBody.indexOf("GaliaisSheet(onDismissRequest = onDismiss)")
+        val confirmIdx = trashSheetBody.indexOf("if (confirmEmptyTrash)")
+        val lastBraceIdx = trashSheetBody.lastIndexOf('}')
+        val sheetCloseIdx = trashSheetBody.lastIndexOf('}', lastBraceIdx - 1)
+        assertTrue(
+            "Recycle bin empty confirmation dialog must live inside GaliaisSheet",
+            sheetOpenIdx in 0 until confirmIdx && confirmIdx < sheetCloseIdx,
+        )
     }
 }

@@ -325,7 +325,7 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                                             modifier = Modifier.weight(1f, fill = false),
                                         )
                                         if (u.verified && u.matchedHostId.isNotBlank()) {
-                                            TagPill("USB 直连 · ${u.latencyMs}ms", fg = G.success, bg = G.surface)
+                                            TagPill(if (u.emergencyStopActive) "电脑端已急停" else "USB 直连 · ${u.latencyMs} ms", fg = if (u.emergencyStopActive) G.danger else G.success, bg = G.surface)
                                         } else {
                                             TagPill("未配对 · :${u.port}", fg = G.accent, bg = G.accentContainer)
                                         }
@@ -337,7 +337,7 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                                     )
                                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                         if (u.verified && u.matchedHostId.isNotBlank()) {
-                                            CompactActionButton("进入 USB 遥控", primary = true, onClick = {
+                                            CompactActionButton("进入 USB 遥控", enabled = !u.emergencyStopActive && !emergencyStop, primary = true, onClick = {
                                                 selectedHostId = u.matchedHostId
                                                 section = "remote"
                                                 refreshFrameOnce(u.matchedHostId)
@@ -402,9 +402,13 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                                 Text(h.endpointSummary, style = SolTextRole.CodeCaption.style(), color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 if (ping != null) {
                                     TagPill(
-                                        text = if (ping.ok) "在线 · ${ping.latencyMs} ms · ${ping.hostname.ifBlank { ping.platform }} · ${ping.via}" else "离线 · ${ping.error.take(36)}",
-                                        fg = if (ping.ok) G.success else G.danger,
-                                        bg = if (ping.ok) G.successTint else G.dangerTint,
+                                        text = when {
+                                            !ping.ok -> "连接失败 · ${ping.error.take(50)}"
+                                            ping.emergencyStopActive -> "电脑端已急停"
+                                            else -> "在线 · ${ping.latencyMs} ms · ${ping.hostname.ifBlank { ping.platform }} · ${ping.via}"
+                                        },
+                                        fg = if (ping.ok && !ping.emergencyStopActive) G.success else G.danger,
+                                        bg = if (ping.ok && !ping.emergencyStopActive) G.successTint else G.dangerTint,
                                     )
                                 }
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -423,7 +427,7 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                                         },
                                     )
                                     if (runtime.ready) {
-                                        CompactActionButton("进入遥控", primary = true, onClick = {
+                                        CompactActionButton("进入遥控", enabled = !emergencyStop && ping?.emergencyStopActive != true, primary = true, onClick = {
                                             selectedHostId = h.id
                                             section = "remote"
                                             refreshFrameOnce(h.id)
@@ -885,11 +889,8 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
             sshAliases = sshHosts.map { it.alias }.filter { it.isNotBlank() },
             onDismiss = { creatingHost = false; editingHost = null; prefillDraft = null },
             onSave = { draft, isUpdate ->
-                creatingHost = false; editingHost = null; prefillDraft = null
-                scope.launch {
-                    runCatching { app.computerUse.saveHost(draft, isUpdate) }
-                        .onFailure { app.conversations.notify("保存主机失败：${it.message}") }
-                }
+                val hostId = app.computerUse.saveHost(draft, isUpdate)
+                if (!emergencyStop) scope.launch { app.computerUse.pingHost(hostId) }
             },
         )
     }
@@ -931,13 +932,8 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
             app = app,
             onDismiss = { pastePairOpen = false },
             onParsed = { draft ->
-                scope.launch {
-                    runCatching {
-                        app.computerUse.saveHost(draft, isUpdate = false)
-                        val targetId = draft.id.ifBlank { app.computerUse.defaultHostId.value }
-                        if (targetId.isNotBlank()) app.computerUse.pingHost(targetId)
-                    }.onFailure { app.conversations.notify("配对失败：${it.message}") }
-                }
+                prefillDraft = draft
+                creatingHost = true
             },
         )
     }

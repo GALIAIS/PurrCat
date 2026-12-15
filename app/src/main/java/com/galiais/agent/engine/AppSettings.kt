@@ -160,9 +160,9 @@ data class SettingsState(
     val dynamicIsland: DynamicIslandConfig = DynamicIslandConfig(),
     /** 基于默认三 Agent 派生的独立隔离克隆分身列表（绝不污染基础三 Agent）。 */
     val agentProfiles: List<AgentProfile> = emptyList(),
-    /** 多 Linux 发行版环境列表（包含默认主环境与用户创建/导入的所有发行版环境）。 */
+    /** 主环境和用户创建的 Linux 环境。 */
     val linuxEnvs: List<LinuxEnvConfig> = listOf(LinuxEnvConfig.defaultPrimary()),
-    /** 主界面多环境切换交互形态："pills"（筛选胶囊+一键专注锁定）或 "switcher"（顶部全局上下文切换器）。 */
+    /** 会话筛选方式。 */
     val workspaceUiMode: String = WORKSPACE_UI_MODE_PILLS,
     /** 当前专注锁定或全局激活的过滤作用域（空表示全部，如 "base" / "group:<name>" / "profile:<id>" / "linux:<envId>"）。 */
     val activeWorkspaceScope: String = "",
@@ -484,9 +484,11 @@ data class RoleRouteConfig(
     val providerId: String? = null,
     val model: String? = null,
     val effort: String? = null,
+    val pluginBinding: String? = null,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("engineId", engineId)
+        .apply { pluginBinding?.let { put("pluginBinding", it) } }
         .put("providerId", providerId ?: JSONObject.NULL)
         .put("model", model ?: JSONObject.NULL)
         .put("effort", effort ?: JSONObject.NULL)
@@ -504,6 +506,7 @@ data class RoleRouteConfig(
 
         fun fromJson(obj: JSONObject, fallbackEngine: String): RoleRouteConfig = RoleRouteConfig(
             engineId = obj.str("engineId") ?: fallbackEngine,
+            pluginBinding = obj.str("pluginBinding"),
             providerId = obj.str("providerId"),
             model = obj.str("model"),
             effort = obj.str("effort"),
@@ -869,7 +872,7 @@ class AppSettings(context: Context) {
         edit { putString(LINUX_ENVS_KEY, arr.toString()) }
     }
 
-    /** 删除指定 Linux 环境配置并清理关联偏好键；克隆分身指向该环境时自动回退至默认主环境（绝不误删克隆分身）。 */
+    /** 移除环境和关联偏好，保留分身并将其绑定到主环境。 */
     @Synchronized
     fun deleteLinuxEnv(envId: String) {
         if (envId == DEFAULT_LINUX_ENV_ID || stateFlow.value.linuxEnv(envId) == null) return
@@ -1739,8 +1742,9 @@ internal fun <T : Any> decodeSettingsEntries(raw: String, parse: (JSONObject?) -
 
 internal fun normalizeEnvironments(saved: List<LinuxEnvConfig>, mode: String): List<LinuxEnvConfig> {
     val backend = if (mode == RUNTIME_MODE_PROOT) mode else RUNTIME_MODE_ROOT
-    val primary = saved.firstOrNull { it.isPrimaryDefault }?.copy(backend = backend)
-        ?: LinuxEnvConfig.defaultPrimary(backend)
+    val primary = saved.firstOrNull { it.isPrimaryDefault }?.let {
+        it.copy(backend = backend, name = if (it.name == "默认主环境") "主环境" else it.name)
+    } ?: LinuxEnvConfig.defaultPrimary(backend)
     val unique = (listOf(primary) + saved).distinctBy { it.id }
     val selected = saved.firstOrNull { it.isDefault }?.id ?: primary.id
     return unique.map { it.copy(isDefault = it.id == selected) }

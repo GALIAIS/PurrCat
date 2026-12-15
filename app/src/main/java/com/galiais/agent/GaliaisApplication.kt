@@ -7,9 +7,6 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.os.Build
 import android.os.UserManager
-import android.system.Os
-import android.system.OsConstants
-import android.util.AtomicFile
 import android.util.Log
 import com.galiais.agent.engine.AgentProfileManager
 import com.galiais.agent.engine.AppSettings
@@ -99,7 +96,7 @@ class GaliaisApplication : Application() {
             runtime = runtime,
             settings = settings,
             fileManager = fileManager,
-            agentBusyFlow = conversations.anyAgentRunning,
+            agentBusyFlow = conversations.updateBlockedFlow,
             onNotify = { conversations.notify(it) },
         )
     }
@@ -118,10 +115,6 @@ class GaliaisApplication : Application() {
     val remoteVfs: RemoteVfsClient by nonReentrantLazy("remoteVfs") { RemoteVfsClient(envSsh, File(cacheDir, "remote-vfs")) }
     val passwordVault: PasswordVault by nonReentrantLazy("passwordVault") { PasswordVault(File(filesDir, "archive-passwords.json")) }
     val devFloatingTools: DevFloatingToolsController by nonReentrantLazy("devFloatingTools") { DevFloatingToolsController(this) }
-    var network: VmNetworkBroker? = null
-        private set
-    var networkError: String? = null
-        private set
     private val ceInitialized = AtomicBoolean(false)
     internal val yarnIconsEnabled: Boolean
         get() {
@@ -173,7 +166,6 @@ class GaliaisApplication : Application() {
                 )
             }
         }
-        // 原生 Root / PRoot 模式已脱离旧 QEMU 方案，不再冷启动常驻 VmNetworkBroker 线程与抽象 Socket。
         runtime.bind()
         if (settings.state.value.linuxEnvs.any { it.backup.enabled }) linuxEnvs.toString()
         conversations.toString() // 立即开始订阅运行服务事件
@@ -218,12 +210,6 @@ class GaliaisApplication : Application() {
         }.onFailure {
             Log.w("GaliaisApp", "注册 USB 插线自动识别监听失败: ${it.message}")
         }
-    }
-
-    private fun readPersistedNetworkName(file: File): String? {
-        if (!file.isFile) return null
-        val text = try { file.readText(Charsets.UTF_8).trim() } catch (_: Exception) { return null }
-        return text.takeIf { Regex("^galiais\\.network\\.[a-zA-Z0-9.-]{1,64}$").matches(it) }
     }
 
     override fun onTrimMemory(level: Int) {

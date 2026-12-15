@@ -268,7 +268,7 @@ fun SessionInfoSheet(
                     SheetActionRow(
                         GaliaisIcons.Copy,
                         "复制会话到其他环境",
-                        "复制到其他克隆分身、引擎或发行版",
+                        "复制到其他分身、引擎或 Linux 环境",
                         onClick = { onDismiss(); copy() },
                     )
                 }
@@ -347,7 +347,7 @@ fun SessionInfoSheet(
                             MetaRow("插件异常", pluginErrors.take(3).joinToString("；"))
                         }
                     } else if (key.engine.isCodexFamily) {
-                        MetaRow("审批策略", codexPermissionModeLabel(state?.approvalPolicy ?: settings.approvalPolicy, state?.approvalsReviewer ?: settings.approvalsReviewer))
+                        MetaRow("审批策略", codexPermissionModeLabel(state?.approvalPolicy ?: settings.approvalPolicy, state?.approvalsReviewer ?: settings.approvalsReviewer, state?.codexSandboxMode))
                         state?.collaborationMode?.takeIf { it.isNotBlank() }?.let { MetaRow("协作模式", it) }
                     } else if (key.engine.isAntigravityFamily) {
                         MetaRow("执行模式", antigravityPermissionModeLabel(state?.permissionMode))
@@ -481,24 +481,13 @@ fun antigravityPermissionModeLabel(mode: String?): String = when (mode) {
     else -> "默认询问"
 }
 
-fun codexPermissionModeLabel(policy: String?, reviewer: String?): String = when {
+fun codexPermissionModeLabel(policy: String?, reviewer: String?, sandbox: String? = null): String = when {
+    policy == "never" && sandbox != null && sandbox != "danger-full-access" -> "仅自动放行"
     policy == "never" -> "完全访问"
     reviewer == "guardian_subagent" -> "Guardian 子代理"
     reviewer == "auto_review" -> "AI 自动审校"
     policy == "untrusted" -> "严格审批"
     else -> "按需审批"
-}
-
-fun compactComposerPermLabel(label: String): String = when (label) {
-    "默认询问" -> "默认"
-    "自动允许编辑" -> "自动编辑"
-    "仅自动放行" -> "自动放行"
-    "AI 自动审校" -> "AI 审校"
-    "Guardian 子代理" -> "Guardian"
-    "计划模式" -> "计划"
-    "按需审批" -> "按需"
-    "严格审批" -> "严格"
-    else -> label
 }
 
 fun reasoningSummaryLabel(summary: String?): String = when (summary) {
@@ -1053,6 +1042,60 @@ fun FileMentionSheet(files: WorkspaceFiles, cwd: String, onSelect: (String) -> U
     }
 }
 
+private val RUNNING_SAFE_SLASH_ACTIONS = setOf(
+    "usage", "context", "queue", "tasks", "agents", "diff", "preview",
+    "export", "goal", "memory", "doctor", "artifact", "plan", "fast",
+)
+
+private val RUNNING_SAFE_SLASH_NAMES = setOf("btw", "goal", "status", "cost", "credits")
+
+internal fun isSlashCommandAvailableWhileRunning(cmd: SlashCommand): Boolean {
+    val action = cmd.localAction
+    return when {
+        action == null -> cmd.name.lowercase() in RUNNING_SAFE_SLASH_NAMES
+        action in RUNNING_SAFE_SLASH_ACTIONS -> true
+        action.startsWith("hostplugin:") || action.startsWith("plugin:") -> true
+        else -> false
+    }
+}
+
+/** 解析输入框开头的 `/`（同时兼容中文输入法全角 `／` 及行首空白）指令查询词；含空格或换行时返回 null。 */
+internal fun parseInlineSlashQuery(draft: String): String? {
+    val trimmedStart = draft.trimStart(' ', '\t')
+    if (trimmedStart.isEmpty()) return null
+    val first = trimmedStart[0]
+    if (first != '/' && first != '／') return null
+    val body = trimmedStart.substring(1)
+    if (body.any { it == ' ' || it == '\t' || it == '\n' || it == '\r' }) return null
+    return body.lowercase()
+}
+
+/** 根据草稿过滤内联 `/` 快捷指令：运行中也保留安全可用指令，前缀命中优先，并允许列表完整滚动浏览。 */
+internal fun filterInlineSlashCommands(
+    draft: String,
+    allCommands: List<SlashCommand>,
+    running: Boolean,
+    limit: Int = 32,
+): List<SlashCommand> {
+    val q = parseInlineSlashQuery(draft) ?: return emptyList()
+    val pool = if (running) allCommands.filter(::isSlashCommandAvailableWhileRunning) else allCommands
+    if (q.isEmpty()) return pool.take(limit)
+    val prefixMatches = mutableListOf<SlashCommand>()
+    val otherMatches = mutableListOf<SlashCommand>()
+    for (cmd in pool) {
+        val nameLower = cmd.name.lowercase()
+        val aliasPrefix = cmd.aliases.any { it.lowercase().startsWith(q) }
+        val aliasContains = cmd.aliases.any { it.lowercase().contains(q) }
+        when {
+            nameLower.startsWith(q) || aliasPrefix -> prefixMatches += cmd
+            nameLower.contains(q) || aliasContains ||
+                cmd.description.lowercase().contains(q) ||
+                cmd.argumentHint.lowercase().contains(q) -> otherMatches += cmd
+        }
+    }
+    return (prefixMatches + otherMatches).take(limit)
+}
+
 fun builtInSlashCommands(engine: EngineKind): List<SlashCommand> = buildList {
     val caps = AgentCatalog.capabilitiesOf(engine)
     // 通用会话能力（所有 Agent 体验一致）
@@ -1140,6 +1183,7 @@ fun SlashCommandSheet(
     dynamicCommands: List<SlashCommand>,
     onPick: (SlashCommand) -> Unit,
     onDismiss: () -> Unit,
+    running: Boolean = false,
 ) {
     val builtIn = remember(engine) { builtInSlashCommands(engine) }
     val extra = remember(dynamicCommands, builtIn) {
@@ -1147,14 +1191,15 @@ fun SlashCommandSheet(
         dynamicCommands.filter { it.name !in seen || it.argumentHint.isNotBlank() }
     }
     var filter by remember { mutableStateOf("") }
-    val all = remember(builtIn, extra, filter) {
-        val q = filter.trim().lowercase().removePrefix("/")
+    val all = remember(builtIn, extra, filter, running) {
+        val q = filter.trim().lowercase().removePrefix("/").removePrefix("／")
         val merged = buildList {
             val dynamicNamesWithArgs = extra.filter { it.argumentHint.isNotBlank() }.map { it.name }.toSet()
             builtIn.filter { it.name !in dynamicNamesWithArgs }.forEach(::add)
             addAll(extra)
         }.distinctBy { it.name }
-        merged.filter { q.isEmpty() || it.name.lowercase().contains(q) || it.description.lowercase().contains(q) }
+        val pool = if (running) merged.filter(::isSlashCommandAvailableWhileRunning) else merged
+        pool.filter { q.isEmpty() || it.name.lowercase().contains(q) || it.description.lowercase().contains(q) }
     }
 
     GaliaisSheet(onDismissRequest = onDismiss) {
@@ -1225,6 +1270,7 @@ fun ModelPickerSheet(
     permissionMode: String,
     codexApprovalPolicy: String = "on-request",
     codexApprovalsReviewer: String = "user",
+    codexSandboxMode: String? = null,
     onSelectProvider: (String?, String?) -> Unit,
     onSelectModel: (String?) -> Unit,
     onManualModel: () -> Unit,
@@ -1340,7 +1386,7 @@ fun ModelPickerSheet(
                             Triple("untrusted", "严格审批", "untrusted" to "user"),
                             Triple("auto_review", "AI 自动审校", "on-request" to "auto_review"),
                             Triple("guardian_subagent", "Guardian 子代理", "on-request" to "guardian_subagent"),
-                            Triple("never", "完全访问", "never" to "user"),
+                            Triple("never", codexPermissionModeLabel("never", "user", codexSandboxMode), "never" to "user"),
                         )
                         ModelOptionGroup("操作审批", GaliaisIcons.ShieldCheck) {
                             SolChoiceGrid(choices.map { it.first to it.second }, isSelected = { it == activeKey }) { id ->

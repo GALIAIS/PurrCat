@@ -241,9 +241,6 @@ data class SftpTransfer(
     }
 }
 
-@Immutable
-data class SftpTextDocument(val content: String, val revision: String)
-
 @androidx.compose.runtime.Immutable
 data class SshHostConfig(
     val id: String,

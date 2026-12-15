@@ -146,6 +146,7 @@ fun GaliaisSheet(
     }
 
     KeepHighRefreshWhile(reveal.isRunning || dragOffsetPx.isRunning)
+    val sheetOrder = remember { nextModalLayerOrder() }
 
     Dialog(
         onDismissRequest = ::requestAnimatedDismiss,
@@ -156,7 +157,10 @@ fun GaliaisSheet(
     ) {
         SyncTransparentModalDialogWindow()
         val scrimMaxAlpha = if (G.dark) 0.56f else 0.34f
-        InWindowModalHost {
+        InWindowModalHost(
+            layerOrder = sheetOrder,
+            registerAsActiveDialog = !dismissing,
+        ) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()

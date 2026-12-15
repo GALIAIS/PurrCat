@@ -42,6 +42,13 @@ func sanitizeHostID(hostname string) string {
 	return hostID
 }
 
+func (a *DesktopAgent) surfaceStatus() string {
+	if a.stopFileExists() {
+		return solPaused + " · 急停保护已开启"
+	}
+	return solReady
+}
+
 func (a *DesktopAgent) localPairUIURL() string {
 	scheme := "http"
 	if a.cfg.TLS {
@@ -101,7 +108,7 @@ func (a *DesktopAgent) handlePairUI(w http.ResponseWriter, r *http.Request) {
 	}
 	key := r.URL.Query().Get("k")
 	if a.uiSecret == "" || subtle.ConstantTimeCompare([]byte(key), []byte(a.uiSecret)) != 1 {
-		http.Error(w, "请通过系统托盘图标菜单打开本地配对页面", http.StatusForbidden)
+		http.Error(w, "请从电脑代理重新打开配对页", http.StatusForbidden)
 		return
 	}
 
@@ -139,10 +146,7 @@ func (a *DesktopAgent) handlePairUI(w http.ResponseWriter, r *http.Request) {
 	if isAutostartInstalled() {
 		autostartLabel = "已开启，登录后在后台运行"
 	}
-	stopLabel := "正常待命"
-	if a.stopFileExists() {
-		stopLabel = "急停保护已开启"
-	}
+	stopLabel := a.surfaceStatus()
 
 	w.Header().Set("content-type", "text/html; charset=utf-8")
 	w.Header().Set("cache-control", "no-store")
@@ -156,11 +160,12 @@ func (a *DesktopAgent) handlePairUI(w http.ResponseWriter, r *http.Request) {
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>PurrCat 电脑代理 · %s</title>
 <style>
-  :root { color-scheme: light; --bg:#FBF9F4; --card:#FFFFFF; --subtle:#F4EFE6; --ink:#1F1A14; --muted:#6D6357; --accent:#D4603C; --border:#E5DDD0; --ok:#237A4B; --okbg:#E8F5EE; }
+  %s
+  :root { --bg:var(--sol-bg); --card:var(--sol-card); --subtle:var(--sol-subtle); --ink:var(--sol-ink); --muted:var(--sol-muted); --accent:var(--sol-accent); --border:var(--sol-border); --ok:var(--sol-ok); --okbg:var(--sol-ok-bg); }
   * { box-sizing:border-box; }
   body { margin:0; padding:28px 18px; background:var(--bg); color:var(--ink); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; }
   .wrap { max-width:680px; margin:0 auto; display:flex; flex-direction:column; gap:16px; }
-  .card { background:var(--card); border:1px solid var(--border); border-radius:16px; padding:18px 20px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:var(--sol-radius-panel); padding:18px 20px; }
   h1 { margin:0 0 6px; font-size:20px; }
   .sub { color:var(--muted); font-size:13px; margin:0; }
   .grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; margin-top:14px; }
@@ -170,8 +175,15 @@ func (a *DesktopAgent) handlePairUI(w http.ResponseWriter, r *http.Request) {
   h2 { margin:0 0 10px; font-size:15px; }
   pre { margin:0; background:var(--subtle); border:1px solid var(--border); border-radius:12px; padding:12px; font-size:12px; overflow:auto; white-space:pre-wrap; word-break:break-all; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; }
   .actions { display:flex; gap:10px; margin-top:12px; align-items:center; }
-  button { border:none; background:var(--accent); color:#fff; border-radius:999px; padding:9px 18px; font-size:13px; font-weight:600; cursor:pointer; }
-  button:hover { opacity:0.92; }
+  button { border:none; background:var(--accent); color:var(--sol-on-accent); min-height:var(--sol-pointer-lg); border-radius:999px; padding:9px 18px; font-size:13px; font-weight:600; cursor:pointer; }
+  button:hover { background:var(--sol-hover); }
+  button:active { background:var(--sol-pressed); }
+  button[aria-disabled=true] { cursor:progress; }
+  :focus-visible { outline:var(--sol-focus-ring) solid var(--sol-focus); outline-offset:var(--sol-focus-offset); }
+  .hint[data-error] { color:var(--sol-danger); }
+  .actions,.dev-row { flex-wrap:wrap; }
+  .sub,.dev-name,.hint { overflow-wrap:anywhere; }
+  @media(max-width:32rem){ .grid { grid-template-columns:minmax(0,1fr); } .card { padding:14px; } }
   .hint { font-size:12px; color:var(--ok); }
   .dev-row { display:flex; justify-content:space-between; align-items:center; padding:8px 10px; background:var(--subtle); border-radius:10px; margin-bottom:8px; }
   .dev-name { font-size:13px; font-weight:600; }
@@ -197,42 +209,29 @@ func (a *DesktopAgent) handlePairUI(w http.ResponseWriter, r *http.Request) {
   </div>
   <div class="card">
     <h2>配对令牌</h2>
-    <pre id="token">%s</pre>
+    <pre tabindex="0" id="token">%s</pre>
     <div class="actions">
-      <button onclick="copyToken()">复制配对令牌</button>
-      <span class="hint" id="tokmsg"></span>
+      <button data-copy="token" aria-describedby="tokmsg">复制配对令牌</button>
+      <span class="hint" aria-live="polite" id="tokmsg"></span>
     </div>
   </div>
   <div class="card">
     <h2>手机端配对 JSON</h2>
-    <pre id="pair">%s</pre>
+    <pre tabindex="0" id="pair">%s</pre>
     <div class="actions">
-      <button onclick="copyPair()">复制配对 JSON</button>
-      <span class="hint" id="msg"></span>
+      <button data-copy="pair" aria-describedby="msg">复制配对 JSON</button>
+      <span class="hint" aria-live="polite" id="msg"></span>
     </div>
   </div>
 </div>
 <script>
-function copyToken() {
-  var txt = document.getElementById('token').textContent;
-  navigator.clipboard.writeText(txt).then(function() {
-    document.getElementById('tokmsg').textContent = '令牌已复制，请粘贴到手机端的配对令牌栏';
-  }).catch(function() {
-    document.getElementById('tokmsg').textContent = '复制失败，请手动选中上方令牌复制';
-  });
-}
-function copyPair() {
-  var txt = document.getElementById('pair').textContent;
-  navigator.clipboard.writeText(txt).then(function() {
-    document.getElementById('msg').textContent = '已复制。请在手机端选择「电脑操控 → 粘贴配对 JSON」';
-  }).catch(function() {
-    document.getElementById('msg').textContent = '复制失败，请手动选中上方 JSON 复制';
-  });
-}
+%s
+bindSolClipboard(document)
 </script>
 </body>
 </html>`,
 		html.EscapeString(host),
+		solCSS,
 		html.EscapeString(host),
 		html.EscapeString(agentVersion),
 		html.EscapeString(runtime.GOOS),
@@ -244,6 +243,7 @@ function copyPair() {
 		usbRows.String(),
 		html.EscapeString(a.cfg.Token),
 		html.EscapeString(pairJSON),
+		solClipboard,
 	)
 	_, _ = w.Write([]byte(page))
 }

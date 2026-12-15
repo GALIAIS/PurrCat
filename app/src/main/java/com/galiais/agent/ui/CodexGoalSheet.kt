@@ -24,7 +24,8 @@ import kotlinx.coroutines.launch
 
 internal fun codexGoalArgument(engine: EngineKind, input: String): String? {
     if (!engine.isCodexFamily) return null
-    val text = input.trim()
+    val trimmed = input.trim()
+    val text = if (trimmed.startsWith('／')) "/" + trimmed.substring(1) else trimmed
     if (!text.startsWith("/goal", ignoreCase = true) || text.length > 5 && !text[5].isWhitespace()) return null
     return text.drop(5).trim()
 }

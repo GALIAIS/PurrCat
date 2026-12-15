@@ -10,12 +10,23 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.ParcelFileDescriptor
+import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.test.platform.app.InstrumentationRegistry
 import com.galiais.agent.engine.mobile.MobileDisplayHost
 import java.io.Closeable
 
+// A Compose activity rule launches its window before the test body and @Before callbacks.
+internal fun mainScreenComposeRule() = InstrumentationRegistry.getInstrumentation().run {
+    requireMainImeIdle()
+    createAndroidComposeRule<ChatAcceptanceActivity>()
+}
+
 /** Keeps the acceptance app visible without putting its activity on the user's screen. */
-internal class IsolatedTestDisplay(allowSystemPicker: Boolean = false, densityDpi: Int = 480) : Closeable {
+internal class IsolatedTestDisplay(
+    allowSystemPicker: Boolean = false,
+    densityDpi: Int = 480,
+    imeTimeoutMs: Long = 12_000L,
+) : Closeable {
     private val inst = InstrumentationRegistry.getInstrumentation()
     private val app = inst.targetContext.also { check(it.packageName == "com.galiais.agent.acceptance") }
     private val reader = ImageReader.newInstance(1080, 2376, PixelFormat.RGBA_8888, 3)
@@ -29,6 +40,7 @@ internal class IsolatedTestDisplay(allowSystemPicker: Boolean = false, densityDp
 
     init {
         try {
+            inst.requireMainImeIdle(imeTimeoutMs)
             reader.setOnImageAvailableListener({ it.acquireLatestImage()?.close() }, handler)
             // Android 12 and 13 support IME isolation but lack per-display focus flags.
             val independentFocus = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
@@ -47,6 +59,7 @@ internal class IsolatedTestDisplay(allowSystemPicker: Boolean = false, densityDp
             check(displayImePolicy(displayId, isolate = true) == 2) { "Test display IME isolation failed" }
             val intent = Intent(app, ChatAcceptanceActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+            inst.requireMainImeIdle(imeTimeoutMs)
             host = inst.startActivitySync(intent, options) as ChatAcceptanceActivity
             check(activity.window.decorView.display?.displayId == displayId)
         } catch (failure: Throwable) {

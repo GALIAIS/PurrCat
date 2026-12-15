@@ -70,6 +70,7 @@ internal fun BotCenterScreen(
             var listTab by rememberSaveable { mutableIntStateOf(0) }
             var showTasks by rememberSaveable { mutableStateOf(false) }
             var draft by remember { mutableStateOf<BotProfile?>(null) }
+            var access by remember(data.env) { mutableStateOf<BotRoom?>(null) }
             var newRoom by remember { mutableStateOf<BotRoom?>(null) }
             var roomSearch by rememberSaveable { mutableStateOf("") }
             var profileSearch by rememberSaveable { mutableStateOf("") }
@@ -121,9 +122,12 @@ internal fun BotCenterScreen(
                         page == 2 -> BotTasks(data, manager, action, room, pending, taskScroll)
                         profiles.isEmpty() -> BotGettingStarted(page == 0, ::createBot)
                         page == 0 -> RoomList(data, roomSearch, room, roomScroll, pending)
-                        else -> BotProfiles(profiles, profileSearch, profileScroll, settings, edit = { draft = it }) { p ->
-                            val direct = data.rooms.firstOrNull { it.members == listOf(p.id) &&
-                                it.cwd == settings.defaultCwd && !it.allowEdits }
+                        else -> BotProfiles(profiles, profileSearch, profileScroll, settings, edit = { draft = it },
+                            access = { p ->
+                                access = data.privateChat(p.id, settings.defaultCwd)
+                                    ?: BotRoom(title = p.name, cwd = settings.defaultCwd, members = listOf(p.id))
+                            }) { p ->
+                            val direct = data.privateChat(p.id, settings.defaultCwd)
                             if (direct != null) room(direct.id) else {
                                 val next = BotRoom(title = p.name, cwd = settings.defaultCwd, members = listOf(p.id))
                                 action { manager.saveRoom(data.env, next); room(next.id) }
@@ -138,6 +142,12 @@ internal fun BotCenterScreen(
                     profileSearch = ""
                     selectTab(1)
                 })
+            }
+            access?.let { initial ->
+                BotAccessDialog(app, data, initial, { access = null }) {
+                    access = null
+                    room(it.id)
+                }
             }
             newRoom?.let { r ->
                 BotRoomEditor(app, data, r, onDismiss = { newRoom = null }) { saved ->
@@ -167,7 +177,7 @@ private fun BotGettingStarted(rooms: Boolean, create: () -> Unit) {
 @Composable
 private fun BotProfiles(
     profiles: List<BotProfile>, search: String, scroll: LazyListState, settings: SettingsState,
-    edit: (BotProfile) -> Unit, chat: (BotProfile) -> Unit,
+    edit: (BotProfile) -> Unit, access: (BotProfile) -> Unit, chat: (BotProfile) -> Unit,
 ) {
     val matches = remember(profiles, search) {
         profiles.filter { it.name.contains(search, true) || it.instructions.contains(search, true) }
@@ -175,7 +185,7 @@ private fun BotProfiles(
     LazyColumn(state = scroll, verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (matches.isEmpty()) item { BotWelcome("未找到 Bot", "试试其他名称或职责", GaliaisIcons.Search) }
         items(matches, key = { it.id }) { p ->
-            BotProfileCard(p, settings, edit = { edit(p) },
+            BotProfileCard(p, settings, edit = { edit(p) }, access = { access(p) },
                 copy = { edit(BotProfile(name = "", route = p.route, instructions = p.instructions)) },
                 chat = { chat(p) })
         }
@@ -183,7 +193,7 @@ private fun BotProfiles(
 }
 
 @Composable
-private fun BotProfileCard(p: BotProfile, settings: SettingsState, edit: () -> Unit, copy: () -> Unit, chat: () -> Unit) {
+private fun BotProfileCard(p: BotProfile, settings: SettingsState, edit: () -> Unit, access: () -> Unit, copy: () -> Unit, chat: () -> Unit) {
     CrispCard(verticalSpacing = 8.dp) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             BotPortrait(p.avatar, 44.dp)
@@ -195,9 +205,16 @@ private fun BotProfileCard(p: BotProfile, settings: SettingsState, edit: () -> U
         }
         if (p.instructions.isNotBlank()) Text(p.instructions.take(240), color = G.ink, style = SolTheme.typography.bodyMedium,
             maxLines = 3, overflow = TextOverflow.Ellipsis)
+        if (p.policy.outputStyle != BotOutputStyle.FREE || p.policy.contextStrategy != BotContextStrategy.PERSISTENT_THREAD) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (p.policy.outputStyle != BotOutputStyle.FREE) SolBadge(p.policy.outputStyle.label)
+                if (p.policy.contextStrategy != BotContextStrategy.PERSISTENT_THREAD) SolBadge(p.policy.contextStrategy.label)
+            }
+        }
         Hairline()
         Row(verticalAlignment = Alignment.CenterVertically) {
             BotCaption(p.route.model ?: "默认模型", Modifier.weight(1f))
+            CompactActionButton("策略", access, Modifier.testTag("bot-private-policy-${p.id}"), icon = GaliaisIcons.ShieldCheck, ghost = true)
             SolIconButton(GaliaisIcons.Copy, "复制${p.name}", copy, size = SolSize.Sm)
             SolIconButton(GaliaisIcons.Edit, "编辑${p.name}", edit, size = SolSize.Sm)
         }
@@ -226,13 +243,20 @@ private fun RoomList(data: BotSpace, search: String, open: (String) -> Unit, scr
             val match = matches[r.id]
             val last = match ?: latest[r.id]
             val running = active[r.id]
+            val openBoard = remember(r.board) { r.board.count { !it.resolved } }
+            val roomCost = remember(data.rounds, r.id) {
+                data.rounds.asSequence().filter { it.room == r.id }.flatMap { it.steps.asSequence() }
+                    .mapNotNull { it.trace?.costMicros }.sum()
+            }
             CrispCard(onClick = { open(r.id + (match?.let { "?task=${it.id}" } ?: "")) }, verticalSpacing = 9.dp) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(r.title, style = SolTheme.typography.titleMedium, color = G.ink, modifier = Modifier.weight(1f),
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                     when {
                         running != null -> BotRoundStatus(running, pending)
-                        r.allowEdits -> SolBadge("协作编辑", tone = SolTone.Warning, leadingIcon = GaliaisIcons.FilePen)
+                        r.memberApprovals.isNotEmpty() -> BotApprovalBadge(r)
+                        r.usesWorktree -> BotPolicyBadge(BotWorkspacePolicy.ISOLATED_WORKTREE)
+                        r.canEdit -> BotPolicyBadge(BotWorkspacePolicy.DIRECT_WORKSPACE)
                         r.members.size == 1 -> SolBadge("私聊", leadingIcon = GaliaisIcons.Comments)
                         else -> SolBadge(r.mode.label, tone = SolTone.Accent, leadingIcon = r.mode.symbol)
                     }
@@ -247,7 +271,12 @@ private fun RoomList(data: BotSpace, search: String, open: (String) -> Unit, scr
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     BotPortraits(data, r.members, 26.dp)
                     val names = r.members.take(3).joinToString("、") { data.profile(it).name }
-                    BotCaption(if (r.members.size > 3) "${r.members.size} 位成员" else names, Modifier.weight(1f))
+                    val meta = buildList {
+                        add(if (r.members.size > 3) "${r.members.size} 位成员" else names)
+                        if (openBoard > 0) add("黑板 $openBoard")
+                        formatBotCost(roomCost)?.let(::add)
+                    }.joinToString(" · ")
+                    BotCaption(meta, Modifier.weight(1f))
                     if (last != null) BotCaption(botTime(last.created))
                     SolIcon(GaliaisIcons.ChevronRight, null, Modifier.size(14.dp), G.inkMuted)
                 }
@@ -262,12 +291,25 @@ private fun BotTasks(data: BotSpace, manager: BotCoordinator, action: BotAction,
     var remove by remember { mutableStateOf<BotRoutine?>(null) }
     val tasks = remember(data.rounds) { data.rounds.asReversed().sortedByDescending { it.active } }
     val running = tasks.count { it.active }
+    val totalSpend = remember(data.rounds) {
+        data.rounds.asSequence().flatMap { it.steps.asSequence() }.mapNotNull { it.trace?.costMicros }.sum()
+    }
     LazyColumn(state = scroll, verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (tasks.isEmpty() && data.routines.isEmpty()) item {
             BotWelcome("还没有任务", "在房间里发送消息或创建定时任务", GaliaisIcons.ListCheck)
         }
+        formatBotCost(totalSpend)?.let { spend ->
+            item {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 2.dp), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SolIcon(GaliaisIcons.BarChart, null, Modifier.size(14.dp), G.inkMuted)
+                    BotCaption("累计模型费用 · $spend")
+                }
+            }
+        }
         fun androidx.compose.foundation.lazy.LazyListScope.rounds(group: List<BotRound>) {
             items(group, key = { it.id }) { task ->
+                val roundCost = remember(task) { task.steps.mapNotNull { it.trace?.costMicros }.sum() }
                 CrispCard(onClick = { open("${task.room}?task=${task.id}") }, verticalSpacing = 10.dp) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(data.room(task.room).title, Modifier.weight(1f), style = SolTheme.typography.titleSmall,
@@ -278,7 +320,8 @@ private fun BotTasks(data: BotSpace, manager: BotCoordinator, action: BotAction,
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                     BotRoundProgress(task)
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        BotCaption(botTime(task.created), Modifier.weight(1f))
+                        val footer = listOfNotNull(botTime(task.created), formatBotCost(roundCost)).joinToString(" · ")
+                        BotCaption(footer, Modifier.weight(1f))
                         if (task.active) CompactActionButton("停止任务", { action { manager.stop(data.env, task.id) } },
                             danger = true, ghost = true, icon = GaliaisIcons.Stop)
                         else SolIcon(GaliaisIcons.ChevronRight, null, Modifier.size(16.dp), G.inkMuted)
@@ -292,18 +335,35 @@ private fun BotTasks(data: BotSpace, manager: BotCoordinator, action: BotAction,
         }
         if (data.routines.isNotEmpty()) item { SectionLabel("定时任务") }
         items(data.routines, key = { it.id }) { task ->
+            val guards = remember(task) {
+                buildList {
+                    if (task.charging) add("仅充电")
+                    if (task.unmetered) add("仅不计费网络")
+                    if (task.skipIfUnchanged) add("无新提交跳过")
+                    formatBotCost(task.maxDailyMicros)?.let { add("日限 $it") }
+                }
+            }
             CrispCard(verticalSpacing = 8.dp) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                    SolIcon(GaliaisIcons.Clock, null, Modifier.size(18.dp), G.accent)
+                    SolIcon(if (task.triggerKind == BotTriggerKind.GIT_COMMIT) GaliaisIcons.GitBranch else GaliaisIcons.Clock,
+                        null, Modifier.size(18.dp), G.accent)
                     Text(data.room(task.room).title, Modifier.weight(1f), style = SolTheme.typography.titleSmall, color = G.ink)
-                    SolBadge(if (task.due == null) "已暂停" else if (task.repeat) "每 ${task.minutes} 分钟" else "单次",
+                    SolBadge(formatBotRoutineBadge(task),
                         tone = if (task.due == null) SolTone.Neutral else SolTone.Accent)
                 }
                 Text(task.prompt.take(150), style = SolTheme.typography.bodyMedium, color = G.ink, maxLines = 3, overflow = TextOverflow.Ellipsis)
                 if (task.notice.isNotBlank()) BotHint(task.notice, true)
                 BotCaption(task.targets.joinToString("、") { data.profile(it).name } +
                     if (task.targets.size > 1) " · ${task.mode.label}" else "", lines = 2)
-                task.due?.let { BotHint("下次执行 · ${botTime(it)}") }
+                if (guards.isNotEmpty()) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        guards.forEach { SolBadge(it) }
+                    }
+                }
+                task.scheduledAt?.let { BotHint("下次执行 · ${botTime(it)}") }
+                if (task.enabled && task.triggerKind == BotTriggerKind.GIT_COMMIT) {
+                    BotHint("等待仓库新提交自动触发")
+                }
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     CompactActionButton(if (task.due != null) "暂停" else "启用", { action { manager.toggleRoutine(data.env, task) } },
                         icon = if (task.due != null) GaliaisIcons.Pause else GaliaisIcons.Play)

@@ -16,7 +16,7 @@ import java.util.concurrent.TimeUnit
 internal data class LinuxExecResult(val code: Int, val stdout: String, val stderr: String)
 
 /**
- * 多 Linux 环境底层运行助手：
+ * Linux 环境运行工具。
  * - 构造单环境安全参数、自定义挂载列表文件与隔离 env map；
  * - 离线从内置 Ubuntu rootfs 提取 ~6MB 只读 glibc 兼容层供 Alpine/musl 无缝运行三 Agent；
  * - Fail-Closed 安全卸载与清理（严格校验 `/proc/<pid>/root` 与 `/proc/mounts` 后才允许 `rm -rf`）。
@@ -32,11 +32,11 @@ internal object LinuxEnvOps {
         }
 
     fun sharedVolumeDir(context: Context): File = File(context.filesDir, "lx-shared").apply { mkdirs() }
-    fun backupsDir(context: Context, envId: String): File {
+    fun backupsDir(context: Context, envId: String, create: Boolean = false): File {
         val folder = File(context.filesDir, "lx-backups/${LinuxEnvConfig.requireEnvId(envId)}")
         com.galiais.agent.checkedLocalChild(context.filesDir, folder)
         check(!java.nio.file.Files.isSymbolicLink(folder.toPath())) { "快照目录无效" }
-        check(folder.isDirectory || folder.mkdirs() || folder.isDirectory) { "无法创建快照目录" }
+        if (create) check(folder.isDirectory || folder.mkdirs() || folder.isDirectory) { "无法创建快照目录" }
         return folder
     }
     fun glibcLayerDir(context: Context): File = File(context.filesDir, "lx-glibc")
@@ -238,7 +238,7 @@ internal object LinuxEnvOps {
     ): LinuxExecResult = withContext(Dispatchers.IO) {
         val scriptName = if (env.backend == RUNTIME_MODE_PROOT) "run-proot.sh" else "run-linux.sh"
         val script = File(context.filesDir, "vm-runtime/$scriptName")
-        check(script.isFile) { "缺少启动脚本 $scriptName，请先初始化主运行环境" }
+        check(script.isFile) { "缺少启动脚本 $scriptName，请先初始化主环境" }
         val envMap = buildEnvVars(context, env).toMutableMap()
         if (administration) {
             envMap["GALIAIS_RUN_USER"] = "root"
@@ -311,38 +311,78 @@ internal object LinuxEnvOps {
         env.mounts.filter { it.enabled }.forEach { add(it.guestPath.trim().trim('/')) }
     }
 
-    fun computeSafeDiskStats(context: Context, env: LinuxEnvConfig, checkpoint: () -> Unit = {}): Triple<Long, Long, Long> {
-        val root = resolveEnvRoot(context, env)
-        val rootStat = runCatching { android.system.Os.lstat(root.absolutePath) }.getOrNull()
-        if (rootStat == null || !android.system.OsConstants.S_ISDIR(rootStat.st_mode)) return Triple(0L, 0L, 0L)
-        val skip = excludedTrees(env).mapTo(mutableSetOf()) { File(root, it) }
+    fun installation(context: Context, env: LinuxEnvConfig): LinuxInstallation? {
+        val root = com.galiais.agent.checkedLocalChild(context.filesDir, resolveEnvRoot(context, env))
+        val dir: android.system.StructStat
+        val marker: android.system.StructStat
+        try {
+            dir = android.system.Os.lstat(root.path)
+            check(android.system.OsConstants.S_ISDIR(dir.st_mode))
+            marker = android.system.Os.lstat("${root.path}/.galiais-ready")
+            check(android.system.OsConstants.S_ISREG(marker.st_mode) && marker.st_dev == dir.st_dev)
+        } catch (error: android.system.ErrnoException) {
+            if (error.errno == android.system.OsConstants.ENOENT) return null
+            throw error
+        }
+        val skip = excludedTrees(env).mapTo(mutableSetOf()) { "${root.path}/$it" }
         if (env.isPrimaryDefault) {
             val mounts = File(context.filesDir, "workspace-mounts.list")
-            if (mounts.canRead()) runCatching {
-                mounts.forEachLine { skip.add(File(root, it.substringAfter('|', "").trim().trimStart('/'))) }
+            if (mounts.exists()) {
+                check(java.nio.file.Files.isRegularFile(mounts.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                mounts.forEachLine { line ->
+                    val guest = line.substringAfter('|', "").trim()
+                    if (guest.startsWith('/')) skip.add(root.path + guest)
+                }
             }
         }
-        val workspace = File(root, "home/${env.tuning.defaultUser}/workspace")
-        val caches = setOf(File(root, "var/cache"), File(root, "tmp"))
+        return LinuxInstallation(dir.st_dev, dir.st_ino, marker.st_ino, skip)
+    }
+
+    fun computeSafeDiskStats(
+        context: Context, env: LinuxEnvConfig, installation: LinuxInstallation, checkpoint: () -> Unit,
+    ): LinuxDiskUsage {
+        val root = resolveEnvRoot(context, env).path
+        val workspace = "$root/home/${env.tuning.defaultUser}/workspace"
+        val cacheDir = "$root/var/cache"
+        val tmp = "$root/tmp"
         var total = 0L
         var ws = 0L
         var cache = 0L
-        val stack = ArrayDeque<Pair<File, Int>>()
+        var partial = false
+        val links = LinuxFileLinks()
+        val exclusions = installation.excluded.groupBy({ it.substringBeforeLast('/') }, { it.substringAfterLast('/') })
+        val mountDir = if (env.isPrimaryDefault) "$root/mnt" else null
+        val stack = ArrayDeque<Pair<String, Int>>()
         stack.addLast(root to 0)
         while (stack.isNotEmpty()) {
             checkpoint()
             val (dir, group) = stack.removeLast()
-            for (child in dir.listFiles().orEmpty()) {
-                if (child in skip) continue
-                val st = runCatching { android.system.Os.lstat(child.absolutePath) }.getOrNull() ?: continue
-                if (st.st_dev != rootStat.st_dev) continue
+            val names = File(dir).list()
+            if (names == null) {
+                check(dir != root)
+                partial = true
+                continue
+            }
+            val skip = exclusions[dir]
+            for ((index, name) in names.withIndex()) {
+                if (index % 64 == 0) checkpoint()
+                if (skip != null && name in skip) continue
+                // Direct workspaces may still be mounted after their configuration is removed.
+                if (dir == mountDir && "/mnt/$name".startsWith(com.galiais.agent.engine.fs.DIRECT_PREFIX)) continue
+                val path = "$dir/$name"
+                val st = try { android.system.Os.lstat(path) } catch (e: android.system.ErrnoException) {
+                    if (e.errno != android.system.OsConstants.ENOENT) partial = true
+                    continue
+                }
+                if (st.st_dev != installation.device) continue
                 if (android.system.OsConstants.S_ISDIR(st.st_mode)) {
-                    stack.addLast(child to when (child) {
+                    stack.addLast(path to when (path) {
                         workspace -> 1
-                        in caches -> 2
+                        cacheDir, tmp -> 2
                         else -> group
                     })
                 } else if (android.system.OsConstants.S_ISREG(st.st_mode)) {
+                    if (!links.first(st.st_ino, st.st_nlink)) continue
                     val bytes = st.st_blocks * 512L
                     total += bytes
                     if (group == 1) ws += bytes
@@ -350,7 +390,7 @@ internal object LinuxEnvOps {
                 }
             }
         }
-        return Triple(total, ws, cache)
+        return LinuxDiskUsage(total, ws, cache, partial)
     }
 
     fun hostArch(): String = when (Build.SUPPORTED_ABIS.firstOrNull()?.lowercase()) {

@@ -70,7 +70,8 @@ internal class MobileStopButton(
         gravity = Gravity.TOP or Gravity.LEFT
         x = position.x
         y = position.y
-        softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+        softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_UNCHANGED or
+            WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
         if (Build.VERSION.SDK_INT >= 30) {
             setFitInsetsTypes(0)
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS

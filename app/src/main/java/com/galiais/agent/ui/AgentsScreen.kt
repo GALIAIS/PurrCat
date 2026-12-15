@@ -141,7 +141,7 @@ fun AgentsScreen(
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text("连接电脑桌面端", style = SolTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = G.ink)
                             if (activeCnt > 0) {
-                                TagPill("已连 $activeCnt 台", fg = G.success, bg = G.successTint)
+                                TagPill("已选 $activeCnt 项", fg = G.success, bg = G.successTint)
                             }
                         }
                         Text("扫码或同账号直连电脑版 Codex / Claude / Antigravity", style = SolTheme.typography.labelSmall, color = G.inkMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)

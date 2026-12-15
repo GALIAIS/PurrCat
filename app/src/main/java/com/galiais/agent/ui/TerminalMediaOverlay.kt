@@ -374,13 +374,16 @@ internal fun TerminalVideoPlayerOverlay(
     }
 
     if (fullscreen) {
+        val dialogOrder = remember { nextModalLayerOrder() }
         Dialog(
             onDismissRequest = { fullscreen = false },
             properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
         ) {
-            SyncFullscreenDialogWindow()
-            Surface(color = Color.Black, modifier = Modifier.fillMaxSize()) {
-                playerBody(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding())
+            InWindowModalHost(layerOrder = dialogOrder) {
+                SyncFullscreenDialogWindow()
+                Surface(color = Color.Black, modifier = Modifier.fillMaxSize()) {
+                    playerBody(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding())
+                }
             }
         }
     } else {

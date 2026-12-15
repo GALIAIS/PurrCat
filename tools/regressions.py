@@ -25,16 +25,28 @@ SKILLS = {"android", "regression", "review", "runtime", "maintenance"}
 # Each script runs in a separate temporary home. A normal exit without a completion
 # marker (for instance an exported function that was never invoked) is insufficient.
 NODE = {
+    "tools/test-plugin-lifecycle.mjs": "PLUGIN_LIFECYCLE_TESTS_PASSED",
+    "tools/test-plugin-runtime.mjs": "PLUGIN_RUNTIME_TESTS_PASSED",
+    "tools/test-plugin-grants.mjs": "PLUGIN_GRANTS_TESTS_PASSED",
+    "tools/test-plugin-market.mjs": "PLUGIN_MARKET_TESTS_PASSED",
+    "tools/test-plugin-sandbox.mjs": "PLUGIN_SANDBOX_TESTS_PASSED",
+    "tools/test-plugin-platform.mjs": "PLUGIN_PLATFORM_TESTS_PASSED",
+    "tools/test-audit-batch3-m1.mjs": "AUDIT_BATCH3_M1_PASSED",
+    "tools/test-audit-batch4-m1.mjs": "Batch 4 M1 tests passed",
     "tools/self-test.mjs": "ALL_SELF_TESTS_PASSED",
+    "tools/test-self-build.mjs": "SELF_BUILD_TESTS_PASSED",
+    "tools/test-keepalive.mjs": "KEEPALIVE_TESTS_PASSED",
+    "tools/test-self-update-watchdog.mjs": "SELF_UPDATE_WATCHDOG_HARDENING_TESTS_PASSED",
     "tools/test-audit-batch2-m2-android.mjs": "Claude lifecycle, targeted fork rejection and preparing Hub cancellation passed",
     "tools/test-native-ctl.mjs": "NATIVE_CTL_TESTS_PASSED",
     "tools/test-cross-protocol-matrix.mjs": "ALL_CROSS_PROTOCOL_MATRIX_TESTS_PASSED",
     "tools/test-ci-components.mjs": "CI_COMPONENTS_TESTS_PASSED",
 }
-SELF_TESTS = {"tools/test-super-agent-maintenance.mjs", "tools/test-super-agent-worktrees.mjs",
+SELF_TESTS = {"tools/test-agent-config.mjs", "tools/test-super-agent-maintenance.mjs", "tools/test-super-agent-worktrees.mjs",
               "tools/test-claude-turn-lifecycle.mjs", "tools/test-provider-parameters.mjs",
-              "tools/test-agent-control.mjs", "tools/test-agent-cloning-and-linux-envs.mjs"}
-TAP = ["tools/test-catalog-frames.mjs", "tools/test-cli-watch.mjs"]
+              "tools/test-agent-control.mjs", "tools/test-agent-cloning-and-linux-envs.mjs",
+              "tools/test-desktop-parity.mjs", "tools/test-pc-usb-autodetect.mjs"}
+TAP = ["tools/test-catalog-frames.mjs", "tools/test-cli-watch.mjs", "tools/test-sol-system.mjs"]
 
 
 def git(*args):
@@ -331,7 +343,7 @@ def run_node(required):
 
 def gradle(device_abi=None):
     tasks = ([":app:assembleDebug", ":app:assembleDebugAndroidTest"] if device_abi
-             else [":app:testDebugUnitTest", ":app:compileDebugAndroidTestKotlin"])
+             else [":app:testDebugUnitTest", ":app:compileDebugAndroidTestKotlin", ":panel:compileDebugKotlin"])
     args = ["bash", "gradlew", *tasks, "-PgaliaisDeviceAcceptance=true",
             "-PgaliaisAbis=" + (device_abi or "arm64-v8a")]
     if platform.system() == "Linux" and platform.machine() in ("aarch64", "arm64"):

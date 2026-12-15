@@ -355,14 +355,36 @@ class GaliaisAccessibilityService : AccessibilityService() {
         return dispatchGestureAwait(gesture, beforeAction)
     }
 
-    /** 通过无障碍语义动作直接操作指定 UI 节点（即使控件部分被遮挡也可命中）。 */
+    suspend fun isMainDisplayImeVisible(): Boolean = withContext(Dispatchers.Main.immediate) {
+        val main = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            windowsOnAllDisplays[Display.DEFAULT_DISPLAY]
+        } else windows
+        main.orEmpty().any { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+    }
+
+    // Recheck on the service thread after resolving a node and before each individual action.
+    private fun verifySecondaryTarget(displayId: Int, targetPackage: String?, target: AccessibilityNodeInfo) {
+        check(displayId > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
+        val windows = windowsOnAllDisplays
+        check(windows[Display.DEFAULT_DISPLAY].orEmpty().none {
+            it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD
+        }) { "主屏正在输入，副屏操作已暂停" }
+        val focused = windows[displayId].orEmpty().firstOrNull { it.isFocused }
+        val actual = focused?.root?.packageName?.toString()
+        MobileUseSecurityPolicy.assertNotHardDenied(actual, context = "独立副屏操作")
+        check(!actual.isNullOrBlank() && actual == targetPackage && target.packageName?.toString() == actual &&
+            focused.id == target.windowId) { "副屏操作窗口已变化" }
+    }
+
     suspend fun performNodeAction(
         target: UiTreeNode,
         actionName: String = "click",
         beforeAction: () -> Unit = {},
+        displayId: Int? = null,
+        targetPackage: String? = null,
     ): Boolean = withContext(Dispatchers.Main) {
         beforeAction()
-        val root = rootInActiveWindow ?: return@withContext false
+        val root = displayRoot(displayId, targetPackage) ?: return@withContext false
         val rect = Rect()
         fun findMatch(node: AccessibilityNodeInfo?, depth: Int): AccessibilityNodeInfo? {
             if (node == null || depth > 48) return null
@@ -380,6 +402,7 @@ class GaliaisAccessibilityService : AccessibilityService() {
             return null
         }
         var cur = findMatch(root, 0) ?: return@withContext false
+        if (displayId != null && cur.isEditable) return@withContext false
         val actionId = when (actionName.lowercase()) {
             "long_click", "longpress" -> AccessibilityNodeInfo.ACTION_LONG_CLICK
             "scroll_forward" -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
@@ -392,6 +415,11 @@ class GaliaisAccessibilityService : AccessibilityService() {
             cur = cur.parent
             hops++
         }
+        if (displayId != null && (cur.isEditable || (actionId == AccessibilityNodeInfo.ACTION_CLICK && !cur.isClickable))) {
+            return@withContext false
+        }
+        if (displayId != null) verifySecondaryTarget(displayId, targetPackage, cur)
+        beforeAction()
         cur.performAction(actionId)
     }
 
@@ -432,14 +460,7 @@ class GaliaisAccessibilityService : AccessibilityService() {
             fun checkTarget() {
                 beforeAction()
                 MobileUseSecurityPolicy.assertNotHardDenied(target.packageName?.toString(), context = "文本输入")
-                if (displayId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    val focused = windowsOnAllDisplays[displayId].orEmpty().firstOrNull { it.isFocused }
-                    val actual = focused?.root?.packageName?.toString()
-                    MobileUseSecurityPolicy.assertNotHardDenied(actual, context = "独立副屏文本输入")
-                    check(actual == targetPackage && target.packageName?.toString() == actual && focused?.id == target.windowId) {
-                        "副屏输入窗口已变化"
-                    }
-                }
+                if (displayId != null) verifySecondaryTarget(displayId, targetPackage, target)
             }
             setMobileText(target, text, clearFirst, submit, ::checkTarget)
         }

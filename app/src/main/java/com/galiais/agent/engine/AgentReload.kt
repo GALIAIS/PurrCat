@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 
 internal enum class ReloadAction(val label: String) { Restart("重启"), Tools("重载 MCP 与技能") }
 
@@ -120,6 +121,13 @@ internal class AgentReloadQueue(
     }
 }
 
+internal data class RevisionScope(
+    val startup: String,
+    val tools: String,
+    val newerConfig: Boolean,
+    val newerSkills: Boolean,
+)
+
 internal data class AgentRevision(
     val configuration: String,
     val skills: String,
@@ -127,8 +135,24 @@ internal data class AgentRevision(
     val newerConfig: Boolean = false,
     val newerSkills: Boolean = false,
     val configuredServers: Set<String> = emptySet(),
+    val generation: String? = null,
+    val global: RevisionScope? = null,
+    val project: RevisionScope? = null,
 ) {
     fun sameFiles(other: AgentRevision) = configuration == other.configuration && mcp == other.mcp && skills == other.skills
+
+    companion object {
+        fun fromJson(value: JSONObject): AgentRevision {
+            fun scope(name: String) = value.obj(name)?.let {
+                RevisionScope(it.getString("startup"), it.getString("tools"), it.optBoolean("newerConfig"), it.optBoolean("newerSkills"))
+            }
+            return AgentRevision(
+                value.getString("startup"), value.getString("skills"), value.getString("mcp"),
+                value.optBoolean("newerConfig"), value.optBoolean("newerSkills"), value.arr("servers").strings().toSet(),
+                value.cleanStr("generation"), scope("global"), scope("project"),
+            )
+        }
+    }
 }
 
 internal data class ReloadHint(val configuration: Boolean, val tools: Boolean) {
@@ -145,6 +169,71 @@ internal data class AgentRevisionState(val revision: AgentRevision, val hint: Re
 
     companion object {
         fun initial(revision: AgentRevision) = AgentRevisionState(revision, ReloadHint(revision.newerConfig, revision.newerSkills))
+    }
+}
+
+/** 仅保留用户处理过的摘要。连接恢复后按进程代次核对，全局配置与项目配置分开处理。 */
+internal class AgentReloadNotices {
+    private data class Response(
+        val generation: String,
+        val ignoredStartup: String? = null,
+        val ignoredTools: String? = null,
+        val loadedTools: String? = null,
+    )
+    private val responses = linkedMapOf<Pair<String, String?>, Response>()
+
+    fun forget(id: String) {
+        responses.keys.removeAll { it.first == id }
+    }
+
+    private fun AgentRevision.scopes(key: Pair<String, String?>, visit: (Pair<String, String?>, RevisionScope, Response) -> Unit) {
+        val process = generation ?: return
+        fun visitScope(target: Pair<String, String?>, scope: RevisionScope) {
+            val previous = responses[target]?.takeIf { it.generation == process }
+            visit(target, scope, previous ?: Response(process))
+        }
+        global?.let { visitScope(key.first to null, it) }
+        if (!key.second.isNullOrBlank()) project?.let { visitScope(key, it) }
+    }
+
+    fun observe(key: Pair<String, String?>, value: AgentRevision, previous: AgentRevisionState?): AgentRevisionState {
+        if (value.generation == null || value.global == null) {
+            return previous?.observed(value) ?: AgentRevisionState.initial(value)
+        }
+        var configuration = false
+        var tools = false
+        value.scopes(key) { target, scope, response ->
+            if (scope.newerConfig && response.ignoredStartup != scope.startup) configuration = true
+            val pending = response.loadedTools?.let { it != scope.tools } ?: scope.newerSkills
+            if (pending && response.ignoredTools != scope.tools) tools = true
+            // A later edit may restore a previously dismissed value.
+            if (response.ignoredStartup != null && response.ignoredStartup != scope.startup ||
+                response.ignoredTools != null && response.ignoredTools != scope.tools) {
+                remember(target, response.copy(
+                    ignoredStartup = response.ignoredStartup?.takeIf { it == scope.startup },
+                    ignoredTools = response.ignoredTools?.takeIf { it == scope.tools },
+                ))
+            }
+        }
+        return AgentRevisionState(value, ReloadHint(configuration, tools))
+    }
+
+    private fun remember(key: Pair<String, String?>, response: Response) {
+        responses.remove(key)
+        if (responses.size >= 128) responses.remove(responses.keys.first())
+        responses[key] = response
+    }
+
+    fun dismiss(key: Pair<String, String?>, value: AgentRevision) {
+        value.scopes(key) { target, scope, response ->
+            remember(target, response.copy(ignoredStartup = scope.startup, ignoredTools = scope.tools))
+        }
+    }
+
+    fun toolsApplied(key: Pair<String, String?>, value: AgentRevision) {
+        value.scopes(key) { target, scope, response ->
+            remember(target, response.copy(ignoredTools = null, loadedTools = scope.tools))
+        }
     }
 }
 

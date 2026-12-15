@@ -29,7 +29,7 @@ class AgentReloadAcceptanceTest {
     }
 
     @Suppress("UNCHECKED_CAST")
-    private fun chat(engine: EngineKind = EngineKind.CODEX, verify: ProtocolFixture.() -> Unit) {
+    private fun chat(engine: EngineKind = EngineKind.CODEX, openActions: Boolean = true, verify: ProtocolFixture.() -> Unit) {
         key = ConversationKey(engine, UUID.randomUUID().toString())
         check(app.packageName == "com.galiais.agent.acceptance")
         check(InstrumentationRegistry.getArguments().getString("liveRuntime") != "true")
@@ -39,6 +39,7 @@ class AgentReloadAcceptanceTest {
         IsolatedTestDisplay().use { display ->
             inst.runOnMainSync {
                 rpc = ProtocolFixture(app, ready = true)
+                if (!openActions) snapshot.value = snapshot.value.copy(engineInfo = jsonOf("agentHub" to JSONObject()))
                 app.conversations.update(key) { it.copy(
                     summary = it.summary.copy(title = "重载验收", cwd = DEFAULT_WORKSPACE), loaded = true,
                 ) }
@@ -52,8 +53,10 @@ class AgentReloadAcceptanceTest {
                 compose.waitUntil(8_000) {
                     compose.onAllNodesWithTag("chat-composer").fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
                 }
-                compose.onNodeWithContentDescription("更多操作").performClick()
-                compose.onNodeWithText("重启当前 Agent").assertIsDisplayed()
+                if (openActions) {
+                    compose.onNodeWithContentDescription("更多操作").performClick()
+                    compose.onNodeWithText("重启当前 Agent").assertIsDisplayed()
+                }
                 rpc.verify()
             } finally {
                 inst.runOnMainSync {
@@ -71,6 +74,38 @@ class AgentReloadAcceptanceTest {
         }
     }
 
+    @Test fun ignoredGlobalChangeStaysDismissedUntilTheNextEdit() = chat(openActions = false) {
+        val updater = app.conversations.cliUpdates
+        val generation = UUID.randomUUID().toString()
+        fun reply(index: Int, cwd: String, startup: String) {
+            val packet = request("agentConfig/revision", index)
+            check(packet.getJSONObject("params").getString("cwd") == cwd)
+            complete(packet, jsonOf(
+                "generation" to generation, "startup" to startup, "mcp" to "none", "skills" to "none",
+                "global" to jsonOf("startup" to startup, "tools" to "none", "newerConfig" to true),
+                "newerConfig" to true,
+            ))
+            compose.waitUntil(5_000) { updater.changes.value["codex" to cwd]?.revision?.configuration == startup }
+            compose.waitForIdle()
+        }
+        fun switchWorkspace(cwd: String) = inst.runOnMainSync {
+            updater.disconnected()
+            app.conversations.update(key) { it.copy(summary = it.summary.copy(cwd = cwd)) }
+        }
+        reply(0, DEFAULT_WORKSPACE, "first")
+        compose.onNodeWithText("Agent 配置已更新").assertIsDisplayed()
+        compose.onNodeWithText("忽略").performClick()
+        compose.onNodeWithText("Agent 配置已更新").assertDoesNotExist()
+        val other = "$DEFAULT_WORKSPACE/second"
+        switchWorkspace(other)
+        reply(1, other, "first")
+        compose.onNodeWithText("Agent 配置已更新").assertDoesNotExist()
+        switchWorkspace(DEFAULT_WORKSPACE)
+        reply(2, DEFAULT_WORKSPACE, "edited")
+        compose.onNodeWithText("Agent 配置已更新").assertIsDisplayed()
+        check(sent("turn/start").isEmpty() && sent("config/mcpServer/reload").isEmpty())
+    }
+
     @Test fun restartCanBeDismissedOrCancelledWhileBusy() = chat {
         inst.runOnMainSync { app.conversations.update(key) { it.copy(running = true, activeTurnId = "busy") } }
         compose.onNodeWithText("重启当前 Agent").performClick()
@@ -82,7 +117,15 @@ class AgentReloadAcceptanceTest {
         compose.onNode(hasText("取消排队") and hasAnyAncestor(isDialog())).performClick()
         compose.onNodeWithText("重启当前 Agent").assertIsDisplayed()
         check(app.conversations.cliUpdates.reloads.value.isEmpty())
-        check(sent("galiais/powerState").isEmpty() && sent("turn/interrupt").isEmpty())
+        // The service also publishes screen and foreground changes as one-way notifications.
+        val (restartProbes, notifications) = sent("galiais/powerState").partition { it.has("id") }
+        check(restartProbes.isEmpty() && sent("turn/interrupt").isEmpty())
+        notifications.forEach { packet ->
+            val params = packet.getJSONObject("params")
+            check(params.get("activeTurn") is Boolean && params.get("screenOff") is Boolean &&
+                params.get("appForeground") is Boolean)
+        }
+        check(app.conversations.state(key)?.let { it.running && it.activeTurnId == "busy" } == true)
     }
 
     @Suppress("UNCHECKED_CAST")

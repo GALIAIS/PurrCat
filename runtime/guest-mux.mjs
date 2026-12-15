@@ -1,5 +1,6 @@
 import {createHash} from "node:crypto";
 import fs from "node:fs";
+import {MuxReplay, mayRedeliver} from "./mux-replay.mjs";
 import net from "node:net";
 import path from "node:path";
 import {fileURLToPath} from "node:url";
@@ -302,7 +303,29 @@ async function runDaemon(channel) {
   let orphanTimer = null;
   let ringBytes = 0;
   const ring = []; // JSON strings buffered while client is detached
-  const pendingServerReqs = new Map(); // String(id) -> raw JSON line
+  const pendingServerReqs = new Map();
+  const replay = new MuxReplay(MUX_DIR);
+  let confirmedDelivery = false;
+
+  function pumpReplay() {
+    if (!activeClient || !confirmedDelivery || recovering || !cachedInitResult) return;
+    try {
+      replay.pump(line => sendClient(activeClient, line));
+    } catch {
+      sendClient(activeClient, JSON.stringify({method:"galiais/replayGap",params:{channel}}));
+    }
+  }
+
+  function replayRequests(socket) {
+    for (const [key, req] of pendingServerReqs) {
+      if (req.delivered && !mayRedeliver(req.method)) {
+        if (sendToChild(JSON.stringify({id:req.id, error:{code:-32009,
+          message:"宿主连接中断，操作结果未知。请核对状态，勿重复执行。"}}))) pendingServerReqs.delete(key);
+        continue;
+      }
+      if (sendClient(socket, req.line)) req.delivered = true;
+    }
+  }
 
   function taskScope(msg, signal) {
     const method = typeof msg?.method === "string" ? msg.method : "";
@@ -341,7 +364,9 @@ async function runDaemon(channel) {
       if (msg.error && requestScope && activeSessions.get(requestScope) === "") activeSessions.delete(requestScope);
       workRequests.delete(requestId);
     }
+    const wasBusy = activeTurn;
     activeTurn = activeSessions.size > 0 || workRequests.size > 0;
+    if (wasBusy !== activeTurn && !activeClient) scheduleOrphanStop();
     syncGuardWakeLock();
   }
 
@@ -432,7 +457,9 @@ async function runDaemon(channel) {
   function scheduleOrphanStop() {
     clearTimeout(orphanTimer);
     if (keepAlive || activeClient) return;
-    orphanTimer = setTimeout(() => process.kill(process.pid, "SIGTERM"), 10_000);
+    // A disconnected task gets a bounded grace period even with idle keep-alive disabled.
+    const grace = activeTurn || pendingServerReqs.size || replay.size ? 180_000 : 10_000;
+    orphanTimer = setTimeout(() => process.kill(process.pid, "SIGTERM"), grace);
   }
 
   function pushRing(line) {
@@ -498,9 +525,21 @@ async function runDaemon(channel) {
     }
   }
 
-  function spawnBackendChild(isAutoHeal = false) {
+  async function spawnBackendChild(isAutoHeal = false) {
     let effectiveArgs = Array.isArray(spec.args) ? [...spec.args] : [];
     const effectiveEnv = {...childEnv};
+    if (spec.controlAgentId && effectiveArgs.includes("app-server")) {
+      // Capture before the first config/batchWrite, including on automatic recovery.
+      try {
+        const {createAgentConfigStore} = await import("./agent-config.mjs");
+        await createAgentConfigStore(HOME).recordCodexLaunch(spec.controlAgentId);
+      } catch {
+        // A broken settings file must not prevent the CLI from starting or reuse an old baseline.
+        try { fs.unlinkSync(metaPathFor(channel, "revision")); } catch {}
+        process.stderr.write("无法记录 Codex 启动配置摘要，将从首次检查开始核对\n");
+      }
+      if (terminating) return;
+    }
     if (spec.controlAgentId) {
       const ctrl = readLaunchControlSync(spec.controlAgentId, {home: HOME});
       if (effectiveArgs.includes("app-server")) {
@@ -546,6 +585,7 @@ async function runDaemon(channel) {
               sendClient(activeClient, buffered);
             }
           }
+          pumpReplay();
           publishNotice("galiais/daemonRecovered", {code: lastCrashCode, signal: lastCrashSignal, info: cachedInitResult});
         } else {
           persistStderrTail("后端恢复握手失败\n", true);
@@ -584,19 +624,34 @@ async function runDaemon(channel) {
 
       // 跟踪未决反向审批请求，以便重连客户端仍能收到并处理
       if (Object.hasOwn(msg, "id") && typeof msg.method === "string") {
-        pendingServerReqs.set(String(msg.id), line);
+        const key = String(msg.id);
+        if (pendingServerReqs.has(key)) return;
+        const req = {id:msg.id, method:msg.method, line, delivered:false};
+        pendingServerReqs.set(key, req);
+        req.delivered = sendClient(activeClient, line);
+        return;
       } else if (msg.method === "serverRequest/resolved" && msg.params?.requestId !== undefined) {
         pendingServerReqs.delete(String(msg.params.requestId));
       } else if (msg.method === "galiais/requestResolved" && msg.params?.id !== undefined) {
         pendingServerReqs.delete(String(msg.params.id));
       }
 
+      if (confirmedDelivery && !Object.hasOwn(msg, "id") && typeof msg.method === "string" &&
+          !["pty/output","tcp/data","tcp/closed"].includes(msg.method) &&
+          (!activeClient || replay.size || classifyTurnSignal(msg, "out") === "end")) {
+        try { if (!replay.append(line, !activeClient)) replay.markGap(channel); } catch { replay.markGap(channel); }
+        pumpReplay();
+        return;
+      }
       if (!sendClient(activeClient, line)) {
         // 无活跃客户端时仅缓存通知流（反向审批已独立保存在 pendingServerReqs）
         if (!Object.hasOwn(msg, "id") && typeof msg.method === "string") {
-          pushRing(line);
+          if (confirmedDelivery && !["pty/output","tcp/data","tcp/closed"].includes(msg.method)) {
+            try { if (!replay.append(line, true)) replay.markGap(channel); } catch { replay.markGap(channel); }
+          } else pushRing(line);
         }
       }
+      if (msg.id !== undefined && msg.result !== undefined && initReqId === null && replay.size) pumpReplay();
     });
 
     proc.stderr.on("data", chunk => {
@@ -641,7 +696,11 @@ async function runDaemon(channel) {
           respawnTimer = setTimeout(() => {
             respawnTimer = null;
             if (terminating) return;
-            spawnBackendChild(true);
+            spawnBackendChild(true).catch(() => {
+              cleanup();
+              process.stderr.write(`无法恢复 ${channel} 后端进程\n`);
+              process.exit(1);
+            });
           }, delayMs);
           return;
         }
@@ -673,7 +732,7 @@ async function runDaemon(channel) {
     }
   }
 
-  spawnBackendChild(false);
+  await spawnBackendChild(false);
 
   const server = net.createServer(socket => {
     const clientRl = createInterface({input: socket, crlfDelay: Infinity});
@@ -685,13 +744,24 @@ async function runDaemon(channel) {
 
       // A detached client must not take over the session just to check for work.
       if (msg.method === "galiais/reloadState" && socket !== activeClient) {
-        const busy = activeTurn || pendingServerReqs.size > 0 || recovering || terminating || !!activeClient;
+        const busy = activeTurn || pendingServerReqs.size > 0 || replay.size > 0 || recovering || terminating || !!activeClient;
         socket.end(JSON.stringify({pid:process.pid, channel, busy}) + "\n");
         return;
       }
       // 连通性探测不接管会话；只有正式握手才能替换当前客户端。
       if (msg.method === "initialize" && Object.hasOwn(msg, "id")) {
+        if (replay.size && msg.params?.galiaisReplay !== 1) {
+          socket.end(JSON.stringify({id:msg.id,error:{code:-32008,message:"存在未确认事件，请使用支持恢复的客户端"}}) + "\n");
+          return;
+        }
         if (activeClient && activeClient !== socket && !activeClient.destroyed) activeClient.destroy();
+        confirmedDelivery = msg.params?.galiaisReplay === 1;
+        if (confirmedDelivery) {
+          replay.reconnect(msg.params.galiaisWindow);
+          delete msg.params.galiaisReplay;
+          delete msg.params.galiaisWindow;
+          line = JSON.stringify(msg);
+        }
         activeClient = socket;
         clearTimeout(orphanTimer);
         if (typeof msg.params?.galiaisKeepAlive === "boolean") {
@@ -703,6 +773,11 @@ async function runDaemon(channel) {
         syncGuardWakeLock();
         pushClientStateToBackend();
       } else if (activeClient !== socket) {
+        return;
+      }
+
+      if (msg.method === "galiais/ack") {
+        if (confirmedDelivery) { replay.ack(msg.params); pumpReplay(); }
         return;
       }
 
@@ -734,7 +809,7 @@ async function runDaemon(channel) {
         }
         syncGuardWakeLock();
         if (Object.hasOwn(msg, "id")) {
-          sendClient(socket, JSON.stringify({id: msg.id, result: {activeTurn, pendingRequests:pendingServerReqs.size, generation:cachedInitResult?.galiaisGeneration, screenOff, appForeground, guardLockActive}}));
+          sendClient(socket, JSON.stringify({id: msg.id, result: {activeTurn, unconfirmed:replay.size, pendingRequests:pendingServerReqs.size, generation:cachedInitResult?.galiaisGeneration, screenOff, appForeground, guardLockActive}}));
         }
         return;
       }
@@ -752,9 +827,8 @@ async function runDaemon(channel) {
             ringBytes -= Buffer.byteLength(buffered);
             sendClient(socket, buffered);
           }
-          for (const pendingLine of pendingServerReqs.values()) {
-            sendClient(socket, pendingLine);
-          }
+          pumpReplay();
+          replayRequests(socket);
           return;
         }
         if (initReqId !== null) {
@@ -830,6 +904,7 @@ async function runDaemon(channel) {
     clearTimeout(respawnTimer);
     clearTimeout(reinitTimer);
     flushStderrTail();
+    replay.close();
     clearWork();
     try { childRl?.close(); } catch {}
     try { server.close(); } catch {}
@@ -837,7 +912,7 @@ async function runDaemon(channel) {
     let ownsChannel = false;
     try { ownsChannel = fs.readFileSync(metaPathFor(channel, "pid"), "utf8").trim() === String(process.pid); } catch {}
     if (ownsChannel) {
-      for (const file of [sockPath, ...["pid", "generation", "sha256"].map(ext => metaPathFor(channel, ext)), metaPathFor(channel, `generation.${process.pid}.next`)]) {
+      for (const file of [sockPath, ...["pid", "generation", "sha256", "revision"].map(ext => metaPathFor(channel, ext)), metaPathFor(channel, `generation.${process.pid}.next`)]) {
         try { fs.unlinkSync(file); } catch (error) { if (error.code !== "ENOENT") process.stderr.write(`清理 ${channel} 失败：${error.message}\n`); }
       }
     }
@@ -912,7 +987,7 @@ async function detachedDaemonBusy(sockPath, channel, pid) {
 async function stopChannelDaemon(channel, onlyIdle = false) {
   const sockPath = sockPathFor(channel);
   const pidFile = metaPathFor(channel, "pid");
-  const metaFiles = [sockPath, pidFile, metaPathFor(channel, "generation"), metaPathFor(channel, "sha256")];
+  const metaFiles = [sockPath, pidFile, metaPathFor(channel, "generation"), metaPathFor(channel, "sha256"), metaPathFor(channel, "revision")];
   const unlinkAll = () => {
     for (const file of metaFiles) {
       try { fs.unlinkSync(file); } catch (error) { if (error.code !== "ENOENT") throw error; }
@@ -984,12 +1059,14 @@ async function runProxy(channel) {
   const sockPath = sockPathFor(channel);
   fs.mkdirSync(MUX_DIR, {recursive: true, mode: 0o700});
 
-  // 若检测到旧版 APK 遗留的跨代守护进程，自动平稳替换而不再阻塞要求用户手动重启。
+  // 只允许替换已核实空闲且无客户端的旧代。
   if (RUNTIME_GENERATION && await canConnect(sockPath).catch(() => false)) {
     const generationFile = metaPathFor(channel, "generation");
     const generation = fs.existsSync(generationFile) ? fs.readFileSync(generationFile, "utf8") : "";
     if (generation !== RUNTIME_GENERATION) {
-      await stopChannelDaemon(channel);
+      if (await stopChannelDaemon(channel, true) === false) {
+        throw new Error("后台引擎仍有任务或未确认事件，已保留原进程");
+      }
     }
   }
 

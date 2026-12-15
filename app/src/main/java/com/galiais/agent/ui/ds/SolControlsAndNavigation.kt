@@ -1,5 +1,12 @@
 package com.galiais.agent.ui.ds
 
+import com.galiais.sol.solMoveIndex
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.platform.LocalInputModeManager
+
 import com.galiais.agent.ui.SolTheme
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
@@ -1235,6 +1242,12 @@ fun SolMenu(
         alignment = alignment,
         offset = offset,
     ) {
+        val actions = items.map { it.enabled }
+        val targets = remember(items.map { it.id }) { List(items.size) { FocusRequester() } }
+        val keyboard = LocalInputModeManager.current.inputMode == InputMode.Keyboard
+        androidx.compose.runtime.LaunchedEffect(targets, actions, keyboard) {
+            if (keyboard) targets.getOrNull(solMoveIndex(-1, 1, actions))?.requestFocus()
+        }
         Column(
             Modifier
                 .fillMaxWidth()
@@ -1243,7 +1256,7 @@ fun SolMenu(
                 .padding(SolControlSpec.MenuContainerPadding),
             verticalArrangement = Arrangement.spacedBy(SolControlSpec.MenuItemGap),
         ) {
-            items.forEach { item ->
+            items.forEachIndexed { index, item ->
                 if (item.dividerBefore) {
                     Hairline(Modifier.padding(horizontal = 10.dp, vertical = 3.dp))
                 }
@@ -1266,6 +1279,19 @@ fun SolMenu(
                         .fillMaxWidth()
                         .defaultMinSize(minHeight = SolControlSpec.MenuRowMinHeight)
                         .alpha(if (item.enabled) 1f else 0.52f)
+                        .focusRequester(targets[index])
+                        .onPreviewKeyEvent { event ->
+                            val next = when (event.key) {
+                                Key.DirectionDown -> solMoveIndex(index, 1, actions)
+                                Key.DirectionUp -> solMoveIndex(index, -1, actions)
+                                Key.MoveHome -> solMoveIndex(-1, 1, actions)
+                                Key.MoveEnd -> solMoveIndex(-1, -1, actions)
+                                else -> return@onPreviewKeyEvent false
+                            }
+                            if (event.type == KeyEventType.KeyDown) targets.getOrNull(next)?.requestFocus()
+                            true
+                        }
+                        .solFocusIndicator(interaction, d.menuRowShape, fg, item.enabled)
                         .semantics { if (item.checked) selected = true }
                         .solAnimatedSurface(shape = d.menuRowShape, backgroundColor = rowBgState)
                         .clickable(

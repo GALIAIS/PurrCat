@@ -150,6 +150,21 @@ class UniversalAgentTurnLifecycleTest {
     }
 
     @Test
+    fun recoveredTurnCanFinishExactlyOnceWithoutReplacingLiveTurn() {
+        val tracker = HubTurnTracker()
+        assertTrue(tracker.restoreRunning(key, true, "existing"))
+        assertFalse(tracker.claimTerminal(key, "stale"))
+        assertTrue(tracker.claimTerminal(key, "existing"))
+        assertFalse(tracker.restoreRunning(key, true, "existing"))
+        assertFalse(tracker.claimTerminal(key, "existing"))
+        assertTrue(tracker.markAccepted(key, "new", "new-turn"))
+        assertFalse(tracker.restoreRunning(key, true, "other"))
+        assertTrue(tracker.hasActiveTurn(key))
+        assertTrue(tracker.claimTerminal(key, "new-turn"))
+        assertFalse(tracker.hasActiveTurn(key))
+    }
+
+    @Test
     fun staleTerminalEventsCannotFinishTheActiveTurn() = runBlocking {
         val tracker = HubTurnTracker()
         val waiter = CompletableDeferred<HubTurnOutcome>()

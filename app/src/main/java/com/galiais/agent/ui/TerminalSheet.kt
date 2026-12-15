@@ -398,7 +398,7 @@ fun TerminalSheet(
                 val (initCols, initRows) = initialPtyDims()
                 val envCfg = app.linuxEnvs.getEnv(envId)
                 val (port, token) = app.linuxEnvs.spawnEnvTerminalBridge(envId, targetCwd, initCols, initRows)
-                val s = manager.openLocalEnv(targetCwd, envId, envCfg.distroLabel.ifBlank { envCfg.name }, port, token, initCols, initRows, app.linuxEnvs::spawnEnvTerminalBridge)
+                val s = manager.openLocalEnv(targetCwd, envId, envCfg.name.ifBlank { envCfg.distroLabel }, port, token, initCols, initRows, app.linuxEnvs::spawnEnvTerminalBridge)
                 if (attachToSplit && primarySession != null) {
                     splitSecondId = s.id
                     focusedPaneIndex = 1
@@ -407,7 +407,7 @@ fun TerminalSheet(
                     focusedPaneIndex = 0
                 }
             } catch (e: Exception) {
-                errorBanner = e.message ?: "启动目标 Linux 终端失败"
+                errorBanner = e.message ?: "打开环境终端失败"
             }
         }
     }

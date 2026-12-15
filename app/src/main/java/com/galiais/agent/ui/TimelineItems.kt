@@ -1,5 +1,7 @@
 package com.galiais.agent.ui
 
+import com.galiais.agent.ui.ds.rememberSolClipboard
+
 import com.galiais.agent.ui.ds.SolTextRole
 import com.galiais.agent.ui.ds.SolCopyAction
 import android.content.ClipData
@@ -732,10 +734,12 @@ internal fun ToolFullTextViewerDialog(title: String, text: String, onDismiss: ()
     LaunchedEffect(copied) { if (copied) { delay(1500); copied = false } }
     val lineCount by rememberRetainedBackgroundValue<Int?>(null, title, text) { text.count { it == '\n' } + 1 }
     val content = remember(text) { AnnotatedString(text) }
+    val dialogOrder = remember { nextModalLayerOrder() }
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
+        InWindowModalHost(layerOrder = dialogOrder) {
         SyncFullscreenDialogWindow(G.canvas)
         Surface(modifier = Modifier.fillMaxSize(), color = G.canvas) {
             Column(Modifier.fillMaxSize().safeDrawingPadding()) {
@@ -772,6 +776,7 @@ internal fun ToolFullTextViewerDialog(title: String, text: String, onDismiss: ()
                     }
                 }
             }
+        }
         }
     }
 }
@@ -1929,7 +1934,7 @@ internal fun ThinkingBlock(item: TimelineItem.Reasoning, initiallyOpen: Boolean,
     LaunchedEffect(item.id, initiallyOpen) {
         if (item.streaming && !userToggledExpanded) expanded = initiallyOpen
     }
-    val clipboard = LocalClipboard.current
+    val clipboard = rememberSolClipboard()
     val effectiveBody = preview.body
     val hasBody = effectiveBody.isNotBlank()
     val showBody = hasBody && expanded
@@ -2006,8 +2011,8 @@ internal fun ThinkingBlock(item: TimelineItem.Reasoning, initiallyOpen: Boolean,
                     )
                 }
                 if (!item.streaming && hasBody) {
-                    SolCopyAction("复制摘要", Modifier.align(Alignment.End)) {
-                        clipboard.setClipEntry(ClipData.newPlainText("reasoning", summary).toClipEntry())
+                    SolCopyAction("复制摘要", Modifier.align(Alignment.End), targetKey = summary) {
+                        clipboard.write("reasoning", summary)
                     }
                 }
             }
@@ -2265,24 +2270,6 @@ private fun DelegationCard(
                     }
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun TerminalOutput(text: String, language: String? = null) {
-    val palette = D.code
-    val content = remember(text, language, palette) {
-        val clipped = text.takeLast(20_000)
-        if (language != null) SyntaxHighlight.highlight(clipped, language, palette) else null
-    }
-    SelectionContainer {
-        Box(
-            Modifier.fillMaxWidth().heightIn(max = 260.dp).clip(D.shape(8.dp)).background(G.codeBg)
-                .verticalScroll(rememberScrollState()).horizontalScroll(rememberScrollState()).padding(10.dp),
-        ) {
-            if (content != null) Text(content, fontFamily = Mono, fontSize = D.codeSize(12f), lineHeight = D.codeSize(17f))
-            else Text(text.takeLast(20_000), fontFamily = Mono, fontSize = D.codeSize(12f), lineHeight = D.codeSize(17f), color = G.codeInk)
         }
     }
 }

@@ -102,12 +102,14 @@ import com.galiais.agent.ui.GaliaisIcons
 import com.galiais.agent.ui.GaliaisMenuRow
 import com.galiais.agent.ui.GaliaisSlider
 import com.galiais.agent.ui.HeaderProgressSlot
+import com.galiais.agent.ui.InWindowModalHost
 import com.galiais.agent.ui.MenuDivider
 import com.galiais.agent.ui.PrimaryPillButton
 import com.galiais.agent.ui.SecondaryPillButton
 import com.galiais.agent.ui.SelectableChip
 import com.galiais.agent.ui.SyncFullscreenDialogWindow
 import com.galiais.agent.ui.TagPill
+import com.galiais.agent.ui.nextModalLayerOrder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -216,6 +218,7 @@ fun UniversalFileViewerDialog(
         return
     }
 
+    val dialogOrder = remember { nextModalLayerOrder() }
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(
@@ -225,6 +228,7 @@ fun UniversalFileViewerDialog(
             decorFitsSystemWindows = false,
         ),
     ) {
+        InWindowModalHost(layerOrder = dialogOrder) {
         SyncFullscreenDialogWindow()
         var viewerMenu by remember { mutableStateOf(false) }
         Surface(color = G.canvas, modifier = Modifier.fillMaxSize()) {
@@ -336,6 +340,7 @@ fun UniversalFileViewerDialog(
                     }
                 }
             }
+        }
         }
     }
 }

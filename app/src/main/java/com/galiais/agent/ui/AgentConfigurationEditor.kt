@@ -231,16 +231,22 @@ fun AgentConfigurationEntry(app: GaliaisApplication, agentId: String) {
             Text("全局与项目配置 · SYSTEM.md · 可视化／源码编辑 · 校验与恢复", style = SolTheme.typography.bodySmall, color = G.inkMuted)
         }
     }
-    if (openControl) Dialog(onDismissRequest = {}, properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = false)) {
-        SyncFullscreenDialogWindow(G.canvas)
-        InWindowModalHost {
-            AgentControlCenterDialog(app, agentId) { openControl = false }
+    if (openControl) {
+        val dialogOrder = remember { nextModalLayerOrder() }
+        Dialog(onDismissRequest = {}, properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = false)) {
+            InWindowModalHost(layerOrder = dialogOrder) {
+                SyncFullscreenDialogWindow(G.canvas)
+                AgentControlCenterDialog(app, agentId) { openControl = false }
+            }
         }
     }
-    if (openConfig) Dialog(onDismissRequest = {}, properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = false)) {
-        SyncFullscreenDialogWindow(G.canvas)
-        InWindowModalHost {
-            AgentConfigurationEditor(app, agentId) { openConfig = false }
+    if (openConfig) {
+        val dialogOrder = remember { nextModalLayerOrder() }
+        Dialog(onDismissRequest = {}, properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = false)) {
+            InWindowModalHost(layerOrder = dialogOrder) {
+                SyncFullscreenDialogWindow(G.canvas)
+                AgentConfigurationEditor(app, agentId) { openConfig = false }
+            }
         }
     }
 }

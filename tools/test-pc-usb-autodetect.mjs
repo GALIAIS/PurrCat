@@ -77,6 +77,18 @@ export async function testPcUsbAutodetect() {
       assert.equal(autoPing.ok, true);
       assert.equal(autoPing.via, "usb(auto)");
       assert.equal(autoPing.remote.pairId, "usb-pair-test-1");
+      const original = await hub.execute("hosts", {action: "list"});
+      await assert.rejects(hub.execute("hosts", {
+        action: "add", createOnly: true, id: "office-pc", name: "other", token: "different",
+      }), /已存在/);
+      assert.deepEqual(await hub.execute("hosts", {action: "list"}), original);
+      await hub.execute("hosts", {action: "update", id: "office-pc", address: "127.0.0.1"});
+      const direct = await hub.execute("hosts", {action: "ping", hostId: "office-pc"});
+      assert.equal(direct.via, "lan");
+      await hub.execute("hosts", {action: "remove", hostId: "office-pc"});
+      await assert.rejects(hub.execute("hosts", {
+        action: "update", id: "office-pc", token: usbToken, transport: "usb",
+      }), /不存在/);
     } finally {
       await usbAgent.stop();
     }

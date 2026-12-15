@@ -107,6 +107,7 @@ import com.galiais.agent.ui.GaliaisMenuRow
 import com.galiais.agent.ui.GaliaisSheet
 import com.galiais.agent.ui.HeaderDivider
 import com.galiais.agent.ui.HeaderProgressSlot
+import com.galiais.agent.ui.InWindowModalHost
 import com.galiais.agent.ui.MenuDivider
 import com.galiais.agent.ui.Mono
 import com.galiais.agent.ui.PrimaryPillButton
@@ -117,6 +118,7 @@ import com.galiais.agent.ui.SyncFullscreenDialogWindow
 import com.galiais.agent.ui.SyntaxHighlight
 import com.galiais.agent.ui.TagPill
 import com.galiais.agent.ui.galiaisTextFieldColors
+import com.galiais.agent.ui.nextModalLayerOrder
 import com.galiais.agent.ui.visualArtifactKindForFile
 import com.galiais.agent.ui.validateFileSearchRegex
 import kotlinx.coroutines.CancellationException
@@ -828,6 +830,7 @@ fun CodeEditorDialog(
     }
 
     val requestClose = { requestDiscardingEdits(onDismiss) }
+    val dialogOrder = remember { nextModalLayerOrder() }
 
     Dialog(
         onDismissRequest = requestClose,
@@ -838,6 +841,7 @@ fun CodeEditorDialog(
             decorFitsSystemWindows = false,
         ),
     ) {
+        InWindowModalHost(layerOrder = dialogOrder) {
         SyncFullscreenDialogWindow()
         Surface(color = G.canvas, modifier = Modifier.fillMaxSize()) {
             val editorLayout = Modifier
@@ -1562,6 +1566,7 @@ fun CodeEditorDialog(
                     Text((lang ?: "text").uppercase(), style = SolTextRole.CodeCaption.style(), color = G.inkMuted)
                 }
             }
+        }
         }
     }
 

@@ -665,7 +665,10 @@ func (b *linuxBackend) ClipboardAction(params map[string]any) (map[string]any, e
 			return nil, fmt.Errorf("请安装 wl-clipboard 或 xclip")
 		}
 		cmd.Stdin = strings.NewReader(txt)
-		return map[string]any{"ok": true, "action": "set", "length": len([]rune(txt))}, cmd.Run()
+		if err := cmd.Run(); err != nil {
+			return nil, fmt.Errorf("剪贴板写入失败: %w", err)
+		}
+		return map[string]any{"ok": true, "action": "set", "length": len([]rune(txt))}, nil
 	}
 	var cmd *exec.Cmd
 	if isWayland && hasBin("wl-paste") {

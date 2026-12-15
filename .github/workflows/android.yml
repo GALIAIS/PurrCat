@@ -107,6 +107,13 @@ jobs:
         uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
         with:
           packages: 'platforms;android-36 build-tools;36.0.0'
+      - name: 准备 ARM64 Linux 插件隔离组件编译器
+        if: hashFiles('runtime/plugin-sandbox.c') != ''
+        run: |
+          if ! command -v aarch64-linux-gnu-gcc >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+          fi
       - name: 下载 arm64 构建输入
         env:
           COMPONENTS_URL: ${{ vars.GALIAIS_COMPONENTS_URL || vars.SOLBRAID_COMPONENTS_URL }}
@@ -149,6 +156,12 @@ jobs:
             python3 tools/regressions.py report Release
           fi
           apk=app/build/outputs/apk/release/app-arm64-v8a-release.apk
+          if [[ -f runtime/plugin-sandbox.c ]]; then
+            runtime=assets/galiais/runtime
+            guard=plugin-sandbox-arm64.node
+            unzip -p "$apk" "$runtime/guest-runtime.list" | grep -Fx "$guard"
+            unzip -p "$apk" "$runtime/$guard" | cmp - "app/build/generated/runtimeAssets/galiais/runtime/$guard"
+          fi
           tools="$ANDROID_HOME/build-tools/36.0.0"
           "$tools/apksigner" verify --min-sdk-version 23 --verbose --print-certs "$apk" > "$RUNNER_TEMP/apk-signatures"
           for scheme in 1 2 3; do

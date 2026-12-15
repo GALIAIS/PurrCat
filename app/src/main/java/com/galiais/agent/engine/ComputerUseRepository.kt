@@ -142,6 +142,7 @@ data class PcHostDraft(
 ) {
     fun toRpcParams(action: String = "add"): JSONObject = JSONObject()
         .put("action", action)
+        .put("createOnly", action == "add")
         .put("id", id.trim())
         .put("name", name.trim().ifBlank { id.trim().ifBlank { "我的电脑" } })
         .put("os", os)
@@ -183,20 +184,26 @@ data class PcHostDraft(
             val o = JSONObject(trimmed.substring(start, end + 1))
             val tok = o.optString("token").trim()
             require(tok.isNotBlank()) { "配对 JSON 缺少 token 字段" }
-            val trans = o.optString("transport", "usb").lowercase().takeIf { it in setOf("usb", "lan", "ssh", "public", "relay") } ?: "usb"
+            val trans = o.optString("transport", "usb").lowercase()
+            require(trans in setOf("usb", "lan", "ssh", "public", "relay")) { "电脑连接方式无效" }
+            fun port(key: String, fallback: Int): Int {
+                if (!o.has(key)) return fallback
+                return o.optString(key).toIntOrNull()?.takeIf { it in 1..65535 }
+                    ?: throw IllegalArgumentException("配对端口应在 1 到 65535 之间")
+            }
             return PcHostDraft(
                 id = o.optString("id"),
                 name = o.optString("name", o.optString("id", "我的电脑")),
                 os = o.optString("os", "auto"),
                 transport = trans,
                 address = o.optString("address", if (trans == "usb") "127.0.0.1" else ""),
-                port = o.optInt("port", 29840),
+                port = port("port", 29840),
                 url = o.optString("url"),
                 relayUrl = o.optString("relayUrl"),
                 relaySecret = o.optString("relaySecret"),
                 pairId = o.optString("pairId"),
                 sshAlias = o.optString("sshAlias"),
-                sshPort = o.optInt("sshPort", 22),
+                sshPort = port("sshPort", 22),
                 tls = o.optBoolean("tls", false),
                 // 配对 JSON 的 tlsFingerprint 属于电脑；中继的证书由中继服务器提供。
                 tlsFingerprint = if (trans == "relay") o.optString("relayTlsFingerprint") else o.optString("tlsFingerprint"),
@@ -326,6 +333,7 @@ data class PcUsbDetectedHost(
     val matchedHostId: String = "",
     val matchedHostName: String = "",
     val verified: Boolean = false,
+    val emergencyStopActive: Boolean = false,
     val latencyMs: Int = 0,
 ) {
     val displayName: String
@@ -340,6 +348,7 @@ data class PcUsbDetectedHost(
         port = port,
         tls = tls,
         tlsFingerprint = tlsFingerprint,
+        pairId = pairId,
         mac = mac,
         permissionLevel = permissionLevel.ifBlank { "operate" },
         token = token,
@@ -366,6 +375,7 @@ data class PcUsbDetectedHost(
             matchedHostId = o.optString("matchedHostId"),
             matchedHostName = o.optString("matchedHostName"),
             verified = o.optBoolean("verified", false),
+            emergencyStopActive = o.optBoolean("emergencyStopActive"),
             latencyMs = o.optInt("latencyMs", 0),
         )
     }
@@ -630,18 +640,26 @@ class ComputerUseRepository(
         scope.launch { runCatching { refreshHosts() } }
     }
 
-    suspend fun saveHost(draft: PcHostDraft, isUpdate: Boolean = false) {
+    suspend fun saveHost(draft: PcHostDraft, isUpdate: Boolean = false): String {
         check(runtime.hubAvailable) { "请先启动本地运行环境" }
-        runtime.hubRequest("computerUse/hosts", draft.toRpcParams(if (isUpdate) "update" else "add"), timeoutMs = 12_000)
+        val response = runtime.hubRequest("computerUse/hosts", draft.toRpcParams(if (isUpdate) "update" else "add"), timeoutMs = 12_000)
+        val hostId = response.getJSONObject("host").getString("id")
+        clearHostStatus(hostId)
         refreshHosts()
-        onNotify("已保存电脑主机：${draft.name.ifBlank { draft.id }}")
+        onNotify("已保存电脑主机 ${draft.name.ifBlank { hostId }}")
+        return hostId
+    }
+
+    private fun clearHostStatus(hostId: String) {
+        pingsFlow.value = pingsFlow.value - hostId
+        if (liveFrameFlow.value?.hostId == hostId) liveFrameFlow.value = null
+        usbDetectedFlow.value = usbDetectedFlow.value.filterNot { it.matchedHostId == hostId }
     }
 
     suspend fun removeHost(hostId: String) {
         check(runtime.hubAvailable) { "请先启动本地运行环境" }
         runtime.hubRequest("computerUse/hosts", jsonOf("action" to "remove", "hostId" to hostId), timeoutMs = 12_000)
-        pingsFlow.value = pingsFlow.value - hostId
-        if (liveFrameFlow.value?.hostId == hostId) liveFrameFlow.value = null
+        clearHostStatus(hostId)
         refreshHosts()
         onNotify("已移除电脑主机")
     }
@@ -670,6 +688,9 @@ class ComputerUseRepository(
     fun acceptEmergencyStop(enabled: Boolean) {
         emergencyStopFlow.value = enabled
         if (enabled) {
+            liveFrameFlow.value = null
+            pingsFlow.value = emptyMap()
+            usbDetectedFlow.value = emptyList()
             approvalWaiters.values.toList().forEach { it.complete(false) }
             approvalWaiters.clear()
             pendingApprovalFlow.value = null
@@ -785,8 +806,10 @@ class ComputerUseRepository(
     suspend fun discoverUsbHosts(autoNotify: Boolean = false, timeoutMs: Int = 1200): List<PcUsbDetectedHost> = usbProbeMutex.withLock {
         if (!runtime.hubAvailable) return@withLock emptyList()
         val res = runtime.hubRequest("computerUse/hosts", jsonOf("action" to "discover_usb", "timeoutMs" to timeoutMs), timeoutMs = 8_000)
+        if (emergencyStopFlow.value) return@withLock emptyList()
         val list = res.arr("hosts").objects().map(PcUsbDetectedHost::fromJson)
         usbDetectedFlow.value = list
+        pingsFlow.value = pingsFlow.value.filterValues { it.via != "usb(auto)" }
         if (list.isEmpty()) {
             lastUsbNotifiedKey = ""
             return@withLock list
@@ -801,6 +824,7 @@ class ComputerUseRepository(
                     platform = h.os,
                     hostname = h.hostname,
                     permissionLevel = h.permissionLevel,
+                    emergencyStopActive = h.emergencyStopActive,
                 )
             }
         }
@@ -840,11 +864,13 @@ class ComputerUseRepository(
     }
 
     fun clearUsbDetectedHosts() {
+        pingsFlow.value = pingsFlow.value.filterValues { it.via != "usb(auto)" }
         usbDetectedFlow.value = emptyList()
         lastUsbNotifiedKey = ""
     }
 
     fun onUsbDetectedEvent(o: JSONObject) {
+        if (emergencyStopFlow.value) return
         val list = o.arr("hosts").objects().map(PcUsbDetectedHost::fromJson)
         usbDetectedFlow.value = list
     }

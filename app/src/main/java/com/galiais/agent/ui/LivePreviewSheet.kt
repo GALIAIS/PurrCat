@@ -154,6 +154,7 @@ fun LivePreviewSheet(
         if (activeLocalUrl != null) showAddressBar = false
     }
 
+    val dialogOrder = remember { nextModalLayerOrder() }
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(
@@ -162,6 +163,7 @@ fun LivePreviewSheet(
             decorFitsSystemWindows = false,
         ),
     ) {
+        InWindowModalHost(layerOrder = dialogOrder) {
         SyncFullscreenDialogWindow()
         Surface(
             modifier = Modifier.fillMaxSize(),
@@ -480,6 +482,7 @@ fun LivePreviewSheet(
                     }
                 }
             }
+        }
         }
     }
 }

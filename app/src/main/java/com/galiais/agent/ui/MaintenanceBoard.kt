@@ -1,7 +1,7 @@
 package com.galiais.agent.ui
 
-import android.content.ClipData
-import android.content.ClipboardManager
+import com.galiais.agent.ui.ds.rememberSolClipboard
+
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
@@ -148,8 +148,9 @@ private fun MaintenanceReport(app: GaliaisApplication, s: MaintenanceState, dism
     }
     GaliaisAlertDialog(title = "维护报告", onDismissRequest = dismiss, confirmText = "关闭", dismissText = null,
         onConfirm = dismiss) {
-        SolCopyAction("复制报告") {
-            app.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("维护报告", report))
+        val clipboard = rememberSolClipboard()
+        SolCopyAction("复制报告", targetKey = report) {
+            clipboard.write("维护报告", report)
         }
         Text(report, style = SolTheme.typography.bodySmall, color = G.ink)
     }

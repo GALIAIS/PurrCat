@@ -1,12 +1,24 @@
 package com.galiais.agent
 
 import com.galiais.agent.engine.CustomProvider
+import com.galiais.agent.engine.HostPluginFilter
+import com.galiais.agent.engine.HostPluginInfo
+import com.galiais.agent.engine.HostPluginReview
+import com.galiais.agent.engine.HostPluginSession
+import com.galiais.agent.engine.matchesPluginQuery
+import com.galiais.agent.engine.pluginOutcome
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
 import com.galiais.agent.engine.HostPluginSduiPayload
 import com.galiais.agent.engine.HostPluginSnapshot
 import com.galiais.agent.engine.HostPluginSourceSnapshot
 import com.galiais.agent.engine.HostPluginUiSlot
 import com.galiais.agent.engine.ProviderAuthMode
 import com.galiais.agent.engine.ProviderProtocol
+import com.galiais.agent.ui.PluginReviewGate
+import com.galiais.agent.ui.PluginReviewHost
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -218,5 +230,166 @@ class SelfEvolvingPluginModelTest {
         val wildcardSlot = slot.copy(routes = emptyList())
         assertTrue(wildcardSlot.matchesRoute("files"))
         assertTrue(wildcardSlot.matchesRoute("terminal"))
+    }
+    @Test fun importUsesOnlyReviewedFilesAndChosenSupportedPermissions() {
+        val raw = """{"payload":{
+            "manifest":{"id":"local.review","name":"插件","version":"2.0.0","entrypoint":"lib/main.mjs",
+                "capabilities":{"required":["rpc"],"optional":["commands","workspace.write","services.consume"]}},
+            "files":{"lib/main.mjs":"export function activate() {}"},
+            "grantedCapabilities":["workspace.write"],"expectedGenerationId":"wrong"}}"""
+        val bundle = HostPluginReview.parseBundle(raw)
+        assertEquals(setOf("manifest", "files"), bundle.keys().asSequence().toSet())
+        val response = JSONObject("""{"expectedGenerationId":"g2","fileCount":1,"unsupportedCapabilities":["services.consume"],
+            "previous":{"version":"1.0.0","enabled":false,"configuredCapabilities":["commands","old","services.consume"]}}""")
+            .put("manifest", bundle.getJSONObject("manifest"))
+            .put("reviewToken", "a".repeat(64)).put("signed", false).put("trusted", false)
+            .put("fingerprint", "").put("sourceId", "")
+        val review = HostPluginReview.fromPreview(bundle, response)
+        assertEquals("1.0.0", review.previousVersion)
+        assertFalse(review.enabled)
+        assertEquals(setOf("commands"), review.initialSelection)
+        assertEquals("lib/main.mjs", review.manifest.entrypoint)
+        assertTrue(runCatching {
+            HostPluginReview.fromPreview(bundle, response.put("manifest", JSONObject().put("id", "other")))
+        }.isFailure)
+        bundle.getJSONObject("files").put("lib/main.mjs", "changed")
+        val install = review.installation(setOf("old", "services.consume", "workspace.write"))
+        assertEquals("g2", install.getString("expectedGenerationId"))
+        assertEquals("export function activate() {}", install.getJSONObject("files").getString("lib/main.mjs"))
+        assertEquals("""["rpc","workspace.write"]""", install.getJSONArray("grantedCapabilities").toString())
+        assertEquals("""["rpc"]""", review.installation(emptySet()).getJSONArray("grantedCapabilities").toString())
+        assertTrue(runCatching { HostPluginReview.parseBundle("""{"manifest":{},"files":{"a":123}}""") }.isFailure)
+    }
+
+    @Test fun signedPluginReviewsRequireMatchingPublisherAndVersion() {
+        val raw = """{"files":{},"manifest":{"capabilities":{"optional":["commands"]},"id":"signed.sample","kind":"community","name":"签名样本","version":"1.0.0"},"signature":{"algorithm":"Ed25519","publicKey":"MCowBQYDK2VwAyEAXebbxyUTqGw9Ef8EevZTfc5FEHdtNHNfnJmKHC6oJ7E=","value":"aBARey8XPJQwzoCmrqH94T3kQulq8fmJX6IQcU4lgz818cb5AnSrfRpl6glAhCyohUPkz7d8oXrSPilHvM0yBw=="}}"""
+        val signed = HostPluginReview.parseBundle(JSONObject().put("payload", JSONObject(raw)).toString())
+        val signature = signed.getJSONObject("signature")
+        val fingerprint = "219695e559b9062696f6d7ad81ac777c41f770ffc1b171d7f151cf40b40f046d"
+        val token = "a".repeat(64)
+        val source = "signed.sample"
+        val local = JSONObject(raw).apply { remove("signature") }
+        val misplaced = JSONObject().put("signature", signature).put("payload", local)
+        assertTrue(runCatching { HostPluginReview.parseBundle(misplaced.toString()) }.isFailure)
+        assertTrue(runCatching { HostPluginReview.parseBundle(JSONObject(raw).put("signature", false).toString()) }.isFailure)
+        fun response() = JSONObject().put("manifest", JSONObject(raw).getJSONObject("manifest"))
+            .put("expectedGenerationId", "g1").put("fileCount", 0).put("reviewToken", token)
+            .put("signed", true).put("trusted", true).put("sourceId", source).put("fingerprint", fingerprint)
+        fun rejected(request: JSONObject, result: JSONObject) {
+            assertTrue(runCatching { HostPluginReview.fromPreview(request, result) }.isFailure)
+        }
+        val untrusted = response().put("trusted", false).put("sourceId", "")
+        val approval = HostPluginReview.fromPreview(signed, untrusted)
+        assertTrue(approval.needsTrust)
+        assertTrue(runCatching { approval.installation(emptySet()) }.isFailure)
+        assertEquals(signature.getString("value"),
+            approval.subscription().getJSONObject("catalog").getJSONObject("signature").getString("value"))
+        for (broken in listOf(
+            response().put("signed", false), response().put("signed", "true"), response().put("trusted", "true"),
+            response().put("trusted", false), response().put("sourceId", ""), response().put("fingerprint", "bad"),
+            response().put("fingerprint", "d".repeat(64)),
+            response().put("reviewToken", "A".repeat(64)), response().put("reviewToken", ""),
+            response().apply { getJSONObject("manifest").put("version", "2.0.0") },
+        )) rejected(signed, broken)
+        rejected(local, response())
+        val market = JSONObject().put("pluginId", source).put("version", "1.0.0").put("sourceId", source)
+        rejected(market, untrusted)
+        rejected(market, response().put("sourceId", "other"))
+        rejected(market, response().apply { getJSONObject("manifest").put("version", "2.0.0") })
+        val blocked = HostPluginReview.fromPreview(market, response().put("blockedReason", "缺少依赖"))
+        assertTrue(runCatching { blocked.installation(emptySet()) }.isFailure)
+        val release = HostPluginReview.fromPreview(market, response().put("downgrade", true))
+        market.put("version", "other")
+        val install = release.installation(setOf("commands", "rpc"))
+        assertEquals("1.0.0", install.getString("version"))
+        assertEquals(source, install.getString("sourceId"))
+        assertEquals(token, install.getString("reviewToken"))
+        assertEquals("""["commands"]""", install.getJSONArray("grantedCapabilities").toString())
+    }
+
+    @Test fun pluginReviewUsesCurrentEnvironmentAndRejectsDuplicateSubmission() {
+        val original = PluginReviewHost("root/one", "g1")
+        var live = original
+        val gate = PluginReviewGate { live }
+        assertTrue(gate.begin(original))
+        gate.verify(original)
+        assertFalse(gate.begin(original))
+        for (other in listOf(original.copy(environment = "root/two"), original.copy(environment = "proot/one"),
+            original.copy(generation = "g2"), original.copy(ready = false), original.copy(generation = ""))) {
+            live = other
+            assertTrue(runCatching { gate.verify(original) }.isFailure)
+        }
+        gate.finish()
+        live = original.copy(environment = "root/two")
+        assertFalse(gate.begin(live))
+        live = original.copy(generation = "g2")
+        assertFalse(gate.begin(original))
+        assertTrue(gate.begin(live))
+        val manifest = JSONObject().put("id", "local.demo").put("version", "1.0.0")
+        val review = HostPluginReview.fromPreview(JSONObject().put("manifest", manifest),
+            JSONObject().put("manifest", manifest).put("expectedGenerationId", "g1").put("fileCount", 0)
+                .put("reviewToken", "b".repeat(64)).put("signed", false).put("trusted", false)
+                .put("fingerprint", "").put("sourceId", ""))
+        assertTrue(runCatching { gate.verify(live, review) }.isFailure)
+        gate.finish()
+        assertTrue(gate.begin(live))
+    }
+
+    @Test fun pluginControlsReflectConfiguredGrantsEntryAndActualStatus() {
+        val raw = JSONObject("""{"id":"local.demo","name":"样本","status":"failed","error":"激活异常",
+            "grantedCapabilities":["rpc"],"capabilities":{"optional":["workspace.write"]},"commands":[{"name":"Inspect"}]}""")
+        val info = HostPluginInfo.fromJson(raw)
+        assertEquals(listOf("rpc"), info.configuredCapabilities)
+        for (entry in listOf("", "../main.mjs", "src/../main.mjs", "/main.mjs")) {
+            assertNull(HostPluginInfo.fromJson(raw.put("entrypoint", entry)).entrypoint)
+        }
+        assertEquals("状态不可读", HostPluginSnapshot.fromJson(JSONObject().put("stateError", "状态不可读")).stateError)
+        assertNull(HostPluginSnapshot.fromJson(JSONObject().put("stateError", JSONObject.NULL)).stateError)
+        assertTrue(HostPluginFilter.ISSUES.includes(info))
+        assertFalse(HostPluginFilter.ACTIVE.includes(info))
+        assertTrue(HostPluginFilter.PAUSED.includes(info.copy(status = "safe_mode_skipped")))
+        assertTrue(info.matchesPluginQuery("/inspect"))
+        assertTrue(info.matchesPluginQuery("workspace.write"))
+        assertFalse(info.matchesPluginQuery("no-match"))
+        val snapshot = HostPluginSnapshot(plugins = listOf(info))
+        assertEquals("样本 · 激活异常", snapshot.pluginOutcome(info.id, "已启用"))
+        assertTrue(runCatching { snapshot.pluginOutcome("missing", "已安装") }.isFailure)
+    }
+
+    @Test fun pluginRequestsAreOrderedAndDisconnectedResultsAreDiscarded() = runBlocking {
+        var env = "a"
+        val host = HostPluginSession { env }
+        fun response(id: String) = JSONObject().put("generationId", id).put("plugins", JSONArray())
+        val gate = CompletableDeferred<Unit>()
+        val calls = mutableListOf<String>()
+        val slow = async(start = CoroutineStart.UNDISPATCHED) {
+            host.update { calls += "list"; gate.await(); response("first") }
+        }
+        val change = async(start = CoroutineStart.UNDISPATCHED) {
+            host.update { calls += "toggle"; response("second") }
+        }
+        assertEquals(listOf("list"), calls)
+        gate.complete(Unit)
+        slow.await()
+        change.await()
+        assertEquals(listOf("list", "toggle"), calls)
+        assertEquals("second", host.state.value.generationId)
+        val disconnect = CompletableDeferred<Unit>()
+        val stale = async(start = CoroutineStart.UNDISPATCHED) {
+            runCatching { host.update { disconnect.await(); response("stale") } }
+        }
+        val queued = async(start = CoroutineStart.UNDISPATCHED) {
+            runCatching { host.update { calls += "stale"; response("stale") } }
+        }
+        host.disconnected()
+        disconnect.complete(Unit)
+        assertTrue(stale.await().isFailure)
+        assertTrue(queued.await().isFailure)
+        assertFalse("stale" in calls)
+        assertEquals("", host.state.value.generationId)
+        assertTrue(runCatching { host.update { env = "b"; response("wrong-env") } }.isFailure)
+        assertTrue(runCatching { host.update { JSONObject().put("generationId", "invalid") } }.isFailure)
+        host.update { response("new") }
+        assertEquals("new", host.state.value.generationId)
     }
 }

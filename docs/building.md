@@ -8,6 +8,7 @@
 - JDK 17。
 - Android SDK：Android 36 平台与 Build Tools 36.0.0。
 - Node.js 24，用于生成运行时资源和执行组件脚本。
+- 构建主程序还需要能生成目标 Linux 共享库的 GCC，或搭配 `ld.lld` 的 Clang。
 
 通过 `ANDROID_HOME` 指定 Android SDK 路径，或在仓库根目录的 `local.properties` 中设置 `sdk.dir`。构建主机使用的 Node.js 与 APK 内置的 Node.js 是独立组件；内置版本由[组件清单](../runtime/components.json)指定。
 
@@ -18,7 +19,33 @@ git clone https://github.com/GALIAIS/PurrCat.git
 cd PurrCat
 ```
 
+## 单独更新会话界面
+
+首次接入时等待任务结束，先用原签名更新主程序。保留已安装的主程序和数据。在「设置 → 本机构建 APK」开启「仅构建独立会话界面」，点「编译并安装会话界面」。也可在已配置的本机构建环境执行 `galiais self-build build-and-apply --target panel`。免 Root 环境在系统安装器中确认。
+
+在开发机执行 `bash gradlew :panel:assembleDebug`，产物为 `panel/build/outputs/apk/debug/panel-debug.apk`。两包使用相同的签名和构建变体。独立包不包含 Linux、Agent 或插件。覆盖安装只关闭会话界面，重新打开「PurrCat 会话」可查看原任务。界面只显示最近会话与部分消息，支持发送文本。审批和完整历史在主程序处理。
+
+仅修改 `panel/src` 且保持原协议时可单独更新。原主界面、运行服务、桥接协议和内置运行组件变更仍需更新主程序。应用内自更新会等待空闲。外部安装器直接覆盖主程序、强制停止或重启手机仍可能中断任务。离线回放只在原后台通道存活期间有效，最多保留 65536 条或 64 MiB。超限后请核对会话历史。
+
 ## 准备运行时组件
+
+### 编译插件隔离组件
+
+Gradle 按 `-PgaliaisAbis` 指定的架构编译 [Linux 插件隔离组件](../runtime/plugin-sandbox.c)。目标是应用内的 Linux 环境，无需 Android NDK、目标系统头文件或 Node.js 头文件。只构建 `:panel:assembleDebug` 时可跳过这一步。
+
+| 构建主机 | 目标 APK | Ubuntu 工具包 |
+| --- | --- | --- |
+| ARM64 或 x86_64 Linux | 与主机架构一致 | `gcc` |
+| x86_64 Linux | `arm64-v8a` | `gcc-aarch64-linux-gnu` |
+| ARM64 Linux | `x86_64` | `gcc-x86-64-linux-gnu` |
+
+也可在 Linux、macOS 或 Windows 上安装 LLVM，将 `clang` 和 `ld.lld` 加入 `PATH`。macOS 使用支持 Linux 目标的 LLVM 工具链。手机自构建会检查所选架构缺少的编译器，有系统安装权限时可在「本机构建 APK」中初始化工具链。
+
+省略 `-PgaliaisAbis` 时，Gradle 默认构建两种架构，需要两套离线组件及对应编译器。准备好编译器后，可单独执行 `node tools/runtime-assets.cjs --check-plugin-guards`，检查两种架构的 ELF 文件、Node.js 模块入口和 16 KiB 对齐。此命令无需下载离线归档。构建单一架构只需要对应工具链。
+
+运行时按架构加载 `plugin-sandbox-arm64.node` 或 `plugin-sandbox-x64.node`。系统无法对所有线程启用 seccomp 过滤时，进程隔离插件会拒绝启动。
+
+### 离线归档
 
 运行时归档未纳入 Git 版本控制。构建前须根据当前源码中的[组件清单](../runtime/components.json)准备以下文件：
 
@@ -83,6 +110,10 @@ bash runtime/self-build-apk.sh build --repo "$PWD" --abi arm64-v8a --fast
 本机构建复用 Gradle 进程，空闲五分钟后自动退出。需要立即释放进程时，可在本次命令前设置 `GALIAIS_GRADLE_NO_DAEMON=1`。
 
 ## 界面开发与验收
+
+运行 `node tools/sol-preview.mjs` 生成离线工作台 `app/build/reports/design/Sol.html`。直接用浏览器打开即可查看组件、桌面界面和权限降级。工作台不需要 Android SDK，也不随普通 APK 分发。
+
+跨端令牌或状态变更后运行 `python3 tools/sol-tokens.py`，再执行 `python3 tools/sol-tokens.py --check`。生成文件随源码维护，日常构建无需运行生成器。详见 [Sol 接入与验收](design/Sol-platform.md)。
 
 组件源码与图标共用一份。按需选择构建参数，无须搬移文件或维护打包清单。
 

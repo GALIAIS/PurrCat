@@ -1,10 +1,18 @@
 import {isDeepStrictEqual} from "node:util";
 
+// Global settings must never pick a remote computer merely because it connected first.
+export function claudeControlSession(params, sessions, getSession) {
+  if (params.sessionId) return getSession(params);
+  for (const session of sessions.values()) {
+    if (session.query && !session.closed && !session.isRemote && !session.remoteTransport) return session;
+  }
+}
+
 // setMcpServers also replaces in-process SDK servers. Keep the same instances
 // for delegation and plugin control, and never expose transport errors with secrets.
 export async function reloadClaudeMcp(session, loadServers) {
   const query = session.query;
-  if (!query || session.closed || !query.setMcpServers) throw new Error("当前 Claude 会话不支持重载 MCP");
+  if (!query || session.isRemote || session.remoteTransport || session.closed || !query.setMcpServers) throw new Error("当前 Claude 会话不支持重载 MCP");
   if (session.busy || session.reloadingMcp) throw new Error("Claude 会话仍在执行任务");
   session.reloadingMcp = true;
   try {
@@ -92,7 +100,7 @@ export async function interruptClaudeTurn(session, {closeSession, onClosed, ackn
     }
   } catch { /* Closing the query below also handles a failed control channel. */ }
   if (acknowledged && stillRunning()) await bounded(finished, graceMs);
-  if (session.remoteTransport && (stillRunning() || session.closed)) {
+  if ((session.isRemote || session.remoteTransport) && (stillRunning() || session.closed)) {
     throw new Error("远端 Claude 回合中断未确认，请核对远端状态后重试");
   }
   if (stillRunning()) {

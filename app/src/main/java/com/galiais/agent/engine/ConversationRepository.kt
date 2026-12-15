@@ -26,6 +26,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -119,6 +121,8 @@ data class CreateOptions(
     val allowDelegation: Boolean = true,
     /** 可选：Codex 沙箱策略（如总控规划/审校使用 "read-only"）。 */
     val sandboxMode: String? = null,
+    val botBinding: String? = null,
+    val botSession: Boolean = false,
 )
 
 internal data class OptimisticResendPayload(
@@ -156,6 +160,7 @@ interface EngineAdapter {
         sendPreInserted(key, clientId, text, attachments)
     }
     suspend fun runTask(key: ConversationKey, text: String): String
+    suspend fun runTask(key: ConversationKey, text: String, attachments: List<ImageAttachment>): String = runTask(key, text)
     fun cancelPreparation(key: ConversationKey) {}
     /** Return after interruption is acknowledged, or throw when remote state is uncertain. */
     suspend fun interrupt(key: ConversationKey)
@@ -525,10 +530,20 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         scope.launch {
             runtime.events.collect { event ->
                 try {
-                    if (event.method in setOf("galiais/daemonRestarting", "galiais/daemonRecovered")) handleDaemonRecovery(event)
-                    else adapter(event.engine).onEvent(event)
+                    runtime.replayCursor.consume(event.data) {
+                        when (event.method) {
+                            "galiais/daemonRestarting", "galiais/daemonRecovered" -> handleDaemonRecovery(event)
+                            "galiais/replayGap" -> notify("离线事件不完整，请重新加载会话历史")
+                            else -> adapter(event.engine).onEvent(event)
+                        }
+                    }
                 }
-                catch (error: Exception) { Log.e("GALIAIS", "处理 ${event.engine.label} 事件失败：${event.method}", error); notify("处理引擎事件失败：${error.message}") }
+                catch (error: Exception) {
+                    if (error is kotlinx.coroutines.CancellationException) throw error
+                    Log.e("GALIAIS", "处理 ${event.engine.label} 事件失败：${event.method}", error)
+                    notify("处理引擎事件失败：${error.message}")
+                    (event.data as? com.galiais.agent.DeliveredEvent)?.fail?.invoke(error.message ?: "处理离线事件失败，请重新连接")
+                }
             }
         }
         scope.launch {
@@ -606,6 +621,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                     syncedProvidersFingerprint = null
                     recoveryReloadKeys.clear()
                     maintenance.disconnected()
+                    extensions.disconnectHostPlugins()
                     delegation.reset(); superAgent.resetActiveJobs(); envSsh.resetRuntimeState(); cliUpdates.disconnected(); codex.reset(); claude.reset(); clonedNativeAdapters.values.forEach { it.reset() }; hub.reset()
                     requestsFlow.value = emptyList()
                     val modeChanged = lastReadyMode != null && settings.state.value.effectiveRuntimeMode != lastReadyMode
@@ -647,11 +663,6 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                     else if (!anyTurn) runtime.setActiveTurnRunning(false)
                 }
         }
-    }
-
-    fun resolveFromNotification(engineId: String, reqIdStr: String, allow: Boolean) {
-        val target = requestsFlow.value.firstOrNull { it.engine.id == engineId && it.requestId.toString() == reqIdStr } ?: return
-        resolve(target, if (allow) Decision.Allow else Decision.Deny("通知栏拒绝"))
     }
 
     private fun syncApprovalNotification(list: List<PendingRequest>) {
@@ -700,27 +711,21 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
 
         if (android.os.Build.VERSION.SDK_INT >= 31 && first.conversation != null && first !is PendingRequest.UserInput && first !is PendingRequest.Elicitation) {
             val reqKey = first.requestId.toString()
-            val approvalUri = android.net.Uri.Builder().scheme("galiais").authority("approval")
-                .appendPath(first.engine.id).appendPath(first.conversation?.id).appendPath(reqKey).build()
-            val approvePi = PendingIntent.getBroadcast(
-                ctx, 31,
-                Intent(ctx, com.galiais.agent.VmRuntimeActionReceiver::class.java).setAction(VmRuntimeService.APPROVE_REQ).setData(approvalUri)
+            fun decisionIntent(action: String, code: Int) = PendingIntent.getBroadcast(
+                ctx, code,
+                Intent(ctx, com.galiais.agent.VmRuntimeActionReceiver::class.java).setAction(action)
+                    .setData(android.net.Uri.fromParts("galiais-approval", first.surfaceId, null))
+                    .putExtra(VmRuntimeService.EXTRA_APPROVAL_INSTANCE, first.surfaceId)
                     .putExtra(VmRuntimeService.EXTRA_ENGINE, first.engine.id)
                     .putExtra(VmRuntimeService.EXTRA_CONVERSATION_ID, first.conversation?.id)
                     .putExtra(VmRuntimeService.EXTRA_REQ_ID, reqKey),
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                PendingIntent.FLAG_IMMUTABLE,
             )
-            val denyPi = PendingIntent.getBroadcast(
-                ctx, 32,
-                Intent(ctx, com.galiais.agent.VmRuntimeActionReceiver::class.java).setAction(VmRuntimeService.DENY_REQ).setData(approvalUri)
-                    .putExtra(VmRuntimeService.EXTRA_ENGINE, first.engine.id)
-                    .putExtra(VmRuntimeService.EXTRA_CONVERSATION_ID, first.conversation?.id)
-                    .putExtra(VmRuntimeService.EXTRA_REQ_ID, reqKey),
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-            )
-            if (first !is PendingRequest.ToolApproval || first.engine.id in setOf("codex", "claude") || first.permissionOptions.any { it.kind == "allow_once" }) {
+            if (first.allowOnceOnSurface) {
+                val approvePi = decisionIntent(VmRuntimeService.APPROVE_REQ, 31)
                 builder.addAction(Notification.Action.Builder(null, "允许本次", approvePi).setAuthenticationRequired(true).build())
             }
+            val denyPi = decisionIntent(VmRuntimeService.DENY_REQ, 32)
             builder.addAction(Notification.Action.Builder(null, "拒绝", denyPi).setAuthenticationRequired(true).build())
         }
         nm.notify(VmRuntimeService.APPROVAL_NOTIFICATION, builder.build())
@@ -1032,7 +1037,12 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             val head = st.queuedSubmissions.firstOrNull() ?: return@launch
             update(key) { cur -> cur.copy(queuedSubmissions = cur.queuedSubmissions.filterNot { it.id == head.id }) }
             launchOperation("发送队列消息失败") {
-                sendRecoverably(key, head.text, emptyList())
+                val doc = head.document
+                if (doc != null) {
+                    sendClaudeDocumentNow(key, head.text, doc.name, doc.mimeType, doc.data, doc.isPdf)
+                } else {
+                    sendRecoverably(key, head.text, head.attachments)
+                }
             }
         }
     }
@@ -1431,12 +1441,35 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     }
 
     private val sending = mutableMapOf<ConversationKey, CompletableDeferred<Unit>>()
+    private val sendingFlow = MutableStateFlow(false)
+
+    // Do not relax the application update gate when a ticket moves between model calls.
+    internal fun updateBlocked(): Boolean = anyAgentRunning.value || sendingFlow.value ||
+        hub.terminals.sessions.value.any { it.running } || envSsh.nativeTerminals.sessions.value.any { it.isActive } || superAgent.planning.value.running ||
+        executionRegistry.busy.value || superAgent.busyTickets.value.isNotEmpty() || maintenance.running.value.isNotEmpty() ||
+        bots.state.value.space?.rounds?.any { it.active } == true ||
+        conversations.value.values.any { it.blocksAgentReload() }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    internal val updateBlockedFlow by lazy {
+        val terminals = envSsh.nativeTerminals.sessions.flatMapLatest { sessions ->
+            if (sessions.isEmpty()) kotlinx.coroutines.flow.flowOf(false)
+            else combine(sessions.map { it.status }) { sessions.any { it.isActive } }
+        }
+        combine(anyAgentRunning, sendingFlow, executionRegistry.busy, superAgent.busyTickets,
+            maintenance.running, bots.state, conversations, superAgent.planning, hub.terminals.sessions, terminals) { updateBlocked() }
+            .stateIn(scope, kotlinx.coroutines.flow.SharingStarted.Eagerly, updateBlocked())
+    }
     private val switchingProviders = mutableSetOf<ConversationKey>()
     private val stoppingConversations = mutableSetOf<ConversationKey>()
     private val deletingConversations = mutableSetOf<ConversationKey>()
 
     internal fun isConversationBusy(key: ConversationKey): Boolean =
         key in stoppingConversations || key in switchingProviders || state(key)?.reverting == true
+
+    internal fun canSubmitFromPanel(key: ConversationKey): Boolean =
+        key !in sending && key !in deletingConversations && !isConversationBusy(key) && !delegation.owns(key) &&
+            runCatching { ensureConversationProviderAvailable(key) }.isSuccess
 
     private fun ensureUserCanModify(key: ConversationKey) {
         check(!isConversationBusy(key) && !delegation.owns(key)) { "会话正在委派、停止或切换配置，请等待操作完成" }
@@ -1461,6 +1494,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         }
         val done = CompletableDeferred<Unit>()
         sending[key] = done
+        sendingFlow.value = true
         try {
             ensureUserCanModify(key)
             check(key !in switchingProviders) { "正在切换服务商，请稍候" }
@@ -1474,6 +1508,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             block()
         } finally {
             sending.remove(key)
+            sendingFlow.value = sending.isNotEmpty()
             done.complete(Unit)
         }
     }
@@ -1683,14 +1718,30 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             }
         }
 
-    fun enqueue(key: ConversationKey, text: String) = launchOperation("加入队列失败") {
+    fun enqueue(
+        key: ConversationKey,
+        text: String,
+        attachments: List<ImageAttachment> = emptyList(),
+        document: PendingClaudeDocument? = null,
+    ) = launchOperation("加入队列失败") {
         val clean = text.trim()
-        require(clean.isNotEmpty()) { "消息内容不能为空" }
+        require(clean.isNotEmpty() || attachments.isNotEmpty() || document != null) { "消息内容不能为空" }
         autoDrainSuppressed -= key
         if (key.engine.isCodexFamily) {
-            sendRecoverably(key, clean, emptyList(), followUp = true) { codexFor(key.engine).enqueueMessage(key, clean) }
+            require(document == null) { "Codex 暂不支持原生文档块排队，请以图片或文字排队" }
+            sendRecoverably(key, clean, attachments, followUp = true) {
+                codexFor(key.engine).enqueueMessage(key, clean, attachments)
+            }
         } else {
-            val entry = QueuedSubmission(id = "q-" + com.galiais.agent.newId(), text = clean, editable = true)
+            val queuedImages = if (document != null) emptyList() else attachments
+            val entry = QueuedSubmission(
+                id = "q-" + com.galiais.agent.newId(),
+                text = clean,
+                editable = true,
+                attachments = queuedImages,
+                imageCount = queuedImages.size,
+                document = document,
+            )
             update(key) { st -> st.copy(queuedSubmissions = st.queuedSubmissions + entry) }
         }
         notify("已加入队列")
@@ -1702,7 +1753,9 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
 
     suspend fun updateQueuedMessage(key: ConversationKey, submissionId: String, newText: String) {
         val clean = newText.trim()
-        require(clean.isNotEmpty()) { "队列消息不能为空" }
+        val existing = state(key)?.queuedSubmissions?.firstOrNull { it.id == submissionId }
+        val hasAttachments = existing != null && (existing.imageCount > 0 || existing.document != null)
+        require(clean.isNotEmpty() || hasAttachments) { "队列消息不能为空" }
         if (key.engine.isCodexFamily) {
             codexFor(key.engine).updateQueuedMessage(key, submissionId, clean)
             codexFor(key.engine).listQueue(key)
@@ -1749,11 +1802,18 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         }
         val st = state(key) ?: error("会话不存在")
         val target = st.queuedSubmissions.firstOrNull { it.id == submissionId } ?: error("该消息已离开队列")
+        val doc = target.document
+        if (doc != null) {
+            check(!st.running) { "附带文档的消息不支持运行中引导，将在本轮结束后自动发送" }
+            update(key) { cur -> cur.copy(queuedSubmissions = cur.queuedSubmissions.filterNot { it.id == submissionId }) }
+            sendClaudeDocumentNow(key, target.text, doc.name, doc.mimeType, doc.data, doc.isPdf)
+            return
+        }
         update(key) { cur -> cur.copy(queuedSubmissions = cur.queuedSubmissions.filterNot { it.id == submissionId }) }
         if (st.running) {
-            adapter(key.engine).steer(key, st.activeTurnId ?: "active", target.text, emptyList())
+            adapter(key.engine).steer(key, st.activeTurnId ?: "active", target.text, target.attachments)
         } else {
-            sendRecoverably(key, target.text, emptyList())
+            sendRecoverably(key, target.text, target.attachments)
         }
     }
 
@@ -1761,13 +1821,22 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         autoDrainSuppressed -= key
         val st = state(key) ?: error("会话不存在")
         val target = st.queuedSubmissions.firstOrNull { it.id == submissionId } ?: error("该消息已离开队列")
+        val doc = target.document
+        if (doc != null && st.running) {
+            error("附带文档的消息不支持运行中引导，将在本轮结束后自动发送")
+        }
+        if (target.imageCount > 0 && target.attachments.isEmpty()) {
+            error("包含未缓存图片的排队消息不支持转为引导，请等待自动发送或使用立即执行")
+        }
         deleteQueuedMessage(key, submissionId)
         val latest = state(key)
-        if (latest?.running == true) {
+        if (doc != null) {
+            sendClaudeDocumentNow(key, target.text, doc.name, doc.mimeType, doc.data, doc.isPdf)
+        } else if (latest?.running == true) {
             val turnId = latest.activeTurnId ?: if (key.engine.isCodexFamily) error("当前轮次尚未就绪，请重试") else "active"
-            adapter(key.engine).steer(key, turnId, target.text, emptyList())
+            adapter(key.engine).steer(key, turnId, target.text, target.attachments)
         } else {
-            sendRecoverably(key, target.text, emptyList())
+            sendRecoverably(key, target.text, target.attachments)
         }
     }
     fun isEditableUserMessage(item: TimelineItem.UserMessage): Boolean =
@@ -2592,7 +2661,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         if (event.method == "galiais/daemonRestarting") {
             when (channel) {
                 "gateway" -> syncedProvidersFingerprint = null
-                "agent-hub" -> { hub.reset(); envSsh.resetRuntimeState() }
+                "agent-hub" -> { extensions.disconnectHostPlugins(); hub.reset(); envSsh.resetRuntimeState() }
                 else -> if (event.engine.isCodexFamily || event.engine.isClaudeFamily) adapter(event.engine).reset()
             }
             val disconnected = event.params.optBoolean("disconnected")
@@ -2620,6 +2689,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                 hub.configureAndProbe()
                 envSsh.syncAllOnReady()
                 extensions.syncNow()
+                extensions.refreshHostPlugins()
                 syncSelfBuildConfigNow()
             }
             refresh()

@@ -112,26 +112,6 @@
   },
   "terminal": [
     {
-      "name": "@xterm/xterm",
-      "version": "6.0.0",
-      "archive": "xterm-6.0.0.tgz",
-      "sha512": "TQwDdQGtwwDt+2cgKDLn0IRaSxYu1tSUjgKarSDkUM0ZNiSRXFpjxEsvc/Zgc5kq5omJ+V0a8/kIM2WD3sMOYg==",
-      "files": {
-        "lib/xterm.js": "terminal-xterm.js",
-        "css/xterm.css": "terminal-xterm.css",
-        "LICENSE": "terminal-LICENSE.txt"
-      }
-    },
-    {
-      "name": "@xterm/addon-fit",
-      "version": "0.11.0",
-      "archive": "xterm-addon-fit-0.11.0.tgz",
-      "sha512": "jYcgT6xtVYhnhgxh3QgYDnnNMYTcf8ElbxxFzX0IZo+vabQqSPAjC3c1wJrKB5E19VwQei89QCiZZP86DCPF7g==",
-      "files": {
-        "lib/addon-fit.js": "terminal-fit.js"
-      }
-    },
-    {
       "name": "@xterm/headless",
       "version": "6.0.0",
       "archive": "xterm-headless-6.0.0.tgz",
@@ -163,6 +143,7 @@
     "sync-hot-runtime-proot.sh",
     "self-build-apk.sh",
     "self-update-watchdog.sh",
+    "host-identity.sh",
     "chroot-keepalive.sh",
     "run-linux.sh",
     "run-proot.sh",
@@ -200,14 +181,16 @@
     "terminal-hub.mjs",
     "cli-components.mjs",
     "resumable-download.mjs",
-    "terminal.html",
-    "terminal-client.js",
     "artifact-viewer.html",
     "artifact-latex.js",
     "artifact-mermaid.js",
     "artifact-renderer.js",
     "extension-sync.mjs",
     "plugin-kernel.mjs",
+    "plugin-market.mjs",
+    "plugin-operations.mjs",
+    "plugin-sandbox.mjs",
+    "plugin-sandbox.c",
     "plugin-builtins.mjs",
     "galiais-ctl-client.mjs",
     "galiais-cli.mjs",
@@ -225,6 +208,7 @@
     "worktree-verification.mjs",
     "super-maintenance.mjs",
     "super-maintenance-links.mjs",
+    "mux-replay.mjs",
     "guest-mux.mjs",
     "agent-model-options.mjs",
     "agent-config.mjs",

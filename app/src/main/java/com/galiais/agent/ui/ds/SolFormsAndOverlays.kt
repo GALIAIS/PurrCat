@@ -639,6 +639,7 @@ fun SolPopover(
         val surfaceContent: @Composable () -> Unit = {
             SolSurface(
                 modifier = modifier
+                    .solDismissOnEscape(onDismissRequest)
                     .padding(4.dp)
                     .widthIn(min = SolControlSpec.MenuMinWidth, max = SolControlSpec.MenuMaxWidth)
                     .width(IntrinsicSize.Max)

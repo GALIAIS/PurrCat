@@ -33,6 +33,44 @@ class BotRoomAcceptanceTest {
         check(InstrumentationRegistry.getArguments().getString("liveRuntime") != "true")
     }
 
+    @Test fun pluginDriverSelectionRequiresRebindingAfterUpdate() {
+        val host = app
+        val plugin = HostPluginInfo("demo.bot", "本地工具", "1.0.0", "", enabled = true, status = "active",
+            executionTier = "process-isolated", grantedCapabilities = listOf("bot.driver", "agent.driver"))
+        val driver = HostAgentDriver("demo.stats", "字符统计", "plugin-driver", executable = true,
+            pluginId = plugin.id, botBinding = "demo.bot:" + "a".repeat(64))
+        var plugins by mutableStateOf(HostPluginSnapshot(plugins = listOf(plugin), drivers = listOf(driver)))
+        var route by mutableStateOf(RoleRouteConfig("codex"))
+        IsolatedTestDisplay(densityDpi = 420).use { display ->
+            inst.runOnMainSync {
+                display.activity.setContent {
+                    GaliaisTheme(dark = true) {
+                        Column(Modifier.background(G.surface)) {
+                            BotDriverSelector(host, plugins, route, loadModels = { listOf("lines" to "统计行数") }) {
+                                route = it
+                            }
+                        }
+                    }
+                }
+            }
+            compose.waitUntil(6_000) {
+                compose.onAllNodesWithText(driver.name).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+            }
+            compose.onNodeWithText(driver.name).performClick()
+            compose.onNodeWithText("统计行数").performClick()
+            compose.runOnIdle {
+                check(route.pluginBinding == driver.botBinding && route.model == "lines" && route.providerId == "")
+                plugins = plugins.copy(drivers = listOf(driver.copy(botBinding = "demo.bot:" + "b".repeat(64))))
+            }
+            compose.onNodeWithText("驱动已变化", substring = true).assertIsDisplayed()
+            compose.onNodeWithText("统计行数").assertDoesNotExist()
+            compose.onNodeWithText(driver.name).performClick()
+            compose.runOnIdle { check(route.pluginBinding == plugins.drivers.single().botBinding && route.model == null) }
+            compose.onNodeWithText("内置 Agent").performClick()
+            compose.runOnIdle { check(route.pluginBinding == null) }
+        }
+    }
+
     @Test fun portraitsDistinguishTwentyMembersOnOneEngine() {
         val ids = listOf("Aa", "BB") + (3..20).map { "avatar-$it" }
         val space = ids.fold(BotSpace("fixture")) { data, id ->
@@ -502,6 +540,61 @@ class BotRoomAcceptanceTest {
         }
     }
 
+    @Test fun roomPolicyRequiresSaveAndSurvivesReopenWithoutSending() {
+        val owner = app
+        val bots = owner.conversations.bots
+        compose.waitUntil(10_000) { bots.state.value.space != null }
+        val env = checkNotNull(bots.state.value.space).env
+        val p = BotProfile(name = "执行" + UUID.randomUUID().toString().take(8), route = RoleRouteConfig("codex"))
+        val room = BotRoom(title = p.name, cwd = owner.settings.state.value.defaultCwd, members = listOf(p.id))
+        fun update(block: suspend () -> Unit) = runBlocking { withContext(Dispatchers.Main.immediate) { block() } }
+        fun stored() = runBlocking { BotDatabase(owner).use { it.load(env) } }
+        fun openPolicy() = compose.onNodeWithTag("bot-execution-policy").performClick()
+        fun choose(tag: String) = compose.onNodeWithTag(tag).performScrollTo().performClick()
+        try {
+            update {
+                bots.saveProfile(env, p)
+                bots.saveRoom(env, room)
+            }
+            IsolatedTestDisplay(densityDpi = 540).use { display ->
+                inst.runOnMainSync {
+                    display.activity.setContent {
+                        GaliaisTheme(ThemeConfig.DEFAULT.copy(fontScale = 1.3f), dark = true) {
+                            val snackbar = remember { SnackbarHostState() }
+                            BotRoomScreen(owner, snackbar, room.id, {}, { error("Unexpected session") })
+                        }
+                    }
+                }
+                compose.waitUntil(8_000) {
+                    compose.onAllNodesWithTag("bot-execution-policy").fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+                }
+                compose.onNodeWithTag("bot-message").performTextReplacement("保留草稿")
+                openPolicy()
+                choose("bot-approval-FULL_ACCESS")
+                check(!stored().room(room.id).canEdit)
+                compose.onNodeWithText("启用完全访问").performClick()
+                compose.waitUntil(5_000) {
+                    bots.state.value.space?.room(room.id)?.approvalFor(p.id) == BotApproval.FULL_ACCESS
+                }
+                val persisted = stored()
+                check(persisted.privateChat(p.id, room.cwd)?.approvalFor(p.id) == BotApproval.FULL_ACCESS)
+                check(persisted.rounds.none { it.room == room.id })
+                compose.onNodeWithTag("bot-message").assertTextContains("保留草稿")
+                openPolicy()
+                compose.onNodeWithTag("bot-approval-FULL_ACCESS").assertIsSelected()
+                choose("bot-workspace-READ_ONLY")
+                compose.onNodeWithText("保存").performClick()
+                compose.waitUntil(5_000) { bots.state.value.space?.room(room.id)?.canEdit == false }
+                check(stored().room(room.id).memberApprovals.isEmpty())
+            }
+        } finally {
+            update {
+                if (bots.state.value.space?.rooms?.any { it.id == room.id } == true) bots.deleteRoom(env, room.id)
+                if (bots.state.value.space?.profiles?.any { it.id == p.id } == true) bots.deleteProfile(env, p.id)
+            }
+        }
+    }
+
     @Suppress("UNCHECKED_CAST")
     @Test fun assignedCodexTitleSurvivesFirstTurnWithoutSampling() = runBlocking {
         val owner = app
@@ -514,7 +607,10 @@ class BotRoomAcceptanceTest {
         val rpc = withContext(Dispatchers.Main) { ProtocolFixture(owner, ready = true) }
         try {
             val turn = async(Dispatchers.Main) {
-                val created = repo.codex.create(DEFAULT_WORKSPACE, CreateOptions(model = "gpt-5.4", providerId = ""))
+                val options = BotStep("review", "校对", RoleRouteConfig("codex", "", "gpt-5.4"),
+                    approval = BotApproval.FULL_ACCESS).options(BotWorkspacePolicy.DIRECT_WORKSPACE)
+                val created = repo.codex.create(DEFAULT_WORKSPACE, options)
+                check(host.matchesBotPolicy(created, options))
                 check(created == key)
                 host.title(key, title)
                 repo.codex.send(key, "只校对本句")
@@ -523,9 +619,16 @@ class BotRoomAcceptanceTest {
             rpc.complete(rpc.sent("model/list").single(), jsonOf("data" to org.json.JSONArray().put(jsonOf("model" to "gpt-5.4"))))
             compose.waitUntil(5_000) { rpc.sent("thread/start").isNotEmpty() }
             val thread = JSONObject().put("id", key.id).put("cwd", DEFAULT_WORKSPACE).put("modelProvider", "openai")
-            rpc.complete(rpc.sent("thread/start").single(), JSONObject().put("thread", thread))
+            val start = rpc.sent("thread/start").single()
+            check(start.getJSONObject("params").getString("approvalPolicy") == "never")
+            check(start.getJSONObject("params").getString("sandbox") == "danger-full-access")
+            rpc.complete(start, JSONObject().put("thread", thread))
             compose.waitUntil(5_000) { rpc.sent("turn/start").isNotEmpty() }
-            rpc.complete(rpc.sent("turn/start").single(), JSONObject().put("turn", JSONObject().put("id", "turn")))
+            val turnRequest = rpc.sent("turn/start").single()
+            val params = turnRequest.getJSONObject("params")
+            check(params.getString("approvalPolicy") == "never")
+            check(params.getJSONObject("sandboxPolicy").getString("type") == "dangerFullAccess")
+            rpc.complete(turnRequest, JSONObject().put("turn", JSONObject().put("id", "turn")))
             turn.await()
             inst.waitForIdleSync()
             check(rpc.sent("thread/sample").isEmpty()) { "Assigned title triggered a second model call" }
@@ -744,6 +847,98 @@ class BotRoomAcceptanceTest {
             }
         } finally {
             BotDatabase(app).use { it.save(it.load(env), a); it.save(it.load(b.env), b) }
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    @Test fun boardSheetUpdatesWhileActiveAndInlineRequestDockShowsInRoom() {
+        val owner = app
+        val bots = owner.conversations.bots
+        val rooms = getField(bots, "mutable") as MutableStateFlow<BotState>
+        val reqFlow = getField(owner.conversations, "requestsFlow") as MutableStateFlow<List<PendingRequest>>
+        val previousState = rooms.value
+        val previousReqs = reqFlow.value
+        val env = "fixture-v2-" + UUID.randomUUID()
+        val bot = BotProfile(name = "评审", route = RoleRouteConfig("codex", ""), avatar = BotAvatar(3))
+        val room = BotRoom(title = "深度协作", cwd = "/test", members = listOf(bot.id))
+        val key = ConversationKey(EngineKind.CODEX, "bot-inline-${UUID.randomUUID()}")
+        val step = BotStep(bot.id, bot.name, bot.route, BotPhase.RUNNING, key.id)
+        val round = BotRound(room = room.id, prompt = "核对权限", mode = BotMode.PARALLEL, steps = listOf(step), created = 100L, seq = 1)
+        val sample = BotSpace(env, listOf(bot), listOf(room), listOf(round), knownSessions = setOf(key))
+        val approval = PendingRequest.CommandApproval(
+            engine = EngineKind.CODEX,
+            requestId = "req-inline-1",
+            conversation = key,
+            command = "git status",
+            cwd = "/test",
+            reason = "检查工作区状态",
+        )
+        try {
+            inst.runOnMainSync {
+                rooms.value = BotState(sample)
+                reqFlow.value = listOf(approval)
+            }
+            IsolatedTestDisplay().use { display ->
+                inst.runOnMainSync {
+                    display.activity.setContent {
+                        GaliaisTheme(ThemeConfig.DEFAULT, dark = false) {
+                            CompositionLocalProvider(LocalReducedMotion provides true) {
+                                BotRoomScreen(owner, remember { SnackbarHostState() }, room.id, {}, { error("Unexpected session") })
+                            }
+                        }
+                    }
+                }
+                compose.waitUntil(8_000) {
+                    compose.onAllNodesWithTag("bot-inline-request-dock").fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+                }
+                compose.onNodeWithTag("bot-inline-request-dock").assertIsDisplayed()
+                compose.onNodeWithTag("bot-room-board").performClick()
+                compose.onNodeWithText("房间黑板").assertIsDisplayed()
+                compose.onNodeWithText("新增条目").performClick()
+                compose.onNodeWithTag("bot-board-title").performTextReplacement("接口约束")
+                compose.onNodeWithTag("bot-board-content").performTextReplacement("不可修改外部签名")
+                compose.onNodeWithContentDescription("关闭黑板").assertExists()
+            }
+        } finally {
+            inst.runOnMainSync {
+                rooms.value = previousState
+                reqFlow.value = previousReqs
+            }
+        }
+    }
+
+    @Test fun databaseV2PersistsStructuredBoardThreadsAndKnownSessions() = runBlocking {
+        val env = "fixture-v2-db-" + UUID.randomUUID()
+        val empty = BotSpace(env)
+        val bot = BotProfile(
+            name = "架构师",
+            route = RoleRouteConfig("codex", ""),
+            avatar = BotAvatar(5),
+            policy = BotProfilePolicy(BotContextStrategy.PERSISTENT_THREAD, BotOutputStyle.STRUCTURED),
+            projectMemories = mapOf("/repo" to "遵循单库事务"),
+        )
+        val key = ConversationKey(EngineKind.CODEX, "sess-v2-1")
+        val room = BotRoom(
+            title = "架构评审",
+            cwd = "/repo",
+            members = listOf(bot.id),
+            workspacePolicy = BotWorkspacePolicy.ISOLATED_WORKTREE,
+            allowEdits = true,
+            board = listOf(BotBoardItem(kind = BotBoardKind.DECISION, title = "分表存储", content = "按实体建表")),
+            memberThreads = mapOf(bot.id to BotThreadBinding("codex", key.id, "/repo", "", null, 1, 50L)),
+            memberJoinSeq = mapOf(bot.id to 0),
+            topicResetSeq = 0,
+        )
+        val space = empty.withProfile(bot).withRoom(room).copy(knownSessions = setOf(key))
+        try {
+            BotDatabase(app).use { it.save(empty, space) }
+            BotDatabase(app).use {
+                val loaded = it.load(env)
+                check(loaded == space) { "SQLite v2 round-trip mismatch" }
+                check(key in loaded.allTrackedBotSessions())
+            }
+        } finally {
+            BotDatabase(app).use { it.save(it.load(env), empty) }
         }
     }
 }

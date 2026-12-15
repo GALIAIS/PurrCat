@@ -80,6 +80,8 @@ class CliUpdateRepository(private val repo: ConversationRepository) {
         notify = repo::notify,
     )
     internal val reloads = queue.statuses
+    private val notices = AgentReloadNotices()
+    private var connectionEpoch = 0L
     private val revisions = MutableStateFlow<Map<Pair<String, String?>, AgentRevisionState>>(emptyMap())
     internal val changes = revisions.asStateFlow()
 
@@ -192,33 +194,32 @@ class CliUpdateRepository(private val repo: ConversationRepository) {
     internal fun forgetProfile(id: String) {
         check(reloads.value[id]?.phase != ReloadPhase.Running) { "分身正在重载，请稍后再删除" }
         queue.cancel(id)
+        notices.forget(id)
         revisions.update { old -> old.filterKeys { it.first != id } }
     }
 
     private suspend fun revision(id: String, cwd: String?): AgentRevision {
         val value = runtime.hubRequest("agentConfig/revision", jsonOf("agentId" to id, "cwd" to cwd), timeoutMs = 10_000)
-        return AgentRevision(
-            value.getString("startup"), value.getString("skills"), value.getString("mcp"),
-            value.optBoolean("newerConfig"), value.optBoolean("newerSkills"), value.arr("servers").strings().toSet(),
-        )
+        return AgentRevision.fromJson(value)
     }
 
     internal suspend fun observeConfiguration(id: String, cwd: String?) {
         if (!runtime.isServiceReady || !runtime.hubAvailable || reloads.value[id]?.pending == true) return
         val key = id to cwd
+        val epoch = connectionEpoch
         val previous = revisions.value[key]
         val value = try { revision(id, cwd) }
         catch (cancel: CancellationException) { throw cancel }
         catch (_: Exception) { return }
-        if (runtime.isServiceReady && reloads.value[id]?.pending != true && revisions.value[key] === previous &&
+        if (epoch == connectionEpoch && runtime.isServiceReady && reloads.value[id]?.pending != true && revisions.value[key] === previous &&
             AgentCatalog.find(id) != null) {
-            rememberRevision(key, previous?.observed(value) ?: AgentRevisionState.initial(value))
+            rememberRevision(key, notices.observe(key, value, previous))
         }
     }
 
-    private fun rememberRevision(key: Pair<String, String?>, value: AgentRevisionState) {
+    private fun rememberRevision(key: Pair<String, String?>, value: AgentRevisionState, refreshInstance: Boolean = false) {
         revisions.update { old ->
-            val retained = old - key
+            val retained = if (refreshInstance) old.filterKeys { it.first != key.first } else old - key
             (if (retained.size >= 64) retained - retained.keys.first() else retained) + (key to value)
         }
     }
@@ -226,7 +227,8 @@ class CliUpdateRepository(private val repo: ConversationRepository) {
     internal fun dismissHint(id: String, cwd: String?) {
         val key = id to cwd
         val previous = revisions.value[key] ?: return
-        rememberRevision(key, previous.copy(hint = ReloadHint(false, false)))
+        notices.dismiss(key, previous.revision)
+        rememberRevision(key, previous.copy(hint = ReloadHint(false, false)), refreshInstance = previous.revision.global != null)
     }
 
     private suspend fun performReload(request: ReloadRequest): String? {
@@ -269,15 +271,19 @@ class CliUpdateRepository(private val repo: ConversationRepository) {
         } catch (error: Exception) {
             throw ReloadVerificationFailure("$message · 核对失败，${error.message ?: "请重试"}")
         }
-        val observed = revisions.value[target]?.observed(before) ?: AgentRevisionState.initial(before)
+        val restart = request.action == ReloadAction.Restart
+        if (!restart && before.generation != after.generation) {
+            rememberRevision(target, notices.observe(target, after, null), refreshInstance = true)
+            throw ReloadVerificationFailure("重载期间 Agent 已重启，请重新核对")
+        }
+        val observed = notices.observe(target, before, revisions.value[target])
         if (!before.sameFiles(after)) {
             rememberRevision(target, observed.observed(after))
             throw ReloadVerificationFailure("$message · 配置再次变化，请重试")
         }
-        if (request.action == ReloadAction.Restart) {
-            revisions.update { old -> old.filterKeys { it.first != id } }
-        }
-        rememberRevision(target, observed.applied(request.action))
+        if (restart) notices.forget(id) else notices.toolsApplied(target, after)
+        rememberRevision(target, observed.applied(request.action).copy(revision = after),
+            refreshInstance = restart || after.global != null)
         return "${kind.label} · $message"
     }
 
@@ -328,6 +334,7 @@ class CliUpdateRepository(private val repo: ConversationRepository) {
         } finally { restartingFlow.value = false }
     }
     fun disconnected() {
+        connectionEpoch++
         queue.clear()
         revisions.value = emptyMap()
         statesFlow.value = emptyMap()

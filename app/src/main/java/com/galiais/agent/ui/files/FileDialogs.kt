@@ -520,19 +520,19 @@ fun FileBookmarksAndTrashSheet(
                 }
             }
         }
-    }
-    if (confirmEmptyTrash) {
-        GaliaisConfirmDialog(
-            title = "永久清空回收站？",
-            message = "将永久删除回收站中的 ${trash.size} 项，操作无法撤销。",
-            confirmText = "永久清空",
-            danger = true,
-            onConfirm = {
-                confirmEmptyTrash = false
-                scope.launch { fm.emptyTrash(); app.conversations.notify("已清空回收站") }
-            },
-            onDismiss = { confirmEmptyTrash = false },
-        )
+        if (confirmEmptyTrash) {
+            GaliaisConfirmDialog(
+                title = "永久清空回收站？",
+                message = "将永久删除回收站中的 ${trash.size} 项，操作无法撤销。",
+                confirmText = "永久清空",
+                danger = true,
+                onConfirm = {
+                    confirmEmptyTrash = false
+                    scope.launch { fm.emptyTrash(); app.conversations.notify("已清空回收站") }
+                },
+                onDismiss = { confirmEmptyTrash = false },
+            )
+        }
     }
 }
 
@@ -813,29 +813,6 @@ fun ExportFileSheet(
                     },
                 )
             }
-        }
-    }
-}
-
-/** 7. 外部上传方式选择弹窗（多文件、整文件夹、ZIP 解压导入、挂载外部 SAF 目录）。 */
-@Composable
-fun UploadOptionsSheet(
-    targetDir: String,
-    onPickMultiFiles: () -> Unit,
-    onPickZipExtract: () -> Unit,
-    onPickFolderTree: () -> Unit,
-    onMountSafTree: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    GaliaisSheet(onDismissRequest = onDismiss) {
-        Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 18.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("从外部上传到当前目录", style = SolTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = G.ink)
-            Text("保存到 $targetDir", style = SolTextRole.CodeCaption.style(), color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            PrimaryPillButton("上传文件", modifier = Modifier.fillMaxWidth(), onClick = { onDismiss(); onPickMultiFiles() })
-            SecondaryPillButton("上传文件夹并保留目录结构", modifier = Modifier.fillMaxWidth(), onClick = { onDismiss(); onPickFolderTree() })
-            SecondaryPillButton("选择 ZIP 并自动解压导入", modifier = Modifier.fillMaxWidth(), onClick = { onDismiss(); onPickZipExtract() })
-            Hairline()
-            SecondaryPillButton("将手机文件夹添加到书签", modifier = Modifier.fillMaxWidth(), onClick = { onDismiss(); onMountSafTree() })
         }
     }
 }

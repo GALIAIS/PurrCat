@@ -14,10 +14,17 @@ script_dir=$(cd "$(dirname "$0")" && pwd)
 local_dir="/data/local"
 host_dir="$local_dir/galiais-keepalive"
 base="${GALIAIS_APP_FILES:-$(dirname "$script_dir")}"
-case "$base" in
-    /data/user/*/com.galiais.agent/files|/data/data/com.galiais.agent/files) ;;
-    *) base=/data/user/0/com.galiais.agent/files ;;
-esac
+if [ "${GALIAIS_KEEPALIVE_LIB_ONLY:-0}" != "1" ]; then
+    . "$script_dir/host-identity.sh"
+    host_dir="$host_dir$host_suffix"
+    if [ -n "$host_suffix" ]; then
+        case "${1:-}" in
+            --migrate-boot-entries) exit 0 ;;
+            --install-*|--remove-*|--apply-system-policy|--disable-system-hardening)
+                echo '此安装不支持修改全局保活策略' >&2; exit 126 ;;
+        esac
+    fi
+fi
 root="$base/linux"
 mux_dir="$root/home/agent/.galiais/mux"
 fifo_path="$mux_dir/guard.ctl"
@@ -45,7 +52,7 @@ sys_mod_update_dir="$modules_update_dir/galiais_systemize"
 sys_wl_mounted="/system/etc/sysconfig/galiais-whitelist.xml"
 wake_lock_file="/sys/power/wake_lock"
 wake_unlock_file="/sys/power/wake_unlock"
-wlock_name="galiais_chroot_turn"
+wlock_name="galiais_chroot_turn${host_suffix:-}"
 
 app_uid=$(stat -c %u "$base" 2>/dev/null || echo 0)
 case "$app_uid" in ''|*[!0-9]*) app_uid=0 ;; esac
@@ -53,10 +60,7 @@ user_id=$((app_uid / 100000))
 
 # 防变砖硬边界：严禁触碰任何只读系统分区或挂载 OverlayFS 模块，所有状态仅限应用沙盒目录与 /data/adb/service.d 单文件脚本
 verify_zero_brick_invariants() {
-    case "$base" in
-        /data/user/*/com.galiais.agent/files|/data/data/com.galiais.agent/files) return 0 ;;
-        *) echo '{"ok":false,"error":"安全拦截：仅允许在应用私有目录内写入保活状态"}' >&2; exit 1 ;;
-    esac
+    host_identity || exit 126
 }
 
 # 低内存安全水位保护：当整机 MemAvailable < 350MB 时自动将工作进程 OOM 保护从 -500 放宽至 -100，绝不与 system_server 争抢保命内存
@@ -278,7 +282,7 @@ is_pid_running_same_instance() {
     [ ! -d "/proc/$_ipr_pid" ] && kill -0 "$_ipr_pid" 2>/dev/null
 }
 
-# 严格判定命令行是否为本脚本的 --guard-loop 实例（按独立参数词匹配，拒绝松散子串误命中）
+# 严格判定命令行是否为本安装实例的 --guard-loop（按独立参数词匹配，拒绝跨包/跨用户误命中）
 is_guard_cmdline() {
     _igc_cmd="$1"
     [ -n "$_igc_cmd" ] || return 1
@@ -289,7 +293,12 @@ is_guard_cmdline() {
     IFS=' '
     for _igc_tok in $_igc_cmd; do
         case "$_igc_tok" in
-            */chroot-keepalive.sh|chroot-keepalive.sh) _igc_has_script=1 ;;
+            "$host_dir/chroot-keepalive.sh"|"$script_dir/chroot-keepalive.sh")
+                _igc_has_script=1
+                ;;
+            "/data/user/0/$PKG/files/vm-runtime/chroot-keepalive.sh"|"/data/data/$PKG/files/vm-runtime/chroot-keepalive.sh")
+                [ -z "${host_suffix:-}" ] && _igc_has_script=1
+                ;;
             --guard-loop) _igc_has_flag=1 ;;
         esac
     done
@@ -445,11 +454,18 @@ is_our_runtime_pid() {
     esac
 }
 
+is_own_app_proc() {
+    [ -d "/proc/$1" ] || return 1
+    case "${app_uid:-0}" in ''|*[!0-9]*) return 0 ;; esac
+    [ "${app_uid:-0}" -lt 10000 ] && return 0
+    [ "$(stat -c %u "/proc/$1" 2>/dev/null || echo 0)" = "$app_uid" ]
+}
+
 find_android_app_pid() {
     _pids=$(pidof "$PKG" 2>/dev/null || true)
     for _p in $_pids; do
         case "$_p" in ''|*[!0-9]*) continue ;; esac
-        if [ "$_p" -gt 1 ] && [ -d "/proc/$_p" ]; then
+        if [ "$_p" -gt 1 ] && is_own_app_proc "$_p"; then
             printf '%s' "$_p"
             return 0
         fi
@@ -468,7 +484,7 @@ find_android_app_pid() {
                         case "$_rest" in
                             *[!" "]*) continue ;;
                         esac
-                        if [ -d "/proc/$_p" ]; then
+                        if is_own_app_proc "$_p"; then
                             printf '%s' "$_p"
                             break
                         fi
@@ -1144,7 +1160,7 @@ stop_guard_process_only() {
                     _is_guard=1
                 else
                     case "$_args" in
-                        *com.galiais.agent/files/vm-runtime*|*chroot-keepalive*)
+                        *"$host_dir"*|*"$base/vm-runtime"*|*"$PKG/files/vm-runtime"*|*chroot-keepalive*)
                             _full_cmd=$(read_proc_cmdline "$_p" || true)
                             is_guard_cmdline "$_full_cmd" && _is_guard=1
                             ;;
@@ -1554,7 +1570,7 @@ verify_host_entries() {
         echo "脚本执行目录异常 · $script_dir != $host_dir" >&2
         return 1
     fi
-    for entry in "$host_dir/chroot-keepalive.sh" "$host_dir/run-linux.sh"; do
+    for entry in "$host_dir/host-identity.sh" "$host_dir/chroot-keepalive.sh" "$host_dir/run-linux.sh"; do
         if [ ! -f "$entry" ] || [ -L "$entry" ]; then
             echo "宿主脚本缺失或为符号链接：$entry" >&2
             return 1

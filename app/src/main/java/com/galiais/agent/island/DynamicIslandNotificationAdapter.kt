@@ -1,5 +1,7 @@
 package com.galiais.agent.island
 
+import com.galiais.sol.SolTokens as Tokens
+
 import com.galiais.agent.BuildConfig.APP_NAME
 import android.app.Notification
 import android.app.NotificationChannel
@@ -45,13 +47,13 @@ internal object DynamicIslandNotificationAdapter {
     const val ACTION_INTERRUPT_CONV = "com.galiais.agent.INTERRUPT_CONV"
     const val ACTION_DISMISS_ISLAND = "com.galiais.agent.DISMISS_ISLAND"
 
-    private const val COLOR_ACCENT_CLAUDE = 0xFFD97757.toInt()
-    private const val COLOR_ACCENT_CODEX = 0xFF4F7CFF.toInt()
-    private const val COLOR_ACCENT_BLUE = 0xFF38BDF8.toInt()
-    private const val COLOR_ACCENT_AMBER = 0xFFF59E0B.toInt()
-    private const val COLOR_ACCENT_GREEN = 0xFF10B981.toInt()
-    private const val COLOR_ACCENT_RED = 0xFFF43F5E.toInt()
-    private const val COLOR_TRACK_MUTED = 0xFF454A54.toInt()
+    private const val COLOR_ACCENT_CLAUDE = Tokens.ISLAND_CLAUDE
+    private const val COLOR_ACCENT_CODEX = Tokens.ISLAND_CODEX
+    private const val COLOR_ACCENT_BLUE = Tokens.ISLAND_BLUE
+    private const val COLOR_ACCENT_AMBER = Tokens.ISLAND_WARNING
+    private const val COLOR_ACCENT_GREEN = Tokens.ISLAND_SUCCESS
+    private const val COLOR_ACCENT_RED = Tokens.ISLAND_RED
+    private const val COLOR_TRACK_MUTED = Tokens.ISLAND_TRACK
 
     internal data class NativeCardCopy(
         val title: String,
@@ -374,8 +376,8 @@ internal object DynamicIslandNotificationAdapter {
                     fun decisionIntent(decision: String): Intent =
                         Intent(context, VmRuntimeActionReceiver::class.java)
                             .setAction(decision)
-                            .setData(android.net.Uri.Builder().scheme("galiais-approval")
-                                .appendPath(action.engineId).appendPath(conversation.id).appendPath(action.requestId).build())
+                            .setData(android.net.Uri.fromParts("galiais-approval", action.surfaceId, null))
+                            .putExtra(VmRuntimeService.EXTRA_APPROVAL_INSTANCE, action.surfaceId)
                             .putExtra(VmRuntimeService.EXTRA_ENGINE, action.engineId)
                             .putExtra(VmRuntimeService.EXTRA_CONVERSATION_ID, conversation.id)
                             .putExtra(VmRuntimeService.EXTRA_REQ_ID, action.requestId)
@@ -428,16 +430,16 @@ internal object DynamicIslandNotificationAdapter {
         val (drawableRes, tileBg, fullBleed) = when {
             yarn -> Triple(
                 yarnBadge(state.conversationKey?.engine?.baseEngineId) ?: R.drawable.sol_yarn_mark,
-                0xFFF9F1E8.toInt(),
+                Tokens.ISLAND_YARN_BG,
                 false,
             )
-            "claude" in engine -> Triple(R.drawable.agent_claude, 0xFFF6F0E8.toInt(), false)
-            "codex" in engine -> Triple(R.drawable.agent_codex, 0xFFEEF3FF.toInt(), false)
-            "antigravity" in engine -> Triple(R.drawable.agent_antigravity, 0xFFF2F5FA.toInt(), false)
-            "gemini" in engine -> Triple(R.drawable.agent_gemini, 0xFF1A1E2E.toInt(), true)
-            "qwen" in engine -> Triple(R.drawable.agent_qwen, 0xFFEFF3FF.toInt(), false)
-            "aider" in engine -> Triple(R.drawable.agent_aider, 0xFFF4F6F8.toInt(), false)
-            else -> Triple(R.drawable.ic_galiais_brand, 0xFFFAF9F5.toInt(), true)
+            "claude" in engine -> Triple(R.drawable.agent_claude, Tokens.ISLAND_CLAUDE_BG, false)
+            "codex" in engine -> Triple(R.drawable.agent_codex, Tokens.ISLAND_CODEX_BG, false)
+            "antigravity" in engine -> Triple(R.drawable.agent_antigravity, Tokens.ISLAND_ANTIGRAVITY_BG, false)
+            "gemini" in engine -> Triple(R.drawable.agent_gemini, Tokens.ISLAND_GEMINI_BG, true)
+            "qwen" in engine -> Triple(R.drawable.agent_qwen, Tokens.ISLAND_QWEN_BG, false)
+            "aider" in engine -> Triple(R.drawable.agent_aider, Tokens.ISLAND_AIDER_BG, false)
+            else -> Triple(R.drawable.ic_galiais_brand, Tokens.ISLAND_BRAND_BG, true)
         }
         val cacheKey = "$drawableRes:$tileBg:$fullBleed:$preRounded"
         brandIconCache[cacheKey]?.let { return@runCatching it }

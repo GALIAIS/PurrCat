@@ -485,10 +485,12 @@ fun QrScannerDialog(
         }
     }
 
+    val dialogOrder = remember { nextModalLayerOrder() }
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnClickOutside = false),
     ) {
+        InWindowModalHost(layerOrder = dialogOrder) {
         SyncFullscreenDialogWindow(DarkOverlayTokens.backdrop)
         Box(
             modifier = Modifier
@@ -656,6 +658,7 @@ fun QrScannerDialog(
                     )
                 }
             }
+        }
         }
     }
 }

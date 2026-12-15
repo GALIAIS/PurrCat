@@ -29,6 +29,25 @@ import com.galiais.agent.engine.LinuxDistroCatalog
 import com.galiais.agent.engine.LinuxDistroOpsConfig
 import com.galiais.agent.engine.LinuxEnvOps
 import com.galiais.agent.engine.LinuxEnvConfig
+import com.galiais.agent.engine.LinuxEnvRuntimeState
+import com.galiais.agent.engine.LinuxEnvStats
+import com.galiais.agent.engine.LinuxFileLinks
+import com.galiais.agent.engine.storageKey
+import com.galiais.agent.engine.LinuxDiskUsage
+import com.galiais.agent.engine.LinuxInstallation
+import com.galiais.agent.ui.cacheRatio
+import com.galiais.agent.ui.searchSettingsDestinations
+import com.galiais.agent.ui.statusLabel
+import com.galiais.agent.ui.storageLabel
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.withTimeout
 import com.galiais.agent.engine.LinuxNetworkConfig
 import com.galiais.agent.engine.LinuxRuntimeTuning
 import com.galiais.agent.engine.RUNTIME_MODE_PROOT
@@ -45,6 +64,133 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AgentProfileAndLinuxEnvTest {
+    @Test
+    fun linuxManagementPreservesAliasesAndCustomEnvironmentNames() {
+        for (query in listOf("Linux 管理", "Linux管理", "多 Linux 环境", "多linux环境", "切换发行版", "多发行版管理")) {
+            val match = searchSettingsDestinations(query).single { it.route == "settings/linux-envs" }
+            assertEquals("Linux 管理", match.title)
+        }
+        val old = LinuxEnvConfig.defaultPrimary().copy(name = "默认主环境", isDefault = false)
+        val other = old.copy(id = "lxother", distroLabel = "Debian", isDefault = true)
+        val normalized = normalizeEnvironments(listOf(old, other), RUNTIME_MODE_PROOT)
+        val settings = SettingsState(linuxEnvs = normalized)
+        assertEquals("主环境", settings.requireLinuxEnv(DEFAULT_LINUX_ENV_ID).name)
+        assertEquals(other, settings.defaultLinuxEnv())
+        assertEquals("工作机", normalizeEnvironments(listOf(old.copy(name = "工作机")), RUNTIME_MODE_ROOT).first().name)
+    }
+
+    @Test
+    fun linuxStatsCountRealHardLinksOnce() {
+        val dir = java.nio.file.Files.createTempDirectory("linux-links")
+        try {
+            val first = java.nio.file.Files.write(dir.resolve("one"), byteArrayOf(1, 2))
+            val second = java.nio.file.Files.createLink(dir.resolve("two"), first)
+            val links = LinuxFileLinks()
+            val total = listOf(first, second).sumOf { file ->
+                val attrs = java.nio.file.Files.readAttributes(file, "unix:ino,nlink,size")
+                if (links.first(attrs["ino"] as Long, (attrs["nlink"] as Number).toLong())) attrs["size"] as Long else 0L
+            }
+            assertEquals(2L, total)
+        } finally { dir.toFile().deleteRecursively() }
+    }
+
+    @Test
+    fun linuxStateSeparatesPendingMissingAndPartialStorage() {
+        val state = LinuxEnvRuntimeState("lxabc")
+        assertEquals("检查中", state.statusLabel())
+        assertEquals("", state.storageLabel())
+        assertEquals("未安装", state.copy(checked = true).statusLabel())
+        assertEquals("已停止", state.copy(checked = true, installed = true).statusLabel())
+        assertEquals("读取失败", state.copy(storageError = "失败").statusLabel())
+        assertEquals("正在统计", state.copy(measuring = true).storageLabel())
+        val measured = state.copy(measuredAt = 1, diskBytes = 10240, workspaceBytes = 2048, cacheBytes = 5120)
+        assertEquals(0.5f, measured.cacheRatio(), 0.0001f)
+        assertEquals("至少 10 KB · 更新中", measured.copy(partial = true, measuring = true).storageLabel())
+        assertEquals("10 KB · 上次统计", measured.copy(storageError = "失败").storageLabel())
+    }
+
+    @Test
+    fun linuxStatsCoalesceRequestsAndExpireOnlyMatchingStorage() = runBlocking {
+        var env = LinuxEnvConfig(id = "lxdemo", name = "demo")
+        var time = 100L
+        var marker = 1L
+        val count = AtomicInteger()
+        val states = MutableStateFlow<Map<String, LinuxEnvRuntimeState>>(emptyMap())
+        val stats = LinuxEnvStats(this, states, { listOf(env) }, { time },
+            { LinuxInstallation(1, 1, marker, emptySet()) },
+            { _, _, _ -> LinuxDiskUsage(count.incrementAndGet().toLong(), 0, 0) })
+        val parent = coroutineContext.job
+        suspend fun verify(expected: Int, force: Boolean = false) {
+            repeat(5) { stats.refresh(env.id, force) }
+            while (true) {
+                val tasks = parent.children.toList()
+                if (tasks.isEmpty()) break
+                withTimeout(5000) { tasks.joinAll() }
+            }
+            assertEquals(expected, count.get())
+            assertEquals(expected.toLong(), states.value.getValue(env.id).diskBytes)
+        }
+        verify(1)
+        env = env.copy(name = "renamed")
+        time += 59_999L
+        verify(1)
+        time++
+        verify(2)
+        verify(3, force = true)
+        marker++
+        verify(4)
+        env = env.copy(tuning = env.tuning.copy(defaultUser = "builder"))
+        verify(5)
+        env = env.copy(mounts = listOf(LinuxBindMount(hostPath = "/sdcard/a", guestPath = "/mnt/a")))
+        verify(6)
+        env = env.copy(backend = if (env.backend == RUNTIME_MODE_ROOT) RUNTIME_MODE_PROOT else RUNTIME_MODE_ROOT)
+        verify(7)
+    }
+
+    @Test
+    fun linuxStatsBoundConcurrencyAndDiscardDeletedResults() = runBlocking {
+        val envs = (1..5).map { LinuxEnvConfig(id = "lxdemo$it", name = "test$it") }
+        var current = envs
+        val states = MutableStateFlow<Map<String, LinuxEnvRuntimeState>>(emptyMap())
+        val active = AtomicInteger()
+        val peak = AtomicInteger()
+        val started = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val calls = AtomicInteger()
+        val stats = LinuxEnvStats(this, states, { current }, { 1L },
+            { env ->
+                if (env == envs.last()) error("probe")
+                LinuxInstallation(1, 2, 3, emptySet())
+            },
+            { env, _, checkpoint ->
+                val running = active.incrementAndGet()
+                peak.updateAndGet { maxOf(it, running) }
+                calls.incrementAndGet()
+                if (running == 2) started.complete(Unit)
+                try {
+                    check(release.await(5, TimeUnit.SECONDS))
+                    checkpoint()
+                    if (env == envs[3]) error("scan")
+                    LinuxDiskUsage(40, 10, 0)
+                } finally { active.decrementAndGet() }
+            })
+        stats.refresh()
+        try {
+            withTimeout(5000) { started.await() }
+            assertEquals(4, states.value.values.count { it.installed && it.measuring })
+            assertEquals("读取失败", states.value.getValue(envs.last().id).statusLabel())
+            stats.refresh(envs[1].id, force = true)
+            current = envs.drop(1)
+            stats.prune(current.map { it.storageKey() })
+        } finally { release.countDown() }
+        withTimeout(5000) { states.first { it.values.none { state -> state.measuring } } }
+        assertEquals(2, peak.get())
+        assertEquals(4, calls.get())
+        assertFalse(states.value.containsKey(envs.first().id))
+        assertEquals(40L, states.value.getValue(envs[1].id).diskBytes)
+        assertTrue(states.value.getValue(envs[3].id).storageError.isNotBlank())
+    }
+
 
     @Test
     fun legacyDataReadsUseCurrentIdentifiersOnExport() {

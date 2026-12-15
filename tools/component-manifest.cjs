@@ -39,7 +39,7 @@ function readManifest(file) {
       !filename.test(data.plan.archive) || !/^[a-f0-9]{64}$/.test(data.plan?.sha256)) throw new Error('Invalid official Plan component');
   if (!Array.isArray(data.runtimeFiles) || !data.runtimeFiles.length || new Set(data.runtimeFiles).size !== data.runtimeFiles.length ||
       data.runtimeFiles.some(name => typeof name !== 'string' || !filename.test(name))) throw new Error('Invalid runtime file list');
-  if (!Array.isArray(data.terminal) || data.terminal.length !== 4 || data.terminal.some(pkg =>
+  if (!Array.isArray(data.terminal) || data.terminal.length < 2 || data.terminal.length > 4 || data.terminal.some(pkg =>
     typeof pkg.name !== 'string' || !version.test(pkg.version) || !filename.test(pkg.archive) || !/^[A-Za-z0-9+/]{86}==$/.test(pkg.sha512) ||
     !pkg.files || Object.values(pkg.files).some(name => !filename.test(name)))) throw new Error('Invalid terminal component list');
   if (!data.native || Object.keys(data.native).sort().join(',') !== 'arm64-v8a,x86_64') throw new Error('Invalid runtime architectures');

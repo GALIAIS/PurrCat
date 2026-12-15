@@ -3,10 +3,7 @@
 set -eu
 script_dir=$(cd "$(dirname "$0")" && pwd)
 base=$(dirname "$script_dir")
-case "$base" in
-    /data/user/*/com.galiais.agent/files|/data/data/com.galiais.agent/files) ;;
-    *) base=/data/user/0/com.galiais.agent/files ;;
-esac
+. "$script_dir/host-identity.sh"
 root="$base/linux"
 source="$base/vm-runtime"
 test "$(id -u)" = 0

@@ -66,7 +66,7 @@ fun CreateAgentCloneDialog(
 
     GaliaisSheetScaffold(
         title = if (suiteMode) "创建分身套装" else "新建克隆分身",
-        subtitle = "独立隔离配置与会话，不影响默认基础层",
+        subtitle = "分身使用独立配置和会话",
         onDismiss = { if (!busy) onDismiss() },
         footer = {
             SecondaryPillButton("取消", enabled = !busy, onClick = onDismiss)
@@ -165,7 +165,7 @@ fun CreateAgentCloneDialog(
         )
 
         if (settings.linuxEnvs.size > 1) {
-            ModelOptionGroup("默认绑定 Linux 环境", GaliaisIcons.Terminal) {
+            ModelOptionGroup("默认 Linux 环境", GaliaisIcons.Terminal) {
                 SolChoiceGrid(settings.linuxEnvs.map { it.id to it.name }, isSelected = { it == targetLinuxEnvId }, enabled = !busy) {
                     targetLinuxEnvId = it
                 }
@@ -374,7 +374,7 @@ fun AgentProfileEditorDialog(
                         GaliaisTextField(value = groupName, onValueChange = { groupName = it }, label = { Text("分组名称") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.fillMaxWidth())
                         GaliaisTextField(value = description, onValueChange = { description = it }, label = { Text("备注") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.fillMaxWidth())
                         if (settings.linuxEnvs.size > 1) {
-                            ModelOptionGroup("绑定 Linux 环境", GaliaisIcons.Terminal) {
+                            ModelOptionGroup("默认 Linux 环境", GaliaisIcons.Terminal) {
                                 SolChoiceGrid(settings.linuxEnvs.map { it.id to it.name }, isSelected = { it == defaultLinuxEnvId }) {
                                     defaultLinuxEnvId = it
                                 }

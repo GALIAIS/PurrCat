@@ -1175,11 +1175,18 @@ description: PurrCat Host 插件开发与升级指南。适用于创建、修改
 
 ## 2. 安全边界与隔离执行层
 - 标记为 \`kind: "core"\` 核心服务严格锁定，严禁覆写或停用。
-- 推荐为含复杂计算或不受信任逻辑的插件在 Manifest 中设置 \`"executionTier": "worker-isolated"\`，运行于独立 \`worker_threads\`，超时时由宿主终止工作线程。
-- 禁止在插件代码中使用 \`child_process\`、\`eval\`、\`new Function\`、越界路径访问。
+- 优先使用 process-isolated。受限进程依赖 Linux 系统调用过滤，不支持时拒绝启动。只加载插件目录内的 .js 和 .mjs 相对模块，源码总计最多 2 MiB。不支持 npm、原生模块和直接文件或网络访问。
+- worker-isolated 隔离 JavaScript 线程，trusted-in-process 在宿主主线程执行。两者都共享系统权限，仅用于可信代码。
+- 在插件市场核对来源和公钥指纹，签名覆盖清单和源文件。自动更新由用户逐个开启，禁止跳过预检、扩展授权或覆盖本地修改。
+- 禁止在插件代码中使用 child_process、eval、new Function 或越界访问。workspace.read 和 workspace.write 只允许在工作区内操作，文件不能有硬链接。
 
-## 3. 20 项宿主能力与常用 SDK 接口
-- 全部能力：\`host.info\`、\`log\`、\`lifecycle\`、\`storage.local\`、\`settings.schema\`、\`commands\`、\`rpc\`、\`events.observe\`、\`ui.panel\`、\`ui.composerAction\`、\`ui.sdui\`、\`ui.slot\`、\`hooks.prompt\`、\`services.provide\`、\`services.consume\`、\`workspace.read\`、\`workspace.write\`、\`agent.driver\`、\`provider.translator\`、\`deps.npm\`。
+## 3. 宿主能力与常用 SDK 接口
+- 用 galiais_plugin_list 查看宿主能力和实际授权。galiais_plugin_scaffold 的 template 支持 basic、sdui、hook、translator、flow、bot。通过 executionTier 指定运行方式。
+- 读取源码后，将 generationId 作为 expectedGenerationId 传给更新或回滚请求。运行方式、权限或服务连接变更时，应从插件中心重新导入并确认。
+- 用 galiais_plugin_metrics 查看激活时间、调用耗时、错误和可用服务。命令行可用 galiais plugin metrics。
+- 声明 bridge.provide 和 bridgeClients 后用 ctx.bridge.provide(name, handler) 提供服务。调用方需要 bridge.call 和 bridgeTargets，调用 ctx.bridge.call(pluginId, name, data)。回调接收 data 和含 callerId 的对象。单次 JSON 限 64 KB，超时为 5 秒。
+- events.publish 允许 ctx.events.publish(topic, data)。订阅方使用 events.observe 和 ctx.events.observe("plugin:插件ID:主题", handler)。flows 数组中每条规则包含 when 和 steps。步骤填写 pluginId 和 name，前一步输出作为下一步输入。
+- bot.observe 配合 events.observe 接收 bot.started、bot.completed、bot.failed，只含阶段、引擎、模式和轮次。参与 Bot 对话的驱动仅使用受限进程，同时申请 agent.driver 与 bot.driver，不可申请其他业务权限。用户在 Bot 编辑器选择驱动，源码、版本或权限变化后须重新选择。
 - **原生 Compose SDUI**
   - \`ctx.ui.registerSurface({id, title, description, render: async ({cwd, params}) => ({title, subtitle, nodes: [...]})})\`
   - 节点类型：\`column | row | flow | card | section | divider | spacer | text | badge | metric | progress | kv | code | list | button | toggle | input\`
