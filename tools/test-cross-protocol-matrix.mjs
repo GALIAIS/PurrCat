@@ -1018,7 +1018,13 @@ try {
 
   console.log("ALL_CROSS_PROTOCOL_MATRIX_TESTS_PASSED");
 } finally {
+  const exited = new Promise(resolve => {
+    if (child.exitCode !== null || child.signalCode !== null) return resolve();
+    const timer = setTimeout(resolve, 2000);
+    child.once("exit", () => { clearTimeout(timer); resolve(); });
+  });
   child.kill();
   await new Promise(resolve => server.close(resolve));
-  fs.rmSync(homeDir, {recursive: true, force: true});
+  await exited;
+  fs.rmSync(homeDir, {recursive: true, force: true, maxRetries: 5, retryDelay: 50});
 }
