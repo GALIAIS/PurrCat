@@ -139,9 +139,45 @@ export async function setBuiltinMcpMode(mode) {
   return {mode: normalized, ...stats};
 }
 
+function canonicalTargetId(agentId) {
+  const id = String(agentId || "").trim().toLowerCase();
+  return id === "opencode" ? "opencode2" : id;
+}
+
 function matchesTarget(targets, agentId) {
   if (!Array.isArray(targets) || targets.length === 0) return true;
-  return targets.includes("all") || targets.includes(agentId);
+  const id = canonicalTargetId(agentId);
+  return targets.some(target => canonicalTargetId(target) === "all" || canonicalTargetId(target) === id);
+}
+
+function expandHomePath(value) {
+  const raw = String(value || "").trim();
+  if (!raw) return "";
+  if (raw === "~") return HOME;
+  if (raw.startsWith("~/")) return path.join(HOME, raw.slice(2));
+  return path.isAbsolute(raw) ? raw : path.resolve(HOME, raw);
+}
+
+function piAgentDirectory(explicitDir = "") {
+  const raw = explicitDir || process.env.PI_CODING_AGENT_DIR || "";
+  return expandHomePath(raw) || path.join(HOME, ".pi", "agent");
+}
+
+/** OMP agent directory: named profiles relocate first, then PI_CONFIG_DIR / PI_CODING_AGENT_DIR. */
+function ompAgentDirectory(env) {
+  const effective = env || {};
+  const configRoot = expandHomePath(effective.PI_CONFIG_DIR || process.env.PI_CONFIG_DIR || "") || path.join(HOME, ".omp");
+  const profile = String(effective.OMP_PROFILE ?? process.env.OMP_PROFILE ?? effective.PI_PROFILE ?? process.env.PI_PROFILE ?? "").trim();
+  if (profile && profile !== "default") return path.join(configRoot, "profiles", profile, "agent");
+  const relocated = expandHomePath(effective.PI_CODING_AGENT_DIR || process.env.PI_CODING_AGENT_DIR || "");
+  return relocated || path.join(configRoot, "agent");
+}
+
+/** OpenCode configuration root honors XDG_CONFIG_HOME, matching the CLI config resolver. */
+function openCodeConfigDirectory(env) {
+  const effective = env || {};
+  const configHome = expandHomePath(effective.XDG_CONFIG_HOME || process.env.XDG_CONFIG_HOME || "") || path.join(HOME, ".config");
+  return path.join(configHome, "opencode");
 }
 
 function matchesScope(scope, cwd) {
@@ -793,13 +829,25 @@ async function syncAllInstructions(registry) {
   const all = (registry.instructions || [])
     .filter(i => i && i.enabled !== false && String(i.content || "").trim())
     .sort((a, b) => (Number(a.priority) || 0) - (Number(b.priority) || 0));
+  const env = await loadEffectiveUserEnv().catch(() => ({}));
+  const piDir = piAgentDirectory(env.PI_CODING_AGENT_DIR || process.env.PI_CODING_AGENT_DIR || "");
+  const ompDir = ompAgentDirectory(env);
+  const openCodeDir = openCodeConfigDirectory(env);
+  const globalFiles = [
+    {key: "claudeInstructions", file: CLAUDE_MD_FILE, agents: ["claude"]},
+    {key: "codexInstructions", file: CODEX_MD_FILE, agents: ["codex"]},
+    {key: "antigravityInstructions", file: AGY_MD_FILE, agents: ["antigravity"]},
+    {key: "openCodeInstructions", file: path.join(openCodeDir, "AGENTS.md"), agents: ["opencode2"]},
+    {key: "piInstructions", file: path.join(piDir, "AGENTS.md"), agents: ["pi"]},
+    {key: "ompInstructions", file: path.join(ompDir, "AGENTS.md"), agents: ["omp"]},
+  ];
   const globalItems = all.filter(i => !i.scope || i.scope === "global");
-  const forTarget = (list, agentId) => list.filter(i => matchesTarget(i.targets, agentId));
-  const c1 = await syncMarkdownInstructions(CLAUDE_MD_FILE, forTarget(globalItems, "claude"));
-  const c2 = await syncMarkdownInstructions(CODEX_MD_FILE, forTarget(globalItems, "codex"));
-  const c3 = await syncMarkdownInstructions(AGY_MD_FILE, forTarget(globalItems, "antigravity"));
-  const c4 = await syncMarkdownInstructions(PI_MD_FILE, forTarget(globalItems, "pi"));
-  // 同步项目级作用域指令至 <project>/CLAUDE.md、AGENTS.md、GEMINI.md（无损保留手写内容）
+  const stats = {};
+  for (const target of globalFiles) {
+    const items = globalItems.filter(i => target.agents.some(agent => matchesTarget(i.targets, agent)));
+    stats[target.key] = await syncMarkdownInstructions(target.file, items);
+  }
+  // 同步项目级作用域指令：AGENTS.md 由 Codex / OpenCode / Pi 共享，OMP 使用原生 .omp/AGENTS.md。
   const projectDirs = new Set(
     (registry.instructions || [])
       .map(i => (typeof i?.scope === "string" && i.scope.startsWith("project:")) ? i.scope.slice("project:".length).trim() : "")
@@ -812,12 +860,18 @@ async function syncAllInstructions(registry) {
     });
     if (!okDir) continue;
     const pItems = all.filter(i => i.scope === `project:${dir}`);
-    await syncMarkdownInstructions(path.join(dir, "CLAUDE.md"), forTarget(pItems, "claude")).catch(() => {});
-    const agentsItems = pItems.filter(i => matchesTarget(i.targets, "codex") || matchesTarget(i.targets, "pi"));
-    await syncMarkdownInstructions(path.join(dir, "AGENTS.md"), agentsItems).catch(() => {});
-    await syncMarkdownInstructions(path.join(dir, "GEMINI.md"), forTarget(pItems, "antigravity")).catch(() => {});
+    const projectFiles = [
+      {key: "claudeProjectInstructions", file: path.join(dir, "CLAUDE.md"), agents: ["claude"]},
+      {key: "sharedProjectInstructions", file: path.join(dir, "AGENTS.md"), agents: ["codex", "opencode2", "pi"]},
+      {key: "antigravityProjectInstructions", file: path.join(dir, "GEMINI.md"), agents: ["antigravity"]},
+      {key: "ompProjectInstructions", file: path.join(dir, ".omp", "AGENTS.md"), agents: ["omp"]},
+    ];
+    for (const target of projectFiles) {
+      const items = pItems.filter(i => target.agents.some(agent => matchesTarget(i.targets, agent)));
+      stats[target.key] = await syncMarkdownInstructions(target.file, items).catch(() => 0);
+    }
   }
-  return {claudeInstructions: c1, codexInstructions: c2, antigravityInstructions: c3, piInstructions: c4};
+  return stats;
 }
 
 function subagentMarkdown(ag, safeId) {
@@ -841,6 +895,63 @@ function subagentMarkdown(ag, safeId) {
   return `---\n${fmLines.join("\n")}\n---\n\n${String(ag.prompt || "").trim()}\n`;
 }
 
+function renderOmpSubagent(ag, safeId) {
+  const lines = [
+    `name: ${String(ag.name || safeId).replace(/[\r\n]/g, " ")}`,
+    `description: ${JSON.stringify(String(ag.description || "").replace(/[\r\n]/g, " "))}`,
+  ];
+  if (ag.model && String(ag.model).trim()) lines.push(`model: ${String(ag.model).trim()}`);
+  if (Array.isArray(ag.tools) && ag.tools.length > 0) {
+    lines.push(`tools: ${ag.tools.map(t => String(t).trim()).filter(Boolean).join(", ")}`);
+  }
+  return `---\n${lines.join("\n")}\n---\n\n${String(ag.prompt || "").trim()}\n`;
+}
+
+function openCodeActionForTool(tool) {
+  const name = String(tool || "").trim().toLowerCase().replace(/[\s_-]+/g, "");
+  switch (name) {
+    case "read": return "read";
+    case "grep": case "search": return "grep";
+    case "glob": return "glob";
+    case "write": case "edit": case "multiedit": case "patch": case "notebookedit": return "edit";
+    case "bash": case "shell": case "exec": return "shell";
+    case "webfetch": case "fetch": return "webfetch";
+    case "websearch": return "websearch";
+    case "skill": return "skill";
+    case "task": case "agent": case "subagent": return "subagent";
+    default: return "";
+  }
+}
+
+function renderOpenCodePermissions(ag) {
+  const allowed = [...new Set((Array.isArray(ag.tools) ? ag.tools : []).map(openCodeActionForTool).filter(Boolean))];
+  const denied = [...new Set((Array.isArray(ag.disallowedTools) ? ag.disallowedTools : []).map(openCodeActionForTool).filter(Boolean))];
+  if (allowed.length === 0 && denied.length === 0) return "";
+  const rules = [];
+  if (allowed.length > 0) rules.push({action: "*", resource: "*", effect: "deny"});
+  for (const action of allowed) rules.push({action, resource: "*", effect: "allow"});
+  for (const action of denied) rules.push({action, resource: "*", effect: "deny"});
+  const lines = ["permissions:"];
+  for (const rule of rules) {
+    lines.push(`  - action: ${rule.action}`, `    resource: ${JSON.stringify(rule.resource)}`, `    effect: ${rule.effect}`);
+  }
+  return lines.join("\n");
+}
+
+function renderOpenCodeSubagent(ag, safeId) {
+  const lines = [
+    `name: ${safeId}`,
+    `description: ${JSON.stringify(String(ag.description || "").replace(/[\r\n]/g, " "))}`,
+    "mode: subagent",
+  ];
+  const model = String(ag.model || "").trim();
+  if (model.includes("/")) lines.push(`model: ${model}`);
+  if (Number(ag.maxTurns) > 0) lines.push(`steps: ${Math.min(200, Math.round(Number(ag.maxTurns)))}`);
+  const permissions = renderOpenCodePermissions(ag);
+  if (permissions) lines.push(permissions);
+  return `---\n${lines.join("\n")}\n---\n\n${String(ag.prompt || "").trim()}\n`;
+}
+
 function subagentToml(ag, safeId) {
   const lines = [
     `name = ${tomlString(String(ag.name || safeId).replace(/[\r\n]/g, " "))}`,
@@ -861,6 +972,8 @@ function subagentFiles(items, target, scope) {
         (ag.scope || "global") !== scope || !matchesTarget(ag.targets, target)) continue;
     const id = sanitizeId(ag.id || ag.name);
     if (target === "codex") files.set(id + ".toml", subagentToml(ag, id));
+    else if (target === "omp") files.set(id + ".md", renderOmpSubagent(ag, id));
+    else if (target === "opencode2") files.set(id + ".md", renderOpenCodeSubagent(ag, id));
     else files.set(id + ".md", subagentMarkdown(ag, id));
   }
   return files;
@@ -904,11 +1017,16 @@ async function syncSubagentDir(dir, desired, previous) {
 async function syncAllSubagents(registry, previousRegistry) {
   const current = registry.subagents;
   const previous = Array.isArray(previousRegistry?.subagents) ? previousRegistry.subagents : [];
+  const env = await loadEffectiveUserEnv().catch(() => ({}));
+  const ompDir = ompAgentDirectory(env);
+  const openCodeDir = openCodeConfigDirectory(env);
   const sync = (dir, target, scope = "global") => syncSubagentDir(dir,
     subagentFiles(current, target, scope), subagentFiles(previous, target, scope));
   const c1 = await sync(CLAUDE_AGENTS_DIR, "claude");
   const c2 = await sync(CODEX_AGENTS_DIR, "codex");
   const c3 = await sync(SHARED_AGENTS_DIR, "antigravity");
+  const c4 = await sync(path.join(openCodeDir, "agents"), "opencode2");
+  const c5 = await sync(path.join(ompDir, "agents"), "omp");
   const scopes = new Set([...current, ...previous].map(ag => ag?.scope));
   for (const scope of scopes) {
     if (typeof scope !== "string" || !scope.startsWith("project:")) continue;
@@ -917,8 +1035,13 @@ async function syncAllSubagents(registry, previousRegistry) {
     await sync(path.join(dir, ".claude", "agents"), "claude", scope).catch(() => {});
     await sync(path.join(dir, ".codex", "agents"), "codex", scope).catch(() => {});
     await sync(path.join(dir, ".agents", "agents"), "antigravity", scope).catch(() => {});
+    await sync(path.join(dir, ".opencode", "agents"), "opencode2", scope).catch(() => {});
+    await sync(path.join(dir, ".omp", "agents"), "omp", scope).catch(() => {});
   }
-  return {claudeSubagents: c1, codexSubagents: c2, antigravitySubagents: c3};
+  return {
+    claudeSubagents: c1, codexSubagents: c2, antigravitySubagents: c3,
+    openCodeSubagents: c4, ompSubagents: c5,
+  };
 }
 
 function hookEntryFingerprint(event, entry) {
@@ -1272,7 +1395,8 @@ async function syncSkillSymlinks(registry) {
   const sdkSkill = await ensureBuiltinPluginSdkSkill().catch(() => null);
   const nativeSkill = await ensureBuiltinNativeCtlSkill().catch(() => null);
   const builtinEntries = [nativeSkill, sdkSkill].filter(Boolean);
-  const codexEntries = [...builtinEntries];
+  // ~/.agents/skills is the shared cross-agent location read by Codex, Pi, OMP and OpenCode.
+  const sharedEntries = [...builtinEntries];
   const claudeEntries = [...builtinEntries];
   const agyEntries = [...builtinEntries];
   const piEntries = [...builtinEntries];
@@ -1286,17 +1410,19 @@ async function syncSkillSymlinks(registry) {
       if (!dir) continue;
       if (!projectSkillBuckets.has(dir)) projectSkillBuckets.set(dir, {codex: [], claude: [], pi: []});
       const b = projectSkillBuckets.get(dir);
-      if (matchesTarget(sk.targets, "codex") || matchesTarget(sk.targets, "antigravity") || matchesTarget(sk.targets, "all")) b.codex.push({safeId, dirPath: sk.dirPath});
-      if (matchesTarget(sk.targets, "claude") || matchesTarget(sk.targets, "all")) b.claude.push({safeId, dirPath: sk.dirPath});
-      if (matchesTarget(sk.targets, "pi") || matchesTarget(sk.targets, "all")) b.pi.push({safeId, dirPath: sk.dirPath});
+      if (["codex", "antigravity", "omp", "opencode2"].some(agent => matchesTarget(sk.targets, agent))) b.codex.push({safeId, dirPath: sk.dirPath});
+      if (matchesTarget(sk.targets, "claude")) b.claude.push({safeId, dirPath: sk.dirPath});
+      if (matchesTarget(sk.targets, "pi")) b.pi.push({safeId, dirPath: sk.dirPath});
       continue;
     }
-    if (matchesTarget(sk.targets, "codex") || matchesTarget(sk.targets, "all")) codexEntries.push({safeId, dirPath: sk.dirPath});
-    if (matchesTarget(sk.targets, "claude") || matchesTarget(sk.targets, "all")) claudeEntries.push({safeId, dirPath: sk.dirPath});
-    if (matchesTarget(sk.targets, "antigravity") || matchesTarget(sk.targets, "all")) agyEntries.push({safeId, dirPath: sk.dirPath});
-    if (matchesTarget(sk.targets, "pi") || matchesTarget(sk.targets, "all")) piEntries.push({safeId, dirPath: sk.dirPath});
+    if (["codex", "pi", "omp", "opencode2"].some(agent => matchesTarget(sk.targets, agent))) {
+      sharedEntries.push({safeId, dirPath: sk.dirPath});
+    }
+    if (matchesTarget(sk.targets, "claude")) claudeEntries.push({safeId, dirPath: sk.dirPath});
+    if (matchesTarget(sk.targets, "antigravity")) agyEntries.push({safeId, dirPath: sk.dirPath});
+    if (matchesTarget(sk.targets, "pi")) piEntries.push({safeId, dirPath: sk.dirPath});
   }
-  await syncSkillSymlinkDir(CODEX_SKILLS_DIR, codexEntries);
+  await syncSkillSymlinkDir(CODEX_SKILLS_DIR, sharedEntries);
   await syncSkillSymlinkDir(CLAUDE_SKILLS_DIR, claudeEntries);
   await syncSkillSymlinkDir(AGY_SKILLS_DIR, agyEntries);
   await syncSkillSymlinkDir(PI_SKILLS_DIR, piEntries);
@@ -1307,7 +1433,10 @@ async function syncSkillSymlinks(registry) {
     if (b.claude.length) await syncSkillSymlinkDir(path.join(dir, ".claude", "skills"), b.claude).catch(() => {});
     if (b.pi.length) await syncSkillSymlinkDir(path.join(dir, ".pi", "skills"), b.pi).catch(() => {});
   }
-  return {codexSkills: codexEntries.length, claudeSkills: claudeEntries.length, antigravitySkills: agyEntries.length, piSkills: piEntries.length};
+  return {
+    codexSkills: sharedEntries.length, claudeSkills: claudeEntries.length, antigravitySkills: agyEntries.length,
+    piSkills: piEntries.length, ompSkills: sharedEntries.length, openCodeSkills: sharedEntries.length,
+  };
 }
 
 let extensionSyncTail = Promise.resolve();

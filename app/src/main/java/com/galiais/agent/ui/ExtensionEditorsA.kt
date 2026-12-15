@@ -44,16 +44,51 @@ internal fun scopeDisplayLabel(scope: String): String = when {
     else -> "全局"
 }
 
+internal val ALL_AGENT_TARGETS = listOf(
+    "codex" to "Codex",
+    "claude" to "Claude Code",
+    "antigravity" to "Antigravity",
+    "opencode2" to "OpenCode",
+    "pi" to "Pi",
+    "omp" to "OMP",
+)
+internal val SUBAGENT_AGENT_TARGETS = listOf(
+    "codex" to "Codex",
+    "claude" to "Claude Code",
+    "antigravity" to "Antigravity",
+    "opencode2" to "OpenCode",
+    "omp" to "OMP",
+)
+internal val HOOK_AGENT_TARGETS = listOf(
+    "codex" to "Codex",
+    "claude" to "Claude Code",
+    "antigravity" to "Antigravity",
+)
+
+internal fun targetDisplayName(id: String): String = when (id) {
+    "opencode", "opencode2" -> "OpenCode"
+    "codex" -> "Codex"
+    "claude" -> "Claude Code"
+    "antigravity" -> "Antigravity"
+    "pi" -> "Pi"
+    "omp" -> "OMP"
+    else -> id
+}
+
+internal fun targetsDisplayLabel(targets: List<String>): String =
+    if ("all" in targets) "全部 Agent" else targets.joinToString(" · ") { targetDisplayName(it) }
+
 @Composable
 internal fun TargetAgentsPicker(
     targetAll: Boolean,
     selectedTargets: Set<String>,
+    agents: List<Pair<String, String>>,
     onChange: (Boolean, Set<String>) -> Unit,
 ) {
     Text("生效 Agent", style = SolTheme.typography.labelMedium, color = G.inkMuted)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         SelectableChip("全部 Agent", selected = targetAll, onClick = { onChange(true, selectedTargets) })
-        listOf("codex" to "Codex", "claude" to "Claude Code", "antigravity" to "Antigravity", "pi" to "Pi").forEach { (id, label) ->
+        agents.forEach { (id, label) ->
             val picked = !targetAll && id in selectedTargets
             SelectableChip(label, selected = picked, onClick = {
                 val next = if (id in selectedTargets) selectedTargets - id else selectedTargets + id
@@ -348,7 +383,7 @@ internal fun McpEditorSheet(
             }
         }
         ScopePicker(scopeVal, projects, defaultCwd) { scopeVal = it }
-        TargetAgentsPicker(targetAll, selectedTargets) { all, set -> targetAll = all; selectedTargets = set }
+        TargetAgentsPicker(targetAll, selectedTargets, ALL_AGENT_TARGETS) { all, set -> targetAll = all; selectedTargets = set }
         error?.let { Text(it, style = SolTheme.typography.bodySmall, color = G.danger) }
     }
 }
@@ -510,7 +545,7 @@ internal fun SkillEditorSheet(
                         textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
                     )
                     ScopePicker(scopeVal, projects, defaultCwd) { scopeVal = it }
-                    TargetAgentsPicker(targetAll, selectedTargets) { all, set -> targetAll = all; selectedTargets = set }
+                    TargetAgentsPicker(targetAll, selectedTargets, ALL_AGENT_TARGETS) { all, set -> targetAll = all; selectedTargets = set }
                 } else {
                     CrispCard(background = G.surfaceSubtle, padding = PaddingValues(12.dp)) {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {

@@ -69,10 +69,75 @@ const SPECS = {
       ".agents/skills",
     ],
   },
+  omp: {
+    global: [
+      ".omp/agent/config.yml",
+      ".omp/agent/config.yaml",
+      ".omp/agent/models.yml",
+      ".omp/agent/models.yaml",
+      ".omp/agent/AGENTS.md",
+      ".omp/agent/RULES.md",
+      ".omp/agent/SYSTEM.md",
+      ".omp/agent/SYSTEM_TEMPLATE.md",
+      ".omp/agent/APPEND_SYSTEM.md",
+    ],
+    project: [
+      ".omp/config.yml",
+      ".omp/config.yaml",
+      ".omp/models.yml",
+      ".omp/models.yaml",
+      ".omp/AGENTS.md",
+      ".omp/RULES.md",
+      ".omp/SYSTEM.md",
+      ".omp/SYSTEM_TEMPLATE.md",
+      ".omp/APPEND_SYSTEM.md",
+    ],
+    dirs: [
+      ".omp/agent/agents",
+      ".omp/agent/skills",
+      ".omp/agent/commands",
+      ".omp/agents",
+      ".omp/skills",
+      ".omp/commands",
+      ".agents/skills",
+    ],
+  },
+  opencode2: {
+    global: [
+      ".config/opencode/opencode.json",
+      ".config/opencode/opencode.jsonc",
+      ".config/opencode/AGENTS.md",
+    ],
+    project: [
+      "opencode.json",
+      "opencode.jsonc",
+      ".opencode/opencode.json",
+      ".opencode/opencode.jsonc",
+      "AGENTS.md",
+    ],
+    dirs: [
+      ".config/opencode/agents",
+      ".config/opencode/commands",
+      ".config/opencode/skills",
+      ".config/opencode/plugins",
+      ".opencode/agents",
+      ".opencode/commands",
+      ".opencode/skills",
+      ".opencode/plugins",
+      ".agents/skills",
+    ],
+  },
 };
 
-function resolveAgentSpecId(agentId) {
+const AGENT_ID_ALIASES = {opencode: "opencode2"};
+
+function canonicalAgentId(agentId) {
   const id = String(agentId || "").trim();
+  return AGENT_ID_ALIASES[id] || id;
+}
+
+function resolveAgentSpecId(agentId) {
+  const id = canonicalAgentId(agentId);
   if (SPECS[id]) return id;
   if (id.startsWith("cx_")) return "codex";
   if (id.startsWith("cc_") || id.startsWith("cl_")) return "claude";
@@ -161,11 +226,12 @@ export function createAgentConfigStore(home, {
 } = {}) {
   async function location(params, scope) {
     const id = String(params.agentId || "");
+    const canonicalId = canonicalAgentId(id);
     const engine = resolveAgentSpecId(id);
-    if (!Object.hasOwn(SPECS, engine) || (id !== engine && !/^(cx|cc|cl|ag|pi)_[a-z0-9_-]{1,29}$/.test(id))) {
+    if (!Object.hasOwn(SPECS, engine) || (canonicalId !== engine && !/^(cx|cc|cl|ag|pi)_[a-z0-9_-]{1,29}$/.test(canonicalId))) {
       throw new Error("无效的 Agent");
     }
-    if (scope === "project" || id === engine) {
+    if (scope === "project" || canonicalId === engine) {
       const base = scope === "project" ? await resolveSafeHomePath(params.cwd, {allowedRoot: home}) : home;
       return {base, locate: name => path.join(base, name)};
     }
@@ -185,7 +251,7 @@ export function createAgentConfigStore(home, {
 
   // Return digests and enabled server names only. Never return file bodies or credentials.
   async function revision(params) {
-    const id = String(params.agentId || "");
+    const id = canonicalAgentId(params.agentId);
     const engine = resolveAgentSpecId(id);
     const global = await location(params, "global");
     const spec = SPECS[engine];
@@ -308,7 +374,7 @@ export function createAgentConfigStore(home, {
   async function target(params) {
     const specId = resolveAgentSpecId(params.agentId);
     const spec = SPECS[specId];
-    if (!spec) throw new Error("仅支持 Codex、Claude Code、Antigravity 和 Pi 配置");
+    if (!spec) throw new Error("仅支持 Codex、Claude Code、Antigravity、Pi、OMP 和 OpenCode 配置");
     const scope = params.scope === "project" ? "project" : "global";
     const {base, locate} = await location(params, scope);
     if (!(await fs.stat(base)).isDirectory()) throw new Error("项目目录不存在");
@@ -317,7 +383,7 @@ export function createAgentConfigStore(home, {
     if (!spec[scope].includes(relative) && !spec.dirs.some(dir => relative.startsWith(dir + "/"))) throw new Error("请选择此 Agent 的配置文件、规则、命令、扩展或子代理目录");
     const isHookScript = (relative.startsWith(".claude/hooks/") || relative.startsWith(".codex/hooks/") || relative.startsWith(".agents/hooks/")) && /\.(sh|mjs|js|cjs|py)$/i.test(relative);
     const isPiExtension = (relative.startsWith(".pi/agent/extensions/") || relative.startsWith(".pi/extensions/")) && /\.(ts|tsx|mjs|js|cjs)$/i.test(relative);
-    if (!isHookScript && !isPiExtension && !/\.(json|toml|md|rules|yaml|yml)$/i.test(relative)) throw new Error("不支持的配置文件类型");
+    if (!isHookScript && !isPiExtension && !/\.(json|jsonc|toml|md|rules|yaml|yml)$/i.test(relative)) throw new Error("不支持的配置文件类型");
     const file = await resolveSafeHomePath(locate(relative), {allowedRoot: base, allowMissing: true});
     // Do not let a symlink change which configuration the user is editing.
     if (file !== locate(relative)) throw new Error("配置文件是符号链接，请直接编辑其实际路径");
@@ -403,7 +469,7 @@ export function createAgentConfigStore(home, {
           const relative = `${dir}/${entry.name}`;
           if (entry.isDirectory()) await walk(relative, depth + 1);
           else if (
-            /\.(json|toml|md|rules|yaml|yml)$/i.test(entry.name) ||
+            /\.(json|jsonc|toml|md|rules|yaml|yml)$/i.test(entry.name) ||
             (dir.endsWith("/hooks") && /\.(sh|mjs|js|cjs|py)$/i.test(entry.name)) ||
             (dir.endsWith("/extensions") && /\.(ts|tsx|mjs|js|cjs)$/i.test(entry.name))
           ) names.add(relative);

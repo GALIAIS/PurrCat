@@ -852,6 +852,185 @@ export async function readClaudeSessionTelemetry(sidOrOpts = {}, maybeOpts = {})
   return claudeResult;
 }
 
+const OMP_TRANSCRIPT_TAIL_BYTES = 512 * 1024;
+const ompTranscriptPathCache = new Map(); // remoteSessionId -> transcript path
+
+/** OMP's own context estimate: latest response total minus orchestrated subagent tokens. */
+function ompContextTokens(usage) {
+  if (!usage || typeof usage !== "object") return 0;
+  if (usage.contextTokens !== undefined && usage.contextTokens !== null) {
+    return Math.max(0, Number(usage.contextTokens) || 0);
+  }
+  const orchestration = usage.orchestration && typeof usage.orchestration === "object" ? usage.orchestration : null;
+  const orchestrated = orchestration
+    ? (Number(orchestration.input) || 0) + (Number(orchestration.output) || 0) + (Number(orchestration.cacheRead) || 0)
+    : 0;
+  const total = Number(usage.totalTokens)
+    || (Number(usage.input) || 0) + (Number(usage.output) || 0) + (Number(usage.cacheRead) || 0) + (Number(usage.cacheWrite) || 0);
+  return Math.max(0, total - orchestrated);
+}
+
+/** Normalize one OMP assistant usage payload, excluding orchestrated subagent tokens. */
+function ompUsageBreakdown(usage) {
+  if (!usage || typeof usage !== "object") return null;
+  const used = ompContextTokens(usage);
+  if (used <= 0) return null;
+  const orchestration = usage.orchestration && typeof usage.orchestration === "object" ? usage.orchestration : null;
+  const rawInput = Math.max(0, Number(usage.input) || 0);
+  const rawCacheRead = Math.max(0, Number(usage.cacheRead) || 0);
+  const rawCacheWrite = Math.max(0, Number(usage.cacheWrite) || 0);
+  const rawOutput = Math.max(0, Number(usage.output) || 0);
+  const rawReasoning = Math.max(0, Number(usage.reasoningTokens ?? usage.reasoning ?? 0) || 0);
+  const input = Math.max(0, rawInput - (orchestration ? Math.max(0, Number(orchestration.input) || 0) : 0));
+  const cacheRead = Math.max(0, rawCacheRead - (orchestration ? Math.max(0, Number(orchestration.cacheRead) || 0) : 0));
+  const cacheWrite = Math.max(0, rawCacheWrite - (orchestration ? Math.max(0, Number(orchestration.cacheWrite) || 0) : 0));
+  const output = Math.max(0, rawOutput - (orchestration ? Math.max(0, Number(orchestration.output) || 0) : 0));
+  const inputTokens = input + cacheRead + cacheWrite;
+  if (inputTokens <= 0 && output <= 0) return {used};
+  return {
+    used,
+    inputTokens,
+    cachedInputTokens: cacheRead,
+    cacheWriteTokens: cacheWrite,
+    outputTokens: output,
+    reasoningTokens: Math.min(output, rawReasoning),
+  };
+}
+
+/** Scan a transcript tail backwards for the newest assistant context footprint. */
+function latestOmpTranscriptUsage(text) {
+  const assistantRoleRe = /"role"\s*:\s*"assistant"/;
+  const lines = text.split("\n");
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index].trim();
+    if (!assistantRoleRe.test(line)) continue;
+    let entry;
+    try { entry = JSON.parse(line); } catch { continue; }
+    if (entry?.type !== "message" || entry.message?.role !== "assistant") continue;
+    if (entry.message.stopReason === "aborted" || entry.message.stopReason === "error") continue;
+    const usage = ompUsageBreakdown(entry.message.usage);
+    if (usage && usage.used > 0) return usage;
+  }
+  return null;
+}
+
+async function resolveOmpTranscriptPath(sessionsDir, remoteSessionId) {
+  const cacheKey = `${sessionsDir}\0${remoteSessionId}`;
+  const cached = ompTranscriptPathCache.get(cacheKey);
+  if (cached && fs.existsSync(cached)) return cached;
+  const found = await findFileContainingName(sessionsDir, remoteSessionId, 3);
+  if (!found) return null;
+  ompTranscriptPathCache.set(cacheKey, found);
+  return found;
+}
+
+/**
+ * Live context usage from an OMP session transcript (`<agentDir>/sessions/<cwd>/<ts>_<id>.jsonl`).
+ * OMP emits `usage_update` only once per ACP turn, so long multi-step turns need this per-step
+ * sample to keep the chat header in sync while the turn is still running.
+ */
+export async function readOmpSessionContextUsage(opts) {
+  const sessionsDir = String(opts.sessionsDir || "");
+  const remoteSessionId = String(opts.remoteSessionId || "").trim();
+  const fallbackContextWindow = Math.max(0, Number(opts.fallbackContextWindow) || 0);
+  if (!sessionsDir || !/^[a-zA-Z0-9._-]{4,128}$/.test(remoteSessionId)) return null;
+  const filePath = await resolveOmpTranscriptPath(sessionsDir, remoteSessionId);
+  if (!filePath) return null;
+  const stat = await fsp.stat(filePath).catch(() => null);
+  if (!stat?.isFile() || stat.size <= 0) return null;
+  const start = Math.max(0, stat.size - OMP_TRANSCRIPT_TAIL_BYTES);
+  const buffer = Buffer.allocUnsafe(stat.size - start);
+  const handle = await fsp.open(filePath, "r");
+  try {
+    await handle.read(buffer, 0, buffer.length, start);
+  } finally {
+    await handle.close();
+  }
+  const usage = latestOmpTranscriptUsage(buffer.toString("utf8"));
+  if (!usage || usage.used <= 0) return null;
+  return {
+    used: usage.used,
+    size: fallbackContextWindow,
+    ...(usage.inputTokens !== undefined ? {
+      inputTokens: usage.inputTokens,
+      cachedInputTokens: usage.cachedInputTokens,
+      cacheWriteTokens: usage.cacheWriteTokens,
+      outputTokens: usage.outputTokens,
+      reasoningTokens: usage.reasoningTokens,
+    } : {}),
+  };
+}
+
+const openCodeUsageCache = new Map(); // databaseFile + sessionId -> {stamp, usage}
+const OPENCODE_USAGE_CACHE_MAX = 32;
+
+/** OpenCode's own context estimate: newest response usage incl. reasoning and cache tokens. */
+function openCodeUsageBreakdown(tokens) {
+  if (!tokens || typeof tokens !== "object") return null;
+  const cache = tokens.cache && typeof tokens.cache === "object" ? tokens.cache : null;
+  const input = Math.max(0, Number(tokens.input) || 0);
+  const output = Math.max(0, Number(tokens.output) || 0);
+  const reasoning = Math.max(0, Number(tokens.reasoning) || 0);
+  const cacheRead = cache ? Math.max(0, Number(cache.read) || 0) : 0;
+  const cacheWrite = cache ? Math.max(0, Number(cache.write) || 0) : 0;
+  const inputTokens = input + cacheRead + cacheWrite;
+  const used = inputTokens + output + reasoning;
+  if (used <= 0) return null;
+  return {
+    used,
+    inputTokens,
+    cachedInputTokens: cacheRead,
+    cacheWriteTokens: cacheWrite,
+    outputTokens: output,
+    reasoningTokens: reasoning,
+  };
+}
+
+/**
+ * Live context usage from OpenCode's SQLite store (`session_message` rows): every assistant
+ * message carries the token usage of that model request, but OpenCode itself only emits an
+ * ACP `usage_update` when the whole turn finishes.
+ */
+export async function readOpenCodeSessionContextUsage(opts) {
+  const databaseFile = String(opts.databaseFile || "");
+  const sessionId = String(opts.sessionId || "").trim();
+  const fallbackContextWindow = Math.max(0, Number(opts.fallbackContextWindow) || 0);
+  if (!databaseFile || !sessionId) return null;
+  const cacheKey = `${databaseFile}\0${sessionId}`;
+  const stamp = `${readSqliteChangeStamp(databaseFile)}|${readSqliteChangeStamp(`${databaseFile}-wal`)}`;
+  const cached = openCodeUsageCache.get(cacheKey);
+  if (cached && cached.stamp === stamp) return cached.usage;
+  const DatabaseSync = await getNodeSqliteDatabaseSync();
+  if (!DatabaseSync) return null;
+  const remember = usage => {
+    openCodeUsageCache.delete(cacheKey);
+    openCodeUsageCache.set(cacheKey, {stamp, usage});
+    while (openCodeUsageCache.size > OPENCODE_USAGE_CACHE_MAX) {
+      openCodeUsageCache.delete(openCodeUsageCache.keys().next().value);
+    }
+    return usage;
+  };
+  const db = new DatabaseSync(databaseFile, {readOnly: true});
+  try {
+    db.exec("PRAGMA query_only=ON; PRAGMA busy_timeout=1000;");
+    // A streaming response is persisted before its token usage exists, so skip rows without usage.
+    const rows = db.prepare("SELECT data FROM session_message WHERE session_id = ? AND type = 'assistant' AND data LIKE '%\"tokens\"%' ORDER BY seq DESC LIMIT 3").all(sessionId);
+    for (const row of rows) {
+      let message;
+      try {
+        message = JSON.parse(String(row.data));
+      } catch (error) {
+        throw new Error(`OpenCode 会话消息解析失败（${databaseFile}）：${error.message}`);
+      }
+      const usage = openCodeUsageBreakdown(message.tokens);
+      if (usage) return remember({...usage, size: fallbackContextWindow});
+    }
+    return remember(null);
+  } finally {
+    db.close();
+  }
+}
+
 export async function reconcileSessionTelemetryToLedger({
   home = process.env.HOME || os.homedir(),
   agent = "",

@@ -10,7 +10,14 @@ import {createInterface} from "node:readline";
 import {resolveSafeHomePath} from "./safe-file-io.mjs";
 import {normalizePlanStepStatus, parsePlanSteps, parsePlanChecklist, advancePlanFocus} from "./plan-progress.mjs";
 import {agyModelOptions} from "./agent-model-options.mjs";
-import {agyFailureMessage, agyToolDetails, toolInputObject, toolOutputText} from "./tool-details.mjs";
+import {agyFailureMessage, agyToolDetails, derivedToolDiffBlocks, toolInputEchoTexts, toolInputObject, toolOutputText, toolOutputTextWithoutEchoTexts} from "./tool-details.mjs";
+import {
+  unifiedGatewayModelSpecs,
+  openCodeLegacyModelEntry,
+  openCodeNativeModelEntry,
+  piModelEntry,
+  ompModelLines,
+} from "./unified-gateway-models.mjs";
 import {createAgentConfigStore, listAgyGrants, revokeAgyGrant} from "./agent-config.mjs";
 import {
   DEFAULT_GALIAIS_ARTIFACTS_PROMPT,
@@ -85,6 +92,8 @@ import {
   readAntigravitySessionTelemetry,
   readCodexSessionTelemetry,
   readClaudeSessionTelemetry,
+  readOmpSessionContextUsage,
+  readOpenCodeSessionContextUsage,
   reconcileSessionTelemetryToLedger,
 } from "./session-telemetry.mjs";
 import {
@@ -110,6 +119,13 @@ import {
   resolveAntigravitySubagentByHint,
   readAntigravityNativeTranscript,
 } from "./history-search.mjs";
+import {
+  listOpenCodeSubagents,
+  readOpenCodeSubagentTranscript,
+  listOmpSubagents,
+  readOmpSubagentTranscript,
+  resolveNativeSubagentDescriptor,
+} from "./subagent-history.mjs";
 import {reviewToolAction} from "./ai-reviewer.mjs";
 import {stripLocalOnlyToolsForRemote} from "./security-policy.mjs";
 import {
@@ -152,8 +168,17 @@ const EXTRA_BINS = [
 // 给 Antigravity 内置 prompt_cache_keep_alive 留足空闲窗口，避免 10 分钟过早休眠强杀导致服务端缓存冷重建
 const IDLE_HIBERNATE_MS = 30 * 60 * 1000;
 const MAXIMUM_FRAME = 8 * 1024 * 1024 - 1024;
-const SESSION_MUTATIONS = new Set(["sessions/prompt", "sessions/revertBefore", "sessions/delete", "sessions/rename", "sessions/setModel", "sessions/setMode", "sessions/setConfigOption", "sessions/setProvider"]);
+const SESSION_MUTATIONS = new Set(["sessions/prompt", "sessions/revertBefore", "sessions/delete", "sessions/rename", "sessions/setModel", "sessions/setMode", "sessions/setBypass", "sessions/setConfigOption", "sessions/setProvider"]);
 const NPM_PACKAGE = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*(?:@[a-zA-Z0-9._~^+*-]+)?$/;
+
+// npm uninstall matches a pinned spec against installed versions and silently
+// reports "up to date" when it does not match, leaving the package and its
+// binaries behind. Uninstall must always target the bare package name.
+function npmPackageName(spec) {
+  const raw = String(spec || "").trim();
+  const at = raw.indexOf("@", raw.startsWith("@") ? 1 : 0);
+  return at > 0 ? raw.slice(0, at) : raw;
+}
 
 if (typeof process.getuid === "function" && process.getuid() === 0) throw new Error("Agent Hub must not run as root");
 
@@ -857,8 +882,9 @@ async function runInstall(manifest) {
     const extraEnv = {NPM_CONFIG_CACHE: NPM_CACHE, ...(curlHome ? {CURL_HOME: curlHome} : {})};
     let command, args, preview;
     if (strategy === "npm") {
-      const pkg = String(spec.package || "").trim();
-      if (!NPM_PACKAGE.test(pkg)) throw new Error("无效的 npm 包名或版本");
+      const packages = (Array.isArray(spec.packages) && spec.packages.length ? spec.packages : [spec.package])
+        .map(item => String(item || "").trim()).filter(Boolean);
+      if (!packages.length || packages.some(pkg => !NPM_PACKAGE.test(pkg))) throw new Error("无效的 npm 包名或版本");
       const npmBin = await resolveBinary({launch:{...manifest.launch, command:"npm"}, install:{}});
       command = npmBin || "npm";
       args = [
@@ -875,8 +901,8 @@ async function runInstall(manifest) {
         "--fetch-retry-maxtimeout=20000",
       ];
       if (config.npmRegistry) args.push("--registry", config.npmRegistry);
-      args.push("--", pkg);
-      preview = `npm install --prefix "${NPM_PREFIX}" -g ${config.npmRegistry ? `--registry=${config.npmRegistry} ` : ""}${pkg}`;
+      args.push("--", ...packages);
+      preview = `npm install --prefix "${NPM_PREFIX}" -g ${config.npmRegistry ? `--registry=${config.npmRegistry} ` : ""}${packages.join(" ")}`;
     } else if (strategy === "script" || strategy === "custom") {
       preview = String(spec.command || "").trim();
       if (!preview) throw new Error("缺少安装命令");
@@ -945,9 +971,12 @@ async function runUninstall(manifest) {
   stopDriver(id);
   const spec = manifest.install || {};
   if (spec.strategy === "npm") {
-    if (!NPM_PACKAGE.test(spec.package || "")) throw new Error("无效的 npm 包名");
+    const packages = (Array.isArray(spec.packages) && spec.packages.length ? spec.packages : [spec.package])
+      .map(item => String(item || "").trim()).filter(Boolean);
+    if (!packages.length || packages.some(pkg => !NPM_PACKAGE.test(pkg))) throw new Error("无效的 npm 包名");
+    const names = packages.map(npmPackageName);
     const npmBin = await resolveBinary({launch:{...manifest.launch, command:"npm"}, install:{}});
-    await runInstallCommand(manifest, npmBin || "npm", ["uninstall", "--prefix", NPM_PREFIX, "--global", "--", spec.package]);
+    await runInstallCommand(manifest, npmBin || "npm", ["uninstall", "--prefix", NPM_PREFIX, "--global", "--", ...names]);
   }
   const allowedPrefixes = [
     path.join(HOME, ".local", "bin"),
@@ -972,7 +1001,7 @@ async function runUninstall(manifest) {
     await fs.rm(full, {recursive: true, force: true});
   }
   const status = await probeAgent(manifest);
-  if (status.installed) throw new Error("卸载后仍能找到 Agent，请检查清单中的卸载路径");
+  if (status.installed) throw new Error(`卸载后仍能找到 Agent（${status.binaryPath}），请检查卸载路径或 PATH`);
   installationFailures.delete(id);
   installationStates.delete(id);
   return {...status, installing:false, installError:null, installation:null};
@@ -1153,6 +1182,150 @@ function stopAuth(agentId) {
   }
 }
 
+function configuredEnv(name) {
+  const effective = userGlobalEnv?.[name];
+  if (typeof effective === "string" && effective.trim()) return effective.trim();
+  const fallback = process.env[name];
+  return typeof fallback === "string" && fallback.trim() ? fallback.trim() : "";
+}
+
+function expandHomePath(value) {
+  const clean = String(value || "").trim();
+  if (!clean) return "";
+  if (clean === "~") return HOME;
+  if (clean.startsWith("~/")) return path.join(HOME, clean.slice(2));
+  return path.isAbsolute(clean) ? clean : path.resolve(HOME, clean);
+}
+
+function piAgentDirectory() {
+  return expandHomePath(configuredEnv("PI_CODING_AGENT_DIR")) || path.join(HOME, ".pi", "agent");
+}
+
+function ompAgentDirectory() {
+  const configRoot = expandHomePath(configuredEnv("PI_CONFIG_DIR")) || path.join(HOME, ".omp");
+  const profile = configuredEnv("OMP_PROFILE") || configuredEnv("PI_PROFILE");
+  // OMP docs: a named profile ignores PI_CODING_AGENT_DIR; the default profile honors it.
+  if (profile && profile !== "default") return path.join(configRoot, "profiles", profile, "agent");
+  const relocated = expandHomePath(configuredEnv("PI_CODING_AGENT_DIR"));
+  if (relocated) return relocated;
+  return path.join(configRoot, "agent");
+}
+
+function openCodeConfigFile() {
+  const configHome = expandHomePath(configuredEnv("XDG_CONFIG_HOME")) || path.join(HOME, ".config");
+  return path.join(configHome, "opencode", "opencode.json");
+}
+
+function openCodeDatabaseFile() {
+  const dataDirectory = expandHomePath(configuredEnv("XDG_DATA_HOME")) || path.join(HOME, ".local", "share");
+  const override = configuredEnv("OPENCODE_DB");
+  if (override === ":memory:") return null;
+  if (override) return path.isAbsolute(override) ? override : path.resolve(dataDirectory, override);
+  return path.join(dataDirectory, "opencode", "opencode.db");
+}
+
+/** Resolve OpenCode's SQLite database for the base agent and isolated clones. */
+function openCodeDatabaseForAgent(agentId) {
+  const home = homeForAgent(agentId);
+  if (home === HOME) return openCodeDatabaseFile();
+  const dataDirectory = expandHomePath(configuredEnv("XDG_DATA_HOME")) || path.join(home, ".local", "share");
+  return path.join(dataDirectory, "opencode", "opencode.db");
+}
+
+/** Resolve OMP's agent directory for the base agent and isolated clones. */
+function ompAgentDirectoryForAgent(agentId) {
+  const home = homeForAgent(agentId);
+  return home === HOME ? ompAgentDirectory() : path.join(home, ".omp", "agent");
+}
+
+/**
+ * OpenCode appends every path listed in `instructions` to its system prompt.
+ * Write one file per ACP session so a resumed or concurrent session can never
+ * receive another session's working-directory guidance.
+ */
+async function ensureOpenCodeWorkdirInstruction(agentId, env, cwd, sessionId) {
+  const agentHome = homeForAgent(agentId);
+  const configuredConfigHome = expandHomePath(env?.XDG_CONFIG_HOME || "");
+  const configHome = configuredConfigHome
+    ? (path.isAbsolute(configuredConfigHome) ? configuredConfigHome : path.resolve(agentHome, configuredConfigHome))
+    : path.join(agentHome, ".config");
+  const directory = path.join(configHome, "opencode", "galiais-workdir");
+  const safeId = String(sessionId || "session").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 80);
+  const file = path.join(directory, `${safeId}.md`);
+  const text = [
+    "# Shell working directory",
+    "",
+    `The shell tool already starts in the session working directory: \`${cwd}\`.`,
+    `Never prepend a redundant \`cd ${cwd} &&\` or \`cd ${cwd};\` to a command; use paths relative to that directory.`,
+    "Only change directory inside a command when you intentionally need another directory.",
+    "",
+  ].join("\n");
+  await fs.mkdir(directory, {recursive: true, mode: 0o700});
+  await fs.writeFile(file, text, {mode: 0o600});
+  return file;
+}
+
+/** Parse OPENCODE_CONFIG_CONTENT without silently discarding an invalid user value. */
+function parseOpenCodeConfigContent(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return {};
+  let parsed;
+  try { parsed = JSON.parse(raw); }
+  catch (error) { throw new Error(`OPENCODE_CONFIG_CONTENT 不是有效的 JSON：${error.message}`); }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("OPENCODE_CONFIG_CONTENT 必须是 JSON 对象");
+  }
+  return parsed;
+}
+
+/** Count active credentials in OMP's local SQLite auth store. */
+async function countOmpCredentials() {
+  const file = path.join(ompAgentDirectory(), "agent.db");
+  const stat = await fs.stat(file).catch(error => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (!stat?.isFile()) return 0;
+  const {DatabaseSync} = await import("node:sqlite");
+  const database = new DatabaseSync(file, {readOnly: true});
+  try {
+    const row = database.prepare("SELECT COUNT(*) AS count FROM auth_credentials WHERE disabled_cause IS NULL").get();
+    return Number(row?.count || 0);
+  } catch (error) {
+    if (/no such table/i.test(String(error?.message))) return 0;
+    throw new Error(`读取 OMP 凭据库失败：${error.message}`, {cause: error});
+  } finally {
+    database.close();
+  }
+}
+
+/** Delete every stored credential from an agent-owned SQLite credential table. */
+async function clearSqliteCredentials(file, table) {
+  if (!file) return;
+  const stat = await fs.stat(file).catch(error => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (!stat?.isFile()) return;
+  const {DatabaseSync} = await import("node:sqlite");
+  const database = new DatabaseSync(file);
+  try {
+    database.exec("PRAGMA busy_timeout = 5000");
+    database.exec(`DELETE FROM ${table}`);
+  } catch (error) {
+    if (!/no such table/i.test(String(error?.message))) throw new Error(`清理登录凭据失败：${error.message}`, {cause: error});
+  } finally {
+    database.close();
+  }
+}
+
+function sessionCwdGuidance(cwd) {
+  return [
+    `The shell tool already starts in the session working directory: \`${cwd}\`.`,
+    `Never prepend a redundant \`cd ${cwd} &&\` or \`cd ${cwd};\` to a command; use paths relative to that directory.`,
+    "Only change directory inside a command when you intentionally need another directory.",
+  ].join(" ");
+}
+
 async function queryAuthStatus(agentId) {
   const env = baseEnv(manifests.get(agentId) || null, null);
   if (agentId === "claude") {
@@ -1280,6 +1453,19 @@ async function queryAuthStatus(agentId) {
       selectedAuthType: agySettings?.selectedAuthType || null,
     };
   }
+  if (agentId === "opencode2") {
+    const manifest = manifests.get(agentId);
+    const bin = await resolveBinary(manifest).catch(() => null);
+    if (!bin) return {agentId, loggedIn: false, authMethod: "none", raw: "Agent 未安装"};
+    try {
+      const {stdout, stderr} = await execFileAsync(bin, ["auth", "list"], {timeout: 12_000, maxBuffer: 64_000, env: baseEnv(manifest, null)});
+      const raw = stripAnsi((stdout || "") + "\n" + (stderr || "")).trim();
+      const loggedIn = Boolean(raw) && !/no\s+(?:credentials|accounts)|not\s+logged|未登录/i.test(raw);
+      return {agentId, loggedIn, authMethod: loggedIn ? "opencode" : "none", raw: raw.slice(0, 600)};
+    } catch (error) {
+      return {agentId, loggedIn: false, authMethod: "none", raw: stripAnsi(error.stdout || error.stderr || error.message || "").trim().slice(0, 600)};
+    }
+  }
   if (isPiEngine(agentId)) {
     const piDir = piAgentDirForAgent(agentId);
     const authPath = path.join(piDir, "auth.json");
@@ -1299,6 +1485,10 @@ async function queryAuthStatus(agentId) {
         ? `env (${envKeys.slice(0, 2).join(", ")})`
         : "none";
     return {agentId, loggedIn, authMethod, email: null, raw: providersInAuth.join(", ")};
+  }
+  if (agentId === "omp") {
+    const loggedIn = await countOmpCredentials() > 0;
+    return {agentId, loggedIn, authMethod: loggedIn ? "omp" : "none", raw: loggedIn ? "已保存凭据" : ""};
   }
   return {agentId, loggedIn: false, authMethod: "unknown"};
 }
@@ -1340,10 +1530,20 @@ async function logoutAuth(agentId) {
     }
     return {ok: true};
   }
+  if (agentId === "opencode2") {
+    stopDriver(agentId);
+    await clearSqliteCredentials(openCodeDatabaseFile(), "credential");
+    return {ok: true};
+  }
   if (isPiEngine(agentId)) {
     const piDir = piAgentDirForAgent(agentId);
     stopDriver(agentId);
     await fs.rm(path.join(piDir, "auth.json"), {force: true}).catch(() => {});
+    return {ok: true};
+  }
+  if (agentId === "omp") {
+    stopDriver(agentId);
+    await clearSqliteCredentials(path.join(ompAgentDirectory(), "agent.db"), "auth_credentials");
     return {ok: true};
   }
   return {ok: true};
@@ -1361,6 +1561,343 @@ function applyGoHttp1FallbackEnv(env, forceHttp1) {
   if (/(?:^|,)http2client=/.test(cur)) return env;
   env.GODEBUG = cur ? `${cur},http2client=0` : "http2client=0";
   return env;
+}
+
+const UNIFIED_GATEWAY_AGENTS = new Set(["opencode2", "pi", "omp"]);
+const UNIFIED_GATEWAY_PROVIDER_PREFIX = "galiais";
+const UNIFIED_GATEWAY_REF_RE = new RegExp(`^${UNIFIED_GATEWAY_PROVIDER_PREFIX}-[a-z0-9][a-z0-9_-]*/`);
+
+/** Map an app-facing model id to the provider-qualified id these ACP agents advertise. */
+function toWireModel(agentId, providerId, model) {
+  if (!UNIFIED_GATEWAY_AGENTS.has(agentId) || typeof model !== "string" || !model) return model;
+  if (UNIFIED_GATEWAY_REF_RE.test(model) || !providerId) return model;
+  return `${UNIFIED_GATEWAY_PROVIDER_PREFIX}-${providerId}/${model}`;
+}
+
+/** Map a provider-qualified model id from these ACP agents back to the app-facing id. */
+function toAppModel(agentId, providerId, model) {
+  if (!UNIFIED_GATEWAY_AGENTS.has(agentId) || !providerId || typeof model !== "string") return model;
+  const prefix = `${UNIFIED_GATEWAY_PROVIDER_PREFIX}-${providerId}/`;
+  return model.startsWith(prefix) ? model.slice(prefix.length) : model;
+}
+
+function normalizeGatewayConfigOptions(agentId, providerId, configOptions) {
+  if (!UNIFIED_GATEWAY_AGENTS.has(agentId) || !providerId || !Array.isArray(configOptions)) return configOptions;
+  return configOptions.map(option => {
+    if (option?.id !== "model") return option;
+    return {
+      ...option,
+      currentValue: toAppModel(agentId, providerId, option.currentValue),
+      options: Array.isArray(option.options)
+        ? option.options.map(item => ({...item, value: toAppModel(agentId, providerId, item.value)}))
+        : option.options,
+    };
+  });
+}
+
+function normalizeGatewayModels(agentId, providerId, models) {
+  if (!UNIFIED_GATEWAY_AGENTS.has(agentId) || !providerId || !Array.isArray(models)) return models;
+  return models.map(item => ({...item, modelId: toAppModel(agentId, providerId, item.modelId)}));
+}
+
+function normalizeConfigOptionsForAgent(agentId, providerId, configOptions) {
+  const normalized = normalizeAcpConfigOptions(configOptions);
+  return {
+    configOptions: normalizeGatewayConfigOptions(agentId, providerId, normalized.configOptions),
+    aliases: normalized.aliases,
+  };
+}
+
+/**
+ * Pi reports its thinking levels as ACP modes. They are an effort knob, not a
+ * session/permission mode, so an agent that declares modes=false keeps its
+ * mode list empty and exposes the levels through thought_level instead.
+ */
+function availableModesForManifest(manifest, modes) {
+  if (manifest?.capabilities?.modes === false) return [];
+  return Array.isArray(modes) ? modes : [];
+}
+
+function unifiedGatewayBaseUrl(providerInfo) {
+  if (!gatewayConfig.port || !gatewayConfig.token) throw new Error("本地统一服务商网关未就绪，请先启动运行环境后重试");
+  if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(String(providerInfo.id || ""))) {
+    throw new Error(`服务商标识 ${providerInfo.id} 无法用于本地网关路由`);
+  }
+  return `http://127.0.0.1:${gatewayConfig.port}/openai-chat/${providerInfo.id}`;
+}
+
+async function readJsonObject(file) {
+  let raw;
+  try {
+    raw = await fs.readFile(file, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return {};
+    throw error;
+  }
+  if (!raw.trim()) return {};
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    throw new Error(`无法解析 ${file}：${error.message}`, {cause: error});
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error(`${file} 必须是 JSON 对象`);
+  return parsed;
+}
+
+async function writeTextAtomic(file, text, mode) {
+  const directory = path.dirname(file);
+  await fs.mkdir(directory, {recursive: true, mode: 0o700});
+  const temporary = path.join(directory, `.${path.basename(file)}.${randomUUID().slice(0, 8)}.tmp`);
+  try {
+    await fs.writeFile(temporary, text, {mode});
+    await fs.rename(temporary, file);
+  } catch (error) {
+    await fs.rm(temporary, {force: true}).catch(() => {});
+    throw error;
+  }
+}
+
+async function writeJsonAtomic(file, value) {
+  await writeTextAtomic(file, JSON.stringify(value, null, 2) + "\n", 0o600);
+}
+
+function yamlScalar(value) {
+  return "'" + String(value).replace(/'/g, "''") + "'";
+}
+
+function ompGatewayProviderLines(providerKey, baseUrl, specs, indent) {
+  const child = indent + "  ";
+  const nested = indent + "    ";
+  const lines = [
+    `${indent}${providerKey}:`,
+    `${child}baseUrl: ${yamlScalar(baseUrl)}`,
+    `${child}api: openai-completions`,
+    `${child}apiKey: ${yamlScalar(gatewayConfig.token)}`,
+    `${child}auth: apiKey`,
+    `${child}authHeader: true`,
+    `${child}compat:`,
+    `${nested}promptCacheSessionHeader: x-session-affinity`,
+    `${child}models:`,
+  ];
+  for (const spec of specs) lines.push(...ompModelLines(spec, nested));
+  return lines;
+}
+
+/** Upsert one provider block in models.yml without rewriting the user's other entries. */
+function mergeOmpGatewayProvider(text, providerKey, renderLines) {
+  const source = String(text || "").replace(/\r\n/g, "\n").replace(/\n+$/, "");
+  const lines = source ? source.split("\n") : [];
+  const escape = value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const rootIndex = lines.findIndex(line => /^providers\s*:\s*(?:#.*)?$/.test(line));
+  if (rootIndex < 0) {
+    if (lines.some(line => /^providers\s*:\s*[^\s#]/.test(line))) {
+      throw new Error("models.yml 的 providers 使用了行内写法，无法自动写入统一网关配置");
+    }
+    if (lines.length) lines.push("");
+    lines.push("providers:");
+    lines.push(...renderLines("  "));
+    return lines.join("\n") + "\n";
+  }
+  let blockEnd = rootIndex + 1;
+  while (blockEnd < lines.length) {
+    const line = lines[blockEnd];
+    if (line.trim() && !/^\s/.test(line) && !line.startsWith("#")) break;
+    blockEnd++;
+  }
+  const keyPattern = new RegExp(`^\\s*${escape(providerKey)}:\\s*(?:#.*)?$`);
+  const start = lines.findIndex((line, index) => index > rootIndex && index < blockEnd && keyPattern.test(line));
+  let indent = "  ";
+  if (start >= 0) {
+    indent = /^(\s*)/.exec(lines[start])[1];
+  } else {
+    for (let index = rootIndex + 1; index < blockEnd; index++) {
+      const match = /^(\s+)\S/.exec(lines[index]);
+      if (match) { indent = match[1]; break; }
+    }
+  }
+  const block = renderLines(indent);
+  if (start >= 0) {
+    let end = start + 1;
+    while (end < blockEnd) {
+      const line = lines[end];
+      if (!line.trim()) { end++; continue; }
+      const match = /^(\s*)/.exec(line);
+      if (match[1].length <= indent.length) break;
+      end++;
+    }
+    lines.splice(start, end - start, ...block);
+  } else {
+    lines.splice(blockEnd, 0, ...block);
+  }
+  return lines.join("\n").replace(/\n+$/, "") + "\n";
+}
+
+const gatewayConfigSync = new Map();
+
+/** Serialize read-modify-write cycles on each agent's gateway config file. */
+async function syncUnifiedGatewayConfig(agentId, providerInfo) {
+  if (!UNIFIED_GATEWAY_AGENTS.has(agentId) || !providerInfo?.id) return;
+  const previous = gatewayConfigSync.get(agentId) || Promise.resolve();
+  const next = previous.catch(() => {}).then(() => syncUnifiedGatewayConfigNow(agentId, providerInfo));
+  gatewayConfigSync.set(agentId, next.catch(() => {}));
+  return await next;
+}
+
+/**
+ * Point one ACP agent at the local provider gateway. The provider entry is
+ * namespaced by upstream provider id so sessions on different providers can
+ * coexist in the same agent config.
+ */
+async function syncUnifiedGatewayConfigNow(agentId, providerInfo) {
+  const providerKey = `${UNIFIED_GATEWAY_PROVIDER_PREFIX}-${providerInfo.id}`;
+  const baseUrl = unifiedGatewayBaseUrl(providerInfo);
+  const specs = unifiedGatewayModelSpecs(providerInfo);
+  if (agentId === "opencode2") {
+    const file = openCodeConfigFile();
+    const current = await readJsonObject(file);
+    const legacyModels = Object.fromEntries(specs.map(spec => [spec.id, openCodeLegacyModelEntry(spec)]));
+    const nativeModels = Object.fromEntries(specs.map(spec => [spec.id, openCodeNativeModelEntry(spec)]));
+    current.provider = {
+      ...(current.provider && typeof current.provider === "object" && !Array.isArray(current.provider) ? current.provider : {}),
+      [providerKey]: {
+        npm: "@ai-sdk/openai-compatible",
+        name: "PurrCat",
+        options: {baseURL: baseUrl, apiKey: gatewayConfig.token, setCacheKey: true},
+        models: legacyModels,
+      },
+    };
+    current.providers = {
+      ...(current.providers && typeof current.providers === "object" && !Array.isArray(current.providers) ? current.providers : {}),
+      [providerKey]: {
+        name: "PurrCat",
+        package: "aisdk:@ai-sdk/openai-compatible",
+        settings: {baseURL: baseUrl, apiKey: gatewayConfig.token},
+        compatibility: {supportsPromptCacheKey: true},
+        models: nativeModels,
+      },
+    };
+    await writeJsonAtomic(file, current);
+    return;
+  }
+  if (agentId === "pi") {
+    const file = path.join(piAgentDirectory(), "models.json");
+    const current = await readJsonObject(file);
+    current.providers = {
+      ...(current.providers && typeof current.providers === "object" && !Array.isArray(current.providers) ? current.providers : {}),
+      [providerKey]: {
+        name: "PurrCat",
+        baseUrl,
+        api: "openai-completions",
+        apiKey: gatewayConfig.token,
+        compat: {sendSessionAffinityHeaders: true},
+        models: specs.map(piModelEntry),
+      },
+    };
+    await writeJsonAtomic(file, current);
+    return;
+  }
+  const file = path.join(ompAgentDirectory(), "models.yml");
+  const current = await fs.readFile(file, "utf8").catch(error => {
+    if (error.code === "ENOENT") return "";
+    throw error;
+  });
+  const next = mergeOmpGatewayProvider(current, providerKey, indent => ompGatewayProviderLines(providerKey, baseUrl, specs, indent));
+  await writeTextAtomic(file, next, 0o600);
+}
+
+const LIVE_CONTEXT_SAMPLE_MS = 900;
+
+/** Read the newest model-step context footprint from each CLI's own on-disk session store. */
+function readLiveContextUsage({backend, agentId, remoteSessionId, fallbackContextWindow}) {
+  if (backend === "omp") {
+    return readOmpSessionContextUsage({
+      sessionsDir: path.join(ompAgentDirectoryForAgent(agentId), "sessions"),
+      remoteSessionId,
+      fallbackContextWindow,
+    });
+  }
+  if (backend === "opencode2") {
+    const databaseFile = openCodeDatabaseForAgent(agentId);
+    if (!databaseFile) return Promise.resolve(null);
+    return readOpenCodeSessionContextUsage({databaseFile, sessionId: remoteSessionId, fallbackContextWindow});
+  }
+  return Promise.resolve(null);
+}
+
+/** Map telemetry usage fields onto the wire `usage_update` breakdown fields. */
+function liveContextUsageFields(usage) {
+  if (!usage || typeof usage.inputTokens !== "number") return {};
+  return {
+    inputTokens: usage.inputTokens,
+    cachedReadTokens: usage.cachedInputTokens,
+    cachedWriteTokens: usage.cacheWriteTokens,
+    outputTokens: usage.outputTokens,
+    thoughtTokens: usage.reasoningTokens,
+  };
+}
+
+/**
+ * OMP and OpenCode report context usage only once per ACP turn (`usage_update` when the turn
+ * finishes), so a long multi-step turn leaves the chat header on the previous turn's numbers.
+ * Sample their own session stores instead and stream each model step's context footprint and
+ * token breakdown.
+ */
+function createLiveContextProbe({agentId, backend, sessionId, sessionKey}) {
+  let lastSampleAt = 0;
+  let sampling = false;
+  let lastSignature = "";
+  let warned = false;
+  return turn => {
+    if (!backend || !turn || turn.cancelled || turn.finished || sampling) return;
+    const now = Date.now();
+    if (now - lastSampleAt < LIVE_CONTEXT_SAMPLE_MS) return;
+    const record = sessions.get(sessionKey);
+    const remoteSessionId = String(record?.remoteSessionId || "");
+    if (!remoteSessionId) return;
+    lastSampleAt = now;
+    sampling = true;
+    readLiveContextUsage({
+      backend,
+      agentId,
+      remoteSessionId,
+      fallbackContextWindow: turn.contextWindow || record?.lastContextWindow || 0,
+    }).then(usage => {
+      if (!usage || turn.cancelled || turn.finished) return;
+      const signature = [
+        usage.used,
+        usage.size,
+        usage.inputTokens,
+        usage.cachedInputTokens,
+        usage.cacheWriteTokens,
+        usage.outputTokens,
+        usage.reasoningTokens,
+      ].join("|");
+      if (signature === lastSignature) return;
+      lastSignature = signature;
+      turn.usageEnd = usage.used;
+      if (usage.size > 0) turn.contextWindow = usage.size;
+      notify("agent/event", {
+        agentId,
+        sessionId,
+        turnId: turn.turnId,
+        kind: "acp-update",
+        update: {
+          sessionUpdate: "usage_update",
+          used: usage.used,
+          ...(usage.size > 0 ? {size: usage.size} : {}),
+          ...liveContextUsageFields(usage),
+          contextOnly: true,
+        },
+      });
+    }).catch(error => {
+      if (warned) return;
+      warned = true;
+      console.warn(`[${agentId}] 读取实时上下文用量失败：${error?.message || error}`);
+    }).finally(() => {
+      sampling = false;
+    });
+  };
 }
 
 async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = null, launchOverrides = null) {
@@ -1422,6 +1959,7 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
   if (activeAgyRemote && activeAgyRemote.localOnlyGuard !== false) {
     env.GALIAIS_REMOTE_SESSION = "1";
   }
+  await syncUnifiedGatewayConfig(id, providerInfo);
   let effectiveManifest = manifest;
   let agyLogFile = null;
   const isAgyClone = id !== "antigravity" && (manifest?.baseEngineId === "antigravity" || id.startsWith("ag_"));
@@ -1475,8 +2013,43 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
     const baseArgs = Array.isArray(manifest?.launch?.args) ? [...manifest.launch.args] : [];
     effectiveManifest = {...manifest, launch: {...manifest.launch, args: [...baseArgs, ...ctrl.runtime.extraCliArgs]}};
   }
+  // OMP has a real auto-approve launch flag. OpenCode has none for `acp`;
+  // its full access overrides OpenCode 2 permissions through a per-process
+  // config layer, and all ACP permission asks are auto-approved below.
+  const isOmpAgent = id === "omp" || effectiveManifest.baseEngineId === "omp";
+  const isOpenCodeAgent = id === "opencode2" || effectiveManifest.baseEngineId === "opencode2";
+  if (isOmpAgent) {
+    const args = Array.isArray(effectiveManifest.launch?.args) ? [...effectiveManifest.launch.args] : ["acp"];
+    if (launchOpts.bypassPermissions === true && !args.includes("--auto-approve")) args.unshift("--auto-approve");
+    const ompCwd = cwd || path.join(HOME, "workspace");
+    if (!args.includes("--cwd")) args.push("--cwd", ompCwd);
+    if (!args.includes("--append-system-prompt")) {
+      args.push("--append-system-prompt", sessionCwdGuidance(ompCwd));
+    }
+    effectiveManifest = {...effectiveManifest, launch: {...effectiveManifest.launch, args}};
+  }
+  if (isOpenCodeAgent) {
+    const openCodeCwd = cwd || path.join(HOME, "workspace");
+    const config = parseOpenCodeConfigContent(env.OPENCODE_CONFIG_CONTENT);
+    if (launchOpts.bypassPermissions === true) {
+      config.permissions = [
+        {action: "*", resource: "*", effect: "allow"},
+        {action: "read", resource: "*", effect: "allow"},
+        {action: "edit", resource: "*", effect: "allow"},
+        {action: "shell", resource: "*", effect: "allow"},
+        {action: "webfetch", resource: "*", effect: "allow"},
+        {action: "external_directory", resource: "*", effect: "allow"},
+      ];
+    }
+    const instructionFile = await ensureOpenCodeWorkdirInstruction(id, env, openCodeCwd, sessionId);
+    const instructions = Array.isArray(config.instructions) ? config.instructions.filter(item => item !== instructionFile) : [];
+    config.instructions = [...instructions, instructionFile];
+    env.OPENCODE_CONFIG_CONTENT = JSON.stringify(config);
+  }
   const proto = useAgyStreamJson ? "agy-stream-json" : (effectiveManifest.protocol || "exec-stream");
   const driverGeneration = ++nextDriverGeneration;
+  const liveContextBackend = isOmpAgent ? "omp" : (isOpenCodeAgent ? "opencode2" : "");
+  const probeLiveContextUsage = createLiveContextProbe({agentId: id, backend: liveContextBackend, sessionId, sessionKey: key});
   const onEvent = (turn, evt) => {
     // 恢复历史会话期间抑制 ACP 历史重放，防止前端重复拼接整段聊天记录
     if (replayingSessions.has(key)) return;
@@ -1656,11 +2229,12 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
         if (turn.planMap.size > 0) commitTurnStep(turn);
       } else if (upd.sessionUpdate === "usage_update" && typeof upd.used === "number") {
         const now = Date.now();
-        if (turn.usageStart === null) turn.usageStart = upd.used;
         turn.usageEnd = upd.used;
         if (typeof upd.size === "number" && upd.size > 0) turn.contextWindow = upd.size;
         // agy acp 每次模型 API 请求完成后都会下发一条 used > 0 的 usage_update，记录单步耗时/TTFT/上下文供逐请求入账
-        if (upd.used > 0) {
+        // contextOnly 用于 pi/omp/opencode2 的轮内实时刷新，只更新上下文占用，不参与逐步骤入账，也不能作为本轮 token 基线
+        if (upd.used > 0 && upd.contextOnly !== true) {
+          if (turn.usageStart === null) turn.usageStart = upd.used;
           const sStart = turn.stepStartedAt || now;
           const wallMs = Math.max(1, now - sStart);
           const sToolMs = Math.min(wallMs, turn.stepToolElapsedMs || 0);
@@ -1696,6 +2270,16 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
           turn.awaitingNextStepStart = true;
         }
       }
+      if (isOmpAgent || isOpenCodeAgent) probeLiveContextUsage(turn);
+    }
+    // Keep the persisted session metadata in sync so reopening a session still
+    // exposes available commands without waiting for a fresh agent notification.
+    if (upd?.sessionUpdate === "available_commands_update" && Array.isArray(upd.availableCommands)) {
+      const liveRecord = sessions.get(key);
+      if (liveRecord) {
+        liveRecord.commands = upd.availableCommands;
+        void saveSession(liveRecord).catch(() => {});
+      }
     }
     // 将 ACP diff 块中庞大的整文件 oldText/newText 预计算为紧凑 unified diff 后再转发给前端，避免 Socket 传输与主线程卡顿；
     // 同时在首次观测到某文件 diff 时捕获写前检查点，使直接修改磁盘的 Agent 同样支持聊天页单文件一键撤回。
@@ -1728,6 +2312,15 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
     }
     notify("agent/event", {...forwardEvt, agentId: id, sessionId, turnId: turn.turnId});
   };
+  const autoAllowPermission = params => {
+    if (launchOpts.bypassPermissions !== true) return null;
+    const options = Array.isArray(params?.options) ? params.options : [];
+    const allow = options.find(option => option.kind === "allow_always")
+      || options.find(option => option.kind === "allow_once")
+      || options.find(option => /allow|approve|accept|yes/i.test(String(option?.name || "")));
+    if (allow?.optionId) return {outcome: {outcome: "selected", optionId: allow.optionId}};
+    return {outcome: {outcome: "cancelled"}};
+  };
   let drv;
   if (proto === "agy-stream-json") {
     drv = new AgyStreamJsonDriver({
@@ -1748,8 +2341,10 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
       sessionId,
       onEvent,
       onPermissionRequest: async (turn, isCurrent, agentId, params) => {
+        const auto = autoAllowPermission(params);
+        if (auto) return auto;
         try {
-          const decision = await askClient("agent/requestPermission", {...params, agentId, sessionId, turnId: turn.turnId});
+          const decision = await askClient("agent/requestPermission", {...params, agentId, sessionId, turnId: turn?.turnId});
           return isCurrent() ? decision : {outcome: {outcome: "cancelled"}};
         } catch {
           return {outcome: {outcome: "cancelled"}};
@@ -1845,8 +2440,10 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
       gatewayConfig,
       onEvent,
       onPermissionRequest: async (turn, isCurrent, agentId, params) => {
+        const auto = autoAllowPermission(params);
+        if (auto) return auto;
         try {
-          const decision = await askClient("agent/requestPermission", {...params, agentId, sessionId, turnId: turn.turnId});
+          const decision = await askClient("agent/requestPermission", {...params, agentId, sessionId, turnId: turn?.turnId});
           return isCurrent() ? decision : {outcome: {outcome: "cancelled"}};
         } catch {
           return {outcome: {outcome: "cancelled"}};
@@ -2782,10 +3379,15 @@ async function attachAcpSession(driver, record, options = {}) {
     meta = created;
     createdFresh = true;
   }
+  const normalizedMetaConfig = normalizeConfigOptionsForAgent(record.agentId, record.providerId, meta?.configOptions);
+  if (Array.isArray(meta?.configOptions) && meta.configOptions.length > 0) {
+    meta.configOptions = normalizedMetaConfig.configOptions;
+    if (Object.keys(normalizedMetaConfig.aliases).length) record.acpConfigAliases = normalizedMetaConfig.aliases;
+    else delete record.acpConfigAliases;
+  }
+  const configModels = modelsFromConfigOptions(meta?.configOptions);
   const loadedModelCount = Array.isArray(meta?.models?.availableModels) ? meta.models.availableModels.length : 0;
-  const loadedModelCfgCount = Array.isArray(meta?.configOptions)
-    ? (meta.configOptions.find(opt => opt?.id === "model")?.options?.length || 0)
-    : 0;
+  const loadedModelCfgCount = configModels.length;
   const hasModelCatalog = loadedModelCount > 0 || loadedModelCfgCount > 0;
   driver._modelCatalogLoaded = hasModelCatalog;
   // Antigravity 在锁屏/后台断网期间冷启动时，session/resume 虽能从本地 SQLite 成功返回，
@@ -2804,20 +3406,26 @@ async function attachAcpSession(driver, record, options = {}) {
       cachedAgyRawModels = meta.models.availableModels;
       record.availableModels = groupAgyModelsList(meta.models.availableModels);
     } else {
-      record.availableModels = meta.models.availableModels;
+      record.availableModels = normalizeGatewayModels(record.agentId, record.providerId, meta.models.availableModels);
     }
+  } else if (configModels.length > 0) {
+    record.availableModels = configModels;
   }
-  if (Array.isArray(meta?.modes?.availableModes) && meta.modes.availableModes.length > 0) record.availableModes = meta.modes.availableModes;
+  const recordManifest = manifests.get(record.agentId) || null;
+  const normalizedModes = availableModesForManifest(recordManifest, meta?.modes?.availableModes);
+  if (normalizedModes.length > 0) record.availableModes = normalizedModes;
+  else if (recordManifest?.capabilities?.modes === false) record.availableModes = [];
   if (Array.isArray(meta?.configOptions) && meta.configOptions.length > 0) record.configOptions = meta.configOptions;
   // 恢复既有远端会话时仅在远端值与本地记录不一致（或离线修改过设置）时才下发 setModel/setMode/setConfigOption，
   // 避免无谓重放设置变更破坏 Antigravity 服务端 Prompt Cache 与注入多余的 USER_SETTINGS_CHANGE。
+  const remoteModelWire = meta?.models?.currentModelId || null;
   const remoteConfigModel = Array.isArray(meta?.configOptions)
     ? (meta.configOptions.find(opt => opt?.id === "model")?.currentValue || null)
     : null;
-  const remoteModel = meta?.models?.currentModelId || remoteConfigModel || null;
-  const remoteMode = meta?.modes?.currentModeId || null;
+  const remoteModel = toAppModel(record.agentId, record.providerId, remoteModelWire) || remoteConfigModel || null;
+  const remoteMode = normalizedModes.length ? (meta?.modes?.currentModeId || null) : null;
   const remoteThought = Array.isArray(meta?.configOptions)
-    ? (meta.configOptions.find(opt => opt?.id === "thought_level")?.currentValue || null)
+    ? (thoughtConfigOption(meta.configOptions)?.currentValue || null)
     : null;
   const isOfficialAgy = isAgyEngine(record.agentId) && !record.providerId;
   const currentAgyIdentity = isOfficialAgy ? getOfficialAccountIdentity("antigravity") : null;
@@ -2905,10 +3513,12 @@ async function attachAcpSession(driver, record, options = {}) {
       ? resolveAgyConcreteModel(record.model, record.effort, null, record.availableModels)
       : record.model;
     const targetModel = concrete || record.model;
+    const targetModelWire = toWireModel(record.agentId, record.providerId, targetModel);
     const remoteSplit = isAgyEngine(record.agentId) && remoteModel ? splitAgyModelEffort(remoteModel) : null;
     const targetSplit = isAgyEngine(record.agentId) ? splitAgyModelEffort(targetModel) : null;
     const remoteMatchesPinned = remoteModel !== null && (
       remoteModel === targetModel ||
+      (remoteModelWire !== null && remoteModelWire === targetModelWire) ||
       (isAgyEngine(record.agentId) &&
         remoteSplit?.baseId && targetSplit?.baseId &&
         remoteSplit.baseId === targetSplit.baseId &&
@@ -2919,7 +3529,7 @@ async function attachAcpSession(driver, record, options = {}) {
       ? !remoteMatchesPinned
       : (isAgyEngine(record.agentId) || createdFresh || record._pendingModelSync === true);
     if (needModelSync) {
-      const setOk = await driver.setModel(record.remoteSessionId, targetModel).then(() => true, () => false);
+      const setOk = await driver.setModel(record.remoteSessionId, targetModelWire).then(() => true, () => false);
       if (setOk) {
         activeRemoteModel = targetModel;
         modelSwitchedToTarget = true;
@@ -2934,10 +3544,13 @@ async function attachAcpSession(driver, record, options = {}) {
       } else if (typeof driver.setConfigOption === "function") {
         const fallbackVal = isAgyEngine(record.agentId)
           ? (targetSplit?.baseId || record.model)
-          : targetModel;
+          : targetModelWire;
         const cfgRes = await driver.setConfigOption(record.remoteSessionId, "model", fallbackVal).catch(() => null);
-        if (Array.isArray(cfgRes?.configOptions)) record.configOptions = cfgRes.configOptions;
-        else if (cfgRes) record.configOptions = updateConfigOptionValues(record.configOptions, {model: fallbackVal});
+        if (Array.isArray(cfgRes?.configOptions)) {
+          const normalized = normalizeConfigOptionsForAgent(record.agentId, record.providerId, cfgRes.configOptions);
+          record.configOptions = normalized.configOptions;
+          if (Object.keys(normalized.aliases).length) record.acpConfigAliases = normalized.aliases;
+        } else if (cfgRes) record.configOptions = updateConfigOptionValues(record.configOptions, {model: targetModel});
       }
     }
   }
@@ -2976,7 +3589,7 @@ async function attachAcpSession(driver, record, options = {}) {
     const effortCoveredByModel = modelSwitchedToTarget
       && agyConcreteModelCoversEffort(record.agentId, activeRemoteModel, record.effort);
     const currentThought = Array.isArray(record.configOptions)
-      ? (record.configOptions.find(opt => opt?.id === "thought_level")?.currentValue || null)
+      ? (thoughtConfigOption(record.configOptions)?.currentValue || null)
       : remoteThought;
     const needEffortSync = !effortCoveredByModel && (
       currentThought !== null
@@ -2984,9 +3597,10 @@ async function attachAcpSession(driver, record, options = {}) {
         : (createdFresh || record._pendingEffortSync === true)
     );
     if (needEffortSync) {
-      const cfgRes = await driver.setConfigOption(record.remoteSessionId, "thought_level", record.effort).catch(() => null);
+      const effortConfigId = record.acpConfigAliases?.thought_level || "thought_level";
+      const cfgRes = await driver.setConfigOption(record.remoteSessionId, effortConfigId, record.effort).catch(() => null);
       if (Array.isArray(cfgRes?.configOptions)) {
-        record.configOptions = cfgRes.configOptions;
+        record.configOptions = normalizeConfigOptionsForAgent(record.agentId, record.providerId, cfgRes.configOptions).configOptions;
       } else if (cfgRes) {
         record.configOptions = updateConfigOptionValues(record.configOptions, {thought_level: record.effort});
       }
@@ -3009,6 +3623,43 @@ function updateConfigOptionValues(configOptions, patch) {
     const nextVal = patch[opt.id];
     return nextVal ? {...opt, currentValue: nextVal} : opt;
   });
+}
+
+function thoughtConfigOption(configOptions) {
+  return (Array.isArray(configOptions) ? configOptions : []).find(opt => {
+    const probe = `${opt?.category || ""} ${opt?.id || ""} ${opt?.name || ""}`.toLowerCase();
+    return probe.includes("thought") || probe.includes("thinking") || probe.includes("effort") || probe.includes("reasoning");
+  }) || null;
+}
+
+/** Normalize provider-specific thought option ids to thought_level while keeping the wire id as an alias. */
+function normalizeAcpConfigOptions(configOptions) {
+  const list = Array.isArray(configOptions) ? configOptions.map(opt => ({...opt})) : [];
+  const thought = thoughtConfigOption(list);
+  const aliases = {};
+  if (thought && thought.id !== "thought_level") {
+    aliases.thought_level = thought.id;
+    thought.id = "thought_level";
+  }
+  if (thought && !thought.category) thought.category = "thought_level";
+  if (thought) {
+    // OpenCode reports "default" as an effort value; the app models the unset level as null.
+    if (Array.isArray(thought.options)) {
+      thought.options = thought.options.filter(option => String(option?.value || "").trim().toLowerCase() !== "default");
+    }
+    if (String(thought.currentValue || "").trim().toLowerCase() === "default") thought.currentValue = "";
+  }
+  return {configOptions: list, aliases};
+}
+
+function modelsFromConfigOptions(configOptions) {
+  const modelOpt = (Array.isArray(configOptions) ? configOptions : []).find(opt => opt?.id === "model" || opt?.category === "model");
+  if (!modelOpt || !Array.isArray(modelOpt.options)) return [];
+  return modelOpt.options.map(option => ({
+    modelId: String(option?.value || ""),
+    name: String(option?.name || option?.value || ""),
+    description: String(option?.description || ""),
+  })).filter(option => option.modelId);
 }
 
 function agyConcreteModelCoversEffort(agentId, concreteModel, desiredEffort) {
@@ -3116,6 +3767,18 @@ async function writeAgyCustomSettings(providerInfo, model, sessionId = "default"
   await fs.writeFile(tmpPath, JSON.stringify(payload, null, 2) + "\n", {mode: 0o600});
   await fs.rename(tmpPath, settingsPath);
   return settingsPath;
+}
+
+/** Context window the app explicitly configured for this provider/model. */
+function providerContextWindow(providerInfo, model) {
+  const capabilities = providerInfo?.modelCapabilities;
+  if (!capabilities || typeof capabilities !== "object" || Array.isArray(capabilities)) return 0;
+  const candidates = [model, providerInfo?.modelMap?.[model]];
+  for (const candidate of candidates) {
+    const value = Number(capabilities[candidate]?.contextWindow);
+    if (Number.isFinite(value) && value > 0) return Math.round(value);
+  }
+  return 0;
 }
 
 function inferModelContextWindow(model, isCustomProvider = false) {
@@ -4736,7 +5399,34 @@ function recordTurnPlanUpdate(turn, upd) {
   }
 }
 
+/**
+ * ACP clients render file edits from `content` diff blocks. Pi and some OMP edit
+ * modes return the patch/diff only inside `rawOutput.details`, so synthesize the
+ * block from there when the agent did not send one. Mutates the forwarded update
+ * so both the transcript and the live client see the same diff.
+ */
+function attachDerivedToolDiffs(upd, turn, tid) {
+  if (!upd || (upd.sessionUpdate !== "tool_call" && upd.sessionUpdate !== "tool_call_update")) return;
+  const content = Array.isArray(upd.content) ? upd.content : [];
+  if (content.some(block => String(block?.type || "").toLowerCase() === "diff" && block.path)) return;
+  const cachedInput = toolInputObject(turn?.toolMap?.get(tid)?.input);
+  const updateInput = toolInputObject(upd.rawInput);
+  const fallbackPath = typeof cachedInput?.path === "string" && cachedInput.path
+    ? cachedInput.path
+    : (typeof updateInput?.path === "string" ? updateInput.path : "");
+  const derived = derivedToolDiffBlocks(upd.rawOutput, fallbackPath);
+  if (derived.length) upd.content = [...content, ...derived];
+}
+
+// OMP truncates start content at 4k; keep just enough to match it.
+const TOOL_ECHO_CACHE_CHARS = 4096;
+
+function cachedToolInputEchoes(rawInput) {
+  return toolInputEchoTexts(rawInput).map(echo => echo.slice(0, TOOL_ECHO_CACHE_CHARS));
+}
+
 function recordTurnToolUpdate(turn, tid, upd, now) {
+  attachDerivedToolDiffs(upd, turn, tid);
   if (!turn.metaToolNames) turn.metaToolNames = new Map();
   const incomingTitle = String(upd.title || "");
   const title = isAcpMetaToolName(incomingTitle) ? incomingTitle : turn.metaToolNames.get(tid) || incomingTitle;
@@ -4781,6 +5471,16 @@ function recordTurnToolUpdate(turn, tid, upd, now) {
     : ["cancelled", "canceled", "declined"].includes(statusValue) ? "declined"
     : statusValue ? "running" : existing?.status || "running";
   const contentBlocks = Array.isArray(upd.content) ? upd.content : [];
+  const meta = upd._meta && typeof upd._meta === "object" ? upd._meta : {};
+  const terminalInfo = meta.terminal_info && typeof meta.terminal_info === "object" ? meta.terminal_info : null;
+  const terminalOutputMeta = meta.terminal_output && typeof meta.terminal_output === "object" ? meta.terminal_output : null;
+  const terminalOutput = typeof terminalOutputMeta?.data === "string" ? terminalOutputMeta.data : "";
+  const terminalExit = meta.terminal_exit && typeof meta.terminal_exit === "object" ? meta.terminal_exit : null;
+  const terminalEvent = Boolean(terminalInfo || terminalOutputMeta || terminalExit ||
+    contentBlocks.some(b => String(b?.type || "").toLowerCase() === "terminal"));
+  if (!turn.terminalToolIds) turn.terminalToolIds = new Set();
+  if (terminalEvent) turn.terminalToolIds.add(tid);
+  const terminalCall = turn.terminalToolIds.has(tid);
   const diffs = [];
   for (const b of contentBlocks) {
     if (String(b?.type || "").toLowerCase() === "diff" && b.path) {
@@ -4796,10 +5496,23 @@ function recordTurnToolUpdate(turn, tid, upd, now) {
       });
     }
   }
-  const outputText = toolOutputText(upd.rawOutput, contentBlocks);
+  const inputEchoes = rawInput ? cachedToolInputEchoes(rawInput) : [];
+  const cachedEchoes = Array.isArray(existing?.inputEchoes) ? existing.inputEchoes : [];
+  const outputEchoes = cachedEchoes.length > 0
+    ? cachedEchoes
+    : inputEchoes.length > 0
+      ? inputEchoes
+      : cachedToolInputEchoes(toolInputObject(existing?.input));
+  const outputText = toolOutputTextWithoutEchoTexts(upd.rawOutput, contentBlocks, outputEchoes);
   const inputText = upd.rawInput == null ? "" : typeof upd.rawInput === "string" ? upd.rawInput : JSON.stringify(upd.rawInput);
-  const command = rawInput?.command || rawInput?.cmd || rawInput?.CommandLine;
-  const cwd = rawInput?.cwd || rawInput?.Cwd;
+  // Legacy pi-acp sessions carry the shell command in `title` and put bash output/exit code in `_meta`.
+  // A later update without rawInput must never overwrite a command the stream already carried.
+  const explicitCommand = rawInput?.command || rawInput?.cmd || rawInput?.CommandLine;
+  const command = explicitCommand || (existing?.command ? "" : (terminalCall ? commandTitleFromAcp(upd.title) : ""));
+  const cwd = rawInput?.cwd || rawInput?.Cwd || terminalInfo?.cwd;
+  const terminalExitCode = typeof terminalExit?.exit_code === "number" ? terminalExit.exit_code
+    : typeof terminalExit?.exitCode === "number" ? terminalExit.exitCode : undefined;
+  const initialResult = outputText ? outputText.slice(0, 24_000) : terminalOutput.slice(0, 24_000);
   if (existing) {
     if (title) existing.name = title;
     if (kindStr) existing.kind = kindStr;
@@ -4807,6 +5520,7 @@ function recordTurnToolUpdate(turn, tid, upd, now) {
     if (command) existing.command = String(command).slice(0, 4000);
     if (cwd) existing.cwd = String(cwd);
     if (outputText) existing.result = outputText.slice(0, 24_000);
+    if (terminalOutput) existing.result = `${existing.result || ""}${terminalOutput}`.slice(0, 24_000);
     if (diffs.length) existing.diffs = diffs;
     existing.status = status;
     if (status === "completed" || status === "failed") {
@@ -4816,6 +5530,7 @@ function recordTurnToolUpdate(turn, tid, upd, now) {
       const ec = upd.rawOutput.exitCode ?? upd.rawOutput.exit_code;
       if (typeof ec === "number") existing.exitCode = ec;
     }
+    if (typeof terminalExitCode === "number") existing.exitCode = terminalExitCode;
   } else {
     const rec = {
       id: tid,
@@ -4824,15 +5539,28 @@ function recordTurnToolUpdate(turn, tid, upd, now) {
       command: command ? String(command).slice(0, 4000) : undefined,
       cwd: cwd ? String(cwd) : undefined,
       input: inputText.slice(0, 12_000),
-      result: outputText ? outputText.slice(0, 24_000) : "",
+      ...(inputEchoes.length ? {inputEchoes} : {}),
+      result: initialResult,
       diffs,
       status,
       startedAtMs: now,
       ts: now,
+      ...(typeof terminalExitCode === "number" ? {exitCode: terminalExitCode} : {}),
     };
     turn.toolMap.set(tid, rec);
     turn.timelineOrder.push({type: "tool", ref: rec});
   }
+  if (status === "completed" || status === "failed" || status === "declined") turn.terminalToolIds.delete(tid);
+}
+
+const GENERIC_COMMAND_TITLES = new Set([
+  "bash", "run_command", "run_command_line", "run_shell_command", "shell_command",
+]);
+
+function commandTitleFromAcp(title) {
+  const clean = typeof title === "string" ? title.trim() : "";
+  if (!clean) return "";
+  return GENERIC_COMMAND_TITLES.has(clean.toLowerCase().replace(/[- ]/g, "_")) ? "" : clean;
 }
 
 function isSyntheticHubContinuation(text) {
@@ -5156,7 +5884,7 @@ async function handleRequest(method, params = {}) {
       operationId,
       cancelled: false,
       child: null,
-      deadline: Date.now() + (method === "agents/install" ? 10 * 60_000 : 2 * 60_000),
+      deadline: Date.now() + (method === "agents/install" ? 20 * 60_000 : 2 * 60_000),
     };
     packageOperation = op;
     try { return await dispatchRequest(method, params); }
@@ -5259,9 +5987,10 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
     case "agentConfig/write": return await agentConfigStore.write(params);
     case "agentConfig/restore": return await agentConfigStore.write(params, true);
     case "agentConfig/reload": {
-      const targetId = String(params.agentId || "").trim();
+      const requestedId = String(params.agentId || "").trim();
+      const targetId = requestedId === "opencode" ? "opencode2" : requestedId;
       const baseId = resolveControlBaseEngine(targetId);
-      if (baseId !== "antigravity" && baseId !== "pi") throw new Error("请使用原生引擎重载入口");
+      if (!["antigravity", "pi", "omp", "opencode2"].includes(baseId)) throw new Error("请使用原生引擎重载入口");
       validateAgentId(targetId);
       if ([...activeTurns.keys(), ...busySessions.keys()].some(key => key.startsWith(`${targetId}:`))) {
         return {ok: false, busy: true};
@@ -5474,7 +6203,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           method: "agents/install",
           agentId: targetId,
           operationId: String(params.operationId || randomUUID()),
-          deadline: Date.now() + 10 * 60_000,
+          deadline: Date.now() + 20 * 60_000,
           cancelled: false,
           child: null,
         };
@@ -5632,6 +6361,8 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       let availableModels = [];
       let availableModes = [];
       let configOptions = [];
+      let acpConfigAliases = {};
+      let availableCommands = [];
       let currentModel = params.model || null;
       let defaultModel = null;
       let currentMode = null;
@@ -5657,10 +6388,11 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           if (!created?.sessionId) throw new Error("Agent 未返回有效会话标识");
           remoteSessionId = created.sessionId;
           drv._attachedSessionId = remoteSessionId;
+          availableCommands = Array.isArray(drv.availableCommands) ? drv.availableCommands : [];
+          const normalizedConfig = normalizeConfigOptionsForAgent(m.id, params.provider?.id || null, created?.configOptions);
+          const createdConfigModels = modelsFromConfigOptions(normalizedConfig.configOptions);
           const createdModelCount = Array.isArray(created?.models?.availableModels) ? created.models.availableModels.length : 0;
-          const createdModelCfgCount = Array.isArray(created?.configOptions)
-            ? (created.configOptions.find(opt => opt?.id === "model")?.options?.length || 0)
-            : 0;
+          const createdModelCfgCount = createdConfigModels.length;
           drv._modelCatalogLoaded = createdModelCount > 0 || createdModelCfgCount > 0;
           if (createdModelCount > 0) {
             if (isAgyM) {
@@ -5668,19 +6400,24 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
               cachedAgyRawModels = merged;
               availableModels = groupAgyModelsList(merged);
             } else {
-              availableModels = created.models.availableModels;
+              availableModels = normalizeGatewayModels(m.id, params.provider?.id || null, created.models.availableModels);
             }
+          } else if (createdModelCfgCount > 0) {
+            availableModels = createdConfigModels;
           } else if (isAgyM && isHiddenRouterEnabled()) {
             const merged = mergeHiddenModelsIntoRawList(cachedAgyRawModels);
             cachedAgyRawModels = merged;
             availableModels = groupAgyModelsList(merged);
           }
-          const rawCurrentModel = created?.models?.currentModelId || null;
-          if (Array.isArray(created?.modes?.availableModes)) availableModes = created.modes.availableModes;
-          if (created?.modes?.currentModeId) currentMode = created.modes.currentModeId;
-          if (Array.isArray(created?.configOptions)) configOptions = created.configOptions;
+          const rawCurrentModelWire = created?.models?.currentModelId || null;
+          const rawCurrentModel = toAppModel(m.id, params.provider?.id || null, rawCurrentModelWire)
+            || (Array.isArray(normalizedConfig.configOptions) ? (normalizedConfig.configOptions.find(opt => opt?.id === "model")?.currentValue || null) : null);
+          availableModes = availableModesForManifest(m, created?.modes?.availableModes);
+          if (availableModes.length && created?.modes?.currentModeId) currentMode = created.modes.currentModeId;
+          if (Array.isArray(normalizedConfig.configOptions)) configOptions = normalizedConfig.configOptions;
+          acpConfigAliases = normalizedConfig.aliases;
           let remoteCurrentEffort = Array.isArray(configOptions)
-            ? (configOptions.find(opt => opt?.id === "thought_level")?.currentValue || null)
+            ? (thoughtConfigOption(configOptions)?.currentValue || null)
             : null;
           if (isAgyM && rawCurrentModel) {
             const split = splitAgyModelEffort(rawCurrentModel);
@@ -5697,8 +6434,9 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           if (params.model) {
             const concrete = isAgyM ? resolveAgyConcreteModel(params.model, desiredEffort, null, availableModels) : params.model;
             const targetModel = concrete || params.model;
-            if (targetModel !== activeRemoteModel) {
-              const setOk = await drv.setModel(remoteSessionId, targetModel).then(() => true, () => false);
+            const targetModelWire = toWireModel(m.id, params.provider?.id, targetModel);
+            if (targetModelWire !== rawCurrentModelWire) {
+              const setOk = await drv.setModel(remoteSessionId, targetModelWire).then(() => true, () => false);
               if (setOk) {
                 activeRemoteModel = targetModel;
                 if (isAgyM) {
@@ -5714,33 +6452,39 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
               } else {
                 const fallbackVal = isAgyM
                   ? (splitAgyModelEffort(targetModel).baseId || parsedParamModel.baseId)
-                  : targetModel;
+                  : targetModelWire;
                 const cfgRes = await drv.setConfigOption(remoteSessionId, "model", fallbackVal).catch(() => null);
                 if (Array.isArray(cfgRes?.configOptions)) {
-                  configOptions = cfgRes.configOptions;
-                  activeRemoteModel = fallbackVal;
+                  const normalized = normalizeConfigOptionsForAgent(m.id, params.provider?.id || null, cfgRes.configOptions);
+                  configOptions = normalized.configOptions;
+                  if (Object.keys(normalized.aliases).length) acpConfigAliases = normalized.aliases;
+                  activeRemoteModel = toAppModel(m.id, params.provider?.id || null, fallbackVal);
                 } else if (cfgRes) {
-                  configOptions = updateConfigOptionValues(configOptions, {model: fallbackVal});
-                  activeRemoteModel = fallbackVal;
+                  configOptions = updateConfigOptionValues(configOptions, {model: targetModel});
+                  activeRemoteModel = targetModel;
                 }
               }
             }
             currentModel = isAgyM ? (parsedParamModel?.baseId || params.model) : params.model;
           }
-          if (requestedMode && requestedMode !== "bypass" && requestedMode !== currentMode) {
+          if (requestedMode && requestedMode !== "bypass" && requestedMode !== currentMode && availableModes.some(mode => mode?.id === requestedMode)) {
             const modeOk = await drv.setMode(remoteSessionId, requestedMode).then(() => true, () => false);
             if (modeOk) configOptions = updateConfigOptionValues(configOptions, {mode: requestedMode});
             currentMode = requestedMode;
-          } else if (requestedMode === "bypass") {
-            currentMode = "bypass";
           }
           const syncedEffort = Array.isArray(configOptions)
-            ? (configOptions.find(opt => opt?.id === "thought_level")?.currentValue || remoteCurrentEffort)
+            ? (thoughtConfigOption(configOptions)?.currentValue || remoteCurrentEffort)
             : remoteCurrentEffort;
           if (desiredEffort && !modelAppliedEffort && desiredEffort !== syncedEffort) {
-            const cfgRes = await drv.setConfigOption(remoteSessionId, "thought_level", desiredEffort).catch(() => null);
-            if (Array.isArray(cfgRes?.configOptions)) configOptions = cfgRes.configOptions;
-            else if (cfgRes) configOptions = updateConfigOptionValues(configOptions, {thought_level: desiredEffort});
+            const effortConfigId = acpConfigAliases.thought_level || "thought_level";
+            const cfgRes = await drv.setConfigOption(remoteSessionId, effortConfigId, desiredEffort).catch(() => null);
+            if (Array.isArray(cfgRes?.configOptions)) {
+              const normalized = normalizeConfigOptionsForAgent(m.id, params.provider?.id || null, cfgRes.configOptions);
+              configOptions = normalized.configOptions;
+              if (Object.keys(normalized.aliases).length) acpConfigAliases = normalized.aliases;
+            } else if (cfgRes) {
+              configOptions = updateConfigOptionValues(configOptions, {thought_level: desiredEffort});
+            }
           }
           // 若新建会话时因断网导致 Antigravity 未拉取到模型目录，立即回收该 0 模型进程，避免首条消息触发 unknown model key
           let needPendingModelSync = false;
@@ -5759,6 +6503,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           const drv = await getDriver(m, cwd, params.provider || null, id, params.apiKey || null, launchOpts);
           const created = await drv.newSession();
           remoteSessionId = created?.sessionId || null;
+          availableCommands = Array.isArray(created?.commands) ? created.commands : [];
           if (Array.isArray(created?.models?.availableModels)) availableModels = created.models.availableModels;
           if (Array.isArray(created?.configOptions)) configOptions = created.configOptions;
           currentModel = created?.models?.currentModelId || params.model || null;
@@ -5802,12 +6547,16 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           allowDelegation: params.allowDelegation === true,
           model: currentModel,
           defaultModel,
+          lastContextWindow: providerContextWindow(params.provider, currentModel) || null,
           mode: currentMode,
           effort: explicitEffort || (typeof params.effort === "string" ? params.effort : null),
+          bypassPermissions: launchOpts.bypassPermissions === true,
           launchOpts,
           availableModels,
           availableModes,
           configOptions,
+          commands: availableCommands,
+          acpConfigAliases,
           ...(launchOpts._pendingModelSyncFromCreate ? {_pendingModelSync: true} : {}),
           messages: [],
         };
@@ -5867,8 +6616,14 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         }
       }
       if (!record.lastContextUsed) {
-        const ledgerSum = await usageLedger.queryUsageSummary({period: "all", view: "sessions", sessionId: record.id}).catch(() => null);
-        const sessRow = Array.isArray(ledgerSum?.bySession) ? ledgerSum.bySession.find(s => s?.id === record.id) : null;
+        // Pi/OMP traffic is billed by the local gateway under the native session id.
+        const ledgerIds = [...new Set([record.id, ...(!isAgyEngine(agentId) && record.remoteSessionId ? [record.remoteSessionId] : [])])];
+        let sessRow = null;
+        for (const ledgerId of ledgerIds) {
+          const ledgerSum = await usageLedger.queryUsageSummary({period: "all", view: "sessions", sessionId: ledgerId}).catch(() => null);
+          sessRow = Array.isArray(ledgerSum?.bySession) ? ledgerSum.bySession.find(s => s?.id === ledgerId) : null;
+          if (sessRow?.maxContextUsed > 0) break;
+        }
         if (sessRow && sessRow.maxContextUsed > 0) {
           record.lastContextUsed = sessRow.maxContextUsed;
           if (!record.lastContextWindow) {
@@ -5977,7 +6732,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         usageStart: record.lastContextUsed ?? null,
         initialContextUsed: Math.max(0, Number(record.lastContextUsed || 0)),
         usageEnd: null,
-        contextWindow: record.lastContextWindow ?? null,
+        contextWindow: record.lastContextWindow || providerContextWindow(params.provider, record.model) || null,
         firstTokenAt: 0,
         lastTokenAt: 0,
         activeTools: new Set(),
@@ -5992,6 +6747,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         stepThoughtChars: 0,
         awaitingNextStepStart: false,
         cancelled: false,
+        finished: false,
         abortRetry: null,
         serverAccepted: false,
         liveDbRecorded: false,
@@ -6624,12 +7380,13 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
               }
             }
           }
+          turn.finished = true;
           if (turn.currentThought && !turn.currentThought.completedAtMs) {
             turn.currentThought.completedAtMs = Date.now();
             turn.currentThought = null;
           }
           if (turn.usageEnd !== null) record.lastContextUsed = turn.usageEnd;
-          const effectiveWindow = turn.contextWindow || driverContextUsage?.size || inferModelContextWindow(record.model, Boolean(params.provider?.id));
+          const effectiveWindow = turn.contextWindow || driverContextUsage?.size || providerContextWindow(params.provider, record.model) || inferModelContextWindow(record.model, Boolean(params.provider?.id));
           if (effectiveWindow > 0) record.lastContextWindow = effectiveWindow;
           const effectiveContextUsed = turn.usageEnd ?? driverContextUsage?.used ?? null;
           const isCompactCommand = text.trim().toLowerCase().startsWith("/compact");
@@ -6984,6 +7741,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           terminalEvent = ["sessions/failed", {agentId: m.id, sessionId: record.id, turnId, messageId: userMsgId, message: failureMessage}];
           if (!isAsync) throw error;
         } finally {
+          turn.finished = true;
           if (activeTurns.get(key) === turn) {
             drivers.get(key)?.bindTurn(null);
             activeTurns.delete(key);
@@ -7600,10 +8358,11 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       const rawSelected = params.model || (m.protocol === "acp" ? record.defaultModel : null);
       if (m.protocol === "acp" && !rawSelected) throw new Error("此会话未记录默认模型，请选择具体模型");
       const isAgyM = isAgyEngine(m);
-      const normalizedModel = isAgyM && !record.providerId && rawSelected ? splitAgyModelEffort(rawSelected).baseId : rawSelected;
+      const normalizedModel = isAgyM && !record.providerId && rawSelected ? splitAgyModelEffort(rawSelected).baseId : toAppModel(m.id, record.providerId, rawSelected);
       const concreteModel = isAgyM && !record.providerId && normalizedModel
         ? (resolveAgyConcreteModel(normalizedModel, record.effort, null, record.availableModels) || normalizedModel)
         : normalizedModel;
+      const wireModel = toWireModel(m.id, record.providerId, concreteModel);
       let appliedLive = false;
       if (m.protocol === "pi-rpc" && concreteModel) {
         const drv = drivers.get(`${m.id}:${record.id}`);
@@ -7611,23 +8370,25 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           const setRes = await drv.setModel(record.id, concreteModel).catch(() => null);
           if (setRes) appliedLive = true;
         }
-      } else if (m.protocol === "acp" && record.remoteSessionId && concreteModel) {
+      } else if (m.protocol === "acp" && record.remoteSessionId && wireModel) {
         const drv = drivers.get(`${m.id}:${record.id}`);
         if (drv && !drv.closed && drv._attachedSessionId === record.remoteSessionId && typeof drv.setModel === "function") {
           let setErr = null;
-          const setOk = await drv.setModel(record.remoteSessionId, concreteModel).then(() => true, (err) => { setErr = err; return false; });
+          const setOk = await drv.setModel(record.remoteSessionId, wireModel).then(() => true, (err) => { setErr = err; return false; });
           if (setErr?.code === -32002) {
             drv._attachedSessionId = null;
           } else if (setOk) {
             appliedLive = true;
           } else if (typeof drv.setConfigOption === "function") {
-            const fallbackVal = isAgyM ? normalizedModel : concreteModel;
+            const fallbackVal = isAgyM ? normalizedModel : wireModel;
             const cfgRes = await drv.setConfigOption(record.remoteSessionId, "model", fallbackVal).catch((err) => {
               if (err?.code === -32002) drv._attachedSessionId = null;
               return null;
             });
             if (cfgRes) {
-              if (Array.isArray(cfgRes.configOptions)) record.configOptions = cfgRes.configOptions;
+              if (Array.isArray(cfgRes.configOptions)) {
+                record.configOptions = normalizeConfigOptionsForAgent(m.id, record.providerId, cfgRes.configOptions).configOptions;
+              }
               appliedLive = true;
             }
           }
@@ -7652,7 +8413,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           ...(concreteSplit.effort ? {thought_level: concreteSplit.effort} : {}),
         });
       }
-      if (m.protocol === "acp" && normalizedModel) {
+      if (m.protocol === "acp" && normalizedModel && normalizedModel !== previousModel) {
         if (appliedLive) delete record._pendingModelSync;
         else if (normalizedModel !== previousModel || isAgyM) record._pendingModelSync = true;
       }
@@ -7669,11 +8430,20 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       const nextMode = params.mode || null;
       const wantBypass = nextMode === "bypass";
       const wasBypass = Boolean(record.launchOpts?.bypassPermissions);
+      // Agents that report no session modes (Pi reports thinking levels instead)
+      // must never receive a session/set_mode for one of those levels.
+      // Antigravity owns its own permission-mode list; leave it untouched.
+      const modeAdvertised = isAgyEngine(m) || (
+        manifests.get(m.id)?.capabilities?.modes !== false
+        && (!Array.isArray(record.availableModes) || record.availableModes.some(mode => mode?.id === nextMode))
+      );
+      if (!wantBypass && nextMode && !modeAdvertised) throw new Error(`此 Agent 不支持会话模式：${nextMode}`);
       let appliedLive = false;
-      if (m.protocol === "acp" && isAgyEngine(m) && wantBypass !== wasBypass) {
+      if (m.protocol === "acp" && wantBypass !== wasBypass) {
         record.launchOpts = {...(record.launchOpts || {}), bypassPermissions: wantBypass};
+        record.bypassPermissions = wantBypass;
         stopSessionDriver(`${m.id}:${record.id}`);
-      } else if (m.protocol === "acp" && record.remoteSessionId && nextMode && !wantBypass) {
+      } else if (m.protocol === "acp" && record.remoteSessionId && nextMode && !wantBypass && modeAdvertised) {
         const drv = drivers.get(`${m.id}:${record.id}`);
         if (drv && !drv.closed && drv._attachedSessionId === record.remoteSessionId && typeof drv.setMode === "function") {
           try {
@@ -7688,7 +8458,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           }
         }
       }
-      record.mode = nextMode;
+      record.mode = wantBypass ? previousMode : nextMode;
       if (nextMode && !wantBypass && Array.isArray(record.configOptions) && record.configOptions.length) {
         record.configOptions = updateConfigOptionValues(record.configOptions, {mode: nextMode});
       }
@@ -7700,6 +8470,21 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       }
       try { await saveSession(record); } catch (error) { record.mode = previousMode; record.configOptions = previousConfigOptions; stopSessionDriver(`${m.id}:${record.id}`); throw error; }
       return {ok: true};
+    }
+
+    case "sessions/setBypass": {
+      const m = requireManifest(params.agentId, "切换执行权限");
+      const record = await loadStoredSession(m.id, params.sessionId);
+      if (!record) throw new Error("会话不存在");
+      // The driver restarts to apply launch flags; never abort a working turn.
+      if (activeTurns.has(`${m.id}:${record.id}`)) throw new Error("会话正在执行，请等待本轮结束后再切换执行权限");
+      const enabled = params.enabled === true;
+      const previous = Boolean(record.launchOpts?.bypassPermissions ?? record.bypassPermissions);
+      record.launchOpts = {...(record.launchOpts || {}), bypassPermissions: enabled};
+      record.bypassPermissions = enabled;
+      if (m.protocol === "acp" && enabled !== previous) stopSessionDriver(`${m.id}:${record.id}`);
+      await saveSession(record);
+      return {ok: true, bypassPermissions: enabled};
     }
 
     case "sessions/setConfigOption": {
@@ -7730,20 +8515,25 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         const drv = drivers.get(`${m.id}:${record.id}`);
         if (drv && !drv.closed && drv._attachedSessionId === record.remoteSessionId && typeof drv.setConfigOption === "function") {
           let cfgErr = null;
-          const res = await drv.setConfigOption(record.remoteSessionId, configId, value).catch((err) => { cfgErr = err; return null; });
+          const acpConfigId = record.acpConfigAliases?.[configId] || configId;
+          const wireValue = configId === "model" ? toWireModel(m.id, record.providerId, value) : value;
+          const res = await drv.setConfigOption(record.remoteSessionId, acpConfigId, wireValue).catch((err) => { cfgErr = err; return null; });
           if (cfgErr?.code === -32002) {
             drv._attachedSessionId = null;
           } else {
-            if (Array.isArray(res?.configOptions)) updatedOptions = res.configOptions;
-            else {
+            if (Array.isArray(res?.configOptions)) {
+              const normalized = normalizeConfigOptionsForAgent(m.id, record.providerId, res.configOptions);
+              updatedOptions = normalized.configOptions;
+              if (Object.keys(normalized.aliases).length) record.acpConfigAliases = normalized.aliases;
+            } else {
               updatedOptions = updateConfigOptionValues(updatedOptions, {[configId]: value});
             }
             // 仅当 setConfigOption 失败或返回配置未确认目标 thought_level/model 时才回退补发 setModel，避免 agy 重复切换同一模型两次
             const confirmedThought = Array.isArray(res?.configOptions)
-              ? res.configOptions.find(opt => opt?.id === "thought_level")?.currentValue
+              ? thoughtConfigOption(res.configOptions)?.currentValue
               : null;
             const confirmedModel = Array.isArray(res?.configOptions)
-              ? res.configOptions.find(opt => opt?.id === "model")?.currentValue
+              ? toAppModel(m.id, record.providerId, res.configOptions.find(opt => opt?.id === "model")?.currentValue)
               : null;
             const expectedBaseModel = record.model ? splitAgyModelEffort(record.model).baseId : null;
             const thoughtAlreadyApplied = Boolean(res)
@@ -8889,6 +9679,86 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       const env = baseEnv(manifests.get(targetAgent) || manifests.get("antigravity") || null, null, networkConfig, userGlobalEnv);
       const {stdout, stderr} = await execFileAsync(antigravityInstallation.binary, args, {timeout: 60_000, maxBuffer: 2 * 1024 * 1024, env});
       return {ok: true, output: stripAnsi((stdout || "") + "\n" + (stderr || "")).trim()};
+    }
+
+    case "subagents/list": {
+      const targetAgent = String(params?.agentId || "").trim();
+      if (!targetAgent) throw new Error("缺少 Agent 标识，无法枚举子代理");
+      const record = params?.sessionId
+        ? await loadStoredSession(targetAgent, String(params.sessionId)).catch(() => null)
+        : null;
+      const remoteSessionId = String(params?.remoteSessionId || record?.remoteSessionId || "").trim();
+      if (!remoteSessionId) return {subagents: []};
+      const baseEngine = manifests.get(targetAgent)?.baseEngineId || targetAgent;
+      const limit = Number(params?.limit) || 60;
+      if (baseEngine === "opencode2") {
+        const databaseFile = openCodeDatabaseForAgent(targetAgent);
+        if (!databaseFile) return {subagents: []};
+        return {
+          subagents: await listOpenCodeSubagents({databaseFile, parentSessionId: remoteSessionId, limit}),
+        };
+      }
+      if (baseEngine === "omp") {
+        return {
+          subagents: await listOmpSubagents({
+            agentDir: ompAgentDirectoryForAgent(targetAgent),
+            parentSessionId: remoteSessionId,
+            limit,
+          }),
+        };
+      }
+      return {subagents: []};
+    }
+
+    case "subagents/messages": {
+      const targetAgent = String(params?.agentId || "").trim();
+      if (!targetAgent) throw new Error("缺少 Agent 标识，无法读取子代理轨迹");
+      const record = params?.sessionId
+        ? await loadStoredSession(targetAgent, String(params.sessionId)).catch(() => null)
+        : null;
+      const remoteSessionId = String(params?.remoteSessionId || record?.remoteSessionId || "").trim();
+      if (!remoteSessionId) return {subagentId: null, title: null, role: null, messages: []};
+      const baseEngine = manifests.get(targetAgent)?.baseEngineId || targetAgent;
+      const hints = {
+        subagentId: params?.subagentId,
+        role: params?.role,
+        prompt: params?.prompt,
+        title: params?.title,
+      };
+      const limit = Number(params?.limit) || 240;
+      if (baseEngine === "opencode2") {
+        const databaseFile = openCodeDatabaseForAgent(targetAgent);
+        if (!databaseFile) return {subagentId: null, title: null, role: null, messages: []};
+        let descriptor = null;
+        const rawSessionId = String(hints.subagentId || "").trim();
+        const hasOpenCodeSessionId = /^ses_[A-Za-z0-9]+$/.test(rawSessionId);
+        if (!hasOpenCodeSessionId && (hints.role || hints.prompt || hints.title)) {
+          const listed = await listOpenCodeSubagents({databaseFile, parentSessionId: remoteSessionId, limit: 100});
+          descriptor = resolveNativeSubagentDescriptor(listed, hints);
+        }
+        const targetId = String((hasOpenCodeSessionId ? rawSessionId : descriptor?.id) || "").trim();
+        if (!targetId) return {subagentId: null, title: null, role: null, messages: []};
+        const res = await readOpenCodeSubagentTranscript({databaseFile, sessionId: targetId, limit});
+        return {subagentId: res.sessionId, title: res.title || descriptor?.title || null, role: res.role || null, messages: res.messages};
+      }
+      if (baseEngine === "omp") {
+        const agentDir = ompAgentDirectoryForAgent(targetAgent);
+        let descriptor = null;
+        if (!hints.subagentId && (hints.role || hints.prompt || hints.title)) {
+          const listed = await listOmpSubagents({agentDir, parentSessionId: remoteSessionId, limit: 100});
+          descriptor = resolveNativeSubagentDescriptor(listed, hints);
+        }
+        const targetId = String(hints.subagentId || descriptor?.id || "").trim();
+        if (!targetId) return {subagentId: null, title: null, role: null, messages: []};
+        const res = await readOmpSubagentTranscript({
+          agentDir,
+          parentSessionId: remoteSessionId,
+          subagentId: targetId,
+          limit,
+        });
+        return {subagentId: res.sessionId, title: res.title || descriptor?.title || null, role: res.role || null, messages: res.messages};
+      }
+      return {subagentId: null, title: null, role: null, messages: []};
     }
 
     case "agy/conversationsClean": {

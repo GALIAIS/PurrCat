@@ -152,6 +152,8 @@
   ],
   "runtimeFiles": [
     "tool-details.mjs",
+    "model-input-types.mjs",
+    "unified-gateway-models.mjs",
     "claude-turn-lifecycle.mjs",
     "claude-subagents.mjs",
     "prepare-vm-runtime.sh",
@@ -238,6 +240,7 @@
     "native-remote-bridges.mjs",
     "remote-desktop-discovery.mjs",
     "history-search.mjs",
+    "subagent-history.mjs",
     "oci-pull.mjs",
     "distro-ops.mjs",
     "profile-manager.mjs",

@@ -30,6 +30,12 @@ NODE = {
     "tools/test-native-ctl.mjs": "NATIVE_CTL_TESTS_PASSED",
     "tools/test-cross-protocol-matrix.mjs": "ALL_CROSS_PROTOCOL_MATRIX_TESTS_PASSED",
     "tools/test-ci-components.mjs": "CI_COMPONENTS_TESTS_PASSED",
+    "tools/test-agent-hub-configure.mjs": "AGENT_HUB_CONFIGURE_TESTS_PASSED",
+    "tools/test-tool-details.mjs": "TOOL_DETAILS_TESTS_PASSED",
+    "tools/test-live-context-usage.mjs": "LIVE_CONTEXT_USAGE_TESTS_PASSED",
+    "tools/test-provider-model-catalog.mjs": "PROVIDER_MODEL_CATALOG_TESTS_PASSED",
+    "tools/test-unified-gateway-models.mjs": "UNIFIED_GATEWAY_MODELS_TESTS_PASSED",
+    "tools/test-resource-projection.mjs": "resource-projection: ok",
 }
 SELF_TESTS = {"tools/test-super-agent-maintenance.mjs", "tools/test-super-agent-worktrees.mjs",
               "tools/test-claude-turn-lifecycle.mjs", "tools/test-provider-parameters.mjs",

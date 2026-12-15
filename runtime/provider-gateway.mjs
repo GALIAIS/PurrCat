@@ -1043,6 +1043,34 @@ function validateUrl(raw, required = false) {
   return url.toString().replace(/\/+$/, "");
 }
 
+/** Keep the per-model context caps the app edits so gateway usage rows can report a real window. */
+function sanitizeModelCapabilities(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const capabilities = {};
+  for (const [name, value] of Object.entries(raw)) {
+    const model = String(name || "").trim();
+    if (!model || model.length > 200 || !value || typeof value !== "object" || Array.isArray(value)) continue;
+    const contextWindow = positiveModelNumber(value.contextWindow);
+    if (contextWindow) capabilities[model] = {contextWindow};
+  }
+  return capabilities;
+}
+
+/** Resolve a model's configured context window, following the provider's model alias map. */
+function modelContextWindow(provider, ...models) {
+  const capabilities = provider?.modelCapabilities || {};
+  for (const candidate of models) {
+    const model = String(candidate || "").trim();
+    if (!model) continue;
+    const direct = positiveModelNumber(capabilities[model]?.contextWindow);
+    if (direct) return direct;
+    const mapped = provider?.modelMap?.[model];
+    const aliased = mapped ? positiveModelNumber(capabilities[mapped]?.contextWindow) : undefined;
+    if (aliased) return aliased;
+  }
+  return 0;
+}
+
 function normalizeProvider(raw) {
   if (!raw || typeof raw !== "object") throw new Error("Invalid provider");
   const id = String(raw.id ?? "");
@@ -1139,6 +1167,7 @@ function normalizeProvider(raw) {
     models,
     modelMap,
     modelProtocols,
+    modelCapabilities: sanitizeModelCapabilities(raw.modelCapabilities),
     headers,
     queryParams,
     extraBody,
@@ -2072,7 +2101,7 @@ async function handleCompatibleIngress(provider, route, subPath, body, req, res,
   const effectiveRequested = reqMetaExtra.requestedModel || (mappedGemini !== model ? model : "");
   model = mappedGemini;
   const startedAt = Date.now();
-  const meta = {startedAt, attempt: provider.attempt, agent: agentLabel, providerId: provider.id, providerName: provider.name, model, requestedModel: effectiveRequested, sessionId: reqMetaExtra.sessionId || "", source: "gateway", billingKind: provider.billingKind, priceRate: provider.priceRate};
+  const meta = {startedAt, attempt: provider.attempt, agent: agentLabel, providerId: provider.id, providerName: provider.name, model, requestedModel: effectiveRequested, contextWindow: modelContextWindow(provider, model, effectiveRequested), sessionId: reqMetaExtra.sessionId || "", source: "gateway", billingKind: provider.billingKind, priceRate: provider.priceRate};
   const desired = route === "gemini" ? "google_gemini" : "openai_chat";
   provider = {...provider, defaultStream: stream};
   const target = resolveNativeTarget(provider, desired, model);
@@ -2333,7 +2362,7 @@ async function handleCodexIngress(provider, subPath, body, req, res, signal, req
   const cleanSubPath = subPath.replace(/^\/v1(?=\/)/, "");
   const allowFailover = Boolean(reqMetaExtra.allowFailover);
   const startedAt = Date.now();
-  const meta = {startedAt, attempt: provider.attempt, agent: "codex", providerId: provider.id, providerName: provider.name, model: body.model || "", requestedModel: reqMetaExtra.requestedModel || "", sessionId: reqMetaExtra.sessionId || "", source: "gateway", billingKind: provider.billingKind, priceRate: provider.priceRate};
+  const meta = {startedAt, attempt: provider.attempt, agent: "codex", providerId: provider.id, providerName: provider.name, model: body.model || "", requestedModel: reqMetaExtra.requestedModel || "", contextWindow: modelContextWindow(provider, body.model || "", reqMetaExtra.requestedModel || ""), sessionId: reqMetaExtra.sessionId || "", source: "gateway", billingKind: provider.billingKind, priceRate: provider.priceRate};
   provider = {...provider, defaultStream: cleanSubPath === "/responses/compact" ? false : body.stream !== false};
   const target = resolveNativeTarget(provider, "openai_responses", body.model || "");
   const sessionVars = {protocol: target.protocol, sessionId: reqMetaExtra.sessionId || "", threadId: reqMetaExtra.sessionId || "", subagentId: String(req.headers["x-openai-subagent"] || ""), model: body.model || ""};
@@ -2443,7 +2472,7 @@ async function handleCodexIngress(provider, subPath, body, req, res, signal, req
 async function handleClaudeIngress(provider, subPath, query, body, req, res, signal, reqMetaExtra = {}) {
   const allowFailover = Boolean(reqMetaExtra.allowFailover);
   const startedAt = Date.now();
-  const meta = {startedAt, attempt: provider.attempt, agent: "claude", providerId: provider.id, providerName: provider.name, model: body.model || "", requestedModel: reqMetaExtra.requestedModel || "", sessionId: reqMetaExtra.sessionId || "", source: "gateway", billingKind: provider.billingKind, priceRate: provider.priceRate};
+  const meta = {startedAt, attempt: provider.attempt, agent: "claude", providerId: provider.id, providerName: provider.name, model: body.model || "", requestedModel: reqMetaExtra.requestedModel || "", contextWindow: modelContextWindow(provider, body.model || "", reqMetaExtra.requestedModel || ""), sessionId: reqMetaExtra.sessionId || "", source: "gateway", billingKind: provider.billingKind, priceRate: provider.priceRate};
   provider = {...provider, defaultStream: body.stream === true};
   const target = resolveNativeTarget(provider, "anthropic_messages", body.model || "");
   const sessionVars = {protocol: target.protocol, sessionId: reqMetaExtra.sessionId || "", threadId: reqMetaExtra.sessionId || "", model: body.model || ""};
@@ -2826,6 +2855,7 @@ async function handleHttp(req, res) {
             providerName: picked.provider.name,
             model: mappedModel || requestedModel,
             requestedModel: requestedModel && mappedModel && requestedModel !== mappedModel ? requestedModel : "",
+            contextWindow: modelContextWindow(picked.provider, requestedModel, mappedModel),
             sessionId: inferredSessionId,
             source: "gateway",
             billingKind: picked.provider.billingKind,
@@ -2857,7 +2887,47 @@ async function handleHttp(req, res) {
   }
 }
 
-async function fetchModels(provider) {
+function positiveModelNumber(value) {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? Math.round(number) : undefined;
+}
+
+function catalogInputTypes(value) {
+  if (!Array.isArray(value)) return undefined;
+  const allowed = [...new Set(value.map(item => String(item || "").trim().toLowerCase()).filter(item => ["text", "image", "audio", "video", "pdf"].includes(item)))];
+  if (!allowed.length) return undefined;
+  return allowed.includes("text") ? allowed : ["text", ...allowed];
+}
+
+/** Normalize the vendor-specific /models payload into the capability fields the app edits. */
+function catalogEntry(raw, proto) {
+  if (typeof raw === "string") return {id: raw};
+  if (!raw || typeof raw !== "object") return null;
+  const id = String(raw.id || raw.name || "").replace(/^models\//, "").trim();
+  if (!id) return null;
+  const entry = {id};
+  const displayName = String(raw.display_name || raw.displayName || raw.name || "").trim();
+  if (displayName && displayName !== id) entry.name = displayName;
+  if (proto === "google_gemini") {
+    entry.contextWindow = positiveModelNumber(raw.inputTokenLimit);
+    entry.maxOutputTokens = positiveModelNumber(raw.outputTokenLimit);
+    if (raw.supportedGenerationMethods?.includes("embedContent")) entry.supportsReasoning = false;
+    return entry;
+  }
+  const contextWindow = raw.context_length ?? raw.context_window ?? raw.limit?.context ?? raw.inputTokenLimit ?? raw.max_input_tokens;
+  const maxOutputTokens = raw.top_provider?.max_completion_tokens ?? raw.max_completion_tokens ?? raw.max_output_tokens ?? raw.outputTokenLimit;
+  const inputs = catalogInputTypes(raw.architecture?.input_modalities ?? raw.modalities?.input ?? raw.input_modalities ?? raw.input);
+  const supported = Array.isArray(raw.supported_parameters) ? raw.supported_parameters.map(item => String(item).toLowerCase()) : [];
+  entry.contextWindow = positiveModelNumber(contextWindow);
+  entry.maxOutputTokens = positiveModelNumber(maxOutputTokens);
+  if (inputs) entry.inputTypes = inputs;
+  if (raw.reasoning === true || supported.includes("reasoning_effort") || supported.includes("reasoning") || supported.includes("thinking")) {
+    entry.supportsReasoning = true;
+  }
+  return Object.fromEntries(Object.entries(entry).filter(([, value]) => value !== undefined));
+}
+
+async function fetchModelCatalog(provider) {
   const plugMatch = PLUGIN_PROTOCOL_RE.exec(String(provider.protocol || ""));
   if (plugMatch) {
     const translatorId = plugMatch[1].toLowerCase();
@@ -2917,16 +2987,24 @@ async function fetchModels(provider) {
       throw err;
     }
     const data = await resp.json();
-    if (proto === "google_gemini") {
-      const list = (data.models ?? [])
-        .filter((m) => !Array.isArray(m.supportedGenerationMethods) || m.supportedGenerationMethods.includes("generateContent"))
-        .map((m) => String(m.name || "").replace(/^models\//, ""))
-        .filter(Boolean);
-      return [...new Set(list)].sort();
+    const rawList = proto === "google_gemini"
+      ? (data.models ?? []).filter((m) => !Array.isArray(m.supportedGenerationMethods) || m.supportedGenerationMethods.includes("generateContent"))
+      : (Array.isArray(data.data) ? data.data : (Array.isArray(data.models) ? data.models : []));
+    const catalog = [];
+    const seen = new Set();
+    for (const raw of rawList) {
+      const entry = catalogEntry(raw, proto);
+      if (!entry || seen.has(entry.id)) continue;
+      seen.add(entry.id);
+      catalog.push(entry);
     }
-    const rawList = Array.isArray(data.data) ? data.data : (Array.isArray(data.models) ? data.models : []);
-    return [...new Set(rawList.map((m) => typeof m === "string" ? m : (m.id || m.name || "")).filter(Boolean))].sort();
+    catalog.sort((a, b) => a.id.localeCompare(b.id));
+    return {models: catalog.map(entry => entry.id), catalog};
   } finally { clearTimeout(timer); }
+}
+
+async function fetchModels(provider) {
+  return (await fetchModelCatalog(provider)).models;
 }
 
 async function pingProviderCompletion(provider, modelHint) {
@@ -3170,19 +3248,20 @@ async function dispatch(method, params) {
   if (method === "providers/listModels") {
     const p = params.provider ? normalizeProvider(params.provider) : providers.get(String(params.providerId ?? ""));
     if (!p) throw new Error("Provider not found");
-    return {models: await fetchModels(p)};
+    return await fetchModelCatalog(p);
   }
   if (method === "providers/test") {
     const p = params.provider ? normalizeProvider(params.provider) : providers.get(String(params.providerId ?? ""));
     if (!p) throw new Error("Provider not found");
     const started = Date.now();
     try {
-      const models = await fetchModels(p);
+      const {models, catalog} = await fetchModelCatalog(p);
       return {
         ok: true,
         latencyMs: Date.now() - started,
         modelCount: models.length,
         models,
+        catalog,
         sampleModels: models.slice(0, 5),
         learnedAnthropicAuth: learnedAnthropicAuth.get(p.id) || null,
       };
@@ -3193,12 +3272,13 @@ async function dispatch(method, params) {
           const u = new URL(p.baseUrl);
           if (!/\/v\d+(?:beta\d*)?\/?$/i.test(u.pathname)) {
             const withV1 = p.baseUrl.replace(/\/+$/, "") + (p.protocol === "google_gemini" ? "/v1beta" : "/v1");
-            const altModels = await fetchModels({...p, baseUrl: withV1, chatUrl: ""});
+            const {models: altModels, catalog: altCatalog} = await fetchModelCatalog({...p, baseUrl: withV1, chatUrl: ""});
             return {
               ok: true,
               latencyMs: Date.now() - started,
               modelCount: altModels.length,
               models: altModels,
+              catalog: altCatalog,
               sampleModels: altModels.slice(0, 5),
               suggestedBaseUrl: withV1,
               autoFixNote: `原地址缺少版本路径，已自动探测到可用地址：${withV1}`,
@@ -3211,12 +3291,13 @@ async function dispatch(method, params) {
         const pair = pairedRegionAlternateUrl(p.baseUrl);
         if (pair) {
           try {
-            const altModels = await fetchModels({...p, baseUrl: pair.url, chatUrl: ""});
+            const {models: altModels, catalog: altCatalog} = await fetchModelCatalog({...p, baseUrl: pair.url, chatUrl: ""});
             return {
               ok: true,
               latencyMs: Date.now() - started,
               modelCount: altModels.length,
               models: altModels,
+              catalog: altCatalog,
               sampleModels: altModels.slice(0, 5),
               suggestedBaseUrl: pair.url,
               autoFixNote: `密钥在${pair.fromRegion}返回 HTTP ${err.httpStatus}，已通过${pair.toRegion}验证 · ${pair.url}`,

@@ -1182,6 +1182,16 @@ fun SubagentsInspectorSheet(
                     runCatching { app.conversations.codexFor(key.engine).subagentMessages(tid) }.getOrDefault(emptyList())
                 } else emptyList()
             }
+            key.engine.isOmpFamily || key.engine.isOpenCodeFamily -> runCatching {
+                app.conversations.hub.nativeSubagentMessages(
+                    key = key,
+                    subagentId = desc.remoteId ?: desc.id,
+                    role = desc.role ?: desc.title,
+                    prompt = desc.promptPreview,
+                    title = desc.title,
+                    includeThoughts = true,
+                )
+            }.getOrDefault(emptyList())
             else -> emptyList()
         }
         return remote.ifEmpty { desc.fallbackEntries }
@@ -1198,6 +1208,8 @@ fun SubagentsInspectorSheet(
                 runCatching { app.conversations.hub.listAgySubagentDescriptors(key) }.getOrDefault(emptyList())
             key.engine.isCodexFamily ->
                 runCatching { app.conversations.codexFor(key.engine).listSubagents(key, referencedIds = referencedIds) }.getOrDefault(emptyList())
+            key.engine.isOmpFamily || key.engine.isOpenCodeFamily ->
+                runCatching { app.conversations.hub.listNativeSubagentDescriptors(key) }.getOrDefault(emptyList())
             else -> emptyList()
         }
         val merged = mergeSubagentDescriptors(backend, timelineCalls)

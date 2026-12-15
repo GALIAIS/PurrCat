@@ -637,6 +637,8 @@ internal fun ToolCallDetails(item: TimelineItem.ToolCall, meta: ToolCallMeta) {
     }
     val input = item.input.takeUnless { it.isBlank() || it.trim() in setOf("{}", "null") }
     val output = item.result?.takeIf { it.isNotBlank() }
+    val script = remember(item.name, item.input, item.kind) { orchestrationScript(item.name, item.input, item.kind) }
+    val childCalls = remember(item.result) { orchestrationChildCalls(item.result) }
     var viewingInput by rememberSaveable(item.id) { mutableStateOf<Boolean?>(null) }
     var inputTreeMode by rememberSaveable(item.id) { mutableStateOf(false) }
     var outputTreeMode by rememberSaveable(item.id) { mutableStateOf(false) }
@@ -655,6 +657,9 @@ internal fun ToolCallDetails(item: TimelineItem.ToolCall, meta: ToolCallMeta) {
     val inputNotice by rememberRetainedBackgroundValue<String?>(null, item.id, input) {
         input?.let { buildTruncationNotice(it, 12_000) }
     }
+    val scriptNotice by rememberRetainedBackgroundValue<String?>(null, item.id, script?.code) {
+        script?.code?.let { buildTruncationNotice(it, 12_000) }
+    }
     val outputNotice by rememberRetainedBackgroundValue<String?>(null, item.id, output) {
         output?.let { buildTruncationNotice(it, 24_000) }
     }
@@ -665,7 +670,41 @@ internal fun ToolCallDetails(item: TimelineItem.ToolCall, meta: ToolCallMeta) {
             if (hits.isNotEmpty()) GrepHitsVisualCard(hits)
             if (entries.isNotEmpty() && hits.isEmpty()) DirectoryTreeVisualCard(entries)
         }
-        if (input != null) {
+        if (script != null) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("编排脚本", style = SolTheme.typography.labelSmall, color = G.inkMuted, modifier = Modifier.weight(1f))
+                TagPill(script.language, fg = G.accent, bg = G.accentContainer)
+            }
+            Box(Modifier.fillMaxWidth().heightIn(max = 220.dp).verticalScroll(rememberScrollState()).testTag("tool-input-${item.id}")) {
+                CodeBlock(
+                    script.code.take(12_000), script.language,
+                    copyText = script.code,
+                    truncationNotice = scriptNotice,
+                    onViewFull = { viewingInput = true },
+                )
+            }
+            if (childCalls.isNotEmpty()) {
+                Text("子工具调用（${childCalls.size}）", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+                childCalls.forEach { child ->
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TagPill(
+                            child.status.ifBlank { "completed" },
+                            fg = when (child.status.lowercase()) {
+                                "failed", "error" -> G.danger
+                                "running", "pending", "in_progress" -> G.warning
+                                else -> G.success
+                            },
+                            bg = when (child.status.lowercase()) {
+                                "failed", "error" -> G.dangerTint
+                                "running", "pending", "in_progress" -> G.warningTint
+                                else -> G.successTint
+                            },
+                        )
+                        Text(child.name, style = SolTheme.typography.labelSmall, fontFamily = Mono, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    }
+                }
+            }
+        } else if (input != null) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text("参数", style = SolTheme.typography.labelSmall, color = G.inkMuted, modifier = Modifier.weight(1f))
                 if (inputIsJson) {
@@ -711,7 +750,7 @@ internal fun ToolCallDetails(item: TimelineItem.ToolCall, meta: ToolCallMeta) {
         }
     }
     val fullText = when (viewingInput) {
-        true -> input
+        true -> script?.code ?: input
         false -> output
         null -> null
     }
@@ -792,6 +831,7 @@ internal enum class ToolCallKind {
     IMAGE,
     MOBILE,
     MCP,
+    ORCHESTRATION,
     GENERIC,
 }
 
@@ -834,6 +874,7 @@ internal fun toolKindIcon(kind: ToolCallKind): ImageVector = when (kind) {
     ToolCallKind.IMAGE -> GaliaisIcons.Image
     ToolCallKind.MOBILE -> GaliaisIcons.Smartphone
     ToolCallKind.MCP -> GaliaisIcons.Plug
+    ToolCallKind.ORCHESTRATION -> GaliaisIcons.Code
     ToolCallKind.GENERIC -> GaliaisIcons.Wrench
 }
 
@@ -921,6 +962,9 @@ internal fun describeToolCall(rawName: String, input: String, kindHint: String? 
         obj?.optString(k)?.takeIf { it.isNotBlank() }
     }
     val plainFallback = input.take(256).trim().takeIf { it.isNotEmpty() && !it.startsWith("{") && !it.startsWith("[") }?.lineSequence()?.firstOrNull()?.take(80)
+    orchestrationScript(cleanName, input, kindHint)?.let { script ->
+        return ToolCallMeta("工具编排", script.summary, "accent", ToolCallKind.ORCHESTRATION)
+    }
     val strippedSubject = cleanName.replace(TOOL_ACTION_PREFIX_RE, "").trim().ifBlank { cleanName }
     fun pathSummary(): String {
         val fromInput = str("file_path", "path", "Path", "TargetFile", "file", "target_file", "notebook_path")

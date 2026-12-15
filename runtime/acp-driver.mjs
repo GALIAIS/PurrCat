@@ -945,6 +945,7 @@ export class AcpDriver {
         if (e && typeof e.name === "string" && typeof e.value === "string") extraEnv[e.name] = e.value;
       }
     }
+    const sessionId = String(params.sessionId || "");
     const id = `term-${++this.termSeq}-${Date.now()}`;
     const child = spawn(command, args, {
       cwd,
@@ -970,12 +971,14 @@ export class AcpDriver {
         entry.output += `\n${err.message}`;
         entry.exited = true;
         entry.exitCode = 1;
+        this.touchPromptWatchers(sessionId);
         resolve();
       });
       child.once("exit", (code, sig) => {
         entry.exited = true;
         entry.exitCode = typeof code === "number" ? code : null;
         entry.signal = sig || null;
+        this.touchPromptWatchers(sessionId);
         resolve();
       });
     });

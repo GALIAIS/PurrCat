@@ -4,6 +4,39 @@
 
 每节的 JVM 和设备行列出相对 `com.galiais.agent` 和 `com.galiais.agent.acceptance` 的测试方法。Node 行列出脚本路径，Python 行列出维护工具测试类和方法。设备行只代表必须验收的入口。
 
+## OMP 与 OpenCode 原生配置入口报未知 Agent
+
+2026-12-14 对照运行端路径与 Hub 实测复现。Agent 管理详情里的原生配置入口对所有引擎开放，但 `agent-config.mjs` 的规格表只有 Codex、Claude Code、Antigravity 和 Pi，OMP 与 OpenCode（含遗留 `opencode` 别名）点击后返回「未知 Agent」，配置变更检查也因相同校验失败被静默忽略。Hub 的重载入口还把 OMP/OpenCode 排除在释放实例白名单之外，配置页的「重启 Agent」无法生效。
+
+为 OMP 与 OpenCode 补齐全局/项目原生配置、指令、规则与代理目录，兼容 `opencode` 别名并允许 `.jsonc` 文本配置；配置检查与重载入口使用同一套引擎标识。重载白名单加入 OMP/OpenCode，Android 按 Hub 释放流程等待下次发送。测试验证读写、备份、修订号与 Hub 列表/重载。
+
+- Node `tools/self-test.mjs` `tools/test-agent-hub-configure.mjs`
+
+## Pi、OMP 与 OpenCode 实时上下文缺少本轮明细
+
+2026-12-14 在隔离会话复现。OMP 会话转录读取和 OpenCode SQLite 消息读取只返回上下文总量 `used/size`，丢弃本轮输入、未缓存输入、缓存读写、输出与推理；Android 的 `usage_update` 处理也只更新总占用并沿用旧明细。轮内多步、缓存命中较高的请求因此长期显示上一轮或零值。OMP/OpenCode 原生存储解析统一输出归一化明细，Hub 实时探针将明细透传到应用，应用在上下文更新时合并完整字段并保留纯总量更新的旧行为。
+
+- Node `tools/test-live-context-usage.mjs`
+- JVM `PiAndUniversalParityTest.liveUsageUpdatePreservesContextAndTokenBreakdown`
+
+## OMP Code Mode 结果重复脚本
+
+2026-12-13 在 OMP 19.4.11 的 ACP eval 上复现。OMP 在开始事件的内容块中发送 `[js]\n<script>`，完成更新又把同一块和真实输出合并；旧实现把内容块一起拼进结果，时间线已在「编排脚本」展示脚本，结果区再次出现。`cells` 多单元格形式还会被误判为终端命令，长脚本超过运行时 12k 输入缓存后回显过滤失效。
+
+编排脚本只从 rawInput 读取，结果仅保留真实输出。多单元格 `cells` 识别为脚本输入；完成更新缺少 rawInput 时使用开始事件缓存的回显文本，缓存只保留匹配所需的前缀。OMP、Pi、OpenCode 的 start/result 形态分别加入回归。
+
+- JVM `ToolDetailsTest.ompEvalEchoedScriptIsNotRenderedAsResult` `ToolDetailsTest.multiCellEvalInputCountsAsScript` `ToolOrchestrationUiTest.ompMultiCellEvalIsOrchestration`
+- Node `tools/test-tool-details.mjs`
+
+## OMP 与 Pi 工具结果和编辑卡片丢失
+
+2026-12-14 对照 ACP 事件与历史记录复现。OpenCode 把传输状态放在 `metadata` 包装中，Pi/OMP 把结果放进 `{content, details, structuredContent}` 信封，直接拼接会让真实输出被 JSON 或簿记字段遮住；Pi 的终端输出与退出码只出现在 `_meta`，OMP 的替换式编辑只在 `details` 或 `old_string`/`new_string` 中给出补丁，旧时间线和历史恢复因此丢失命令、输出或差异卡片。
+
+只保留用户可见输出并从终端元数据、rawInput 与 details 补全命令、退出码和差异卡片，历史记录缺少 diffs 时从工具输入重建；回显脚本按调用输入过滤，真实 JSON 内容保持不变。
+
+- JVM `ToolDetailsMetadataTest.openCodeTransportMetadataNeverReachesTheTimeline` `ToolDetailsMetadataTest.ompToolResultEnvelopeKeepsContentOnly` `ToolDetailsTest.piBashTerminalMetadataSuppliesCommandOutputCwdAndExitCode` `AcpFileDiffTest.piEditArrayBecomesOneFileEdit` `AcpFileDiffTest.ompReplacePayloadBecomesOneFileEdit`
+- Node `tools/test-tool-details.mjs`
+
 ## 不同 Bot 显示相同头像
 
 2026-12-14 在 Android 16 独立验收包中排列 20 位同引擎成员。编号 `Aa` 与 `BB` 的头像逐像素相同。线团猫主题只按编号哈希选取五种颜色和三种花纹，其他主题直接复用引擎图标。原有测试检查了消息和名称，未比较头像。

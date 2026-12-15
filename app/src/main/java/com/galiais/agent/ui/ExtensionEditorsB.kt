@@ -1,5 +1,6 @@
 package com.galiais.agent.ui
 
+
 import com.galiais.agent.ui.ds.SolTextRole
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -107,7 +108,7 @@ internal fun InstructionEditorSheet(
             textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
         )
         ScopePicker(scopeVal, projects, defaultCwd) { scopeVal = it }
-        TargetAgentsPicker(targetAll, selectedTargets) { all, set -> targetAll = all; selectedTargets = set }
+        TargetAgentsPicker(targetAll, selectedTargets, ALL_AGENT_TARGETS) { all, set -> targetAll = all; selectedTargets = set }
         error?.let { Text(it, style = SolTheme.typography.bodySmall, color = G.danger) }
     }
 }
@@ -132,7 +133,9 @@ internal fun InstructionsMergedPreviewDialog(
     val targetFile = when (target) {
         "codex" -> "~/.codex/AGENTS.md"
         "antigravity" -> "~/.gemini/config/GEMINI.md"
+        "opencode2" -> "~/.config/opencode/AGENTS.md"
         "pi" -> "~/.pi/agent/AGENTS.md"
+        "omp" -> "~/.omp/agent/AGENTS.md"
         else -> "~/.claude/CLAUDE.md"
     }
     GaliaisSheetScaffold(
@@ -149,7 +152,14 @@ internal fun InstructionsMergedPreviewDialog(
         },
     ) {
         SegmentedPillBar(
-            options = listOf("claude" to "CLAUDE.md", "codex" to "Codex AGENTS.md", "antigravity" to "GEMINI.md", "pi" to "Pi AGENTS.md"),
+            options = listOf(
+                "claude" to "CLAUDE.md",
+                "codex" to "AGENTS.md",
+                "antigravity" to "GEMINI.md",
+                "opencode2" to "OpenCode",
+                "pi" to "Pi",
+                "omp" to "OMP",
+            ),
             selected = target,
             onSelect = { target = it },
         )
@@ -321,7 +331,8 @@ internal fun SubagentEditorSheet(
                         textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
                     )
                     ScopePicker(scopeVal, projects, defaultCwd) { scopeVal = it }
-                    TargetAgentsPicker(targetAll, selectedTargets) { all, set -> targetAll = all; selectedTargets = set }
+                    TargetAgentsPicker(targetAll, selectedTargets, SUBAGENT_AGENT_TARGETS) { all, set -> targetAll = all; selectedTargets = set }
+                    Text("Pi 核心无原生子代理发现机制，子代理会投影到 Codex、Claude Code、Antigravity、OpenCode 与 OMP。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
                 } else {
                     CrispCard(background = G.surfaceSubtle, padding = PaddingValues(12.dp)) {
                         SelectionContainer {
@@ -500,7 +511,8 @@ internal fun HookEditorSheet(
             textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
         )
         ScopePicker(scopeVal, projects, defaultCwd) { scopeVal = it }
-        TargetAgentsPicker(targetAll, selectedTargets) { all, set -> targetAll = all; selectedTargets = set }
+        TargetAgentsPicker(targetAll, selectedTargets, HOOK_AGENT_TARGETS) { all, set -> targetAll = all; selectedTargets = set }
+        Text("OpenCode / Pi / OMP 使用各自的扩展 API，Claude 风格 Shell 钩子目前仅投影到 Codex、Claude Code 与 Antigravity。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
         error?.let { Text(it, style = SolTheme.typography.bodySmall, color = G.danger) }
     }
 }
@@ -611,7 +623,9 @@ internal fun ExtensionSyncTargetsDialog(onDismiss: () -> Unit) {
         Triple("Codex", "MCP / 指令 / 技能 / 子代理 / 钩子", "~/.codex/config.toml\n~/.codex/AGENTS.md\n~/.agents/skills/galiais-*\n~/.codex/agents/galiais-*.toml\n~/.codex/hooks.json"),
         Triple("Claude Code", "MCP / 指令 / 技能 / 子代理 / 钩子", "SDK 运行时动态注入 mcpServers\n~/.claude/CLAUDE.md\n~/.claude/skills/galiais-*\n~/.claude/agents/galiais-*.md\n~/.claude/settings.json"),
         Triple("Antigravity", "MCP / 指令 / 技能 / 子代理 / 钩子", "~/.gemini/config/mcp_config.json\n~/.gemini/config/GEMINI.md\n~/.gemini/config/skills/galiais-*\n~/.agents/agents/galiais-*.md\n~/.gemini/config/hooks.json"),
-        Triple("Pi", "MCP / 指令 / 技能 / 扩展包", "~/.pi/agent/mcp.json\n~/.pi/agent/AGENTS.md\n~/.pi/agent/skills/galiais-*\n~/.pi/agent/settings.json · packages"),
+        Triple("OpenCode", "MCP（ACP 注入）/ 指令 / 技能 / 子代理", "ACP session/new mcpServers\n~/.config/opencode/AGENTS.md\n~/.agents/skills/galiais-*\n~/.config/opencode/agents/galiais-*.md"),
+        Triple("Pi", "MCP / 指令 / 技能", "~/.pi/agent/mcp.json\n~/.pi/agent/AGENTS.md\n~/.pi/agent/skills/galiais-*\n~/.agents/skills/galiais-*"),
+        Triple("OMP", "MCP（ACP 注入）/ 指令 / 技能 / 子代理", "ACP session/new mcpServers\n~/.omp/agent/AGENTS.md\n~/.agents/skills/galiais-*\n~/.omp/agent/agents/galiais-*.md"),
         Triple("本地插件", "本地源码与快照", "~/.galiais/plugins/<plugin-id>/\n~/.galiais/plugin-snapshots/"),
     )
     GaliaisSheetScaffold(
@@ -631,5 +645,10 @@ internal fun ExtensionSyncTargetsDialog(onDismiss: () -> Unit) {
                 }
             }
         }
+        Text(
+            "Pi/OMP 的指令目录遵循 PI_CODING_AGENT_DIR、OMP_PROFILE 与 PI_CONFIG_DIR；OpenCode 遵循 XDG_CONFIG_HOME。项目级指令共享 <project>/AGENTS.md，OMP 使用 <project>/.omp/AGENTS.md。Claude 风格 Shell 钩子仅投影到 Codex、Claude Code 与 Antigravity。",
+            style = SolTheme.typography.bodySmall,
+            color = G.inkMuted,
+        )
     }
 }

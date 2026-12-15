@@ -173,6 +173,58 @@ export async function testAgentConfig() {
       assert.equal(parsed.date.toISOString(), "2026-01-01T12:00:00.000Z");
       assert.equal(parsed.infinity, Infinity);
     }
+    const ompGlobal = await store.list({agentId: "omp", scope: "global", cwd});
+    assert.ok(ompGlobal.files.some(entry => entry.file === ".omp/agent/config.yml"));
+    assert.ok(ompGlobal.directories.includes(".omp/agent/agents"));
+    const ompProject = await store.list({agentId: "omp", scope: "project", cwd});
+    assert.ok(ompProject.files.some(entry => entry.file === ".omp/config.yml"));
+    assert.ok(ompProject.files.some(entry => entry.file === ".omp/AGENTS.md"));
+    const ompArgs = {agentId: "omp", scope: "global", cwd, file: ".omp/agent/config.yml"};
+    const ompInitial = await store.read(ompArgs);
+    assert.equal(ompInitial.exists, false);
+    assert.equal(ompInitial.format, "text");
+    const ompContent = "tools:\n  approvalMode: yolo\n# keep\n";
+    const ompSaved = await store.write({...ompArgs, content: ompContent, revision: ompInitial.revision});
+    assert.equal(ompSaved.content, ompContent);
+    assert.equal((await fs.stat(ompSaved.file)).mode & 0o777, 0o600);
+    assert.equal(ompSaved.hasBackup, true);
+    const ompRevision = await store.revision({agentId: "omp", cwd});
+    await store.write({...ompArgs, content: "tools:\n  approvalMode: always-ask\n", revision: ompSaved.revision});
+    assert.notEqual((await store.revision({agentId: "omp", cwd})).startup, ompRevision.startup);
+    const ompProjectArgs = {agentId: "omp", scope: "project", cwd, file: ".omp/AGENTS.md"};
+    const ompProjectInitial = await store.read(ompProjectArgs);
+    await store.write({...ompProjectArgs, content: "project rules\n", revision: ompProjectInitial.revision});
+    assert.equal(await fs.readFile(path.join(cwd, ".omp", "AGENTS.md"), "utf8"), "project rules\n");
+    const openCodeGlobal = await store.list({agentId: "opencode2", scope: "global", cwd});
+    assert.ok(openCodeGlobal.files.some(entry => entry.file === ".config/opencode/opencode.json"));
+    assert.ok(openCodeGlobal.files.some(entry => entry.file === ".config/opencode/opencode.jsonc"));
+    assert.ok(openCodeGlobal.directories.includes(".config/opencode/agents"));
+    const openCodeAlias = await store.list({agentId: "opencode", scope: "global", cwd});
+    assert.deepEqual(openCodeAlias, openCodeGlobal);
+    const openCodeProject = await store.list({agentId: "opencode2", scope: "project", cwd});
+    assert.ok(openCodeProject.files.some(entry => entry.file === "opencode.json"));
+    assert.ok(openCodeProject.files.some(entry => entry.file === ".opencode/opencode.json"));
+    const ocArgs = {agentId: "opencode2", scope: "project", cwd, file: "opencode.json"};
+    const ocInitial = await store.read(ocArgs);
+    assert.equal(ocInitial.content, "{}\n");
+    const ocContent = JSON.stringify({model: "anthropic/claude-sonnet-5-5", provider: {keep: {models: {}}}}) + "\n";
+    const ocSaved = await store.write({...ocArgs, content: ocContent, revision: ocInitial.revision});
+    assert.equal(ocSaved.format, "json");
+    assert.deepEqual((await store.validate({...ocArgs, content: ocContent})).fields.length > 0, true);
+    const ocEdited = await store.editField({...ocArgs, content: ocContent, pointer: "/model", kind: "string", value: "openai/gpt-test"});
+    assert.equal(JSON.parse(ocEdited.content).model, "openai/gpt-test");
+    assert.deepEqual(JSON.parse(ocEdited.content).provider, {keep: {models: {}}});
+    const jsoncArgs = {agentId: "opencode2", scope: "project", cwd, file: "opencode.jsonc"};
+    const jsoncInitial = await store.read(jsoncArgs);
+    const jsoncSaved = await store.write({...jsoncArgs, content: '{\n  // keep\n  "model": "test",\n}\n', revision: jsoncInitial.revision});
+    assert.equal(jsoncSaved.format, "text");
+    const ocGlobalArgs = {agentId: "opencode2", scope: "global", cwd, file: ".config/opencode/opencode.json"};
+    const ocGlobalInitial = await store.read(ocGlobalArgs);
+    const ocBefore = await store.revision({agentId: "opencode2", cwd});
+    const ocGlobalSaved = await store.write({...ocGlobalArgs, content: '{"model":"one"}\n', revision: ocGlobalInitial.revision});
+    assert.equal(ocGlobalSaved.hasBackup, true);
+    assert.notEqual((await store.revision({agentId: "opencode2", cwd})).startup, ocBefore.startup);
+    await assert.rejects(() => store.list({agentId: "missing", scope: "global", cwd}), /未知 Agent/);
   } finally { await fs.rm(home, {recursive: true, force: true}); }
 }
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {

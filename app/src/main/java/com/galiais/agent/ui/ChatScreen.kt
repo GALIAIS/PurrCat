@@ -3909,19 +3909,32 @@ fun ChatScreen(
                                                     }
                                                 }
                                             }
-                                        } else if (AgentCatalog.capabilitiesOf(key.engine).modes) {
-                                            val acpModes = remember(key, state?.permissionMode, state?.loaded) {
-                                                app.conversations.hub.modesOf(key).ifEmpty {
-                                                    listOf("default" to "默认模式", "plan" to "计划模式")
-                                                }
+                                        } else if (AgentCatalog.capabilitiesOf(key.engine).modes || AgentCatalog.capabilitiesOf(key.engine).approval) {
+                                            val caps = AgentCatalog.capabilitiesOf(key.engine)
+                                            val acpModes = remember(key, state?.permissionMode, state?.loaded, caps.modes) {
+                                                if (caps.modes) app.conversations.hub.modesOf(key) else emptyList()
                                             }
-                                            val currentModeId = state?.permissionMode?.ifBlank { acpModes.first().first } ?: acpModes.first().first
+                                            val currentModeId = state?.permissionMode?.ifBlank {
+                                                acpModes.firstOrNull()?.first ?: "default"
+                                            } ?: (acpModes.firstOrNull()?.first ?: "default")
                                             val currentModeName = acpModes.firstOrNull { it.first == currentModeId }?.second ?: currentModeId
+                                            val bypass = state?.bypassPermissions == true
+                                            val permissionName = if (bypass) "完全访问" else "Agent 默认"
+                                            val label = if (acpModes.isNotEmpty()) currentModeName else permissionName
                                             Box {
                                                 ComposerBorderlessIconButton(
-                                                    icon = if (currentModeId.contains("plan", ignoreCase = true)) GaliaisIcons.ListCheck else GaliaisIcons.Sparkles,
-                                                    tint = if (currentModeId != "default") G.accent else G.inkMuted,
-                                                    contentDescription = "会话模式：$currentModeName",
+                                                    icon = when {
+                                                        bypass -> GaliaisIcons.AlertTriangle
+                                                        currentModeId.contains("plan", ignoreCase = true) -> GaliaisIcons.ListCheck
+                                                        acpModes.isEmpty() -> GaliaisIcons.ShieldCheck
+                                                        else -> GaliaisIcons.Sparkles
+                                                    },
+                                                    tint = when {
+                                                        bypass -> G.warning
+                                                        currentModeId != "default" -> G.accent
+                                                        else -> G.inkMuted
+                                                    },
+                                                    contentDescription = if (acpModes.isNotEmpty()) "会话模式：$currentModeName" else "执行权限：$permissionName",
                                                     expanded = ui.permissionMenu,
                                                     iconSize = 18.dp,
                                                     onClick = { ui.permissionMenu = true },
@@ -3934,21 +3947,53 @@ fun ChatScreen(
                                                     minWidth = 216.dp,
                                                     maxWidth = 264.dp,
                                                 ) {
-                                                    Text(
-                                                        "${key.engine.label} 会话模式",
-                                                        style = SolTheme.typography.labelSmall,
-                                                        color = G.inkMuted,
-                                                        fontWeight = FontWeight.SemiBold,
-                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                                                    )
-                                                    acpModes.forEach { (id, label) ->
+                                                    if (acpModes.isNotEmpty()) {
+                                                        Text(
+                                                            "${key.engine.label} 会话模式",
+                                                            style = SolTheme.typography.labelSmall,
+                                                            color = G.inkMuted,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                                        )
+                                                        acpModes.forEach { (id, modeLabel) ->
+                                                            GaliaisMenuRow(
+                                                                title = modeLabel,
+                                                                subtitle = id,
+                                                                icon = if (id.contains("plan", ignoreCase = true)) GaliaisIcons.ListCheck else GaliaisIcons.Sparkles,
+                                                                selected = currentModeId == id,
+                                                                onClick = {
+                                                                    app.conversations.setPermissionMode(key, id)
+                                                                    ui.permissionMenu = false
+                                                                },
+                                                            )
+                                                        }
+                                                    }
+                                                    if (caps.approval) {
+                                                        Text(
+                                                            "执行权限",
+                                                            style = SolTheme.typography.labelSmall,
+                                                            color = G.inkMuted,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                                        )
                                                         GaliaisMenuRow(
-                                                            title = label,
-                                                            subtitle = id,
-                                                            icon = if (id.contains("plan", ignoreCase = true)) GaliaisIcons.ListCheck else GaliaisIcons.Sparkles,
-                                                            selected = currentModeId == id,
+                                                            title = "Agent 默认",
+                                                            subtitle = "跟随 Agent 自身的权限配置",
+                                                            icon = GaliaisIcons.ShieldCheck,
+                                                            selected = !bypass,
                                                             onClick = {
-                                                                app.conversations.setPermissionMode(key, id)
+                                                                app.conversations.setBypassPermissions(key, false)
+                                                                ui.permissionMenu = false
+                                                            },
+                                                        )
+                                                        GaliaisMenuRow(
+                                                            title = "完全访问",
+                                                            subtitle = "跳过全部工具权限确认",
+                                                            icon = GaliaisIcons.AlertTriangle,
+                                                            selected = bypass,
+                                                            tintOverride = G.warning,
+                                                            onClick = {
+                                                                app.conversations.setBypassPermissions(key, true)
                                                                 ui.permissionMenu = false
                                                             },
                                                         )
@@ -4211,6 +4256,7 @@ fun ChatScreen(
             supportsAutoMode = currentModelOption?.supportsAutoMode == true,
             optionsContent = { ConversationModelOptions(app, key, state, currentModelOption) },
             permissionMode = state?.permissionMode ?: "default",
+            bypassPermissions = state?.bypassPermissions == true,
             codexApprovalPolicy = state?.approvalPolicy ?: settings.approvalPolicy,
             codexApprovalsReviewer = state?.approvalsReviewer ?: settings.approvalsReviewer,
             onSelectProvider = select@{ pid, m ->
@@ -4246,6 +4292,7 @@ fun ChatScreen(
             onSelectModel = { m -> app.conversations.setModel(key, m) },
             onManualModel = { ui.customModelDialog = true },
             onSelectPermissionMode = { m -> app.conversations.setPermissionMode(key, m) },
+            onSelectBypassPermissions = { enabled -> app.conversations.setBypassPermissions(key, enabled) },
             onSelectCodexApproval = { pol, rev -> app.conversations.setCodexApproval(key, pol, rev) },
             onDismiss = {
                 ui.showModelSheet = false
