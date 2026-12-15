@@ -4,6 +4,13 @@
 
 每节的 JVM 和设备行列出相对 `com.galiais.agent` 和 `com.galiais.agent.acceptance` 的测试方法。Node 行列出脚本路径，Python 行列出维护工具测试类和方法。设备行只代表必须验收的入口。
 
+## 搜索密钥跨服务复用与域名过滤遗漏
+
+2026-12-16 用虚构密钥和本地回包复现。分开保存服务、地址和全局密钥会把旧密钥交给新地址。改为一次保存，按服务和规范化端点隔离凭据，旧版未绑定凭据需重新输入。服务商可能忽略查询中的域名提示，返回前还要逐项过滤。
+
+- JVM `ProviderModelCapabilityTest.searchKeyBelongsToOneVendorAndEndpoint`
+- Node `tools/test-web-search-proxy.mjs`
+
 ## 系统入口复用旧审批和运行状态
 
 2026-12-15 在 JVM 中先后构造同一引擎、会话和请求编号的两条不同命令。旧通知匹配了替换后的命令。单看请求编号不能区分重连后的操作。运行通知的附加参数也会因系统复用同一操作而被覆盖。

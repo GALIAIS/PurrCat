@@ -41,6 +41,8 @@ NODE = {
     "tools/test-native-ctl.mjs": "NATIVE_CTL_TESTS_PASSED",
     "tools/test-cross-protocol-matrix.mjs": "ALL_CROSS_PROTOCOL_MATRIX_TESTS_PASSED",
     "tools/test-ci-components.mjs": "CI_COMPONENTS_TESTS_PASSED",
+    "tools/test-web-search-proxy.mjs": "web-search-proxy: ok",
+    "tools/test-web-fetch-proxy.mjs": "web-fetch-proxy: ok",
 }
 SELF_TESTS = {"tools/test-agent-config.mjs", "tools/test-super-agent-maintenance.mjs", "tools/test-super-agent-worktrees.mjs",
               "tools/test-claude-turn-lifecycle.mjs", "tools/test-provider-parameters.mjs",

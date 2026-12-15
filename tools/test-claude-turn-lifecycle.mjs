@@ -14,16 +14,18 @@ export async function testClaudeTurnLifecycle() {
   await assert.rejects(reloadClaudeMcp(remote, () => assert.fail("loaded phone config")), /不支持/);
 
   const delegation = {type:"sdk",name:"galiais"};
+  const webSearch = {type:"sdk",name:"websearch"};
   const calls = [];
-  const target = {delegation:{sdkServer:delegation}, query:{
+  const target = {delegation:{sdkServer:delegation}, webSearchServer:webSearch, query:{
     async setMcpServers(servers) { calls.push(servers); return {errors:{}}; },
   }};
   const demo = {type:"stdio",command:"demo",env:{TOKEN:"private"}};
-  assert.deepEqual(await reloadClaudeMcp(target, async () => ({demo})), {servers:["demo","galiais"]});
+  assert.deepEqual(await reloadClaudeMcp(target, async () => ({demo})), {servers:["demo","galiais","websearch"]});
   assert.equal(calls[0].galiais, delegation);
+  assert.equal(calls[0].websearch, webSearch);
   assert.equal(calls[0].demo, demo);
   await reloadClaudeMcp(target, async () => ({}));
-  assert.deepEqual(calls[1], {galiais:delegation});
+  assert.deepEqual(calls[1], {galiais:delegation, websearch:webSearch});
   target.busy = true;
   await assert.rejects(reloadClaudeMcp(target, () => assert.fail("busy")), /执行任务/);
   target.busy = false;

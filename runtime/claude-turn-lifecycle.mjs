@@ -19,6 +19,7 @@ export async function reloadClaudeMcp(session, loadServers) {
     const servers = await loadServers();
     if (session.closed || session.busy || query !== session.query) throw new Error("Claude 会话状态已变化");
     if (session.delegation) servers.galiais = session.delegation.sdkServer;
+    if (session.webSearchServer) servers.websearch = session.webSearchServer;
     let result;
     try { result = await query.setMcpServers(servers); }
     catch { throw new Error("Claude 未能更新 MCP 服务"); }

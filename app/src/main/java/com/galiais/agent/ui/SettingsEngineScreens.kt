@@ -17,19 +17,26 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import com.galiais.agent.ui.ds.solLazyListEdgeFade
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -74,6 +81,7 @@ import com.galiais.agent.engine.RateLimitSummary
 import com.galiais.agent.engine.RoutingGroup
 import com.galiais.agent.engine.RoutingTarget
 import com.galiais.agent.engine.SkillSummary
+import com.galiais.agent.engine.WEB_SEARCH_APIS
 import com.galiais.agent.engine.buildProviderShareUri
 import com.galiais.agent.engine.exportProvidersBundleJson
 import com.galiais.agent.engine.newProviderId
@@ -1554,6 +1562,121 @@ fun CodexSettingsScreen(
     }
 }
 
+/**
+ * Host-side web search proxy settings, opened from the Agent management page.
+ * Saved config applies to sessions created afterwards.
+ */
+@Composable
+fun WebSearchProxySheet(app: GaliaisApplication, onDismiss: () -> Unit) {
+    val settings by app.settings.state.collectAsState()
+    val scope = rememberCoroutineScope()
+    var api by remember(settings.webSearchApi) { mutableStateOf(settings.webSearchApi) }
+    var webSearchUrl by remember(settings.webSearchUrl) { mutableStateOf(settings.webSearchUrl) }
+    var webSearchKey by remember(api, webSearchUrl) { mutableStateOf("") }
+    val changed = api != settings.webSearchApi || webSearchUrl != settings.webSearchUrl
+    val savedKey = !changed && settings.hasWebSearchKey
+
+    var saving by remember { mutableStateOf(false) }
+    fun save(delete: Boolean = false) = scope.launch {
+        if (saving) return@launch
+        saving = true
+        val selected = api
+        val address = webSearchUrl
+        val key = webSearchKey
+        try {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                if (delete) app.settings.deleteWebSearchKey(selected, address)
+                else app.settings.saveWebSearch(selected, address, key)
+            }
+            if (selected == api && address == webSearchUrl && key == webSearchKey) webSearchKey = ""
+            app.conversations.notify(if (delete) "已删除密钥" else "已保存，新会话生效")
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (e: Exception) {
+            app.conversations.notify("保存失败：${e.message}")
+        } finally {
+            saving = false
+        }
+    }
+
+    GaliaisSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 22.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(Modifier.weight(1f)) {
+                    Text("网页搜索代搜", style = SolTheme.typography.titleLarge, color = G.ink)
+                    Text("自定义服务商无法联网时由本机调用搜索 API", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+                }
+                SecondaryPillButton("关闭", onClick = onDismiss)
+            }
+            SettingsToggleRow(
+                title = "由本机代搜",
+                subtitle = "自定义服务商的上游无法联网时，由本机调用搜索 API，把找到的网页交给模型",
+                checked = settings.webSearchEnabled,
+                onCheckedChange = app.settings::setWebSearchEnabled,
+            )
+            AgentOptionChips(
+                "搜索 API",
+                listOf("none" to "关闭") + WEB_SEARCH_APIS,
+                api,
+            ) {
+                val selected = it ?: "none"
+                if (selected != api) {
+                    api = selected
+                    webSearchUrl = if (api == settings.webSearchApi) settings.webSearchUrl else ""
+                }
+            }
+            GaliaisTextField(
+                value = webSearchUrl,
+                onValueChange = { webSearchUrl = it.trim() },
+                label = { Text(if (api == "searxng") "SearXNG 搜索地址" else "自定义搜索地址，官方服务留空") },
+                singleLine = true,
+                shape = D.fieldShape,
+                colors = galiaisTextFieldColors(),
+                textStyle = SolTheme.typography.bodyMedium.copy(fontFamily = Mono),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Text(
+                if (savedKey) "当前服务与地址已有密钥" else "密钥仅用于当前服务和地址。You.com、Context.dev 和 SearXNG 可留空",
+                style = SolTheme.typography.labelSmall,
+                color = if (savedKey) G.success else G.inkMuted,
+            )
+            GaliaisTextField(
+                value = webSearchKey,
+                onValueChange = { webSearchKey = it.trim() },
+                label = { Text("搜索 API Key") },
+                singleLine = true,
+                shape = D.fieldShape,
+                colors = galiaisTextFieldColors(),
+                visualTransformation = PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PrimaryPillButton(
+                    text = "保存代搜设置",
+                    enabled = !saving && (webSearchKey.isNotBlank() || changed),
+                    onClick = { save() },
+                )
+                if (savedKey) {
+                    SecondaryPillButton("删除密钥", danger = true, enabled = !saving, onClick = { save(delete = true) })
+                }
+            }
+            Text(
+                "密钥在本机加密保存。旧版密钥未绑定服务和地址，请重新填写。",
+                style = SolTheme.typography.bodySmall,
+                color = G.inkSubtle,
+            )
+        }
+    }
+}
+
 /** Claude Code 设置专属设置子页面。 */
 @Composable
 fun ClaudeSettingsScreen(
@@ -1923,6 +2046,8 @@ fun ClaudeSettingsScreen(
                         app.settings.setClaudeFastMode(it?.toBooleanStrict())
                     }
                 }
+                AgentOptionChips("网页搜索", listOf(null to "默认", "disabled" to "关闭", "live" to "实时"),
+                    settings.claudeWebSearch, app.settings::setClaudeWebSearch)
                 Hairline()
                 AgentOptionChips(
                     title = "推理摘要",

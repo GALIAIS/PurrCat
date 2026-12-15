@@ -70,7 +70,8 @@
         "runtime/*session*", "runtime/*delegat*", "runtime/*agent-hub*", "runtime/*plan*",
         "runtime/*tool-details*", "tools/test-claude-*", "tools/test-audit-batch2-m2-*", "CliRpcConnection.kt",
         "engine/CodexCollaboration.kt", "engine/DraftAttachmentStore.kt", "engine/TaskResult.kt",
-        "runtime/acp-driver.mjs", "runtime/agy-hidden-router.mjs", "runtime/ai-reviewer.mjs"
+        "runtime/acp-driver.mjs", "runtime/agy-hidden-router.mjs", "runtime/ai-reviewer.mjs",
+        "runtime/web-search-proxy.mjs", "runtime/web-fetch-proxy.mjs"
       ],
       "jvm": [
         "ActivityStatusTest", "AsyncUserQuestionsTest", "ChatAgentsDrawerModelTest", "ChatComposerAndDraftTest",
@@ -157,7 +158,7 @@
         "runtime/gemini-signatures.mjs"
       ],
       "jvm": [
-        "ProviderEndpointTest", "ProviderModelEffortsTest", "ProviderRequestOptionsTest",
+        "ProviderEndpointTest", "ProviderModelEffortsTest", "ProviderModelCapabilityTest", "ProviderRequestOptionsTest",
         "ProviderUiComponentsTest", "NetworkResilienceTest", "SettingsAndProviderUiTest",
         "AccountTierAndModelSyncTest"
       ],

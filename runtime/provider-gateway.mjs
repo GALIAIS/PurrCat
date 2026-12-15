@@ -377,7 +377,7 @@ async function syncGatewayProxyEnv() {
   }
 }
 
-function resolveEffectiveProxyUrl(targetUrl, cfg, providerProxyOverride = "") {
+export function resolveEffectiveProxyUrl(targetUrl, cfg, providerProxyOverride = "") {
   const override = String(providerProxyOverride || "").trim();
   if (override.toLowerCase() === "direct" || override.toLowerCase() === "none") return "";
   if (override) return override;
@@ -523,7 +523,7 @@ async function openHttpConnectTunnel(proxyUrl, targetHost, targetPort, signal) {
   });
 }
 
-async function proxiedFetch(urlStr, init, proxyRaw) {
+export async function proxiedFetch(urlStr, init, proxyRaw) {
   const target = new URL(urlStr);
   const proxy = new URL(proxyRaw);
   const proto = proxy.protocol.toLowerCase();

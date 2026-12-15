@@ -63,6 +63,7 @@ fun AgentsScreen(
     val scope = rememberCoroutineScope()
     var refreshing by remember { mutableStateOf(false) }
     var showAcceleration by remember { mutableStateOf(false) }
+    var showWebSearch by remember { mutableStateOf(false) }
 
     LaunchedEffect(runtime.ready) {
         if (runtime.ready && (statuses.isEmpty() || cliVersions.isEmpty())) {
@@ -153,7 +154,10 @@ fun AgentsScreen(
 
         SectionHeader(
             title = "Agent · 已安装 ${agents.count { statuses[AgentCatalog.baseEngineOf(it.id)]?.installed == true }}/${agents.size}",
-            trailing = { CompactActionButton("镜像与代理", onClick = { showAcceleration = true }) },
+            trailing = {
+                CompactActionButton("网页搜索", onClick = { showWebSearch = true })
+                CompactActionButton("镜像与代理", onClick = { showAcceleration = true })
+            },
         )
         CrispCard(padding = PaddingValues(0.dp)) {
             agents.forEachIndexed { idx, agent ->
@@ -220,6 +224,9 @@ fun AgentsScreen(
 
     if (showAcceleration) {
         DownloadAccelerationSheet(app = app, onDismiss = { showAcceleration = false })
+    }
+    if (showWebSearch) {
+        WebSearchProxySheet(app = app, onDismiss = { showWebSearch = false })
     }
 }
 

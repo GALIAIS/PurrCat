@@ -2445,12 +2445,6 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         persistOptions(key)
     }
 
-    fun setWebSearch(key: ConversationKey, mode: String?) {
-        require(key.engine.isCodexFamily && (mode == null || mode in CODEX_WEB_SEARCH_MODES))
-        update(key) { it.copy(webSearch = mode) }
-        persistOptions(key)
-    }
-
     /** 列举全部三大引擎的已归档会话（Codex / Claude / Antigravity）。 */
     suspend fun listAllArchived(): List<ConversationSummary> {
         val out = mutableListOf<ConversationSummary>()
@@ -2484,6 +2478,19 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     fun setFastMode(key: ConversationKey, enabled: Boolean?) = launchOperation("切换快速模式失败") {
         require(key.engine.isClaudeFamily)
         claudeFor(key.engine).setFastMode(key, enabled)
+        persistOptions(key)
+    }
+
+    fun setWebSearch(key: ConversationKey, mode: String?) = launchOperation("切换网页搜索失败") {
+        when {
+            // Codex 只在 thread/start 时读取 web_search，会话进行中仅更新状态供续跑/分叉使用。
+            key.engine.isCodexFamily -> {
+                require(mode == null || mode in CODEX_WEB_SEARCH_MODES) { "Codex 网页搜索仅支持默认、关闭、缓存、索引或实时" }
+                update(key) { it.copy(webSearch = mode) }
+            }
+            key.engine.isClaudeFamily -> claudeFor(key.engine).setWebSearch(key, mode)
+            else -> throw IllegalArgumentException("当前引擎暂不支持网页搜索配置")
+        }
         persistOptions(key)
     }
 

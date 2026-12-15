@@ -41,6 +41,12 @@ data class SettingsState(
     val claudeModel: String? = null,
     val claudeEffort: String? = null,
     val claudeFastMode: Boolean? = null,
+    val claudeWebSearch: String? = null,
+    /** Host-side web search for a custom Claude provider whose upstream cannot search. */
+    val webSearchEnabled: Boolean = true,
+    val webSearchApi: String = "none",
+    val webSearchUrl: String = "",
+    val hasWebSearchKey: Boolean = false,
     val claudeThinkingDisplay: String = "auto",
     val claudePromptCacheTtl: String? = null,
     val claudeCommitAttribution: Boolean = true,
@@ -523,6 +529,44 @@ internal val CLAUDE_DISPLAY_TO_SUMMARY = mapOf(
     "auto" to "auto", "summarized" to "detailed", "highlights" to "highlights", "omitted" to "none",
 )
 val CLAUDE_THINKING_DISPLAYS = CLAUDE_DISPLAY_TO_SUMMARY.keys
+/** Claude Code has no cached web index: search is either hard-disabled or live. */
+val CLAUDE_WEB_SEARCH_MODES = setOf("disabled", "live")
+
+/** Search APIs for the host-side search; ids match BASE_VENDORS in runtime/web-search-proxy.mjs. */
+val WEB_SEARCH_APIS = listOf(
+    "tavily" to "Tavily",
+    "brave" to "Brave",
+    "exa" to "Exa",
+    "firecrawl" to "Firecrawl",
+    "deepseek" to "DeepSeek",
+    "ollama" to "Ollama",
+    "volcengine" to "火山豆包",
+    "wsa" to "腾讯云元宝",
+    "jina" to "Jina",
+    "contextdev" to "Context.dev",
+    "you" to "You.com",
+    "tinyfish" to "TinyFish",
+    "searxng" to "SearXNG",
+)
+val WEB_SEARCH_API_IDS = WEB_SEARCH_APIS.map { it.first }.toSet()
+// Include the path too. Moving a gateway to a different tenant on the same origin
+// must never silently forward credentials. Unscoped legacy secrets are not used.
+internal fun webSearchKeyId(api: String, address: String): String {
+    require(api == "none" || api in WEB_SEARCH_API_IDS) { "未知搜索服务" }
+    val clean = address.trim().trimEnd('/')
+    val target = if (clean.isEmpty()) "official" else {
+        val uri = runCatching { URI(clean) }.getOrNull() ?: error("搜索地址无效")
+        val scheme = uri.scheme?.lowercase()
+        require(scheme in setOf("http", "https") && !uri.host.isNullOrBlank() &&
+            uri.rawUserInfo == null && uri.rawQuery == null && uri.rawFragment == null &&
+            (uri.port == -1 || uri.port in 1..65535)) { "请输入完整的 HTTP 或 HTTPS 搜索地址，不含账号、查询参数或片段" }
+        val port = if (uri.port != -1) uri.port else if (scheme == "https") 443 else 80
+        "$scheme://${uri.host.lowercase()}:$port${uri.rawPath}"
+    }
+    val digest = java.security.MessageDigest.getInstance("SHA-256").digest(target.toByteArray())
+    return "webSearch.apiKey.$api." + digest.joinToString("") { it.toUByte().toString(16).padStart(2, '0') }
+}
+
 val CLAUDE_CACHE_TTLS = setOf("5m", "1h")
 val ANTIGRAVITY_PERMISSION_MODES = setOf("default", "accept-edits", "auto", "plan", "bypass")
 val ANTIGRAVITY_EFFORTS = setOf("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
@@ -654,6 +698,14 @@ class AppSettings(context: Context) {
             claudeModel = prefs.getString("claude.model", null),
             claudeEffort = prefs.getString("claude.effort", null),
             claudeFastMode = if (prefs.contains("claude.fastMode")) prefs.getBoolean("claude.fastMode", false) else null,
+            claudeWebSearch = prefs.getString("claude.webSearch", null)?.takeIf { it in CLAUDE_WEB_SEARCH_MODES },
+            webSearchEnabled = prefs.getBoolean("webSearch.enabled", true),
+            webSearchApi = prefs.getString("webSearch.api", "none")?.takeIf { it == "none" || it in WEB_SEARCH_API_IDS } ?: "none",
+            webSearchUrl = prefs.getString("webSearch.url", null).orEmpty(),
+            hasWebSearchKey = runCatching {
+                val api = prefs.getString("webSearch.api", null) ?: "none"
+                prefs.contains(SECRET_PREFIX + webSearchKeyId(api, prefs.getString("webSearch.url", null).orEmpty()))
+            }.getOrDefault(false),
             claudeThinkingDisplay = prefs.getString("claude.thinkingDisplay", "auto")?.takeIf { it in CLAUDE_THINKING_DISPLAYS } ?: "auto",
             claudePromptCacheTtl = prefs.getString("claude.promptCacheTtl", null)?.takeIf { it in CLAUDE_CACHE_TTLS },
             claudeCommitAttribution = prefs.getBoolean("claude.commitAttribution", true),
@@ -1093,6 +1145,52 @@ class AppSettings(context: Context) {
     }
     fun setClaudeEffort(value: String?) = edit { putOrRemove("claude.effort", value?.takeIf { it.isNotBlank() }) }
     fun setClaudeFastMode(value: Boolean?) = edit { if (value == null) remove("claude.fastMode") else putBoolean("claude.fastMode", value) }
+    fun setClaudeWebSearch(value: String?) { require(value == null || value in CLAUDE_WEB_SEARCH_MODES); edit { putOrRemove("claude.webSearch", value) } }
+    fun setWebSearchEnabled(value: Boolean) = edit { putBoolean("webSearch.enabled", value) }
+    // SharedPreferences updates memory even on disk failure. Restore only this transaction's keys.
+    private fun commitWebSearch(changes: Map<String, String?>) {
+        val previous = changes.keys.associateWith { prefs.getString(it, null) }
+        fun write(values: Map<String, String?>) = prefs.edit().apply {
+            values.forEach { (name, value) -> putOrRemove(name, value) }
+        }.commit()
+        if (!write(changes)) {
+            write(previous)
+            error("无法写入搜索设置，请检查存储空间")
+        }
+        stateFlow.value = load()
+    }
+
+    @Synchronized
+    fun saveWebSearch(api: String, address: String, newKey: String) {
+        val url = address.trim().trimEnd('/')
+        val keyName = SECRET_PREFIX + webSearchKeyId(api, url)
+        val key = newKey.trim()
+        require(key.length <= 4096 && key.none { it.isWhitespace() || it.code < 32 }) { "搜索密钥格式无效" }
+        require(api != "searxng" || url.isNotEmpty()) { "请填写 SearXNG 搜索地址" }
+        require(api in setOf("none", "searxng", "you", "contextdev") || key.isNotEmpty() || prefs.contains(keyName)) {
+            "请为当前服务和地址填写搜索密钥"
+        }
+        val encrypted = key.takeIf { it.isNotEmpty() && api != "none" }?.let(::encrypt)
+        commitWebSearch(buildMap {
+            put("webSearch.api", api)
+            put("webSearch.url", url.takeIf { it.isNotEmpty() })
+            if (encrypted != null) {
+                put(keyName, encrypted)
+                put(SECRET_PREFIX + "webSearch.apiKey", null)
+            }
+        })
+    }
+
+    @Synchronized
+    fun deleteWebSearchKey(api: String, address: String) =
+        commitWebSearch(mapOf(SECRET_PREFIX + webSearchKeyId(api, address) to null))
+
+    @Synchronized
+    fun webSearchApiKey(api: String, address: String): String? {
+        val keyName = runCatching { webSearchKeyId(api, address) }.getOrNull() ?: return null
+        return prefs.getString(SECRET_PREFIX + keyName, null)?.let(::decrypt)
+    }
+
     fun setClaudeThinkingDisplay(value: String) { require(value in CLAUDE_THINKING_DISPLAYS); edit { putString("claude.thinkingDisplay", value) } }
     fun setClaudePromptCacheTtl(value: String?) { require(value == null || value in CLAUDE_CACHE_TTLS); edit { putOrRemove("claude.promptCacheTtl", value) } }
     fun setClaudeCommitAttribution(value: Boolean) = edit { putBoolean("claude.commitAttribution", value) }
