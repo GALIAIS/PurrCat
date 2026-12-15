@@ -642,22 +642,28 @@ class VmRuntimeService : Service() {
         }
     }
 
+    private fun canReattachExistingDaemons(mode: String, checkpoint: RuntimeCheckpoint): Boolean {
+        if (checkpoint.changed) return false
+        val linux = LinuxRuntime(this, mode)
+        if (!linux.ready || !linux.vmProvisioned) return false
+        val native = runCatching { RuntimeCheckpoint.activeNativeDirectory(this, mode).absolutePath }.getOrNull() ?: return false
+        val mounts = File(filesDir, "workspace-mounts.list")
+        val suffix = if (mounts.length() == 0L) "" else {
+            check(mounts.length() <= 1024 * 1024 && !java.nio.file.Files.isSymbolicLink(mounts.toPath()))
+            ":" + java.security.MessageDigest.getInstance("SHA-256").digest(mounts.readBytes())
+                .joinToString("") { "%02x".format(it) }
+        }
+        return linux.daemonGenerationMatches(native + suffix)
+    }
+
     private fun runtimeMain(mode: String) {
         val checkpoint = RuntimeCheckpoint(this, mode)
         var recovered = checkpoint.useBaseline
+        val canReattach = canReattachExistingDaemons(mode, checkpoint)
         // Before extracting, migrating or remounting, probe without initialize. Never cold-retry
         // across a live turn. The panel never enters this path when it rebinds.
-        if (hasProtectedWork(mode)) {
-            val linux = LinuxRuntime(this, mode)
-            val native = RuntimeCheckpoint.activeNativeDirectory(this, mode).absolutePath
-            val mounts = File(filesDir, "workspace-mounts.list")
-            val suffix = if (mounts.length() == 0L) "" else {
-                check(mounts.length() <= 1024 * 1024 && !java.nio.file.Files.isSymbolicLink(mounts.toPath()))
-                ":" + java.security.MessageDigest.getInstance("SHA-256").digest(mounts.readBytes())
-                    .joinToString("") { "%02x".format(it) }
-            }
-            check(!checkpoint.changed && linux.ready && linux.vmProvisioned &&
-                linux.daemonGenerationMatches(native + suffix)) { "旧版引擎仍有任务，已保留运行环境，请稍后重连" }
+        if (hasProtectedWork(mode, upgrading = !canReattach)) {
+            check(canReattach) { "旧版引擎仍有任务或状态未知，已保留运行环境，请稍后重连" }
             reattached = true
             update("starting-engine", "正在连接原任务", progress = 0.68f, step = 2, label = "连接引擎")
             startEngine(mode, recovered = recovered)
@@ -676,7 +682,7 @@ class VmRuntimeService : Service() {
                 update("preparing", "新组件启动失败，正在尝试上次可用版本", progress = 0.25f, step = 1, label = "恢复运行组件")
                 try {
                     closeStartupConnections(mode, stopDaemons = false)
-                    check(!hasProtectedWork(mode)) { "仍有后台任务，已暂停回退" }
+                    check(!hasProtectedWork(mode, upgrading = true)) { "仍有后台任务，已暂停回退" }
                     restoreRuntimeAssets(checkpoint)
                     writeNativeLibMarker()
                     syncHotRuntimeScripts(mode)
@@ -736,7 +742,7 @@ class VmRuntimeService : Service() {
                 startEngine(mode, recovered = recovered)
                 return
             }
-            check(!hasProtectedWork(mode)) { "仍有后台任务，已暂停更新引擎" }
+            check(!hasProtectedWork(mode, upgrading = true)) { "仍有后台任务，已暂停更新引擎" }
             update("preparing", "检测到新版本，正在自动重启引擎加载新组件", progress = 0.25f, step = 1, label = "更新运行组件")
             runCatching { stopMuxDaemons(mode) }.onFailure {
                 // 即使单通道异常也继续校验是否已停稳，若仍有旧代残留则抛出明确错误
@@ -1144,39 +1150,65 @@ class VmRuntimeService : Service() {
         }
     }
 
-    private fun hasProtectedWork(mode: String): Boolean {
-        val dir = File(linuxRoot(mode), "home/agent/.galiais/mux")
-        return LinuxRuntime(this, mode).muxChannels().any { name ->
-            val sock = File(dir, "$name.sock")
-            val stat = try { Os.lstat(sock.path) } catch (e: android.system.ErrnoException) {
-                if (e.errno == android.system.OsConstants.ENOENT) return@any false
-                throw e
+    private fun probeMuxChannel(sock: File, name: String): MuxReloadProbeStatus {
+        val stat = try { Os.lstat(sock.path) } catch (e: android.system.ErrnoException) {
+            if (e.errno == android.system.OsConstants.ENOENT || e.errno == android.system.OsConstants.ENOTDIR) {
+                return MuxReloadProbeStatus.UNAVAILABLE
             }
-            check(android.system.OsConstants.S_ISSOCK(stat.st_mode)) { "后台引擎通道异常" }
-            android.net.LocalSocket().use { socket ->
-                try {
-                    connectMux(socket, sock)
-                } catch (e: java.io.IOException) {
-                    val reason = e.message.orEmpty()
-                    if (reason.contains("ECONNREFUSED") || reason.contains("Connection refused", true) ||
-                        reason.contains("ENOENT")) return@any false
-                    throw e
-                }
-                socket.soTimeout = 2000
+            return MuxReloadProbeStatus.UNKNOWN
+        }
+        check(android.system.OsConstants.S_ISSOCK(stat.st_mode)) { "后台引擎通道异常" }
+        android.net.LocalSocket().use { socket ->
+            var connected = false
+            try {
+                connectMux(socket, sock)
+                connected = true
+                socket.soTimeout = 1000
                 socket.outputStream.write("{\"method\":\"galiais/reloadState\"}\n".toByteArray())
+                socket.outputStream.flush()
                 val input = socket.inputStream.buffered()
                 val line = StringBuilder()
                 while (true) {
                     val ch = input.read()
+                    if (ch < 0) return MuxReloadProbeStatus.UNKNOWN
                     if (ch == 10) break
                     check(ch in 32..126 && line.length < 1024) { "后台引擎状态无效" }
                     line.append(ch.toChar())
                 }
                 val reply = JSONObject(line.toString())
                 val expected = if (name.startsWith("codex-") || name.startsWith("claude-")) name.replaceFirst('-', ':') else name
-                check(reply.getInt("pid") == socket.peerCredentials.pid && reply.getString("channel") == expected) { "后台引擎身份不匹配" }
-                reply.getBoolean("busy")
+                return classifyMuxReloadReply(reply, socket.peerCredentials.pid, expected)
+            } catch (e: java.io.IOException) {
+                val status = classifyMuxProbeFailure(e, connected)
+                if (status == MuxReloadProbeStatus.UNKNOWN) {
+                    android.util.Log.w("VmRuntimeService", "无法确认 $name 后台状态，保留任务")
+                }
+                return status
+            } catch (_: android.system.ErrnoException) {
+                return MuxReloadProbeStatus.UNKNOWN
             }
+        }
+    }
+
+    private fun hasProtectedWork(mode: String, upgrading: Boolean = false): Boolean {
+        val dir = File(linuxRoot(mode), "home/agent/.galiais/mux")
+        val channels = LinuxRuntime(this, mode).muxChannels() +
+            settings.agentProfiles.mapNotNull { nativeProfileMuxChannel(it.id)?.replace(':', '-') }
+        return channels.distinct().any { name ->
+            val sock = File(dir, "$name.sock")
+            var status = probeMuxChannel(sock, name)
+            // 旧客户端可能仍在断开。超时和不支持状态查询的旧协议都不能证明空闲。
+            if (upgrading) {
+                var retries = 0
+                while (isProtectedMuxStatus(status, upgrading) && !stopping.get() && !cancelled.get()) {
+                    val maxRetries = if (status == MuxReloadProbeStatus.UNKNOWN) 2 else 5
+                    if (retries >= maxRetries) break
+                    Thread.sleep(300L)
+                    status = probeMuxChannel(sock, name)
+                    retries++
+                }
+            }
+            isProtectedMuxStatus(status, upgrading)
         }
     }
 
@@ -2028,4 +2060,71 @@ class VmRuntimeActionReceiver : android.content.BroadcastReceiver() {
             }
         }
     }
+}
+
+internal enum class MuxReloadProbeStatus {
+    /** 套接字不存在或连接被明确拒绝。 */
+    UNAVAILABLE,
+    /** 超时、权限不足、旧版协议或回执中断，无法确认是否空闲。 */
+    UNKNOWN,
+    /** 守护进程空闲。 */
+    IDLE,
+    /** 无活跃回合或审批，仅残留旧连接未确认的重放通知。 */
+    REPLAY_ONLY,
+    /** 无活跃回合或审批，但尚有客户端连接（升级刚杀旧进程时可能正在 detach）。 */
+    CLIENT_ONLY,
+    /** 存在活跃任务（运行中回合、待审批请求、恢复/终止中）或旧版仅返回 busy=true。 */
+    ACTIVE_WORK,
+}
+
+internal fun isRecoverableMuxProbeIoError(error: java.io.IOException): Boolean {
+    if (error is java.net.SocketTimeoutException) return true
+    val msg = error.message.orEmpty()
+    return msg.contains("Try again", ignoreCase = true) ||
+        msg.contains("Resource temporarily unavailable", ignoreCase = true) ||
+        msg.contains("EAGAIN", ignoreCase = true) ||
+        msg.contains("EWOULDBLOCK", ignoreCase = true) ||
+        msg.contains("timed out", ignoreCase = true) ||
+        msg.contains("ETIMEDOUT", ignoreCase = true) ||
+        msg.contains("ECONNREFUSED", ignoreCase = true) ||
+        msg.contains("Connection refused", ignoreCase = true) ||
+        msg.contains("ENOENT", ignoreCase = true) ||
+        msg.contains("No such file", ignoreCase = true) ||
+        msg.contains("EACCES", ignoreCase = true) ||
+        msg.contains("EPERM", ignoreCase = true) ||
+        msg.contains("Permission denied", ignoreCase = true) ||
+        msg.contains("EPIPE", ignoreCase = true) ||
+        msg.contains("Broken pipe", ignoreCase = true) ||
+        msg.contains("ECONNRESET", ignoreCase = true) ||
+        msg.contains("Connection reset", ignoreCase = true)
+}
+
+internal fun classifyMuxProbeFailure(error: java.io.IOException, connected: Boolean): MuxReloadProbeStatus {
+    if (connected || error is java.net.SocketTimeoutException || !isRecoverableMuxProbeIoError(error)) {
+        return MuxReloadProbeStatus.UNKNOWN
+    }
+    val message = error.message.orEmpty()
+    val absent = listOf("ENOENT", "No such file", "ECONNREFUSED", "Connection refused")
+        .any { message.contains(it, ignoreCase = true) }
+    return if (absent) MuxReloadProbeStatus.UNAVAILABLE else MuxReloadProbeStatus.UNKNOWN
+}
+
+internal fun classifyMuxReloadReply(
+    reply: JSONObject,
+    peerPid: Int,
+    expectedChannel: String,
+): MuxReloadProbeStatus {
+    check(reply.getInt("pid") == peerPid && reply.getString("channel") == expectedChannel) { "后台引擎身份不匹配" }
+    val busy = reply.getBoolean("busy")
+    if (!busy) return MuxReloadProbeStatus.IDLE
+    if (!reply.has("activeWork")) return MuxReloadProbeStatus.ACTIVE_WORK
+    if (reply.optBoolean("activeWork", false)) return MuxReloadProbeStatus.ACTIVE_WORK
+    if (reply.optBoolean("hasClient", false)) return MuxReloadProbeStatus.CLIENT_ONLY
+    return MuxReloadProbeStatus.REPLAY_ONLY
+}
+
+internal fun isProtectedMuxStatus(status: MuxReloadProbeStatus, upgrading: Boolean): Boolean = when (status) {
+    MuxReloadProbeStatus.UNAVAILABLE, MuxReloadProbeStatus.IDLE -> false
+    MuxReloadProbeStatus.REPLAY_ONLY -> !upgrading
+    MuxReloadProbeStatus.UNKNOWN, MuxReloadProbeStatus.CLIENT_ONLY, MuxReloadProbeStatus.ACTIVE_WORK -> true
 }

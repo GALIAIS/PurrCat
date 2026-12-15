@@ -744,8 +744,11 @@ async function runDaemon(channel) {
 
       // A detached client must not take over the session just to check for work.
       if (msg.method === "galiais/reloadState" && socket !== activeClient) {
-        const busy = activeTurn || pendingServerReqs.size > 0 || replay.size > 0 || recovering || terminating || !!activeClient;
-        socket.end(JSON.stringify({pid:process.pid, channel, busy}) + "\n");
+        const activeWork = Boolean(activeTurn || pendingServerReqs.size > 0 || recovering || terminating);
+        const hasReplay = replay.size > 0;
+        const hasClient = Boolean(activeClient);
+        const busy = activeWork || hasReplay || hasClient;
+        socket.end(JSON.stringify({pid: process.pid, channel, busy, activeWork, hasReplay, hasClient}) + "\n");
         return;
       }
       // 连通性探测不接管会话；只有正式握手才能替换当前客户端。

@@ -843,6 +843,18 @@ async function testUpdateReplay() {
     c.send({id:1,method:"initialize",params:{galiaisReplay:1}});
     return (await c.waitForMsg(m => m.id === 1, "initialize")).result.pid;
   }
+  async function probeReloadState() {
+    const s = net.createConnection(socket);
+    try {
+      s.write('{"method":"galiais/reloadState"}\n');
+      let reply = "";
+      for await (const chunk of s) {
+        reply += chunk;
+        if (reply.includes("\n")) break;
+      }
+      return JSON.parse(reply.trim());
+    } finally { s.destroy(); }
+  }
   try {
     await waitFor(() => fs.existsSync(socket));
     const pid = await connect();
@@ -851,12 +863,23 @@ async function testUpdateReplay() {
     c.close();
     await waitFor(() => fs.existsSync(path.join(home,"finished")));
     await sleep(100);
+    const pendingState = await probeReloadState();
+    assert.equal(pendingState.busy, true);
+    assert.equal(pendingState.activeWork, true);
+    assert.equal(pendingState.hasReplay, true);
+    assert.equal(pendingState.hasClient, false);
     assert.equal(await connect(), pid);
     const end = await c.waitForMsg(m => m.method === "turn/completed");
     assert.equal(c.messages.filter(m => m.method === "item/delta").length, 2200);
     assert.equal(c.messages.some(m => m.id === "host-1"), false, "ambiguous operation must not run twice");
     await c.waitForMsg(m => m.method === "fixture/unknown" && m.params.code === -32009);
     c.close();
+    await sleep(50);
+    const replayOnlyState = await probeReloadState();
+    assert.equal(replayOnlyState.busy, true);
+    assert.equal(replayOnlyState.activeWork, false);
+    assert.equal(replayOnlyState.hasReplay, true);
+    assert.equal(replayOnlyState.hasClient, false);
     assert.equal(await connect(), pid);
     const repeated = await c.waitForMsg(m => m.method === "turn/completed");
     assert.deepEqual(repeated.galiaisDelivery, end.galiaisDelivery);
@@ -867,10 +890,21 @@ async function testUpdateReplay() {
     c.send({id:4,method:"galiais/powerState",params:{}});
     assert.equal((await c.waitForMsg(m => m.id === 4)).result.unconfirmed, 0);
     c.close();
+    await sleep(50);
+    const idleState = await probeReloadState();
+    assert.equal(idleState.busy, false);
+    assert.equal(idleState.activeWork, false);
+    assert.equal(idleState.hasReplay, false);
+    assert.equal(idleState.hasClient, false);
     assert.equal(await connect(), pid);
     c.send({id:5,method:"galiais/powerState",params:{}});
     await c.waitForMsg(m => m.id === 5);
     assert.equal(c.messages.some(m => m.method === "turn/completed"), false);
+    const clientOnlyState = await probeReloadState();
+    assert.equal(clientOnlyState.busy, true);
+    assert.equal(clientOnlyState.activeWork, false);
+    assert.equal(clientOnlyState.hasReplay, false);
+    assert.equal(clientOnlyState.hasClient, true);
     const replacement = spawn(process.execPath, [mux,"test"], {env:{...env,GALIAIS_RUNTIME_GENERATION:"new"},stdio:"ignore",timeout:4000});
     assert.equal(await new Promise(resolve => replacement.once("exit", resolve)), 1);
     assert.equal(daemon.exitCode,null);

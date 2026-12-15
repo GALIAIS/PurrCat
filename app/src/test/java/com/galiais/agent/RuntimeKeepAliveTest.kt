@@ -563,4 +563,93 @@ class RuntimeKeepAliveTest {
         assertTrue(cardSrc.contains("Root 状态异常"))
         assertTrue(cardSrc.contains("diag.error.isNullOrBlank()"))
     }
+
+    @Test
+    fun muxReloadProbeHandlesLegacyTryAgainAndSeparatesReplayFromActiveWork() {
+        // Android LocalSocket SO_RCVTIMEO against pre-reloadState guest-mux (v1.0.7) throws IOException("Try again").
+        assertTrue(isRecoverableMuxProbeIoError(java.io.IOException("Try again")))
+        assertTrue(isRecoverableMuxProbeIoError(java.io.IOException("Resource temporarily unavailable")))
+        assertTrue(isRecoverableMuxProbeIoError(java.io.IOException("EAGAIN")))
+        assertTrue(isRecoverableMuxProbeIoError(java.net.SocketTimeoutException("Read timed out")))
+        assertTrue(isRecoverableMuxProbeIoError(java.io.IOException("Connection refused")))
+        assertTrue(isRecoverableMuxProbeIoError(java.io.IOException("Permission denied")))
+        assertTrue(isRecoverableMuxProbeIoError(java.io.IOException("Broken pipe")))
+        assertTrue(isRecoverableMuxProbeIoError(java.io.IOException("Connection reset by peer")))
+        assertFalse(isRecoverableMuxProbeIoError(java.io.IOException("corrupt framing")))
+
+        assertEquals(
+            MuxReloadProbeStatus.IDLE,
+            classifyMuxReloadReply(
+                org.json.JSONObject("""{"pid":42,"channel":"agent-hub","busy":false,"activeWork":false,"hasReplay":false,"hasClient":false}"""),
+                peerPid = 42,
+                expectedChannel = "agent-hub",
+            ),
+        )
+        assertEquals(
+            MuxReloadProbeStatus.REPLAY_ONLY,
+            classifyMuxReloadReply(
+                org.json.JSONObject("""{"pid":42,"channel":"agent-hub","busy":true,"activeWork":false,"hasReplay":true,"hasClient":false}"""),
+                peerPid = 42,
+                expectedChannel = "agent-hub",
+            ),
+        )
+        assertEquals(
+            MuxReloadProbeStatus.CLIENT_ONLY,
+            classifyMuxReloadReply(
+                org.json.JSONObject("""{"pid":42,"channel":"codex:cx_1","busy":true,"activeWork":false,"hasReplay":false,"hasClient":true}"""),
+                peerPid = 42,
+                expectedChannel = "codex:cx_1",
+            ),
+        )
+        assertEquals(
+            MuxReloadProbeStatus.ACTIVE_WORK,
+            classifyMuxReloadReply(
+                org.json.JSONObject("""{"pid":42,"channel":"claude","busy":true,"activeWork":true,"hasReplay":true,"hasClient":false}"""),
+                peerPid = 42,
+                expectedChannel = "claude",
+            ),
+        )
+        // Older bad75c4 daemon without activeWork stays conservative.
+        assertEquals(
+            MuxReloadProbeStatus.ACTIVE_WORK,
+            classifyMuxReloadReply(
+                org.json.JSONObject("""{"pid":42,"channel":"gateway","busy":true}"""),
+                peerPid = 42,
+                expectedChannel = "gateway",
+            ),
+        )
+        assertTrue(
+            runCatching {
+                classifyMuxReloadReply(
+                    org.json.JSONObject("""{"pid":99,"channel":"gateway","busy":false}"""),
+                    peerPid = 42,
+                    expectedChannel = "gateway",
+                )
+            }.exceptionOrNull()?.message?.contains("身份不匹配") == true,
+        )
+
+        for (error in listOf(java.net.SocketTimeoutException(), java.io.EOFException(),
+            java.io.IOException("EAGAIN"), java.io.IOException("Permission denied"), java.io.IOException("Broken pipe"))) {
+            val status = classifyMuxProbeFailure(error, connected = false)
+            assertEquals(MuxReloadProbeStatus.UNKNOWN, status)
+            assertTrue(isProtectedMuxStatus(status, upgrading = true))
+            assertTrue(isProtectedMuxStatus(status, upgrading = false))
+        }
+        for (reason in listOf("ENOENT", "Connection refused")) {
+            assertEquals(MuxReloadProbeStatus.UNAVAILABLE, classifyMuxProbeFailure(java.io.IOException(reason), false))
+            assertEquals(MuxReloadProbeStatus.UNKNOWN, classifyMuxProbeFailure(java.io.IOException(reason), true))
+        }
+
+        assertFalse(isProtectedMuxStatus(MuxReloadProbeStatus.UNAVAILABLE, upgrading = false))
+        assertFalse(isProtectedMuxStatus(MuxReloadProbeStatus.UNAVAILABLE, upgrading = true))
+        assertFalse(isProtectedMuxStatus(MuxReloadProbeStatus.IDLE, upgrading = false))
+        assertFalse(isProtectedMuxStatus(MuxReloadProbeStatus.IDLE, upgrading = true))
+        // Same-version restart reattaches to drain replay; cross-version APK upgrade must not deadlock on stale replay.
+        assertTrue(isProtectedMuxStatus(MuxReloadProbeStatus.REPLAY_ONLY, upgrading = false))
+        assertFalse(isProtectedMuxStatus(MuxReloadProbeStatus.REPLAY_ONLY, upgrading = true))
+        assertTrue(isProtectedMuxStatus(MuxReloadProbeStatus.CLIENT_ONLY, upgrading = false))
+        assertTrue(isProtectedMuxStatus(MuxReloadProbeStatus.CLIENT_ONLY, upgrading = true))
+        assertTrue(isProtectedMuxStatus(MuxReloadProbeStatus.ACTIVE_WORK, upgrading = false))
+        assertTrue(isProtectedMuxStatus(MuxReloadProbeStatus.ACTIVE_WORK, upgrading = true))
+    }
 }
