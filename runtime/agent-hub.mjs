@@ -68,6 +68,7 @@ import * as ociPull from "./oci-pull.mjs";
 import {workspaceExec, workspaceSearch} from "./workspace-service.mjs";
 import {applyClaudeProviderEnv, createCliUpdater, resolveCliInstallation, bundledCliInstallation, cliPathDirectories} from "./cli-components.mjs";
 import * as extSync from "./extension-sync.mjs";
+import * as extMarket from "./extension-market.mjs";
 import {inspectProject, inspectLinks, watchProjects, aggregateUsage, resolveResources} from "./super-maintenance.mjs";
 import * as worktreeMgr from "./worktree-manager.mjs";
 import * as envSsh from "./env-ssh-hub.mjs";
@@ -1361,6 +1362,24 @@ function applyGoHttp1FallbackEnv(env, forceHttp1) {
   if (/(?:^|,)http2client=/.test(cur)) return env;
   env.GODEBUG = cur ? `${cur},http2client=0` : "http2client=0";
   return env;
+}
+
+const PERMISSION_CAPABLE_AGENT_IDS = new Set(["pi", "omp", "opencode2"]);
+
+/**
+ * A "完全信任" default configured through PurrCat's permission card must seed
+ * the session-level bypass. Native config alone is invisible to the app, so a
+ * new session would otherwise start on "Agent 默认" and require a manual toggle.
+ */
+async function resolveDefaultSessionBypass(agentId) {
+  if (!PERMISSION_CAPABLE_AGENT_IDS.has(agentId)) return false;
+  try {
+    const permission = await extMarket.getAgentPermissions({agent: agentId, env: baseEnv(null, null)});
+    return permission?.managed === true && permission?.preset === "full";
+  } catch (error) {
+    console.warn(`[agent-hub] 读取 ${agentId} 默认权限失败：${error?.message || error}`);
+    return false;
+  }
 }
 
 async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = null, launchOverrides = null) {
@@ -5641,8 +5660,10 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       const isAgyM = isAgyEngine(m);
       const parsedParamModel = (isAgyM && !params.provider?.id && params.model) ? splitAgyModelEffort(params.model) : null;
       const explicitEffort = requestedEffort || parsedParamModel?.effort || null;
+      let bypassPermissions = requestedMode === "bypass" || params.bypassPermissions === true;
+      if (!bypassPermissions && !requestedMode) bypassPermissions = await resolveDefaultSessionBypass(m.id);
       const launchOpts = {
-        bypassPermissions: requestedMode === "bypass" || params.bypassPermissions === true,
+        bypassPermissions,
         sandbox: params.sandbox === true,
         agentName: typeof params.agentName === "string" ? params.agentName.trim() : "",
         transport: typeof params.transport === "string" ? params.transport.trim() : "acp",
@@ -8441,6 +8462,50 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       return await extSync.installBuiltinPluginFiles(params);
     case "extensions/uninstallPlugin":
       return await extSync.uninstallPluginFiles(params);
+
+    case "extensions/marketInstallSkill":
+      return await extSync.importMarketSkill({
+        ...params,
+        env: baseEnv(null, null),
+        githubMirrorPrefix: networkConfig.githubMirrorPrefix,
+      });
+    case "extensions/marketSearchSkills":
+      return await extMarket.searchSkills({...params, env: baseEnv(null, null)});
+    case "extensions/marketSearchMcp":
+      return await extMarket.searchMcp({...params, env: baseEnv(null, null)});
+    case "extensions/marketSearchPlugins":
+      return await extMarket.searchAgentPlugins({
+        ...params,
+        env: baseEnv(null, null),
+        claudeBinary: (await resolveCliInstallation("claude")).binary || "",
+      });
+    case "extensions/agentPluginsList":
+      return {
+        ok: true,
+        items: await extMarket.listAgentPlugins({
+          ...params,
+          env: baseEnv(null, null),
+          claudeBinary: (await resolveCliInstallation("claude")).binary || "",
+        }),
+      };
+    case "extensions/agentPluginsInstall":
+      return await extMarket.installAgentPlugin({
+        ...params,
+        env: baseEnv(null, null),
+        claudeBinary: (await resolveCliInstallation("claude")).binary || "",
+      });
+    case "extensions/agentPluginsUninstall":
+      return await extMarket.uninstallAgentPlugin({
+        ...params,
+        env: baseEnv(null, null),
+        claudeBinary: (await resolveCliInstallation("claude")).binary || "",
+      });
+    case "extensions/agentPermissionsGet":
+      return {ok: true, state: await extMarket.getAgentPermissions({...params, env: baseEnv(null, null)})};
+    case "extensions/agentPermissionsSet":
+      return {ok: true, state: await extMarket.setAgentPermissions({...params, env: baseEnv(null, null)})};
+    case "extensions/agentPermissionsReset":
+      return {ok: true, state: await extMarket.resetAgentPermissions({...params, env: baseEnv(null, null)})};
 
     case "maintenance/resources":
       return await resolveResources(params);

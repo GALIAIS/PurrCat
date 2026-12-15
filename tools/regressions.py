@@ -30,6 +30,7 @@ NODE = {
     "tools/test-native-ctl.mjs": "NATIVE_CTL_TESTS_PASSED",
     "tools/test-cross-protocol-matrix.mjs": "ALL_CROSS_PROTOCOL_MATRIX_TESTS_PASSED",
     "tools/test-ci-components.mjs": "CI_COMPONENTS_TESTS_PASSED",
+    "tools/test-extension-market.mjs": "extension market: ok",
 }
 SELF_TESTS = {"tools/test-super-agent-maintenance.mjs", "tools/test-super-agent-worktrees.mjs",
               "tools/test-claude-turn-lifecycle.mjs", "tools/test-provider-parameters.mjs",

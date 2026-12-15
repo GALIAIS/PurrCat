@@ -64,6 +64,7 @@ import com.galiais.agent.engine.ChatArtifact
 import com.galiais.agent.engine.CliAuthStatus
 import com.galiais.agent.engine.FilePreview
 import com.galiais.agent.engine.ModelOption
+import com.galiais.agent.engine.PERMISSION_CAPABLE_AGENTS
 import com.galiais.agent.engine.WorkspaceFiles
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -303,6 +304,10 @@ fun UniversalAgentDetailScreen(
                     }
                 }
             }
+            }
+
+            if (agentId in PERMISSION_CAPABLE_AGENTS) {
+                item(key = "detail-permissions") { AgentPermissionSection(app, agentId) }
             }
 
             if (logs.isNotEmpty() && (status?.showInstallationProgress(manifest) == true || !status?.installError.isNullOrBlank())) {

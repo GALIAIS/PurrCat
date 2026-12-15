@@ -171,7 +171,7 @@ data class ManagedPlugin(
     }
 }
 
-/** 资源库托管全局/项目级指令块（自动无损同步至 CLAUDE.md / AGENTS.md / GEMINI.md，保留手写内容）。 */
+/** 资源库托管全局/项目级指令块（自动无损同步至 CLAUDE.md / AGENTS.md / GEMINI.md 及各 Agent 原生指令文件，保留手写内容）。 */
 @Immutable
 data class ManagedInstruction(
     val id: String,
@@ -211,7 +211,7 @@ data class ManagedInstruction(
     }
 }
 
-/** 资源库托管子代理定义（自动投影到 .claude/agents / .codex/agents / .agents/agents，支持完整 Frontmatter）。 */
+/** 资源库托管子代理定义（自动投影到 .claude/agents / .codex/agents / .agents/agents / .opencode/agents / .omp/agents，支持完整 Frontmatter）。 */
 @Immutable
 data class ManagedSubagent(
     val id: String,
@@ -296,6 +296,202 @@ data class ManagedHook(
             description = obj.optString("description"),
             enabled = obj.optBoolean("enabled", true),
             targets = obj.arr("targets").strings().ifEmpty { listOf("all") },
+        )
+    }
+}
+
+@Immutable
+data class MarketResult<T>(
+    val items: List<T> = emptyList(),
+    val warning: String = "",
+    val nextCursor: String = "",
+)
+
+/** Agents whose default permission policy PurrCat can edit in their native config. */
+val PERMISSION_CAPABLE_AGENTS: Set<String> = setOf("pi", "omp", "opencode2")
+
+/** A market skill: a standard SKILL.md directory fetched from a GitHub repository. */
+@Immutable
+data class MarketSkillListing(
+    val id: String,
+    val skillId: String,
+    val sourceSkillId: String = "",
+    val name: String,
+    val description: String = "",
+    val source: String = "",
+    val repo: String = "",
+    val ref: String = "main",
+    val path: String = "",
+    val installUrl: String,
+    val homepage: String = "",
+) {
+    companion object {
+        fun fromJson(obj: JSONObject) = MarketSkillListing(
+            id = obj.getString("id"),
+            skillId = obj.getString("skillId"),
+            sourceSkillId = obj.optString("sourceSkillId", obj.optString("skillId")),
+            name = obj.getString("name"),
+            description = obj.optString("description"),
+            source = obj.optString("source"),
+            repo = obj.optString("repo"),
+            ref = obj.optString("ref", "main"),
+            path = obj.optString("path"),
+            installUrl = obj.getString("installUrl"),
+            homepage = obj.optString("homepage"),
+        )
+    }
+}
+
+/** A market MCP server from the official MCP Registry, installed as a managed server. */
+@Immutable
+data class MarketMcpListing(
+    val id: String,
+    val serverId: String,
+    val name: String,
+    val packageName: String = "",
+    val description: String = "",
+    val version: String = "",
+    val author: String = "",
+    val homepage: String = "",
+    val transport: String = "stdio",
+    val command: String? = null,
+    val args: List<String> = emptyList(),
+    val url: String? = null,
+    val env: Map<String, String> = emptyMap(),
+    val secretEnvKeys: List<String> = emptyList(),
+    val requiredEnvKeys: List<String> = emptyList(),
+    val headers: Map<String, String> = emptyMap(),
+) {
+    fun toManagedServer(targets: List<String>, scope: String) = ManagedMcpServer(
+        id = serverId,
+        name = name,
+        transport = transport,
+        command = command,
+        args = args,
+        url = url,
+        env = env,
+        secretEnvKeys = secretEnvKeys,
+        headers = headers,
+        enabled = true,
+        scope = scope,
+        targets = targets,
+    )
+
+    companion object {
+        fun fromJson(obj: JSONObject) = MarketMcpListing(
+            id = obj.getString("id"),
+            serverId = obj.getString("serverId"),
+            name = obj.getString("name"),
+            packageName = obj.optString("packageName"),
+            description = obj.optString("description"),
+            version = obj.optString("version"),
+            author = obj.optString("author"),
+            homepage = obj.optString("homepage"),
+            transport = obj.optString("transport", "stdio"),
+            command = obj.str("command"),
+            args = obj.arr("args").strings(),
+            url = obj.str("url"),
+            env = obj.optJSONObject("env")?.toStringMap() ?: emptyMap(),
+            secretEnvKeys = obj.arr("secretEnvKeys").strings(),
+            requiredEnvKeys = obj.arr("requiredEnvKeys").strings(),
+            headers = obj.optJSONObject("headers")?.toStringMap() ?: emptyMap(),
+        )
+    }
+}
+
+/** A native agent plugin: Pi packages come from npm, OMP / Claude from marketplace catalogs. */
+@Immutable
+data class MarketPluginListing(
+    val id: String,
+    val agent: String,
+    val name: String,
+    val description: String = "",
+    val version: String = "",
+    val author: String = "",
+    val category: String = "",
+    val homepage: String = "",
+    val packageSpec: String = "",
+    val marketplace: String = "",
+    val marketplaceRepo: String = "",
+    val sourceName: String = "",
+    val installed: Boolean = false,
+) {
+    companion object {
+        fun fromJson(obj: JSONObject) = MarketPluginListing(
+            id = obj.getString("id"),
+            agent = obj.optString("agent"),
+            name = obj.getString("name"),
+            description = obj.optString("description"),
+            version = obj.optString("version"),
+            author = obj.optString("author"),
+            category = obj.optString("category"),
+            homepage = obj.optString("homepage"),
+            packageSpec = obj.optString("package"),
+            marketplace = obj.optString("marketplace"),
+            marketplaceRepo = obj.optString("marketplaceRepo"),
+            sourceName = obj.optString("sourceName"),
+            installed = obj.optBoolean("installed", false),
+        )
+    }
+}
+
+@Immutable
+data class AgentPluginEntry(
+    val id: String,
+    val name: String,
+    val version: String = "",
+    val enabled: Boolean = true,
+    val source: String = "",
+    val description: String = "",
+) {
+    companion object {
+        fun fromJson(obj: JSONObject) = AgentPluginEntry(
+            id = obj.getString("id"),
+            name = obj.optString("name", obj.getString("id")),
+            version = obj.optString("version"),
+            enabled = obj.optBoolean("enabled", true),
+            source = obj.optString("source"),
+            description = obj.optString("description"),
+        )
+    }
+}
+
+@Immutable
+data class AgentPermissionOption(
+    val id: String,
+    val label: String,
+    val description: String = "",
+) {
+    companion object {
+        fun fromJson(obj: JSONObject) = AgentPermissionOption(
+            id = obj.getString("id"),
+            label = obj.optString("label", obj.getString("id")),
+            description = obj.optString("description"),
+        )
+    }
+}
+
+/** Default permission policy of OMP / Pi / OpenCode, read and written in native config files. */
+@Immutable
+data class AgentPermissionState(
+    val agent: String,
+    val preset: String = "custom",
+    val effective: String = "",
+    val detail: String = "",
+    val managed: Boolean = false,
+    val options: List<AgentPermissionOption> = emptyList(),
+) {
+    val currentLabel: String
+        get() = options.firstOrNull { it.id == preset }?.label ?: "自定义"
+
+    companion object {
+        fun fromJson(obj: JSONObject) = AgentPermissionState(
+            agent = obj.getString("agent"),
+            preset = obj.optString("preset", "custom"),
+            effective = obj.optString("effective"),
+            detail = obj.optString("detail"),
+            managed = obj.optBoolean("managed", false),
+            options = obj.arr("options").objects().map(AgentPermissionOption::fromJson),
         )
     }
 }

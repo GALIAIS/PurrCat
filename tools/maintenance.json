@@ -157,10 +157,10 @@
     },
     "资源库与插件": {
       "paths": [
-        "engine/Extension*", "ui/*Extension*", "ui/*Plugin*", "plugins/*", "runtime/*extension*",
-        "runtime/*plugin*", "runtime/*mcp*"
+        "engine/Extension*", "ui/*Extension*", "ui/*Plugin*", "ui/MarketSection*", "ui/AgentPermissionSection*", "plugins/*",
+        "runtime/*extension*", "runtime/*plugin*", "runtime/*mcp*", "runtime/market-*"
       ],
-      "jvm": ["ExtensionResourceSuiteTest", "SelfEvolvingPluginModelTest"],
+      "jvm": ["ExtensionResourceSuiteTest", "SelfEvolvingPluginModelTest", "ExtensionMarketTest"],
       "device": ["DesignSystemAcceptanceTest"]
     },
     "手机与桌面桥接": {
