@@ -892,13 +892,13 @@ class CodexEngine(
 
     private fun galiaisCtlTool() = jsonOf(
         "type" to "function", "name" to GALIAIS_CTL_TOOL,
-        "description" to "$APP_NAME 宿主控制接口支持 sessionList/sessionRead 读取会话，也可使用 galiais://session/<engine>/<sessionId> 链接。可通过 selfBuild 构建 APK，list/read/validate/apply/reload/test/rollback 管理插件，mobileStatus 查看 hostShell，mobileHost 在 Android 执行系统命令，params 示例为 {\"operation\":\"shell\",\"command\":\"id\"}。Root 驱动可直接执行 Root 命令，Shizuku 使用授权 UID，Linux 权限独立。mobileScreenshot/mobileUiTree/mobileTap 控制手机，pcHosts/pcScreenshot/pcShell 控制电脑，toolchains/deps/compile 管理构建环境，fileRead/fileEdit 编辑文件。截图保存在 imagePath 指向的文件中。",
+        "description" to "$APP_NAME 宿主控制接口支持 sessionList/sessionRead 读取会话，也可使用 galiais://session/<engine>/<sessionId> 链接。可通过 selfBuild 构建 APK，list/read/validate/apply/reload/test/rollback 管理插件，mobileStatus 查看 hostShell，mobileHost 在 Android 执行系统命令，params 示例为 {\"operation\":\"shell\",\"command\":\"id\"}。Root 驱动可直接执行 Root 命令，Shizuku 使用授权 UID，Linux 权限独立。mobileScreenshot/mobileUiTree/mobileTap 控制手机，pcHosts/pcScreenshot/pcShell 控制电脑，browserStatus/browserOpen/browserSnapshot/browserClick/browserScreenshot 操作浏览器（params 可传 sessionId），toolchains/deps/compile 管理构建环境，fileRead/fileEdit 编辑文件。截图保存在 imagePath 指向的文件中。",
         "inputSchema" to jsonOf(
             "type" to "object",
             "additionalProperties" to false,
             "required" to JSONArray().put("action"),
             "properties" to jsonOf(
-                "action" to jsonOf("type" to "string", "description" to "控制动作名，如 hostHealth、sessionList、sessionRead、list、selfBuild、mobileStatus、mobileHost、mobileScreenshot、pcHosts、toolchains、deps、compile"),
+                "action" to jsonOf("type" to "string", "description" to "控制动作名，如 hostHealth、sessionList、sessionRead、list、selfBuild、mobileStatus、mobileHost、mobileScreenshot、pcHosts、browserStatus、browserOpen、browserSnapshot、browserClick、browserScreenshot、toolchains、deps、compile"),
                 "params" to jsonOf("type" to "object", "description" to "目标动作的参数对象，可省略"),
             ),
         ),
@@ -3513,7 +3513,9 @@ class CodexEngine(
                 } else if (isHostControlTool(toolName)) {
                     repo.scope.launch {
                         try {
-                            val request = hostControlRequest(arguments, kind.id)
+                            val request = hostControlRequest(arguments, kind.id).apply {
+                                conversation?.id?.let { put("sessionId", it) }
+                            }
                             val res = runtime.hubRequest(
                                 "hostControl/call",
                                 request,

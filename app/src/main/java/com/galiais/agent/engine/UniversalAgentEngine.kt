@@ -1908,6 +1908,26 @@ class AgentHubController(val repo: ConversationRepository) {
             }
             return
         }
+        if (packet.has("id") && method == "browserUse/execute") {
+            val reqId = packet.get("id")
+            val action = params.optString("action")
+            val actionParams = params.optJSONObject("params") ?: JSONObject()
+            val sessionId = params.optString("sessionId").trim()
+            if (sessionId.isNotEmpty()) actionParams.put("sessionId", sessionId)
+            repo.scope.launch {
+                try {
+                    val browser = (runtime.app as com.galiais.agent.GaliaisApplication).browserUse
+                    val result = browser.execute(action, actionParams)
+                    runCatching { runtime.hubRespond(reqId, result) }
+                } catch (cancel: CancellationException) {
+                    runCatching { runtime.hubReject(reqId, -32000, "浏览器请求已取消") }
+                    throw cancel
+                } catch (err: Exception) {
+                    runCatching { runtime.hubReject(reqId, -32000, err.message ?: "浏览器执行失败") }
+                }
+            }
+            return
+        }
         if (packet.has("id") && method == "computerUse/approveHighRisk") {
             val reqId = packet.get("id")
             repo.scope.launch {

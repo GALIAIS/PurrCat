@@ -829,6 +829,7 @@ internal enum class ToolCallKind {
     FIND_FILES,
     WEB_SEARCH,
     WEB_FETCH,
+    BROWSER,
     TERMINAL,
     SUBAGENT,
     SKILL,
@@ -871,7 +872,7 @@ internal fun toolKindIcon(kind: ToolCallKind): ImageVector = when (kind) {
     ToolCallKind.DELETE_FILE -> GaliaisIcons.FileMinus
     ToolCallKind.SEARCH_CODE -> GaliaisIcons.Search
     ToolCallKind.FIND_FILES -> GaliaisIcons.FolderSearch
-    ToolCallKind.WEB_SEARCH, ToolCallKind.WEB_FETCH -> GaliaisIcons.Globe
+    ToolCallKind.WEB_SEARCH, ToolCallKind.WEB_FETCH, ToolCallKind.BROWSER -> GaliaisIcons.Globe
     ToolCallKind.TERMINAL -> GaliaisIcons.Terminal
     ToolCallKind.SUBAGENT -> GaliaisIcons.Bot
     ToolCallKind.SKILL -> GaliaisIcons.BookOpen
@@ -978,6 +979,32 @@ internal fun describeToolCall(rawName: String, input: String, kindHint: String? 
         return plainFallback ?: cleanName
     }
     fun imagePath() = str("path", "file_path", "imagePath", "image_path", "filePath", "Path", "TargetFile")
+    val browserAction = when {
+        control && action.startsWith("browser", ignoreCase = true) -> action.lowercase()
+        !control && (lower.startsWith("browser") || lower.contains("browser_") || lower.contains("browseruse")) -> lower
+        else -> ""
+    }
+    if (browserAction.isNotEmpty()) {
+        val label = when {
+            browserAction.contains("open") -> "打开网页"
+            browserAction.contains("snapshot") -> "读取页面"
+            browserAction.contains("read") -> "读取网页"
+            browserAction.contains("click") -> "点击网页"
+            browserAction.contains("type") -> "填写网页"
+            browserAction.contains("scroll") -> "滚动网页"
+            browserAction.contains("wait") -> "等待网页"
+            browserAction.contains("askuser") || browserAction.contains("ask_user") -> "用户接管"
+            browserAction.contains("screenshot") -> "网页截图"
+            browserAction.contains("tabs") -> "浏览器标签"
+            browserAction.contains("logs") -> "网页日志"
+            browserAction.contains("close") -> "关闭浏览器"
+            browserAction.contains("clear") -> "清除浏览数据"
+            else -> "浏览器"
+        }
+        val subject = str("url", "ref", "selector", "text", "reason", "direction")
+            ?: plainFallback ?: "浏览器操作"
+        return ToolCallMeta(label, subject, "accent", ToolCallKind.BROWSER)
+    }
     // Galiais 统一安全文件工具（即使通过 MCP 通道暴露，在时间线中也按原生文件工具呈现，绝不误标成生硬的「MCP」）
     when {
         lower.endsWith("galiais_file_read") ->

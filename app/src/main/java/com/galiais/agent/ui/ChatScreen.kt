@@ -2052,6 +2052,14 @@ fun ChatScreen(
             if (app.conversations.state(key) != null) app.conversations.open(key, reload = true)
         }
     }
+    fun showBrowserUsePanel() {
+        if (!settings.browserUse.enabled) {
+            app.conversations.notify("浏览器使用已在「设置 → 浏览器使用」中关闭")
+            return
+        }
+        app.browserUse.showBrowser(key.id)
+    }
+
     fun runSlashCommand(cmd: SlashCommand) {
         if (cmd.localAction == "goal") {
             if (!openGoalCommand()) {
@@ -2135,6 +2143,7 @@ fun ChatScreen(
             "review" -> ui.showReviewDialog = true
             "diff" -> if (hasDiffs || hasEarlierHistory) ui.showDiffs = true else app.conversations.notify("当前会话还没有文件改动")
             "preview" -> ui.showPreview = true
+            "browser" -> showBrowserUsePanel()
             "export" -> copyMarkdownArchive()
             else -> {
                 val action = cmd.localAction
@@ -2310,6 +2319,12 @@ fun ChatScreen(
                         }
                         if (headerWidth >= 600.dp) pluginSlots.topBarSlots.take(2).forEach { slot ->
                             CompactActionButton(text = slot.badge.ifBlank { slot.label.ifBlank { slot.id } }, tonal = true, onClick = { triggerPluginUiSlot(slot) })
+                        }
+                        IconButton(
+                            onClick = { showBrowserUsePanel() },
+                            modifier = Modifier.testTag("chat-browser-use"),
+                        ) {
+                            SolIcon(GaliaisIcons.Globe, contentDescription = "打开浏览器使用", tint = G.inkMuted, modifier = Modifier.size(20.dp))
                         }
                         IconButton(onClick = { ui.showInfo = true }) {
                             SolIcon(GaliaisIcons.MoreHoriz, contentDescription = "更多操作", tint = G.inkMuted, modifier = Modifier.size(20.dp))
@@ -3469,6 +3484,16 @@ fun ChatScreen(
                                                     subtitle = if (attachments.isEmpty()) "支持相册多选，最多 ${DraftAttachmentStore.MAX_IMAGES} 张" else "已选 ${attachments.size}/${DraftAttachmentStore.MAX_IMAGES} 张",
                                                     icon = GaliaisIcons.Image,
                                                     onClick = { ui.attachMenu = false; launchImagePicker() },
+                                                )
+                                                GaliaisMenuRow(
+                                                    title = "浏览器使用",
+                                                    subtitle = if (settings.browserUse.enabled) "打开 AI 浏览器面板，查看或接管标签页" else "已在设置中关闭",
+                                                    icon = GaliaisIcons.Globe,
+                                                    enabled = settings.browserUse.enabled,
+                                                    onClick = {
+                                                        ui.attachMenu = false
+                                                        showBrowserUsePanel()
+                                                    },
                                                 )
                                                 if (cwd != null && idle) {
                                                     GaliaisMenuRow(

@@ -4,6 +4,15 @@
 
 每节的 JVM 和设备行列出相对 `com.galiais.agent` 和 `com.galiais.agent.acceptance` 的测试方法。Node 行列出脚本路径，Python 行列出维护工具测试类和方法。设备行只代表必须验收的入口。
 
+## 浏览器面板打开即创建空白会话
+
+2026-12-14 对照代码路径复现。人工点击聊天页或设置页的浏览器按钮后，`showBrowser` 立即创建会话并补 `about:blank` 标签页；切换器只列会话没有关闭入口，关闭最后一个标签又会补回空白页，空会话持续占用并发上限且无法移除。原测试只覆盖 URL 策略与截图采样，没有覆盖面板打开和会话关闭。
+
+打开面板只绑定已有会话，缺失时显示草稿空态；输入网址、新建标签页或 Agent 执行动作时才创建会话。会话切换器始终提供关闭入口，关闭当前会话切换到下一个，关闭最后一个后隐藏面板；关闭不存在的会话不再顺带创建或淘汰其他会话。回归先在旧规划上断言草稿失败，再覆盖已有会话绑定与关闭后的选择。
+
+- JVM `BrowserUsePolicyTest.panelOpenWithoutSessionStaysDraftWithoutCreatingBlankTab` `BrowserUsePolicyTest.panelOpenTargetsExistingSessionWithoutReplacement` `BrowserUsePolicyTest.closingSessionSelectsNextOrHidesPanel`
+- Node `tools/test-browser-ctl.mjs`
+
 ## 主分支混入临时补丁和合并记录
 
 2026-12-16 在临时仓库复现。末笔提交标题正常时，先前的临时补丁也能进入主分支。推送检查应读取 Git 传入的远端旧提交和实际目标提交，逐笔核对标题与父提交数量。工作分支可暂存草稿。

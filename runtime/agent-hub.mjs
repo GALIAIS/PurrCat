@@ -276,6 +276,32 @@ function defaultClientTimeoutMs(method, params) {
   return 90 * 1000;
 }
 
+const BROWSER_USE_TIMEOUTS = Object.freeze({
+  status: 20_000,
+  open: 90_000,
+  snapshot: 45_000,
+  read: 45_000,
+  click: 180_000,
+  type: 180_000,
+  scroll: 45_000,
+  wait: 90_000,
+  back: 60_000,
+  forward: 60_000,
+  reload: 60_000,
+  tabs: 90_000,
+  dialog: 30_000,
+  screenshot: 60_000,
+  logs: 20_000,
+  askUser: 0,
+  close: 30_000,
+  clearData: 60_000,
+});
+
+function browserUseTimeoutMs(action) {
+  const timeoutMs = BROWSER_USE_TIMEOUTS[String(action || "")];
+  return typeof timeoutMs === "number" ? timeoutMs : 90_000;
+}
+
 function askClient(method, params, timeoutMs = defaultClientTimeoutMs(method, params)) {
   if (pendingClientReqs.size >= 64) throw new Error("待处理审批过多，请先处理已有请求");
   const id = `hub-${++reverseSeq}`;
@@ -517,6 +543,8 @@ function baseEnv(manifest, providerInfo, config = networkConfig, userEnv = userG
     env.GEMINI_API_KEY = extraApiKey.trim();
     delete env.GOOGLE_API_KEY;
   }
+  const sessionIdText = sessionId ? String(sessionId).trim() : "";
+  if (sessionIdText) env.GALIAIS_SESSION_ID = sessionIdText;
   const ctrl = manifest?.id ? readLaunchControlSync(manifest.id, {home: HOME}) : null;
   if (ctrl?.enabled) {
     if (agyFamily) {
@@ -6422,6 +6450,15 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         const ctlOpts = {
           ...(process.env.GALIAIS_PLUGIN_CTL_SOCKET ? {socketPath: process.env.GALIAIS_PLUGIN_CTL_SOCKET} : {}),
           onMobileUse: (action, actionParams = {}) => askClient("mobileUse/execute", {action, params: actionParams}),
+          onBrowserUse: (action, actionParams) => {
+            const browserParams = actionParams && typeof actionParams === "object" ? actionParams : {};
+            const browserSessionId = typeof browserParams.sessionId === "string" ? browserParams.sessionId.trim() : "";
+            return askClient(
+              "browserUse/execute",
+              {action, params: browserParams, ...(browserSessionId ? {sessionId: browserSessionId} : {})},
+              browserUseTimeoutMs(action),
+            );
+          },
           onComputerUse: (action, actionParams = {}) => computerUseHub.execute(action, actionParams, {origin: "mcp"}),
           onToolchain: async (action, p = {}) => {
             const onProgress = evt => notify("toolchains/progress", evt);
@@ -9903,12 +9940,14 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           throw new Error(`远端 Codex 会话已启用 localOnly 隔离，禁止调用仅限本机动作：${target}`);
         }
       }
-      const actionParams = params?.params && typeof params.params === "object" ? params.params : {};
+      const actionParams = params?.params && typeof params.params === "object" ? {...params.params} : {};
+      const sessionId = typeof params?.sessionId === "string" ? params.sessionId.trim() : "";
+      if (sessionId && action.startsWith("browser") && !actionParams.sessionId) actionParams.sessionId = sessionId;
       let data = await pluginControlServer.dispatch(action, actionParams);
       if (data && typeof data === "object" && typeof data._mcpImageBase64 === "string" && data._mcpImageBase64.length > 0) {
         const saved = saveScreenshotArtifact(data._mcpImageBase64, {
           mimeType: data._mcpMimeType || "image/jpeg",
-          prefix: action === "pcScreenshot" ? "pc" : "mobile",
+          prefix: action === "pcScreenshot" ? "pc" : action === "browserScreenshot" ? "browser" : "mobile",
           home: HOME,
         });
         const {_mcpImageBase64, _mcpMimeType, ...rest} = data;
