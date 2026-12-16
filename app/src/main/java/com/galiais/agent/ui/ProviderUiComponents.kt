@@ -452,6 +452,7 @@ internal fun AgentMultiAccountPoolCard(
     agentId: String,
     refreshTrigger: Int = 0,
     onAccountChanged: () -> Unit = {},
+    onPendingSwitchChanged: (Boolean) -> Unit = {},
 ) {
     val runtime by app.runtime.snapshot.collectAsState()
     val accountVersion by app.conversations.hub.accountSwitchVersion.collectAsState()
@@ -536,6 +537,9 @@ internal fun AgentMultiAccountPoolCard(
         }
     }
     val pendingSwitch = poolJson?.optJSONObject("pendingSwitch")
+    LaunchedEffect(pendingSwitch != null) {
+        onPendingSwitchChanged(pendingSwitch != null)
+    }
     val hasLastBackup = poolJson?.optBoolean("hasLastBackup", false) == true
     val liveObj = poolJson?.optJSONObject("live")
     val liveExists = liveObj?.optBoolean("exists", false) == true

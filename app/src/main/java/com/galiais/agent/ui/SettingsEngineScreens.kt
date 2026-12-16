@@ -903,6 +903,8 @@ fun CodexSettingsScreen(
 
     val codexProvider = settings.provider(settings.codexProviderId)
     var codexLoading by remember { mutableStateOf(false) }
+    var codexPendingPoolLogin by remember { mutableStateOf(false) }
+    var showCodexOfficialAuth by remember { mutableStateOf(false) }
     LaunchedEffect(runtime.ready, settings.codexProviderId, settings.provider(settings.codexProviderId), accountVersion, navSettled) {
         if (!runtime.ready) { codexModels = emptyList(); return@LaunchedEffect }
         if (!navSettled) return@LaunchedEffect
@@ -947,6 +949,7 @@ fun CodexSettingsScreen(
             agentId = "codex",
             refreshTrigger = accountVersion,
             onAccountChanged = { app.conversations.codex.notifyAccountChanged() },
+            onPendingSwitchChanged = { codexPendingPoolLogin = it },
         )
         }
         item(key = "codex-model-section") {
@@ -956,7 +959,39 @@ fun CodexSettingsScreen(
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 ProviderPickerRow("默认服务商", settings.codexProviderId, "OpenAI", settings.allSelectableProviders()) { app.settings.setCodexProvider(it) }
                 Hairline()
-                if (codexProvider == null) {
+                if (codexProvider != null) {
+                    Surface(Modifier.fillMaxWidth(), shape = D.shape(10.dp), color = G.codexTint) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                if (codexPendingPoolLogin) "正在新增官方隔离账号，请在下方完成登录（当前服务商保持不变）。"
+                                else "使用「${codexProvider.name}」，无需登录 OpenAI。",
+                                style = SolTheme.typography.bodySmall,
+                                color = G.codex,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (!codexPendingPoolLogin) {
+                                CompactActionButton(
+                                    text = if (showCodexOfficialAuth) "收起登录" else "官方登录",
+                                    onClick = { showCodexOfficialAuth = !showCodexOfficialAuth },
+                                )
+                            }
+                        }
+                    }
+                    val options = codexModels.ifEmpty { codexProvider.models.map { ModelOption(it, it) } }
+                    ModelPickerRow("默认模型", settings.codexModel ?: codexProvider.models.firstOrNull(), options, allowDefault = false) { app.settings.setCodexModel(it) }
+                    if (options.isEmpty()) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("该服务商尚未配置模型。", style = SolTheme.typography.bodySmall, color = G.danger, modifier = Modifier.weight(1f))
+                            TagPill("管理服务商", fg = G.accent, bg = G.accentContainer, onClick = onOpenProviders)
+                        }
+                    }
+                }
+                if (codexProvider == null || codexPendingPoolLogin || showCodexOfficialAuth || loginFlow?.running == true) {
+                    if (codexProvider != null) Hairline()
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("账号：${account ?: if (runtime.busy) "运行环境启动中…" else "运行环境未就绪"}", style = SolTheme.typography.bodyMedium, color = G.ink, modifier = Modifier.weight(1f))
                         if (!runtime.ready && !runtime.busy && runtime.bound) {
@@ -1137,23 +1172,8 @@ fun CodexSettingsScreen(
                         },
                     )
                     Text("订阅账号推荐设备码登录；API Key 仅保存在本机。", style = SolTheme.typography.bodySmall, color = G.inkSubtle)
-                    ModelPickerRow("默认模型", settings.codexModel, codexModels) { app.settings.setCodexModel(it) }
-                } else {
-                    Surface(Modifier.fillMaxWidth(), shape = D.shape(10.dp), color = G.codexTint) {
-                        Text(
-                            "使用「${codexProvider.name}」，无需登录 OpenAI。",
-                            style = SolTheme.typography.bodySmall,
-                            color = G.codex,
-                            modifier = Modifier.padding(10.dp),
-                        )
-                    }
-                    val options = codexModels.ifEmpty { codexProvider.models.map { ModelOption(it, it) } }
-                    ModelPickerRow("默认模型", settings.codexModel ?: codexProvider.models.firstOrNull(), options, allowDefault = false) { app.settings.setCodexModel(it) }
-                    if (options.isEmpty()) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("该服务商尚未配置模型。", style = SolTheme.typography.bodySmall, color = G.danger, modifier = Modifier.weight(1f))
-                            TagPill("管理服务商", fg = G.accent, bg = G.accentContainer, onClick = onOpenProviders)
-                        }
+                    if (codexProvider == null) {
+                        ModelPickerRow("默认模型", settings.codexModel, codexModels) { app.settings.setCodexModel(it) }
                     }
                 }
                 val efforts = codexModelOption?.reasoningEfforts().orEmpty()
@@ -1808,6 +1828,9 @@ fun ClaudeSettingsScreen(
         )
     }
 
+    var claudePendingPoolLogin by remember { mutableStateOf(false) }
+    var showClaudeOfficialAuth by remember { mutableStateOf(false) }
+
     SubPageScaffold(
         title = "Claude Code 设置",
         onBack = onBack,
@@ -1834,7 +1857,15 @@ fun ClaudeSettingsScreen(
         }
         item(key = "claude-cli-update") { CrispCard { CliUpdateControls(app, "claude") } }
         item(key = "claude-config-entry") { AgentConfigurationEntry(app, "claude") }
-        item(key = "claude-account-pool") { AgentMultiAccountPoolCard(app = app, agentId = "claude", refreshTrigger = refreshTick + authCompletedVersion, onAccountChanged = { refreshTick++ }) }
+        item(key = "claude-account-pool") {
+            AgentMultiAccountPoolCard(
+                app = app,
+                agentId = "claude",
+                refreshTrigger = refreshTick + authCompletedVersion,
+                onAccountChanged = { refreshTick++ },
+                onPendingSwitchChanged = { claudePendingPoolLogin = it },
+            )
+        }
         item(key = "claude-model-efforts") { ProviderModelEffortsCard(app, "claude") }
         item(key = "claude-model-section") {
         Column(verticalArrangement = Arrangement.spacedBy(D.space(10.dp))) {
@@ -1843,7 +1874,39 @@ fun ClaudeSettingsScreen(
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 ProviderPickerRow("默认服务商", settings.claudeProviderId, "Anthropic", settings.allSelectableProviders()) { app.settings.setClaudeProvider(it) }
                 Hairline()
-                if (claudeProvider == null) {
+                if (claudeProvider != null) {
+                    Surface(Modifier.fillMaxWidth(), shape = D.shape(10.dp), color = G.claudeTint) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                if (claudePendingPoolLogin) "正在新增官方隔离账号，请在下方完成登录（当前服务商保持不变）。"
+                                else "使用「${claudeProvider.name}」的模型和 API Key。",
+                                style = SolTheme.typography.bodySmall,
+                                color = G.claude,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (!claudePendingPoolLogin) {
+                                CompactActionButton(
+                                    text = if (showClaudeOfficialAuth) "收起登录" else "官方登录",
+                                    onClick = { showClaudeOfficialAuth = !showClaudeOfficialAuth },
+                                )
+                            }
+                        }
+                    }
+                    val options = claudeModels.ifEmpty { claudeProvider.models.map { ModelOption(it, it) } }
+                    ModelPickerRow("默认模型", settings.claudeModel ?: claudeProvider.models.firstOrNull(), options, allowDefault = false) { app.settings.setClaudeModel(it) }
+                    if (options.isEmpty()) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("该服务商尚未配置模型。", style = SolTheme.typography.bodySmall, color = G.danger, modifier = Modifier.weight(1f))
+                            TagPill("管理服务商", fg = G.accent, bg = G.accentContainer, onClick = onOpenProviders)
+                        }
+                    }
+                }
+                if (claudeProvider == null || claudePendingPoolLogin || showClaudeOfficialAuth || claudeAuthState?.shouldShowPanel == true) {
+                    if (claudeProvider != null) Hairline()
                     val authLabel = when {
                         !runtime.ready -> "运行环境未就绪"
                         claudeAuthStatus?.loggedIn == true -> buildString {
@@ -1988,63 +2051,48 @@ fun ClaudeSettingsScreen(
                             }
                         }
                     }
-                    Hairline()
-                    ModelPickerRow("默认模型", settings.claudeModel, claudeModels.ifEmpty { claudeAliases }) {
-                        app.settings.setClaudeModel(it)
-                        claudeModel = it ?: ""
-                    }
-                    Collapsible(
-                        title = if (claudeUrl.isNotBlank()) "自定义 API 地址和模型 · 已配置" else "自定义 API 地址和模型",
-                        initiallyOpen = claudeUrl.isNotBlank(),
-                    ) {
-                        Column(Modifier.padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            GaliaisTextField(
-                                value = claudeUrl,
-                                onValueChange = { claudeUrl = it.trim() },
-                                label = { Text("HTTPS API 地址") },
-                                singleLine = true,
-                                shape = D.fieldShape,
-                                colors = galiaisTextFieldColors(),
-                                textStyle = SolTheme.typography.bodyMedium.copy(fontFamily = Mono),
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            GaliaisTextField(
-                                value = claudeModel,
-                                onValueChange = { claudeModel = it.trim() },
-                                label = { Text("自定义模型") },
-                                singleLine = true,
-                                shape = D.fieldShape,
-                                colors = galiaisTextFieldColors(),
-                                textStyle = SolTheme.typography.bodyMedium.copy(fontFamily = Mono),
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            SecondaryPillButton("保存地址与模型", onClick = {
-                                report("保存失败") {
-                                    app.settings.setClaudeBaseUrl(claudeUrl)
-                                    app.settings.setClaudeModel(claudeModel.ifBlank { null })
-                                    app.conversations.notify("已保存")
-                                }
-                            })
+                    if (claudeProvider == null) {
+                        Hairline()
+                        ModelPickerRow("默认模型", settings.claudeModel, claudeModels.ifEmpty { claudeAliases }) {
+                            app.settings.setClaudeModel(it)
+                            claudeModel = it ?: ""
+                        }
+                        Collapsible(
+                            title = if (claudeUrl.isNotBlank()) "自定义 API 地址和模型 · 已配置" else "自定义 API 地址和模型",
+                            initiallyOpen = claudeUrl.isNotBlank(),
+                        ) {
+                            Column(Modifier.padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                GaliaisTextField(
+                                    value = claudeUrl,
+                                    onValueChange = { claudeUrl = it.trim() },
+                                    label = { Text("HTTPS API 地址") },
+                                    singleLine = true,
+                                    shape = D.fieldShape,
+                                    colors = galiaisTextFieldColors(),
+                                    textStyle = SolTheme.typography.bodyMedium.copy(fontFamily = Mono),
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                GaliaisTextField(
+                                    value = claudeModel,
+                                    onValueChange = { claudeModel = it.trim() },
+                                    label = { Text("自定义模型") },
+                                    singleLine = true,
+                                    shape = D.fieldShape,
+                                    colors = galiaisTextFieldColors(),
+                                    textStyle = SolTheme.typography.bodyMedium.copy(fontFamily = Mono),
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                SecondaryPillButton("保存地址与模型", onClick = {
+                                    report("保存失败") {
+                                        app.settings.setClaudeBaseUrl(claudeUrl)
+                                        app.settings.setClaudeModel(claudeModel.ifBlank { null })
+                                        app.conversations.notify("已保存")
+                                    }
+                                })
+                            }
                         }
                     }
                     Text("凭据仅加密保存在本机。", style = SolTheme.typography.bodySmall, color = G.inkSubtle)
-                } else {
-                    Surface(Modifier.fillMaxWidth(), shape = D.shape(10.dp), color = G.claudeTint) {
-                        Text(
-                            "使用「${claudeProvider.name}」的模型和 API Key。",
-                            style = SolTheme.typography.bodySmall,
-                            color = G.claude,
-                            modifier = Modifier.padding(10.dp),
-                        )
-                    }
-                    val options = claudeModels.ifEmpty { claudeProvider.models.map { ModelOption(it, it) } }
-                    ModelPickerRow("默认模型", settings.claudeModel ?: claudeProvider.models.firstOrNull(), options, allowDefault = false) { app.settings.setClaudeModel(it) }
-                    if (options.isEmpty()) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("该服务商尚未配置模型。", style = SolTheme.typography.bodySmall, color = G.danger, modifier = Modifier.weight(1f))
-                            TagPill("管理服务商", fg = G.accent, bg = G.accentContainer, onClick = onOpenProviders)
-                        }
-                    }
                 }
                 val efforts = claudeModelOption?.reasoningEfforts().orEmpty()
                 var showClaudeCustomEffort by remember { mutableStateOf(false) }

@@ -315,4 +315,31 @@ class DesktopParityAndRemoteTest {
         assertFalse(isNativeSubagentToolCall(TimelineItem.ToolCall("t1", "swarm", """{"action":"status"}""", null, ItemStatus.COMPLETED)))
         assertTrue(isNativeSubagentToolCall(TimelineItem.ToolCall("t2", "swarm", """{"action":"add","name":"worker"}""", null, ItemStatus.RUNNING)))
     }
+
+    @Test
+    fun codexDisconnectReloadAccountPoolAndBrowserFallbackInvariants() {
+        val repo = generateSequence(java.io.File(".").canonicalFile) { it.parentFile }
+            .first { java.io.File(it, "app/build.gradle.kts").isFile }
+        val codexSrc = java.io.File(repo, "app/src/main/java/com/galiais/agent/engine/CodexEngine.kt").readText()
+        assertTrue("plugin/list 必须默认限制 marketplaceKinds 为 local，防止拉取 180MB 远程插件目录炸断 16MB 通道",
+            codexSrc.contains("""jsonOf("marketplaceKinds" to JSONArray().put("local"))"""))
+
+        val vmSrc = java.io.File(repo, "app/src/main/java/com/galiais/agent/VmRuntimeService.kt").readText()
+        assertTrue("断连引擎重载必须使用 --stop-detached 忽略积压的旧通知重放，防止重载死锁",
+            vmSrc.contains("ignoreStaleReplay = previous == null") && vmSrc.contains("--stop-detached"))
+
+        val agentsSrc = java.io.File(repo, "app/src/main/java/com/galiais/agent/ui/AgentsScreen.kt").readText()
+        assertTrue("已安装但断连的托管 CLI 应显示未连接而非未安装",
+            agentsSrc.contains("disconnectedManaged -> \"未连接\""))
+
+        val settingsSrc = java.io.File(repo, "app/src/main/java/com/galiais/agent/ui/SettingsEngineScreens.kt").readText()
+        assertTrue("自定义服务商模式下新增隔离账号仍须展示官方登录入口",
+            settingsSrc.contains("codexProvider == null || codexPendingPoolLogin || showCodexOfficialAuth") &&
+                settingsSrc.contains("claudeProvider == null || claudePendingPoolLogin || showClaudeOfficialAuth"))
+
+        val remoteSrc = java.io.File(repo, "app/src/main/java/com/galiais/agent/ui/RemoteConnectionsPanel.kt").readText()
+        assertTrue("Codex 远程连接须保留 ChatGPT App 默认行为并提供浏览器兜底入口以绕过 Root 设备 Play Integrity login_failed",
+            remoteSrc.contains("fun officialDesktopIntent(url: String, forceBrowser: Boolean = false)") &&
+                remoteSrc.contains("""CompactActionButton("浏览器打开""""))
+    }
 }

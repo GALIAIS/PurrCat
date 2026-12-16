@@ -75,7 +75,7 @@ fun CliUpdateControls(
             }
             if (isThisReloading) {
                 Text("正在加载 ${it.installedVersion}…", style = SolTheme.typography.bodySmall, color = G.accent)
-            } else if (it.pendingRestart) {
+            } else if (it.pendingRestart && it.error.isNullOrBlank()) {
                 Text(
                     if (supportsHotReload) "已安装 ${it.installedVersion}，重新加载引擎后生效" else "已安装 ${it.installedVersion}，重启后生效",
                     style = SolTheme.typography.bodySmall,

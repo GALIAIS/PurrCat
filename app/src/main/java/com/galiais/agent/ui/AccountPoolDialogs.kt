@@ -180,7 +180,7 @@ internal fun AccountPoolAddSheet(
                             )
                         }.onSuccess {
                             busy = false
-                            app.conversations.notify("已备份原账号，请在上方完成新账号登录")
+                            app.conversations.notify("已备份原账号，请在下方完成新账号登录")
                             onPrepared()
                         }.onFailure { err ->
                             busy = false

@@ -300,23 +300,36 @@ internal fun QuickSshDesktopDialog(
 internal fun QrParsedActionDialog(
     parsed: ParsedRemoteQr.OpenWeb,
     onDismiss: () -> Unit,
+    onOpenWebFallback: ((String) -> Unit)? = null,
     onOpenBrowser: (String) -> Unit,
 ) {
+    val isCodexPair = parsed.engine == "codex" && parsed.webUrl.startsWith("https://chatgpt.com/codex/pair?")
     GaliaisAlertDialog(
         title = parsed.label,
         onDismissRequest = onDismiss,
         confirmButton = {
             if (RemoteQrParser.officialWebService(parsed.webUrl) == parsed.engine) {
-                PrimaryPillButton(if (parsed.engine == "codex" && parsed.webUrl.startsWith("https://chatgpt.com/codex/pair?")) "前往 ChatGPT 验证" else "打开官方页面", onClick = {
+                PrimaryPillButton(if (isCodexPair) "前往 ChatGPT 验证" else "打开官方页面", onClick = {
                     if (RemoteQrParser.officialWebService(parsed.webUrl) == parsed.engine) onOpenBrowser(parsed.webUrl)
                 })
             }
         },
-        dismissButton = { SecondaryPillButton("关闭", onClick = onDismiss) },
+        dismissButton = {
+            if (isCodexPair && onOpenWebFallback != null) {
+                SecondaryPillButton("浏览器打开", onClick = {
+                    if (RemoteQrParser.officialWebService(parsed.webUrl) == parsed.engine) onOpenWebFallback(parsed.webUrl)
+                })
+            } else {
+                SecondaryPillButton("关闭", onClick = onDismiss)
+            }
+        },
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(parsed.detail, style = SolTheme.typography.bodySmall, color = G.ink)
             Text(parsed.webUrl.substringBefore('?').substringBefore('#'), style = SolTextRole.CodeCaption.style(), color = G.accent)
+            if (isCodexPair) {
+                Text("若 ChatGPT 应用登录报错（login_failed），请改用浏览器打开。", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+            }
         }
     }
 }

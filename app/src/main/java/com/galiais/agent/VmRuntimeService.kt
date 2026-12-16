@@ -1251,11 +1251,15 @@ class VmRuntimeService : Service() {
         check(result.code == 0) { "未能停止后台引擎：${result.diagnostic.ifBlank { result.output }}" }
     }
 
-    private fun stopSingleMuxDaemon(mode: String, channel: String, onlyIdle: Boolean = false): Boolean {
+    private fun stopSingleMuxDaemon(mode: String, channel: String, onlyIdle: Boolean = false, ignoreStaleReplay: Boolean = false): Boolean {
         require(channel in setOf("codex", "claude") || nativeProfileMuxChannel(channel.substringAfter(':')) == channel) { "不支持单通道停止：$channel" }
         writeNativeLibMarker()
         if (!File(filesDir, "vm-runtime/${runScript(mode)}").isFile) copyRuntimeAssets()
-        val command = if (onlyIdle) "--stop-idle" else "--stop"
+        val command = when {
+            onlyIdle && ignoreStaleReplay -> "--stop-detached"
+            onlyIdle -> "--stop-idle"
+            else -> "--stop"
+        }
         val result = runPlatform(mode, runScript(mode), listOf(GUEST_NODE, GUEST_MUX, command, channel), 30)
         check(result.code == 0) { "未能停止 $channel 后台引擎 · ${result.diagnostic.ifBlank { result.output }}" }
         return !onlyIdle || result.output.lineSequence().none { it.trim() == "busy" }
@@ -1302,7 +1306,10 @@ class VmRuntimeService : Service() {
             }
             try {
                 previous?.close()
-                if (!stopSingleMuxDaemon(mode, mux, onlyIdle = previous == null)) return JSONObject().put("busy", true)
+                // 断连态（previous == null）下仅当后台仍有活跃回合或在线客户端时拦截，不被积压的旧通知重放死锁重载
+                if (!stopSingleMuxDaemon(mode, mux, onlyIdle = previous == null, ignoreStaleReplay = previous == null)) {
+                    return JSONObject().put("busy", true)
+                }
                 checkRuntime()
                 val info = if (mux != channel) {
                     synchronized(profileLock) { startProfileConnection(channel, mode).second }

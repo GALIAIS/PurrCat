@@ -56,15 +56,20 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.collect
 
-// Pairing data stays in memory and goes only to the official Android client.
-internal fun officialDesktopIntent(url: String): Intent {
+// Pairing data stays in memory and goes only to the official Android client unless browser fallback is explicitly chosen.
+internal fun officialDesktopIntent(url: String, forceBrowser: Boolean = false): Intent {
     val engine = requireNotNull(RemoteQrParser.officialWebService(url)) { "远控地址无效" }
     val target = Uri.parse(url)
     return Intent(Intent.ACTION_VIEW, target).apply {
         addCategory(Intent.CATEGORY_BROWSABLE)
         if (engine == "codex" && target.path?.trimEnd('/') == "/codex/pair") {
             require((RemoteQrParser.parse(url) as? ParsedRemoteQr.OpenWeb)?.webUrl == url)
-            setPackage("com.openai.chatgpt")
+            if (!forceBrowser) {
+                setPackage("com.openai.chatgpt")
+            } else {
+                putExtras(Bundle().apply { putBinder("android.support.customtabs.extra.SESSION", null) })
+                putExtra("android.support.customtabs.extra.TITLE_VISIBILITY", 1)
+            }
         } else {
             // A browser-owned Custom Tab shares its sign-in state without giving the app access to cookies.
             putExtras(Bundle().apply { putBinder("android.support.customtabs.extra.SESSION", null) })
@@ -215,18 +220,19 @@ fun RemoteConnectionsPanel(
         }
     }
 
-    fun openExternalUrl(url: String) {
+    fun openExternalUrl(url: String, forceBrowser: Boolean = false) {
         val codexHome = url == "https://chatgpt.com/codex"
         val pairing = url.startsWith("https://chatgpt.com/codex/pair?")
         runCatching {
-            val intent = if (codexHome) {
-                requireNotNull(context.packageManager.getLaunchIntentForPackage("com.openai.chatgpt"))
-            } else officialDesktopIntent(url)
+            val intent = if (codexHome && !forceBrowser) {
+                context.packageManager.getLaunchIntentForPackage("com.openai.chatgpt")
+                    ?: officialDesktopIntent(url, forceBrowser = true)
+            } else officialDesktopIntent(url, forceBrowser = forceBrowser)
             context.startActivity(intent)
             awaitingReturn = true
         }.onFailure {
             // Platform exception messages may include the full QR payload.
-            app.conversations.notify(if (pairing || codexHome) "请安装或更新 ChatGPT，再打开设备配对" else "无法打开官方页面，请检查浏览器")
+            app.conversations.notify(if ((pairing || codexHome) && !forceBrowser) "未检测到可用 ChatGPT 应用，可改用浏览器打开" else "无法打开官方页面，请检查浏览器")
         }
     }
 
@@ -325,7 +331,8 @@ fun RemoteConnectionsPanel(
                             if (saved != null) app.conversations.notify(if (engId == "claude") "已选用远程会话，请用 Claude 官方账号打开新会话" else "已选用 ${saved.name}")
                         }
                     },
-                    onOpenWeb = ::openExternalUrl,
+                    onOpenWeb = { openExternalUrl(it, forceBrowser = false) },
+                    onOpenWebInBrowser = { openExternalUrl(it, forceBrowser = true) },
                     onDisconnectActive = {
                         activeEp?.let { perform(it.id, "切换") { app.remoteConnections.setActive(engId, null) } }
                     },
@@ -470,7 +477,11 @@ fun RemoteConnectionsPanel(
             onDismiss = { pendingWebAction = null },
             onOpenBrowser = { url ->
                 pendingWebAction = null
-                openExternalUrl(url)
+                openExternalUrl(url, forceBrowser = false)
+            },
+            onOpenWebFallback = { url ->
+                pendingWebAction = null
+                openExternalUrl(url, forceBrowser = true)
             },
         )
     }
@@ -492,6 +503,7 @@ internal fun EngineDiscoveryRow(
     onOpenWeb: (String) -> Unit,
     onDisconnectActive: () -> Unit,
     canDisconnect: Boolean = runtimeReady,
+    onOpenWebInBrowser: (String) -> Unit = onOpenWeb,
 ) {
     var showGuide by remember { mutableStateOf(false) }
     var limit by remember(discovery.items) { mutableStateOf(6) }
@@ -577,7 +589,7 @@ internal fun EngineDiscoveryRow(
             else -> "打开 Claude" to "https://claude.ai/code"
         }
         val hint = when (engId) {
-            "codex" -> "扫码后在 ChatGPT 完成设备验证。有直连地址的电脑可在这里连接。"
+            "codex" -> "扫码后在 ChatGPT 完成验证；若 App 登录受限（login_failed），可改用浏览器打开或用 WebSocket / SSH 直连。"
             "antigravity" -> "在官方控制台用同一 Google 账号登录并选择电脑。"
             else -> "可在应用内连接远程会话，也可打开官方页面。"
         }
@@ -586,6 +598,9 @@ internal fun EngineDiscoveryRow(
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 CompactActionButton(official.first, icon = GaliaisIcons.Link, tonal = true,
                     onClick = { onOpenWeb(official.second) })
+                if (engId == "codex") {
+                    CompactActionButton("浏览器打开", onClick = { onOpenWebInBrowser(official.second) })
+                }
                 if (discovery.setupCommand.isNotBlank()) {
                     CompactActionButton(if (showGuide) "收起指引" else "电脑端设置", onClick = { showGuide = !showGuide })
                 }

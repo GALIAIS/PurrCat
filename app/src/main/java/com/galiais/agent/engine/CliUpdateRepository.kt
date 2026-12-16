@@ -243,7 +243,10 @@ class CliUpdateRepository(private val repo: ConversationRepository) {
         val message = when {
             kind.isPiFamily || kind.isAntigravityFamily || kind.isOmpFamily || kind.isOpenCodeFamily -> {
                 val response = runtime.hubRequest("agentConfig/reload", jsonOf("agentId" to id))
-                if (response.optBoolean("busy")) return null
+                if (response.optBoolean("busy")) {
+                    repo.notify("${engineLabel(id)} 后台仍有活跃任务，暂无法重载")
+                    return null
+                }
                 check(response.optBoolean("ok")) { "无法确认进程已释放" }
                 "已释放旧进程，下次发送时启动"
             }
@@ -299,7 +302,10 @@ class CliUpdateRepository(private val repo: ConversationRepository) {
             if (base && runtime.snapshot.value.engineInfo?.has(id) != true) engineDisconnected(id)
             throw error
         }
-        if (response.optBoolean("busy")) return null
+        if (response.optBoolean("busy")) {
+            repo.notify("${engineLabel(id)} 后台仍有活跃任务，暂无法重载")
+            return null
+        }
         check(response.optString("channel") == id && response.optJSONObject("info") != null) { "未收到目标 Agent 的启动确认" }
         when (adapter) {
             is CodexEngine -> adapter.resetConnection(restarting = true)

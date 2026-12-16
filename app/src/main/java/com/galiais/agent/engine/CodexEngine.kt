@@ -2023,10 +2023,20 @@ class CodexEngine(
 
     suspend fun listNativePlugins(cwd: String? = null, forceRefetch: Boolean = false): List<CodexPluginSummary> = runCatching {
         val installedRes = runCatching { call("plugin/installed", jsonOf()) }.getOrNull()
-        val params = jsonOf()
+        // Codex 0.177+ 默认无过滤会拉取数万条全局远程插件（>180 MB），仅拉取本地与精选市场以防单帧超限断连
+        val params = jsonOf("marketplaceKinds" to JSONArray().put("local"))
         if (!cwd.isNullOrBlank()) params.put("cwds", JSONArray().put(cwd))
         if (forceRefetch) params.put("forceRefetch", true)
-        val listRes = call("plugin/list", params)
+        val listRes = try {
+            call("plugin/list", params)
+        } catch (err: com.galiais.agent.CliRpcException) {
+            if (err.code == -32602) {
+                val fallback = jsonOf()
+                if (!cwd.isNullOrBlank()) fallback.put("cwds", JSONArray().put(cwd))
+                if (forceRefetch) fallback.put("forceRefetch", true)
+                call("plugin/list", fallback)
+            } else throw err
+        }
         parseCodexPlugins(listRes, installedRes)
     }.getOrDefault(emptyList())
 

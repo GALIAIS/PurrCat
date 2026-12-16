@@ -984,9 +984,88 @@ function testGuardIsolationBetweenPackages() {
   assert.deepEqual(out, ["P_OWN", "P_SAFE", "A_OWN", "A_SAFE"]);
 }
 
+async function testOversizedRpcGuardAndStopDetached() {
+  const {guardOversizedRpcLine} = await import("../runtime/guest-mux.mjs");
+  // 1. plugin/list 超限响应应优先裁剪 keywords 并保住连接
+  const bigPlugins = Array.from({length: 250}, (_, i) => ({
+    id: `p_${i}`,
+    name: `Plugin ${i}`,
+    release: {display_name: `Plugin ${i}`, keywords: "x".repeat(400)},
+  }));
+  const pluginMsg = {jsonrpc: "2.0", id: "req-plugins", result: {marketplaces: [{name: "remote", plugins: bigPlugins}]}};
+  const pluginLine = JSON.stringify(pluginMsg);
+  const compacted = guardOversizedRpcLine(pluginLine, pluginMsg, 50_000);
+  const parsedCompacted = JSON.parse(compacted);
+  assert.equal(parsedCompacted.id, "req-plugins");
+  assert.ok(Array.isArray(parsedCompacted.result.marketplaces));
+  assert.equal(parsedCompacted.result.marketplaces[0].plugins.length, 200);
+  assert.equal(parsedCompacted.result.marketplaces[0].plugins[0].release.keywords, undefined);
+
+  // 2. 无法压缩的超限响应应转为 -32009 单请求错误，不破坏整条连接
+  const giantMsg = {jsonrpc: "2.0", id: "req-giant", result: {blob: "z".repeat(40_000)}};
+  const errLine = guardOversizedRpcLine(JSON.stringify(giantMsg), giantMsg, 10_000);
+  const parsedErr = JSON.parse(errLine);
+  assert.equal(parsedErr.id, "req-giant");
+  assert.equal(parsedErr.error.code, -32009);
+
+  // 3. 超限通知应单条丢弃（返回 null）
+  const giantNotif = {method: "app/list/updated", params: {blob: "n".repeat(40_000)}};
+  assert.equal(guardOversizedRpcLine(JSON.stringify(giantNotif), giantNotif, 10_000), null);
+
+  // 4. --stop-detached 应能在 activeWork=false 且仅有积压 hasReplay=true 时停止断连守护，而不死锁重载
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "galiais-stop-detached-"));
+  const socket = path.join(home, "test.sock");
+  const backend = path.join(home, "backend.mjs");
+  fs.writeFileSync(backend, `
+    import readline from "node:readline";
+    const send = o => process.stdout.write(JSON.stringify(o) + "\\n");
+    readline.createInterface({input: process.stdin}).on("line", line => {
+      const m = JSON.parse(line);
+      if (m.method === "initialize") send({id: m.id, result: {ok: true}});
+      if (m.method === "emit/stale") {
+        setTimeout(() => send({method: "account/rateLimits/updated", params: {}}), 60);
+      }
+    });
+  `);
+  const env = {HOME: home, PATH: process.env.PATH, GALIAIS_MUX_DIR: home, GALIAIS_MUX_TEST_SCRIPT: backend};
+  const mux = path.join(ROOT, "runtime/guest-mux.mjs");
+  const daemon = spawn(process.execPath, [mux, "--daemon", "test"], {env, stdio: "ignore"});
+  const runMuxCli = (...args) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [mux, ...args], {env, stdio: ["ignore", "pipe", "pipe"]});
+    let stdout = "", stderr = "";
+    child.stdout.on("data", d => { stdout += d.toString(); });
+    child.stderr.on("data", d => { stderr += d.toString(); });
+    child.once("error", reject);
+    child.once("exit", code => {
+      if (code === 0) resolve(stdout.trim());
+      else reject(new Error(`exit ${code}: ${stderr.trim() || stdout.trim()}`));
+    });
+  });
+  try {
+    await waitFor(() => fs.existsSync(socket));
+    const c = await connectMux(socket);
+    c.send({id: 1, method: "initialize", params: {galiaisReplay: 1, galiaisKeepAlive: true}});
+    await c.waitForMsg(m => m.id === 1, "init");
+    c.send({method: "emit/stale", params: {}});
+    c.close();
+    await sleep(150);
+    // --stop-idle 仍保持严格：因 hasReplay=true 返回 busy
+    const idleOut = await runMuxCli("--stop-idle", "test");
+    assert.equal(idleOut, "busy");
+    // --stop-detached 放行无活跃任务且无客户端的断连守护
+    const detachedOut = await runMuxCli("--stop-detached", "test");
+    assert.equal(detachedOut, "");
+    await waitFor(() => daemon.exitCode !== null, 5000);
+  } finally {
+    try { daemon.kill("SIGKILL"); } catch {}
+    fs.rmSync(home, {force: true, recursive: true});
+  }
+}
+
 async function main() {
   testReplayWindow();
   await testUpdateReplay();
+  await testOversizedRpcGuardAndStopDetached();
   testShellAndManifestContracts();
   testGuardIsolationBetweenPackages();
   await testKeepAliveFunctionsDirectly();

@@ -29,12 +29,64 @@ const RUNTIME_GENERATION = process.env.GALIAIS_RUNTIME_GENERATION || "";
 const MAX_RING_ITEMS = 2048;
 const MAX_RING_BYTES = 8 * 1024 * 1024;
 const MAX_CLIENT_WRITE_BYTES = 16 * 1024 * 1024;
+const MAX_SAFE_RPC_LINE_BYTES = 12 * 1024 * 1024;
 const MAX_CHILD_STDIN_BYTES = 8 * 1024 * 1024;
 const AUTO_HEAL_WINDOW_MS = 10 * 60_000;
 const AUTO_HEAL_MAX_RESTARTS = 5;
 const AUTO_HEAL_BACKOFFS_MS = [1000, 2000, 5000, 10_000, 15_000];
 const GUARD_TURN_TTL_SEC = 1800;
 const GUARD_RENEW_INTERVAL_MS = 10 * 60_000;
+
+/**
+ * 防护单条超大 JSON-RPC 帧（例如上游插件目录返回 >16 MB 单行）触发客户端 16 MB 帧上限而整条通道断连。
+ * - 响应超限时优先裁剪 plugin/list 冗余字段；仍超限则仅将该次请求转为结构化错误，保住主连接不断。
+ * - 通知超限时丢弃该单条通知，不破坏通道。
+ */
+export function guardOversizedRpcLine(line, msg, maxBytes = MAX_SAFE_RPC_LINE_BYTES) {
+  if (typeof line !== "string") return line;
+  if (line.length <= (maxBytes >> 2) || Buffer.byteLength(line) <= maxBytes) return line;
+  const isResponse = Boolean(msg && typeof msg === "object" && !msg.method && Object.hasOwn(msg, "id"));
+  if (!isResponse) return null;
+  if (Array.isArray(msg.result?.marketplaces)) {
+    const compacted = {
+      ...msg,
+      result: {
+        ...msg.result,
+        marketplaces: msg.result.marketplaces.map(mp => {
+          if (!mp || typeof mp !== "object" || !Array.isArray(mp.plugins)) return mp;
+          return {
+            ...mp,
+            plugins: mp.plugins.slice(0, 200).map(p => {
+              if (!p || typeof p !== "object") return p;
+              const copy = {...p};
+              delete copy.keywords;
+              delete copy.app_templates;
+              delete copy.appTemplates;
+              if (copy.release && typeof copy.release === "object") {
+                const rel = {...copy.release};
+                delete rel.keywords;
+                delete rel.app_templates;
+                delete rel.appTemplates;
+                copy.release = rel;
+              }
+              return copy;
+            }),
+          };
+        }),
+      },
+    };
+    const nextLine = JSON.stringify(compacted);
+    if (Buffer.byteLength(nextLine) <= maxBytes) return nextLine;
+  }
+  return JSON.stringify({
+    ...(msg.jsonrpc ? {jsonrpc: msg.jsonrpc} : {}),
+    id: msg.id,
+    error: {
+      code: -32009,
+      message: "引擎单条响应体积超过通道上限，已拦截以保护连接",
+    },
+  });
+}
 
 /** 非阻塞原子写 Root 守卫控制管道（单行 < 128B，保证 POSIX PIPE_BUF 原子性；PRoot/未启动守卫时静默跳过）。 */
 function notifyPowerGuard(line) {
@@ -621,6 +673,15 @@ async function runDaemon(channel) {
         gatewaySyncRequests.delete(String(msg.id));
       }
       trackWork(msg, "out");
+      const guardedLine = guardOversizedRpcLine(line, msg);
+      if (guardedLine === null) {
+        persistStderrTail(`已丢弃超限通知帧 (${msg.method || "unknown"}, ${Buffer.byteLength(line)} B)\n`);
+        return;
+      }
+      if (guardedLine !== line) {
+        persistStderrTail(`已拦截或压缩超限响应帧 (id=${String(msg.id)}, ${Buffer.byteLength(line)} B -> ${Buffer.byteLength(guardedLine)} B)\n`);
+        line = guardedLine;
+      }
 
       // 跟踪未决反向审批请求，以便重连客户端仍能收到并处理
       if (Object.hasOwn(msg, "id") && typeof msg.method === "string") {
@@ -968,7 +1029,7 @@ async function runDaemon(channel) {
   }
 }
 
-async function detachedDaemonBusy(sockPath, channel, pid) {
+async function detachedDaemonBusy(sockPath, channel, pid, {ignoreStaleReplay = false} = {}) {
   const socket = net.createConnection(sockPath);
   try {
     socket.setTimeout(2000, () => socket.destroy(new Error("未收到后台任务状态")));
@@ -983,11 +1044,14 @@ async function detachedDaemonBusy(sockPath, channel, pid) {
     if (state.pid !== pid || state.channel !== channel || typeof state.busy !== "boolean") {
       throw new Error("无法核对后台进程身份");
     }
+    if (ignoreStaleReplay && typeof state.activeWork === "boolean" && typeof state.hasClient === "boolean") {
+      return state.activeWork || state.hasClient;
+    }
     return state.busy;
   } finally { socket.destroy(); }
 }
 
-async function stopChannelDaemon(channel, onlyIdle = false) {
+async function stopChannelDaemon(channel, onlyIdle = false, {ignoreStaleReplay = false} = {}) {
   const sockPath = sockPathFor(channel);
   const pidFile = metaPathFor(channel, "pid");
   const metaFiles = [sockPath, pidFile, metaPathFor(channel, "generation"), metaPathFor(channel, "sha256"), metaPathFor(channel, "revision")];
@@ -1031,7 +1095,7 @@ async function stopChannelDaemon(channel, onlyIdle = false) {
   }
   if (present && onlyIdle) {
     if (!socketAlive) throw new Error("无法确认后台进程是否空闲");
-    if (await detachedDaemonBusy(sockPath, channel, pid)) return false;
+    if (await detachedDaemonBusy(sockPath, channel, pid, {ignoreStaleReplay})) return false;
   }
   if (present) {
     try { process.kill(pid, "SIGTERM"); } catch (e) { if (e.code !== "ESRCH") throw e; }
@@ -1178,6 +1242,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     stopChannelDaemon(ch).catch(error => { process.stderr.write(error.message + "\n"); process.exitCode = 1; });
   } else if (args[0] === "--stop-idle" && args[1]) {
     stopChannelDaemon(args[1], true).then(stopped => {
+      if (stopped === false) process.stdout.write("busy\n");
+    }).catch(error => { process.stderr.write(error.message + "\n"); process.exitCode = 1; });
+  } else if (args[0] === "--stop-detached" && args[1]) {
+    stopChannelDaemon(args[1], true, {ignoreStaleReplay: true}).then(stopped => {
       if (stopped === false) process.stdout.write("busy\n");
     }).catch(error => { process.stderr.write(error.message + "\n"); process.exitCode = 1; });
   } else if (args[0] === "--daemon") {
