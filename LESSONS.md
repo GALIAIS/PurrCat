@@ -4,6 +4,12 @@
 
 每节的 JVM 和设备行列出相对 `com.galiais.agent` 和 `com.galiais.agent.acceptance` 的测试方法。Node 行列出脚本路径，Python 行列出维护工具测试类和方法。设备行只代表必须验收的入口。
 
+## 主分支混入临时补丁和合并记录
+
+2026-12-16 在临时仓库复现。末笔提交标题正常时，先前的临时补丁也能进入主分支。推送检查应读取 Git 传入的远端旧提交和实际目标提交，逐笔核对标题与父提交数量。工作分支可暂存草稿。
+
+- Python `RepositoryTest.test_commit_check_reads_the_proposed_range` `RepositoryTest.test_main_push_rejects_fixups_and_merges`
+
 ## 只读 Bot 模式未确认与 OMP 服务商重复
 
 2026-12-16 隔离复现。OpenCode 仅返回配置选项，OMP 拒绝切换，旧实现仍按请求的权限派发。创建与复用都核对 CLI 确认的模式和审批旁路，缺少确认时停止。完全访问保留各自原生模式。更新 OMP 配置前检查根键和服务商直接子键，识别带引号的等价键，拒绝重复项与无法安全改写的格式。
