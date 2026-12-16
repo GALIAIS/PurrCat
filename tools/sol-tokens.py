@@ -71,10 +71,25 @@ def outputs():
     yield CORE / 'web/sol.css', css
     yield CORE / 'web/system.mjs', HEADER + 'export default ' + json.dumps(SYSTEM, ensure_ascii=False, indent=2) + '\n'
     go = [HEADER + 'package main\n', 'const solCSS = `' + css + '`\n']
+    atoms_css = (CORE / 'web/sol-atoms.css').read_text()
+    if '`' in atoms_css or '</style' in atoms_css.lower():
+        raise ValueError('Sol atoms CSS is not safe for inline embedding')
+    go.append('const solAtomsCSS = `' + atoms_css + '`\n')
     script = (CORE / 'web/clipboard.mjs').read_text().replace('export function bindSolClipboard', 'function bindSolClipboard', 1)
     if '`' in script or '</script' in script.lower():
         raise ValueError('Clipboard script is not safe for inline embedding')
     go.append('const solClipboard = `' + script + '`\n')
+    sol_js_raw = (CORE / 'web/sol.mjs').read_text()
+    sol_js = '\n'.join(
+        line for line in sol_js_raw.splitlines()
+        if not line.startswith('import ')
+    )
+    for fn in ('runtimeState', 'capability', 'shortcut', 'navigate', 'hold', 'placeWindow'):
+        sol_js = sol_js.replace(f'export function {fn}', f'function sol{fn[0].upper()}{fn[1:]}', 1)
+    sol_js = 'const solSystem = ' + json.dumps(SYSTEM, ensure_ascii=False) + ';\n' + sol_js.replace('system.', 'solSystem.') + '\n'
+    if '`' in sol_js or '</script' in sol_js.lower():
+        raise ValueError('Sol interaction script is not safe for inline embedding')
+    go.append('const solInteractions = `' + sol_js + '`\n')
     kt = [HEADER + 'package com.galiais.sol\n', 'enum class SolPhase(val wire: String, val label: String, val action: SolAction) {']
     for key, (label, action) in SYSTEM['phases'].items():
         kt.append(f'    {symbol(key)}("{key}", "{label}", SolAction.{action.upper()}),')

@@ -60,8 +60,27 @@ func startSystemTray(agent *DesktopAgent, consoleVisible bool, onQuit func()) *T
 					close(ready)
 				}
 			case "open":
-				if t.Active() && ctx.Err() == nil {
+				if t.Active() && ctx.Err() == nil && agent != nil {
 					openURLInBrowser(agent.localPairUIURL())
+				}
+			case "rescan_usb":
+				if t.Active() && ctx.Err() == nil && agent != nil && agent.usbWatcher != nil {
+					agent.usbWatcher.ForceRescan()
+				}
+			case "toggle_stop":
+				if t.Active() && ctx.Err() == nil && agent != nil {
+					paused, err := agent.toggleEmergencyStop()
+					if err == nil {
+						if paused {
+							t.Notify("PurrCat 电脑代理", "急停保护已开启，已暂停所有远程操控")
+						} else {
+							t.Notify("PurrCat 电脑代理", "已解除急停保护，恢复正常运行")
+						}
+					}
+				}
+			case "open_cfg":
+				if t.Active() && ctx.Err() == nil && agent != nil {
+					openDirectoryInShell(agent.cfgDir)
 				}
 			case "quit":
 				if t.Active() && ctx.Err() == nil {
@@ -137,13 +156,25 @@ except (ValueError, ImportError):
     from gi.repository import AppIndicator3 as Indicator
 parent = os.getppid()
 menu = Gtk.Menu()
-for label, event in [("打开配对与状态页", "open"), ("退出电脑代理", "quit")]:
+entries = [
+    ("打开 Sol 控制台与配对页", "open"),
+    ("立即扫描 USB 手机", "rescan_usb"),
+    ("切换急停保护", "toggle_stop"),
+    ("打开配置目录", "open_cfg"),
+    (None, None),
+    ("退出电脑代理", "quit"),
+]
+for label, event in entries:
+    if label is None:
+        menu.append(Gtk.SeparatorMenuItem())
+        continue
     item = Gtk.MenuItem(label=label)
     item.connect("activate", lambda _, event=event: print(event))
     menu.append(item)
 menu.show_all()
-icon = Indicator.Indicator.new("purrcat","computer",Indicator.IndicatorCategory.APPLICATION_STATUS)
-icon.set_title("PurrCat")
+icon_name = "purrcat-desktop" if Gtk.IconTheme.get_default() and Gtk.IconTheme.get_default().has_icon("purrcat-desktop") else "computer"
+icon = Indicator.Indicator.new("purrcat", icon_name, Indicator.IndicatorCategory.APPLICATION_STATUS)
+icon.set_title("PurrCat 电脑代理")
 icon.set_menu(menu)
 icon.connect("connection-changed", lambda _, connected: print("ready") if connected else Gtk.main_quit())
 icon.set_status(Indicator.IndicatorStatus.ACTIVE)
@@ -151,7 +182,7 @@ def alive():
     if os.getppid() == parent: return True
     Gtk.main_quit()
     return False
-GLib.timeout_add_seconds(2,alive)
+GLib.timeout_add_seconds(2, alive)
 Gtk.main()
 `
 

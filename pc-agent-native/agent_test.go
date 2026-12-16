@@ -113,6 +113,17 @@ func TestHMACAuthPermissionsStopAndTLS(t *testing.T) {
 	if st != 200 {
 		t.Fatalf("expected 200 for confirmed kill, got %d", st)
 	}
+	// 3b. Signed bypassSensitiveAppGuard unlocks password/credential app restriction when explicitly disabled in App.
+	passBlocked := []byte(`{"id":"3b","method":"pc/keyboard","params":{"action":"type","text":"secret","isPassword":true}}`)
+	st, _ = agent.handleSignedRPC(SignRequestHeaders(cfg.Token, passBlocked), passBlocked)
+	if st != 403 {
+		t.Fatalf("expected 403 for password input by default, got %d", st)
+	}
+	passBypass := []byte(`{"id":"3c","method":"pc/keyboard","params":{"action":"type","text":"secret","isPassword":true,"bypassSensitiveAppGuard":true}}`)
+	st, _ = agent.handleSignedRPC(SignRequestHeaders(cfg.Token, passBypass), passBypass)
+	if st != 200 {
+		t.Fatalf("expected 200 for signed bypassSensitiveAppGuard, got %d", st)
+	}
 
 	// 4. STOP file blocks non-ping calls.
 	_ = os.WriteFile(filepath.Join(tmp, "STOP"), []byte("1"), 0o600)
@@ -494,9 +505,102 @@ func TestUsbHelloLoopbackAutostartAndInstanceLock(t *testing.T) {
 	if err := json.Unmarshal([]byte(rawBody), &usbPayload); err != nil {
 		t.Fatalf("invalid json from /usb-hello: %v", err)
 	}
-	if usbPayload["magic"] != "GALIAIS_USB_V1" || usbPayload["pairId"] != "desk-usb-1" {
+	if usbPayload["magic"] != "GALIAIS_USB_V1" || usbPayload["pairId"] != "desk-usb-1" || usbPayload["usbAutoPair"] != true {
 		t.Fatalf("unexpected /usb-hello payload: %#v", usbPayload)
 	}
+
+	// 1b. /usb-pair-token strictly allows USB loopback POST with header, rejects LAN/GET/browser/proxy/mismatch/STOP.
+	reqGetTok := httptest.NewRequest(http.MethodGet, "/usb-pair-token", nil)
+	reqGetTok.RemoteAddr = "127.0.0.1:51234"
+	reqGetTok.Host = "127.0.0.1:29840"
+	recGetTok := httptest.NewRecorder()
+	handler.ServeHTTP(recGetTok, reqGetTok)
+	if recGetTok.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 on GET /usb-pair-token, got %d", recGetTok.Code)
+	}
+
+	reqLanTok := httptest.NewRequest(http.MethodPost, "/usb-pair-token", strings.NewReader(`{"pairId":"desk-usb-1"}`))
+	reqLanTok.RemoteAddr = "192.168.1.42:51234"
+	reqLanTok.Host = "127.0.0.1:29840"
+	reqLanTok.Header.Set("X-Galiais-Usb-Pair", "1")
+	recLanTok := httptest.NewRecorder()
+	handler.ServeHTTP(recLanTok, reqLanTok)
+	if recLanTok.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on LAN /usb-pair-token, got %d", recLanTok.Code)
+	}
+
+	reqOriginTok := httptest.NewRequest(http.MethodPost, "/usb-pair-token", strings.NewReader(`{}`))
+	reqOriginTok.RemoteAddr = "127.0.0.1:51234"
+	reqOriginTok.Host = "127.0.0.1:29840"
+	reqOriginTok.Header.Set("X-Galiais-Usb-Pair", "1")
+	reqOriginTok.Header.Set("Origin", "http://evil.example")
+	recOriginTok := httptest.NewRecorder()
+	handler.ServeHTTP(recOriginTok, reqOriginTok)
+	if recOriginTok.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on Origin /usb-pair-token, got %d", recOriginTok.Code)
+	}
+
+	reqNoHdrTok := httptest.NewRequest(http.MethodPost, "/usb-pair-token", strings.NewReader(`{}`))
+	reqNoHdrTok.RemoteAddr = "127.0.0.1:51234"
+	reqNoHdrTok.Host = "127.0.0.1:29840"
+	recNoHdrTok := httptest.NewRecorder()
+	handler.ServeHTTP(recNoHdrTok, reqNoHdrTok)
+	if recNoHdrTok.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 without X-Galiais-Usb-Pair header, got %d", recNoHdrTok.Code)
+	}
+
+	reqWrongHost := httptest.NewRequest(http.MethodPost, "/usb-pair-token", strings.NewReader(`{}`))
+	reqWrongHost.RemoteAddr = "127.0.0.1:51234"
+	reqWrongHost.Host = "rebind.attacker.example:29840"
+	reqWrongHost.Header.Set("X-Galiais-Usb-Pair", "1")
+	recWrongHost := httptest.NewRecorder()
+	handler.ServeHTTP(recWrongHost, reqWrongHost)
+	if recWrongHost.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on non-loopback Host header, got %d", recWrongHost.Code)
+	}
+
+	reqBadPair := httptest.NewRequest(http.MethodPost, "/usb-pair-token", strings.NewReader(`{"pairId":"other-pc"}`))
+	reqBadPair.RemoteAddr = "127.0.0.1:51234"
+	reqBadPair.Host = "127.0.0.1:29840"
+	reqBadPair.Header.Set("X-Galiais-Usb-Pair", "1")
+	recBadPair := httptest.NewRecorder()
+	handler.ServeHTTP(recBadPair, reqBadPair)
+	if recBadPair.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on mismatched pairId, got %d", recBadPair.Code)
+	}
+
+	reqUsbOK := httptest.NewRequest(http.MethodPost, "/usb-pair-token", strings.NewReader(`{"pairId":"desk-usb-1"}`))
+	reqUsbOK.RemoteAddr = "127.0.0.1:51234"
+	reqUsbOK.Host = "127.0.0.1:29840"
+	reqUsbOK.Header.Set("X-Galiais-Usb-Pair", "1")
+	recUsbOK := httptest.NewRecorder()
+	handler.ServeHTTP(recUsbOK, reqUsbOK)
+	if recUsbOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 on valid loopback /usb-pair-token, got %d: %s", recUsbOK.Code, recUsbOK.Body.String())
+	}
+	if strings.Contains(recUsbOK.Body.String(), cfg.RelaySecret) {
+		t.Fatalf("/usb-pair-token must never leak relaySecret")
+	}
+	var tokPayload map[string]any
+	if err := json.Unmarshal(recUsbOK.Body.Bytes(), &tokPayload); err != nil {
+		t.Fatalf("invalid json from /usb-pair-token: %v", err)
+	}
+	if tokPayload["token"] != cfg.Token || tokPayload["magic"] != "GALIAIS_USB_PAIR_V1" {
+		t.Fatalf("unexpected /usb-pair-token payload: %#v", tokPayload)
+	}
+
+	// Disabled auto-pair returns 403.
+	cfg.DisableUsbAutoPair = true
+	reqDisabled := httptest.NewRequest(http.MethodPost, "/usb-pair-token", strings.NewReader(`{}`))
+	reqDisabled.RemoteAddr = "127.0.0.1:51234"
+	reqDisabled.Host = "127.0.0.1:29840"
+	reqDisabled.Header.Set("X-Galiais-Usb-Pair", "1")
+	recDisabled := httptest.NewRecorder()
+	handler.ServeHTTP(recDisabled, reqDisabled)
+	if recDisabled.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when DisableUsbAutoPair=true, got %d", recDisabled.Code)
+	}
+	cfg.DisableUsbAutoPair = false
 
 	// 2. /usb-hello from non-loopback MUST be rejected with 403.
 	reqLan := httptest.NewRequest(http.MethodGet, "/usb-hello", nil)

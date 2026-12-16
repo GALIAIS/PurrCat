@@ -18,8 +18,8 @@ import (
 var highRiskShellRe = regexp.MustCompile(`(?i)\b(rm\s+-rf|rmdir\s+/s|del\s+/[fq]|format\s+[a-z]:|diskpart|shutdown|reboot|poweroff|halt|mkfs|dd\s+if=|reg\s+delete|bcdedit|Remove-Item\s+.*-Recurse\s+.*-Force|Stop-Computer|Restart-Computer|Clear-Disk)\b`)
 
 type AuthVerifier struct {
-	token     string
 	mu        sync.Mutex
+	token     string
 	seenNonce map[string]int64
 }
 
@@ -28,6 +28,19 @@ func NewAuthVerifier(token string) *AuthVerifier {
 		token:     token,
 		seenNonce: make(map[string]int64),
 	}
+}
+
+func (v *AuthVerifier) Token() string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.token
+}
+
+func (v *AuthVerifier) UpdateToken(token string) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.token = token
+	clear(v.seenNonce)
 }
 
 func randomHex(nBytes int) string {
@@ -71,7 +84,7 @@ func (v *AuthVerifier) Verify(headers map[string]string, rawBody []byte) (int, s
 	}
 
 	bh := sha256.Sum256(rawBody)
-	expected := computeHMAC(v.token, fmt.Sprintf("%s.%s.%s", tsRaw, nonce, hex.EncodeToString(bh[:])))
+	expected := computeHMAC(v.Token(), fmt.Sprintf("%s.%s.%s", tsRaw, nonce, hex.EncodeToString(bh[:])))
 	if !hmac.Equal([]byte(sig), []byte(expected)) {
 		return http.StatusUnauthorized, "HMAC 签名校验失败"
 	}

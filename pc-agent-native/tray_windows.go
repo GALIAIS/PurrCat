@@ -699,3 +699,14 @@ func createGaliaisTrayIcon(usbConnected bool) uintptr {
 	hIcon, _, _ := pCreateIconIndirect.Call(uintptr(unsafe.Pointer(&ii)))
 	return hIcon
 }
+
+func sendDesktopNotification(title, body string) error {
+	activeTrayMu.RLock()
+	tray := activeTray
+	activeTrayMu.RUnlock()
+	if tray == nil || !tray.Active() {
+		return fmt.Errorf("system tray is not active")
+	}
+	tray.Notify(title, body)
+	return nil
+}
