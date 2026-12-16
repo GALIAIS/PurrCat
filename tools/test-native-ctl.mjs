@@ -319,7 +319,10 @@ async function testUnifiedControlBusCliAndInProcessHandlers() {
     assert.equal(failed.status, "failed");
     assert.equal(failed.ok, false);
     assert.equal(failed.data.exitCode, 1);
-    assert.ok((await runCli(["actions"])).actions.includes("mobileHost"));
+    const actionsList = (await runCli(["actions"])).actions;
+    for (const expectedAction of ["mobileHost", "mobileObserve", "mobileBatch", "mobileSms", "mobileContacts", "mobilePhone", "mobileData"]) {
+      assert.ok(actionsList.includes(expectedAction), `galiais actions must include ${expectedAction}`);
+    }
     await assert.rejects(runCli(["mobile", "shell"]), e => /galiais mobile host/.test(e.stdout));
     await assert.rejects(runCli(["call", "mobileStatu"]), e => /mobileStatus/.test(e.stdout));
     const ctlCall = await compactHandler({

@@ -24,7 +24,7 @@ enum class MobileBackendKind(val id: String, val label: String) {
     NONE("none", "未就绪"),
 }
 
-/** Mobile-Use 全局配置：三级后端路由、安全护栏、截屏压缩参数、通知与宿主 Shell 权限开关。 */
+/** Mobile-Use 全局配置：三级后端路由、分层能力域开关、严谨安全护栏、截屏压缩参数与白名单/黑名单控制。 */
 @Immutable
 data class MobileUseConfig(
     val enabled: Boolean = true,
@@ -37,6 +37,32 @@ data class MobileUseConfig(
     val allowHostShell: Boolean = false,
     val allowNotifications: Boolean = false,
     val allowForeground: Boolean = false,
+    /** 允许自动拉起应用、浏览器和 Deep Link（chroot/Shizuku 走 am start 免手动打开）。 */
+    val allowAutoLaunch: Boolean = true,
+    /** 允许修改硬件与系统设置（关闭后 device 仅允许只读遥测）。 */
+    val allowDeviceControl: Boolean = true,
+    /** 允许高危应用管理（安装/卸载/强停/清数据/冻结/授予或撤销权限）。 */
+    val allowAppManagement: Boolean = false,
+    /** 允许读取短信列表、搜索短信与提取短信验证码（默认关闭，用户显式开启）。 */
+    val allowSmsRead: Boolean = false,
+    /** 允许直接发送短信（高危外发，默认关闭，独立于短信读取开关）。 */
+    val allowSmsSend: Boolean = false,
+    /** 允许读取和搜索通讯录联系人（默认关闭，用户显式开启）。 */
+    val allowContacts: Boolean = false,
+    /** 允许读取通话记录、查看通话状态以及拨号/通话控制（默认关闭，用户显式开启）。 */
+    val allowPhoneCalls: Boolean = false,
+    /** 允许访问日历日程与相册/下载/音视频媒体库（默认关闭，用户显式开启）。 */
+    val allowCalendarAndMedia: Boolean = false,
+    /** 允许读取设备实时定位坐标与定位状态（默认关闭，用户显式开启）。 */
+    val allowLocation: Boolean = false,
+    /** 允许在 Root/Shizuku 模式下仅按用户已开启的域自动授予对应 Android 权限（绝不越权授权）。 */
+    val allowAutoGrantPermissions: Boolean = false,
+    /** 对外发与不可逆高危操作（发短信、直拨电话、卸载/清数据、删文件、写系统设置与宿主写命令）强制二次确认。 */
+    val requireConfirmHighRisk: Boolean = true,
+    /** 可选发短信/直拨电话号码白名单；非空时硬拦截白名单之外的收件人。 */
+    val allowedSmsRecipients: List<String> = emptyList(),
+    /** 用户自定义完全禁止访问的应用包名黑名单（与内置密码管理器/锁屏硬拒绝合并，任何模式均不可绕过）。 */
+    val blockedPackages: List<String> = emptyList(),
 ) {
     fun validated(): MobileUseConfig {
         require(preferredBackend in MOBILE_BACKEND_OPTIONS) { "请选择有效的手机操控驱动模式" }
@@ -46,10 +72,23 @@ data class MobileUseConfig(
             .filter { it.isNotEmpty() && it.length <= 128 && !it.any(Char::isWhitespace) }
             .distinct()
             .take(64)
+        val cleanBlocked = blockedPackages
+            .map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() && it.length <= 128 && !it.any(Char::isWhitespace) }
+            .distinct()
+            .take(64)
+        val cleanRecipients = allowedSmsRecipients.mapIndexed { index, raw ->
+            val phone = MobileUseLogic.normalizePhoneNumber(raw)
+            require(MobileUseLogic.isValidDialablePhone(phone)) { "外发号码第 ${index + 1} 项无效" }
+            phone
+        }.distinct()
+        require(cleanRecipients.size <= 64) { "外发号码最多 64 个" }
         return copy(
             screenshotMaxWidth = screenshotMaxWidth.coerceIn(360, 1440),
             screenshotQuality = screenshotQuality.coerceIn(40, 95),
             customSensitivePackages = cleanPkgs,
+            blockedPackages = cleanBlocked,
+            allowedSmsRecipients = cleanRecipients,
         )
     }
 
@@ -64,21 +103,35 @@ data class MobileUseConfig(
         .put("allowHostShell", allowHostShell)
         .put("allowNotifications", allowNotifications)
         .put("allowForeground", allowForeground)
+        .put("allowAutoLaunch", allowAutoLaunch)
+        .put("allowDeviceControl", allowDeviceControl)
+        .put("allowAppManagement", allowAppManagement)
+        .put("allowSmsRead", allowSmsRead)
+        .put("allowSmsSend", allowSmsSend)
+        .put("allowContacts", allowContacts)
+        .put("allowPhoneCalls", allowPhoneCalls)
+        .put("allowCalendarAndMedia", allowCalendarAndMedia)
+        .put("allowLocation", allowLocation)
+        .put("allowAutoGrantPermissions", allowAutoGrantPermissions)
+        .put("requireConfirmHighRisk", requireConfirmHighRisk)
+        .put("allowedSmsRecipients", JSONArray(allowedSmsRecipients))
+        .put("blockedPackages", JSONArray(blockedPackages))
 
     companion object {
+        private fun readStringList(obj: JSONObject, key: String): List<String> = buildList {
+            val arr = obj.optJSONArray(key)
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val s = arr.optString(i).trim()
+                    if (s.isNotEmpty()) add(s)
+                }
+            }
+        }
+
         fun fromJson(raw: String?): MobileUseConfig {
             if (raw.isNullOrBlank()) return MobileUseConfig()
             return try {
                 val obj = JSONObject(raw)
-                val pkgs = buildList {
-                    val arr = obj.optJSONArray("customSensitivePackages")
-                    if (arr != null) {
-                        for (i in 0 until arr.length()) {
-                            val s = arr.optString(i).trim()
-                            if (s.isNotEmpty()) add(s)
-                        }
-                    }
-                }
                 MobileUseConfig(
                     enabled = obj.optBoolean("enabled", true),
                     preferredBackend = obj.optString("preferredBackend", MOBILE_BACKEND_AUTO).takeIf { it in MOBILE_BACKEND_OPTIONS } ?: MOBILE_BACKEND_AUTO,
@@ -86,10 +139,26 @@ data class MobileUseConfig(
                     showOverlayPill = obj.optBoolean("showOverlayPill", true),
                     screenshotMaxWidth = obj.optInt("screenshotMaxWidth", 720).coerceIn(360, 1440),
                     screenshotQuality = obj.optInt("screenshotQuality", 78).coerceIn(40, 95),
-                    customSensitivePackages = pkgs,
+                    customSensitivePackages = readStringList(obj, "customSensitivePackages"),
                     allowHostShell = obj.optBoolean("allowHostShell", false),
                     allowNotifications = obj.optBoolean("allowNotifications", false),
                     allowForeground = obj.optBoolean("allowForeground", false),
+                    allowAutoLaunch = obj.optBoolean("allowAutoLaunch", true),
+                    allowDeviceControl = obj.optBoolean("allowDeviceControl", true),
+                    allowAppManagement = obj.optBoolean("allowAppManagement", false),
+                    allowSmsRead = obj.optBoolean("allowSmsRead", false),
+                    allowSmsSend = obj.optBoolean("allowSmsSend", false),
+                    allowContacts = obj.optBoolean("allowContacts", false),
+                    allowPhoneCalls = obj.optBoolean("allowPhoneCalls", false),
+                    allowCalendarAndMedia = obj.optBoolean("allowCalendarAndMedia", false),
+                    allowLocation = obj.optBoolean("allowLocation", false),
+                    allowAutoGrantPermissions = obj.optBoolean("allowAutoGrantPermissions", false),
+                    requireConfirmHighRisk = obj.optBoolean("requireConfirmHighRisk", true),
+                    allowedSmsRecipients = if (obj.has("allowedSmsRecipients")) {
+                        val numbers = obj.getJSONArray("allowedSmsRecipients")
+                        List(numbers.length()) { numbers.getString(it).trim() }
+                    } else emptyList(),
+                    blockedPackages = readStringList(obj, "blockedPackages"),
                 )
             } catch (_: Exception) {
                 MobileUseConfig()
@@ -104,6 +173,8 @@ data class UiTreeNode(
     val index: Int,
     val text: String = "",
     val contentDesc: String = "",
+    val hintText: String = "",
+    val stateDescription: String = "",
     val resourceId: String = "",
     val className: String = "",
     val packageName: String = "",
@@ -112,9 +183,11 @@ data class UiTreeNode(
     val right: Int = 0,
     val bottom: Int = 0,
     val clickable: Boolean = false,
+    val longClickable: Boolean = false,
     val editable: Boolean = false,
     val scrollable: Boolean = false,
     val checked: Boolean = false,
+    val selected: Boolean = false,
     val focused: Boolean = false,
     val enabled: Boolean = true,
     val isPassword: Boolean = false,
@@ -128,15 +201,19 @@ data class UiTreeNode(
         put("index", index)
         if (text.isNotEmpty()) put("text", text)
         if (contentDesc.isNotEmpty()) put("contentDesc", contentDesc)
+        if (hintText.isNotEmpty()) put("hintText", hintText)
+        if (stateDescription.isNotEmpty()) put("stateDescription", stateDescription)
         if (resourceId.isNotEmpty()) put("resourceId", resourceId)
         if (className.isNotEmpty()) put("className", className.substringAfterLast('.'))
         if (packageName.isNotEmpty()) put("packageName", packageName)
         put("bounds", JSONArray(listOf(left, top, right, bottom)))
         put("center", JSONArray(listOf(centerX, centerY)))
         if (clickable) put("clickable", true)
+        if (longClickable) put("longClickable", true)
         if (editable) put("editable", true)
         if (scrollable) put("scrollable", true)
         if (checked) put("checked", true)
+        if (selected) put("selected", true)
         if (focused) put("focused", true)
         if (!enabled) put("enabled", false)
         if (isPassword) put("isPassword", true)
@@ -182,6 +259,28 @@ internal data class HostShellAccess(
 }
 
 @Immutable
+data class MobileAuditEntry(
+    val timestampMs: Long,
+    val action: String,
+    val operation: String,
+    val summary: String,
+    val backend: String,
+    val outcome: String, // "allowed" | "denied" | "failed"
+    val risk: String = "normal", // "low" | "normal" | "high"
+    val durationMs: Long = 0L,
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("timestampMs", timestampMs)
+        .put("action", action)
+        .put("operation", operation)
+        .put("summary", summary)
+        .put("backend", backend)
+        .put("outcome", outcome)
+        .put("risk", risk)
+        .put("durationMs", durationMs)
+}
+
+@Immutable
 data class MobileUseStatus(
     val foreground: Boolean = false,
     val displayId: Int? = null,
@@ -204,12 +303,37 @@ data class MobileUseStatus(
     val overlayPermissionGranted: Boolean = false,
     val allowHostShell: Boolean = false,
     val allowNotifications: Boolean = false,
+    val allowAutoLaunch: Boolean = true,
+    val allowDeviceControl: Boolean = true,
+    val allowAppManagement: Boolean = false,
+    val allowSmsRead: Boolean = false,
+    val allowSmsSend: Boolean = false,
+    val allowContacts: Boolean = false,
+    val allowPhoneCalls: Boolean = false,
+    val allowCalendarAndMedia: Boolean = false,
+    val allowLocation: Boolean = false,
+    val allowAutoGrantPermissions: Boolean = false,
+    val requireConfirmHighRisk: Boolean = true,
+    val smsReadGranted: Boolean = false,
+    val smsSendGranted: Boolean = false,
+    val contactsGranted: Boolean = false,
+    val callLogGranted: Boolean = false,
+    val callPhoneGranted: Boolean = false,
+    val phoneStateGranted: Boolean = false,
+    val answerCallsGranted: Boolean = false,
+    val calendarGranted: Boolean = false,
+    val locationGranted: Boolean = false,
+    val mediaGranted: Boolean = false,
+    val controlDaemonConnected: Boolean = false,
+    val controlDaemonSummary: String = "",
     val emergencyStopped: Boolean = false,
     val activeActionLabel: String? = null,
     val lastActionAtMs: Long = 0L,
     val actionCount: Int = 0,
+    val recentAudit: List<MobileAuditEntry> = emptyList(),
 ) {
     val ready get() = enabled && !emergencyStopped && activeBackend != MobileBackendKind.NONE && (foreground || displaySupported)
+    val hasPrivilegedChannel get() = rootAvailable || (shizukuAlive && shizukuGranted)
 
     // The shell belongs to the active Android driver, regardless of the Linux runtime mode.
     internal val hostShell: HostShellAccess get() {
@@ -222,7 +346,7 @@ data class MobileUseStatus(
             emergencyStopped -> "手机操控已紧急停止"
             !enabled -> "手机操控已关闭"
             !foreground -> "系统命令仅限「控制当前屏幕」模式"
-            !allowHostShell -> "请在「设置 → 手机操控」开启「允许执行系统命令」"
+            !allowHostShell -> "请在「设置 → 手机操控」开启「执行系统命令」"
             activeBackend == MobileBackendKind.ACCESSIBILITY -> "无障碍服务无法执行系统命令，请检查 Root 或 Shizuku 授权"
             activeBackend == MobileBackendKind.SHIZUKU && (!shizukuAlive || !shizukuGranted) -> "Shizuku 未连接或未授权"
             activeBackend == MobileBackendKind.ROOT && !rootAvailable -> "Android Root 权限未确认"
@@ -232,12 +356,117 @@ data class MobileUseStatus(
         return HostShellAccess(activeBackend, uid, safetyMode != MOBILE_SAFETY_UNRESTRICTED, reason)
     }
 
+    /** 各能力域实时可用性矩阵（清晰区分 chroot Root、Shizuku 与 PRoot 原生权限支持边界）。 */
+    fun capabilitiesJson(): JSONObject {
+        fun cap(ready: Boolean, mode: String, toggleOn: Boolean, reason: String? = null): JSONObject = JSONObject()
+            .put("ready", ready)
+            .put("mode", mode)
+            .put("enabled", toggleOn)
+            .put("reason", reason ?: JSONObject.NULL)
+
+        val active = enabled && !emergencyStopped
+        val priv = hasPrivilegedChannel
+        val autoLaunchReady = active && allowAutoLaunch && (foreground || displaySupported)
+        val autoLaunchMode = when {
+            rootAvailable -> "root_am_start"
+            shizukuAlive && shizukuGranted -> "shizuku_am_start"
+            else -> "android_intent"
+        }
+        val smsReadReady = active && allowSmsRead && (smsReadGranted || priv)
+        val smsReadMode = when {
+            smsReadGranted -> "content_resolver"
+            rootAvailable -> "root_content_provider"
+            shizukuAlive && shizukuGranted -> "shizuku_content_provider"
+            else -> "permission_required"
+        }
+        val smsSendReady = active && allowSmsSend && (smsSendGranted || (priv && allowAutoGrantPermissions))
+        val smsSendMode = when {
+            smsSendGranted -> "sms_manager"
+            priv && allowAutoGrantPermissions -> "privileged_auto_grant"
+            priv -> "grant_required"
+            else -> "permission_or_draft"
+        }
+        val contactsReady = active && allowContacts && (contactsGranted || priv)
+        val contactsMode = when {
+            contactsGranted -> "content_resolver"
+            rootAvailable -> "root_content_provider"
+            shizukuAlive && shizukuGranted -> "shizuku_content_provider"
+            else -> "permission_required"
+        }
+        val callLogReady = active && allowPhoneCalls && (callLogGranted || priv)
+        val directCallReady = active && allowPhoneCalls && (callPhoneGranted || priv)
+        val calendarReady = active && allowCalendarAndMedia && (calendarGranted || priv)
+        val mediaReady = active && allowCalendarAndMedia && (mediaGranted || priv)
+        val locationReady = active && allowLocation && (locationGranted || priv)
+        val appMgmtReady = active && allowAppManagement && (priv || foreground)
+        val deviceReady = active && allowDeviceControl && (priv || foreground)
+        val notifReady = active && allowNotifications && notificationListenerConnected
+
+        return JSONObject()
+            .put("uiAutomation", cap(ready, activeBackend.id, enabled, if (ready) null else "需要开启手机操控并授权驱动"))
+            .put("virtualDisplay", cap(active && displaySupported, if (displaySupported) activeBackend.id else "unsupported", !foreground, if (displaySupported) null else "需要 Android 14+ 且授权 Root 或 Shizuku"))
+            .put("autoLaunch", cap(autoLaunchReady, autoLaunchMode, allowAutoLaunch, when {
+                !allowAutoLaunch -> "请在「设置 → 手机操控」开启「自动启动应用与浏览器」"
+                !foreground && !displaySupported -> "非副屏设备需开启「控制当前屏幕」"
+                else -> null
+            }))
+            .put("smsRead", cap(smsReadReady, smsReadMode, allowSmsRead, when {
+                !allowSmsRead -> "请在「设置 → 手机操控」开启「读取短信」"
+                !smsReadGranted && !priv -> "缺少短信读取权限，请在「设置 → 手机操控」授予"
+                else -> null
+            }))
+            .put("smsSend", cap(smsSendReady, smsSendMode, allowSmsSend, when {
+                !allowSmsSend -> "请在「设置 → 手机操控」开启「发送短信」"
+                !smsSendGranted && !(priv && allowAutoGrantPermissions) -> "缺少发送短信权限，请先授予权限或开启「自动授予已开能力权限」"
+                else -> null
+            }).put("confirmRequired", requireConfirmHighRisk || safetyMode != MOBILE_SAFETY_UNRESTRICTED))
+            .put("contacts", cap(contactsReady, contactsMode, allowContacts, when {
+                !allowContacts -> "请在「设置 → 手机操控」开启「通讯录管理」"
+                !contactsGranted && !priv -> "缺少通讯录权限，请在「设置 → 手机操控」授予"
+                else -> null
+            }))
+            .put("phoneCallLog", cap(callLogReady, if (callLogGranted) "content_resolver" else if (priv) "privileged_content_provider" else "permission_required", allowPhoneCalls, when {
+                !allowPhoneCalls -> "请在「设置 → 手机操控」开启「通话记录与拨号」"
+                !callLogGranted && !priv -> "缺少通话记录权限，请在「设置 → 手机操控」授予"
+                else -> null
+            }))
+            .put("phoneDirectCall", cap(directCallReady, if (callPhoneGranted) "action_call" else if (priv) "privileged_am_call" else "dial_fallback", allowPhoneCalls, when {
+                !allowPhoneCalls -> "请在「设置 → 手机操控」开启「通话记录与拨号」"
+                !callPhoneGranted && !priv -> "未授权直接拨号，仅支持预填拨号盘"
+                else -> null
+            }).put("confirmRequired", requireConfirmHighRisk || safetyMode != MOBILE_SAFETY_UNRESTRICTED))
+            .put("calendar", cap(calendarReady, if (calendarGranted) "content_resolver" else if (priv) "privileged_content_provider" else "permission_required", allowCalendarAndMedia, when {
+                !allowCalendarAndMedia -> "请在「设置 → 手机操控」开启「日历与媒体库」"
+                !calendarGranted && !priv -> "缺少日历权限，请在「设置 → 手机操控」授予"
+                else -> null
+            }))
+            .put("mediaLibrary", cap(mediaReady, if (mediaGranted) "media_store" else if (priv) "privileged_content_provider" else "permission_required", allowCalendarAndMedia, when {
+                !allowCalendarAndMedia -> "请在「设置 → 手机操控」开启「日历与媒体库」"
+                !mediaGranted && !priv -> "缺少媒体读取权限，请在「设置 → 手机操控」授予"
+                else -> null
+            }))
+            .put("location", cap(locationReady, if (locationGranted) "location_manager" else if (priv) "privileged_dumpsys" else "permission_required", allowLocation, when {
+                !allowLocation -> "请在「设置 → 手机操控」开启「读取设备定位」"
+                !locationGranted && !priv -> "缺少定位权限，请在「设置 → 手机操控」授予"
+                else -> null
+            }))
+            .put("notifications", cap(notifReady, if (notifReady) "notification_listener" else "disabled", allowNotifications, when {
+                !allowNotifications -> "请在「设置 → 手机操控」开启「读取与回复通知」"
+                !notificationListenerConnected -> "尚未开启系统通知使用权"
+                else -> null
+            }))
+            .put("deviceControl", cap(deviceReady, if (priv) "privileged_full" else if (writeSettingsGranted) "native_write_settings" else "native_basic_and_panel", allowDeviceControl, if (!allowDeviceControl) "仅限只读设备遥测" else null))
+            .put("appManagement", cap(appMgmtReady, if (priv) "privileged_pm_silent" else "android_system_ui", allowAppManagement, if (!allowAppManagement) "请在「设置 → 手机操控」开启「应用生命周期管理」" else null))
+            .put("hostShell", hostShell.toJson())
+    }
+
     fun toJson(): JSONObject = JSONObject()
         .put("enabled", enabled)
         .put("ready", ready)
         .put("controlMode", if (foreground) "foreground" else "background")
         .put("displayId", displayId ?: JSONObject.NULL)
         .put("hostShell", hostShell.toJson())
+        .put("capabilities", capabilitiesJson())
         .put("activeBackend", activeBackend.id)
         .put("activeBackendLabel", activeBackend.label)
         .put("preferredBackend", preferredBackend)
@@ -256,10 +485,35 @@ data class MobileUseStatus(
         .put("overlayPermissionGranted", overlayPermissionGranted)
         .put("allowHostShell", allowHostShell)
         .put("allowNotifications", allowNotifications)
+        .put("allowAutoLaunch", allowAutoLaunch)
+        .put("allowDeviceControl", allowDeviceControl)
+        .put("allowAppManagement", allowAppManagement)
+        .put("allowSmsRead", allowSmsRead)
+        .put("allowSmsSend", allowSmsSend)
+        .put("allowContacts", allowContacts)
+        .put("allowPhoneCalls", allowPhoneCalls)
+        .put("allowCalendarAndMedia", allowCalendarAndMedia)
+        .put("allowLocation", allowLocation)
+        .put("allowAutoGrantPermissions", allowAutoGrantPermissions)
+        .put("requireConfirmHighRisk", requireConfirmHighRisk)
+        .put("permissions", JSONObject()
+            .put("readSms", smsReadGranted)
+            .put("sendSms", smsSendGranted)
+            .put("readContacts", contactsGranted)
+            .put("readCallLog", callLogGranted)
+            .put("callPhone", callPhoneGranted)
+            .put("readPhoneState", phoneStateGranted)
+            .put("answerPhoneCalls", answerCallsGranted)
+            .put("calendar", calendarGranted)
+            .put("location", locationGranted)
+            .put("media", mediaGranted))
+        .put("controlDaemonConnected", controlDaemonConnected)
+        .put("controlDaemonSummary", controlDaemonSummary)
         .put("emergencyStopped", emergencyStopped)
         .put("activeActionLabel", activeActionLabel ?: JSONObject.NULL)
         .put("lastActionAtMs", lastActionAtMs)
         .put("actionCount", actionCount)
+        .put("recentAudit", JSONArray().apply { recentAudit.take(20).forEach { put(it.toJson()) } })
 }
 
 /** 纯 JVM 可测试的 Mobile-Use 核心逻辑：双后端路由、XML 节点解析、元素匹配、敏感包拦截与按键映射。 */
@@ -301,10 +555,96 @@ object MobileUseLogic {
         "com.android.settings.biometrics",
     )
 
-    fun isHardDeniedPackage(pkg: String): Boolean {
+    fun isHardDeniedPackage(pkg: String, userBlockedPackages: List<String> = emptyList()): Boolean {
         val clean = pkg.trim().lowercase()
         if (clean.isEmpty()) return false
-        return HARD_DENY_PACKAGES.any { clean == it || clean.startsWith("$it.") }
+        if (HARD_DENY_PACKAGES.any { clean == it || clean.startsWith("$it.") }) return true
+        return userBlockedPackages.any { blocked ->
+            val b = blocked.trim().lowercase()
+            b.isNotEmpty() && (clean == b || clean.startsWith("$b."))
+        }
+    }
+
+    /** 规范化手机号/短号（保留首位 +、数字与 *#，去除空格、横杠与括号）。 */
+    fun normalizePhoneNumber(raw: String): String {
+        val s = raw.trim()
+        if (s.isEmpty() || s.any { it == '\n' || it == '\r' || it == '\u0000' }) return ""
+        val sb = StringBuilder(s.length)
+        for ((idx, ch) in s.withIndex()) {
+            when {
+                ch == '+' && idx == 0 -> sb.append(ch)
+                ch in '0'..'9' || ch == '*' || ch == '#' -> sb.append(ch)
+                ch in setOf(' ', '-', '(', ')', '.') -> Unit
+                else -> return ""
+            }
+        }
+        return sb.toString()
+    }
+
+    fun isValidDialablePhone(raw: String): Boolean {
+        val norm = normalizePhoneNumber(raw)
+        if (norm.isEmpty()) return false
+        val digits = norm.count(Char::isDigit)
+        return digits in 3..20 && norm.length <= 24
+    }
+
+    private val mainlandMobile = Regex("1[3-9][0-9]{9}")
+
+    private fun canonicalRecipient(number: String): String {
+        val phone = normalizePhoneNumber(number)
+        return if (mainlandMobile.matches(phone)) "+86$phone" else phone
+    }
+
+    fun isRecipientAllowed(phone: String, whitelist: List<String>): Boolean {
+        if (!isValidDialablePhone(phone)) return false
+        if (whitelist.isEmpty()) return true
+        if (whitelist.size > 64 || !whitelist.all(::isValidDialablePhone)) return false
+        val target = canonicalRecipient(phone)
+        return whitelist.any { canonicalRecipient(it) == target }
+    }
+
+    fun maskPhoneForDisplay(phone: String): String {
+        val norm = normalizePhoneNumber(phone).ifEmpty { phone.trim() }
+        if (norm.length <= 6) return norm
+        return norm.take(3) + "****" + norm.takeLast(minOf(4, norm.length - 3))
+    }
+
+    /**
+     * 解析 Android `content query` 输出行（`Row: N key1=val1, key2=val2`），
+     * 按已知字段列表反向切分，避免正文中出现逗号或等号导致错位。
+     */
+    fun parseContentQueryRows(output: String, columns: List<String>): List<Map<String, String>> {
+        if (output.isBlank() || columns.isEmpty()) return emptyList()
+        val rows = ArrayList<Map<String, String>>()
+        val rowStarts = Regex("""(?m)^Row:\s*\d+\s+""").findAll(output).toList()
+        if (rowStarts.isEmpty()) return emptyList()
+        for ((i, m) in rowStarts.withIndex()) {
+            val start = m.range.last + 1
+            val end = rowStarts.getOrNull(i + 1)?.range?.first ?: output.length
+            val chunk = output.substring(start, end).trimEnd('\r', '\n')
+            val map = LinkedHashMap<String, String>(columns.size)
+            val positions = ArrayList<Pair<Int, String>>(columns.size)
+            var searchFrom = 0
+            for (col in columns) {
+                val needle = if (positions.isEmpty()) "$col=" else ", $col="
+                val idx = chunk.indexOf(needle, startIndex = searchFrom)
+                if (idx >= 0) {
+                    val valueStart = idx + needle.length
+                    positions += (idx to col)
+                    searchFrom = valueStart
+                }
+            }
+            for ((pIdx, pair) in positions.withIndex()) {
+                val (keyPos, col) = pair
+                val prefixLen = if (pIdx == 0) col.length + 1 else col.length + 3 // ", col="
+                val valStart = keyPos + prefixLen
+                val valEnd = positions.getOrNull(pIdx + 1)?.first ?: chunk.length
+                val rawVal = if (valStart <= valEnd) chunk.substring(valStart, valEnd) else ""
+                map[col] = if (rawVal == "NULL") "" else rawVal
+            }
+            if (map.isNotEmpty()) rows += map
+        }
+        return rows
     }
 
     private val BOUNDS_RE = Regex("""\[(-?\d+),(-?\d+)]\[(-?\d+),(-?\d+)]""")
@@ -444,32 +784,43 @@ object MobileUseLogic {
         return result
     }
 
-    /** 按文本、描述、resourceId 或类名定位匹配节点（优先精确匹配，其次子串忽略大小写）。 */
+    /** 按文本、描述、输入提示 hintText、resourceId 或类名定位匹配节点（优先精确匹配，其次子串忽略大小写）。 */
     fun findMatchingNodes(
         nodes: List<UiTreeNode>,
         text: String? = null,
         contentDesc: String? = null,
         resourceId: String? = null,
         className: String? = null,
+        hintText: String? = null,
     ): List<UiTreeNode> {
         val qText = text?.trim()?.takeIf { it.isNotEmpty() }
         val qDesc = contentDesc?.trim()?.takeIf { it.isNotEmpty() }
         val qRes = resourceId?.trim()?.takeIf { it.isNotEmpty() }
         val qCls = className?.trim()?.takeIf { it.isNotEmpty() }
-        if (qText == null && qDesc == null && qRes == null && qCls == null) return emptyList()
+        val qHint = hintText?.trim()?.takeIf { it.isNotEmpty() }
+        if (qText == null && qDesc == null && qRes == null && qCls == null && qHint == null) return emptyList()
 
         fun matches(node: UiTreeNode, exact: Boolean): Boolean {
             if (qText != null) {
                 val ok = if (exact) {
-                    node.text.equals(qText, ignoreCase = true) || node.contentDesc.equals(qText, ignoreCase = true)
+                    node.text.equals(qText, ignoreCase = true) ||
+                        node.contentDesc.equals(qText, ignoreCase = true) ||
+                        node.hintText.equals(qText, ignoreCase = true)
                 } else {
-                    node.text.contains(qText, ignoreCase = true) || node.contentDesc.contains(qText, ignoreCase = true)
+                    node.text.contains(qText, ignoreCase = true) ||
+                        node.contentDesc.contains(qText, ignoreCase = true) ||
+                        node.hintText.contains(qText, ignoreCase = true)
                 }
                 if (!ok) return false
             }
             if (qDesc != null) {
                 val ok = if (exact) node.contentDesc.equals(qDesc, ignoreCase = true)
                 else node.contentDesc.contains(qDesc, ignoreCase = true)
+                if (!ok) return false
+            }
+            if (qHint != null) {
+                val ok = if (exact) node.hintText.equals(qHint, ignoreCase = true)
+                else node.hintText.contains(qHint, ignoreCase = true)
                 if (!ok) return false
             }
             if (qRes != null) {
@@ -707,7 +1058,7 @@ class MobileUiTreeDiff(
         "${node.resourceId}|${node.className.substringAfterLast('.')}|${node.index}"
 
     private fun fingerprint(node: UiTreeNode): String =
-        "${node.text}|${node.contentDesc}|${node.left},${node.top},${node.right},${node.bottom}|${node.clickable}|${node.editable}|${node.checked}|${node.focused}|${node.enabled}|${node.isPassword}"
+        "${node.text}|${node.contentDesc}|${node.hintText}|${node.stateDescription}|${node.left},${node.top},${node.right},${node.bottom}|${node.clickable}|${node.editable}|${node.checked}|${node.selected}|${node.focused}|${node.enabled}|${node.isPassword}"
 
     @Synchronized
     fun clear() {

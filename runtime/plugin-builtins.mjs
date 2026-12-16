@@ -2,6 +2,44 @@
 // 将 7 大核心子系统（含自进化控制内核）以标准 core 插件形态注册到 PluginKernel 服务总线，
 // 享有统一健康诊断、安全模式常驻、防覆写锁定与 Generation 生命周期；默认不预装冗余示范扩展插件。
 
+/** 只串行执行尚未取消的手机命令。已派发的命令等待原始回执，不重放。 */
+export function createMobileAutomation(askClient) {
+  let tail = Promise.resolve();
+  return {
+    async mobileHost(params = {}, {signal} = {}) {
+      signal?.throwIfAborted();
+      const run = tail.then(() => {
+        signal?.throwIfAborted();
+        return askClient("mobileUse/execute", {action: "host", params});
+      });
+      tail = run.then(() => {}, () => {});
+      return run;
+    },
+    async mobileNotification(params = {}, {signal} = {}) {
+      signal?.throwIfAborted();
+      return askClient("mobileUse/execute", {action: "notification", params});
+    },
+  };
+}
+
+/** 一个服务句柄只属于取得它的那次激活，不能借重新启用的实例继续派发。 */
+export function bindHostAutomation(service, activation) {
+  const bind = (method, argc) => async (...args) => {
+    const opts = args[argc] || {};
+    const signal = opts.signal ? AbortSignal.any([activation, opts.signal]) : activation;
+    signal.throwIfAborted();
+    args.length = argc;
+    const result = await service[method](...args, {...opts, signal});
+    signal.throwIfAborted();
+    return result;
+  };
+  const bound = {};
+  for (const method of ["mobileHost", "mobileNotification", "httpGet", "sshExec"]) {
+    if (typeof service[method] === "function") bound[method] = bind(method, method === "sshExec" ? 2 : 1);
+  }
+  return Object.freeze(bound);
+}
+
 /** 将 PurrCat 核心内核服务注册到 PluginKernel。 */
 export function registerBuiltinHostPlugins(kernel, coreRefs) {
   const coreSpecs = [

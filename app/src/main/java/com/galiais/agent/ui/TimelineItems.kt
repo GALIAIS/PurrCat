@@ -993,6 +993,12 @@ internal fun describeToolCall(rawName: String, input: String, kindHint: String? 
         // Galiais 双模式 Mobile-Use 手机操控工具：按原生手机操控卡片呈现，不误标成「MCP」
         lower.endsWith("galiais_mobile_status") ->
             return ToolCallMeta("手机状态", "检查驱动与 Android 命令权限", "accent", ToolCallKind.MOBILE, runningLabel = "正在检查手机权限")
+        lower.endsWith("galiais_mobile_observe") ->
+            return ToolCallMeta("感知界面", "读取前台与界面结构", "accent", ToolCallKind.MOBILE)
+        lower.endsWith("galiais_mobile_batch") -> {
+            val count = obj?.optJSONArray("steps")?.length() ?: 0
+            return ToolCallMeta("批量操作", if (count > 0) "执行 $count 步" else "批量步骤", "codex", ToolCallKind.MOBILE)
+        }
         lower.endsWith("galiais_mobile_screenshot") ->
             return ToolCallMeta("手机截屏", "捕获当前手机画面", "claude", ToolCallKind.IMAGE)
         lower.endsWith("galiais_mobile_ui_tree") ->
@@ -1019,8 +1025,49 @@ internal fun describeToolCall(rawName: String, input: String, kindHint: String? 
             return ToolCallMeta("设备控制", str("operation") ?: "telemetry", "accent", ToolCallKind.MOBILE)
         lower.endsWith("galiais_mobile_intent") ->
             return ToolCallMeta("跨应用直达", str("url", "page", "operation") ?: "intent", "claude", ToolCallKind.MOBILE)
-        lower.endsWith("galiais_mobile_notification") ->
-            return ToolCallMeta("手机通知", str("operation", "query") ?: "list", "accent", ToolCallKind.MOBILE)
+        lower.endsWith("galiais_mobile_notification") -> {
+            val op = str("operation") ?: "list"
+            val summary = if (op == "wait") "等待通知" else str("query") ?: op
+            return ToolCallMeta("手机通知", summary, "accent", ToolCallKind.MOBILE)
+        }
+        lower.endsWith("galiais_mobile_sms") -> {
+            val op = str("operation") ?: "list"
+            val summary = when (op) {
+                "send" -> "发送短信"
+                "otp" -> "提取短信验证码"
+                "wait_otp" -> "等待短信验证码"
+                "mark_read" -> "标记已读"
+                "draft" -> "撰写短信草稿"
+                "threads" -> "短信会话列表"
+                else -> "读取短信"
+            }
+            return ToolCallMeta("手机短信", summary, if (op == "send") "warning" else "accent", ToolCallKind.MOBILE)
+        }
+        lower.endsWith("galiais_mobile_contacts") ->
+            return ToolCallMeta("通讯录", str("operation") ?: "list", "accent", ToolCallKind.MOBILE)
+        lower.endsWith("galiais_mobile_phone") -> {
+            val op = str("operation") ?: "state"
+            val summary = when (op) {
+                "call" -> "直接拨号"
+                "dial" -> "打开拨号盘"
+                "call_log" -> "读取通话记录"
+                "sim_info" -> "查询双卡信息"
+                "answer" -> "接听来电"
+                "end_call" -> "挂断通话"
+                else -> "查询通话状态"
+            }
+            return ToolCallMeta("手机通话", summary, if (op in setOf("call", "answer", "end_call")) "warning" else "accent", ToolCallKind.MOBILE)
+        }
+        lower.endsWith("galiais_mobile_data") -> {
+            val op = str("operation") ?: "status"
+            val summary = when {
+                op.startsWith("calendar") -> "日历 · $op"
+                op.startsWith("media") || op == "downloads" -> "相册与媒体 · $op"
+                op.startsWith("content_") -> "系统数据 · $op"
+                else -> op
+            }
+            return ToolCallMeta("手机数据", summary, if (op in setOf("calendar_add", "content_insert", "content_update", "content_delete")) "warning" else "accent", ToolCallKind.MOBILE)
+        }
         lower.endsWith("galiais_mobile_files") ->
             return ToolCallMeta("手机文件", str("hostPath", "guestPath", "operation") ?: "list", "codex", ToolCallKind.MOBILE)
         lower.endsWith("galiais_mobile_host") -> {

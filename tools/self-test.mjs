@@ -56,7 +56,7 @@ import {createStreamIdleHeartbeat} from "../runtime/provider-connection.mjs";
 import {CliBridgeDriver} from "../runtime/cli-bridge-driver.mjs";
 import {createDevToolsHub} from "../runtime/dev-tools-hub.mjs";
 import {PluginKernel, validatePluginManifest, negotiateCapabilities, validateSduiTree, startPluginControlServer} from "../runtime/plugin-kernel.mjs";
-import {registerBuiltinHostPlugins} from "../runtime/plugin-builtins.mjs";
+import {createMobileAutomation, registerBuiltinHostPlugins} from "../runtime/plugin-builtins.mjs";
 import {reviewResourceBundle, computeBundleSha256} from "../runtime/ai-reviewer.mjs";
 import {createComputerUseHub, buildWolPacket, signPcRequest} from "../runtime/computer-use-hub.mjs";
 import {createPcAgentApp} from "../pc-agent/galiais-pc-agent.mjs";
@@ -931,9 +931,16 @@ async function testPluginKernel() {
   fs.writeFileSync(path.join(wsDir, "index.mjs"), "export const x = 1;\n", "utf8");
 
   const disposalOrder = [];
+  const mobileCalls = [];
+  let releaseMobile, consumer;
   try {
     const kernel = new PluginKernel({home: tmpHome});
     registerBuiltinHostPlugins(kernel, {
+      hostAutomation: createMobileAutomation(async (_, {params}) => {
+        mobileCalls.push(params.id);
+        if (params.id === "active") await new Promise(resolve => { releaseMobile = resolve; });
+        return {ok: true};
+      }),
       agentRuntime: {kind: "agentRuntime"},
       usageLedger: {kind: "usageLedger"},
       extSync: {kind: "extSync"},
@@ -950,7 +957,7 @@ async function testPluginKernel() {
         version: "1.0.0",
         kind: "builtin",
         capabilities: {
-          required: ["lifecycle", "commands", "settings.schema", "ui.panel", "storage.local"],
+          required: ["lifecycle", "commands", "settings.schema", "ui.panel", "storage.local", "services.consume"],
           optional: ["events.observe", "rpc"],
         },
         settingsSchema: {
@@ -961,6 +968,7 @@ async function testPluginKernel() {
         },
       },
       ctx => {
+        consumer = ctx;
         ctx.effect(() => disposalOrder.push("first"), "first");
         ctx.effect(() => disposalOrder.push("second"), "second");
         ctx.events?.observe("session.completed", async () => {
@@ -1020,6 +1028,13 @@ async function testPluginKernel() {
     assert.equal(rpcRes.result.files, 2);
 
     // 4. 创建本地插件脚手架 + 热重载 + 命令执行 + 面板渲染
+    const previousConsumer = consumer;
+    const oldHost = consumer.services.get("hostAutomation");
+    const first = oldHost.mobileHost({id: "active"});
+    const queued = oldHost.mobileHost({id: "queued"}, {signal: new AbortController().signal});
+    const completed = Promise.allSettled([first, queued]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(mobileCalls, ["active"]);
     const snapLocal = await kernel.createLocalPlugin({
       id: "local.hello.kit",
       name: "本地打招呼工具",
@@ -1048,7 +1063,15 @@ async function testPluginKernel() {
     }), "utf8");
     fs.writeFileSync(path.join(brokenDir, "index.mjs"), `export function activate() { throw new Error("intentional-plugin-crash"); }\n`, "utf8");
 
+    await kernel.deactivate("test.lifo.effects");
+    assert.equal(previousConsumer.signal.aborted, true);
     const snapFault = await kernel.boot();
+    assert.notEqual(consumer, previousConsumer);
+    releaseMobile();
+    assert.deepEqual((await completed).map(r => r.status), ["rejected", "rejected"]);
+    await assert.rejects(previousConsumer.services.get("hostAutomation").mobileNotification({id: "stale"}), {name: "AbortError"});
+    await consumer.services.get("hostAutomation").mobileHost({id: "new"});
+    assert.deepEqual(mobileCalls, ["active", "new"]);
     assert.equal(snapFault.plugins.find(p => p.id === "broken.crasher")?.status, "failed");
     assert.ok(snapFault.plugins.find(p => p.id === "broken.crasher")?.error?.includes("intentional-plugin-crash"));
     assert.equal(snapFault.plugins.filter(p => p.kind === "core" && p.status === "active").length, 8);
@@ -1318,15 +1341,21 @@ async function testSelfEvolvingPluginPipeline() {
     const initResp = await rpc("initialize", {protocolVersion: "2025-06-18"});
     assert.equal(initResp.result.serverInfo.name, "galiais-plugin-ctl");
     const listTools = await rpc("tools/list");
-    assert.equal(listTools.result.tools.length, 53);
-    assert.equal(new Set(listTools.result.tools.map(t => t.name)).size, 53);
+    assert.equal(listTools.result.tools.length, 59);
+    assert.equal(new Set(listTools.result.tools.map(t => t.name)).size, 59);
     assert.deepEqual(listTools.result.tools.find(t => t.name === "galiais_plugin_metrics").inputSchema.required, ["pluginId"]);
     assert.ok(listTools.result.tools.some(t => t.name === "galiais_host_health"));
     assert.ok(listTools.result.tools.some(t => t.name === "galiais_ctl"));
     assert.ok(listTools.result.tools.some(t => t.name === "galiais_self_build"));
     assert.ok(listTools.result.tools.some(t => t.name === "galiais_file_edit"));
+    assert.ok(listTools.result.tools.some(t => t.name === "galiais_mobile_observe"));
+    assert.ok(listTools.result.tools.some(t => t.name === "galiais_mobile_batch"));
     assert.ok(listTools.result.tools.some(t => t.name === "galiais_mobile_screenshot"));
     assert.ok(listTools.result.tools.some(t => t.name === "galiais_mobile_device"));
+    assert.ok(listTools.result.tools.some(t => t.name === "galiais_mobile_sms"));
+    assert.ok(listTools.result.tools.some(t => t.name === "galiais_mobile_contacts"));
+    assert.ok(listTools.result.tools.some(t => t.name === "galiais_mobile_phone"));
+    assert.ok(listTools.result.tools.some(t => t.name === "galiais_mobile_data"));
     assert.ok(listTools.result.tools.some(t => t.name === "galiais_mobile_host"));
     assert.ok(listTools.result.tools.some(t => t.name === "galiais_pc_hosts"));
     assert.ok(listTools.result.tools.some(t => t.name === "galiais_pc_screenshot"));
@@ -3644,6 +3673,8 @@ async function testMobileUseAndDualModeParity() {
 
     const expectedMobileTools = [
       ["galiais_mobile_status", {}],
+      ["galiais_mobile_observe", {includeUiTree: true, diff: true}],
+      ["galiais_mobile_batch", {steps: [{action: "key", params: {key: "home"}}]}],
       ["galiais_mobile_screenshot", {maxWidth: 720, annotate: true}],
       ["galiais_mobile_ui_tree", {maxNodes: 80, allWindows: true}],
       ["galiais_mobile_tap", {nodeIndex: 0, doubleTap: true}],
@@ -3655,6 +3686,10 @@ async function testMobileUseAndDualModeParity() {
       ["galiais_mobile_device", {operation: "telemetry"}],
       ["galiais_mobile_intent", {operation: "open_settings", page: "wifi"}],
       ["galiais_mobile_notification", {operation: "otp"}],
+      ["galiais_mobile_sms", {operation: "list", limit: 10}],
+      ["galiais_mobile_contacts", {operation: "search", query: "test"}],
+      ["galiais_mobile_phone", {operation: "state"}],
+      ["galiais_mobile_data", {operation: "calendar_events"}],
       ["galiais_mobile_files", {operation: "list", hostPath: "/sdcard"}],
       ["galiais_mobile_host", {operation: "logcat", lines: 50}],
     ];
@@ -3675,7 +3710,7 @@ async function testMobileUseAndDualModeParity() {
         assert.equal(data.ok, true);
       }
     }
-    assert.equal(calls.length, 14);
+    assert.equal(calls.length, 20);
     child.stdin.end();
     await new Promise(r => child.once("exit", r));
   } finally {

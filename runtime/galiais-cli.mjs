@@ -29,7 +29,7 @@ const USAGE = `PurrCat 宿主控制命令
       --max-chars <N> --query <关键词> --include-tools --include-thoughts --raw
   galiais self-build <status|build|apply|build-and-apply|rollback|cleanup> [--target app|panel] [--variant debug|release] [--apk <path>] [--skip-tests]
   galiais plugin <list|read|scaffold|validate|apply|reload|test|logs|metrics|snapshots|rollback|install-deps|test-sdui|test-driver|studio-override> [--json '{...}'|--json-file <path>|--stdin]
-  galiais mobile <status|screenshot|ui-tree|tap|swipe|type|key|app|clipboard|device|intent|notification|files|host> [--json '{...}']
+  galiais mobile <status|observe|batch|screenshot|ui-tree|tap|swipe|type|key|app|clipboard|device|intent|notification|sms|contacts|phone|data|files|host> [--json '{...}']
       ${MOBILE_HOST_USAGE}
       Root 驱动可直接运行 Android Root 命令。Shizuku 使用授权 UID，Linux 权限独立。
   galiais pc <hosts|screenshot|ui-tree|window|mouse|keyboard|shell|process|system|files|clipboard|browser|wake> [--json '{...}']
@@ -116,6 +116,8 @@ const PLUGIN_SUB_MAP = Object.freeze({
 
 const MOBILE_SUB_MAP = Object.freeze({
   status: "mobileStatus",
+  observe: "mobileObserve",
+  batch: "mobileBatch",
   screenshot: "mobileScreenshot",
   "ui-tree": "mobileUiTree",
   tap: "mobileTap",
@@ -127,6 +129,10 @@ const MOBILE_SUB_MAP = Object.freeze({
   device: "mobileDevice",
   intent: "mobileIntent",
   notification: "mobileNotification",
+  sms: "mobileSms",
+  contacts: "mobileContacts",
+  phone: "mobilePhone",
+  data: "mobileData",
   files: "mobileFiles",
   host: "mobileHost",
 });

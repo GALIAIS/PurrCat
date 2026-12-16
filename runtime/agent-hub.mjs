@@ -86,7 +86,7 @@ import {persistSessionImages, promptWithSessionImages, profileSessionDirectory} 
 import {PluginKernel, startPluginControlServer, validateSduiTree} from "./plugin-kernel.mjs";
 import {createPluginMarket} from "./plugin-market.mjs";
 import {MOBILE_HOST_REPLY_MS, localOnlyTarget, saveScreenshotArtifact} from "./galiais-ctl-client.mjs";
-import {registerBuiltinHostPlugins} from "./plugin-builtins.mjs";
+import {createMobileAutomation, registerBuiltinHostPlugins} from "./plugin-builtins.mjs";
 import {normalizeDownloadNetwork, saveDownloadNetwork, downloadEnvironment, githubDownloadUrl, redactNetworkText} from "./download-network.mjs";
 import {
   readAntigravitySessionTelemetry,
@@ -2974,19 +2974,8 @@ function mergeHiddenModelsIntoRawList(rawList) {
   return base;
 }
 
-let hostAutomationMobileTail = Promise.resolve();
 const hostAutomation = Object.freeze({
-  mobileHost(params = {}) {
-    const run = hostAutomationMobileTail.then(
-      () => askClient("mobileUse/execute", {action: "host", params}),
-      () => askClient("mobileUse/execute", {action: "host", params}),
-    );
-    hostAutomationMobileTail = run.then(() => {}, () => {});
-    return run;
-  },
-  mobileNotification(params = {}) {
-    return askClient("mobileUse/execute", {action: "notification", params});
-  },
+  ...createMobileAutomation(askClient),
   async httpGet(rawUrl, opts = {}) {
     const u = new URL(String(rawUrl || "").trim());
     if (u.protocol !== "https:") throw new Error("hostAutomation.httpGet 仅允许 https:// 地址");

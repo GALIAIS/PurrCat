@@ -814,11 +814,20 @@ fun GaliaisApp(app: GaliaisApplication) {
             val isSelfBuildInstall = request.action == com.galiais.agent.engine.mobile.SELF_BUILD_INSTALL_APPROVAL_ACTION
             val isPanel = request.action == com.galiais.agent.engine.mobile.PANEL_INSTALL_APPROVAL_ACTION
             val isSelfBuildRollback = request.action == "回滚应用"
+            val isHighRiskMobile = request.details.startsWith("发送短信") ||
+                request.details.startsWith("直接拨打") ||
+                request.details.startsWith("删除") ||
+                request.details.startsWith("高危") ||
+                request.action.contains("系统命令") ||
+                request.action.contains("短信 send") ||
+                request.action.contains("电话 call") ||
+                request.action.contains("delete")
             GaliaisAlertDialog(
                 title = when {
                     isPanel -> "安装 PurrCat 会话"
                     isSelfBuildInstall -> "安装自编译 APK"
                     isSelfBuildRollback -> "回滚应用版本"
+                    isHighRiskMobile -> "确认敏感操作"
                     else -> "确认手机操作"
                 },
                 confirmText = when {

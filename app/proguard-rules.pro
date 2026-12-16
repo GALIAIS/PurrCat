@@ -31,6 +31,8 @@
 -keep class com.galiais.agent.ui.ArtifactWebViewPool$PooledArtifactWebView { *; }
 -keep class com.galiais.agent.engine.mobile.MobileDisplayHost { *; }
 -keep class com.galiais.agent.engine.mobile.MobileDisplayHost$* { *; }
+-keep class com.galiais.agent.engine.mobile.MobileControlHost { *; }
+-keep class com.galiais.agent.engine.mobile.MobileControlHost$* { *; }
 -keep class com.galiais.agent.engine.mobile.GaliaisAccessibilityService { *; }
 -keep class com.galiais.agent.engine.mobile.GaliaisNotificationListenerService { *; }
 -keep class com.galiais.agent.engine.mobile.GaliaisShizukuUserService { *; }

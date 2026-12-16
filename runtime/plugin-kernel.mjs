@@ -2,6 +2,7 @@
 // 职责：静态 Manifest 校验、能力协商与授权、资源归属（effect/dispose）、故障隔离、安全模式与 Last-Known-Good 回滚。
 import {pluginConnections, registerFlows, exposeBridge, eventPublisher, measure} from "./plugin-operations.mjs";
 import {unknownActionMessage} from "./galiais-ctl-client.mjs";
+import {bindHostAutomation} from "./plugin-builtins.mjs";
 import {migratePluginManifest} from "./agent-migration.mjs";
 import fs from "node:fs/promises";
 import {isUtf8} from "node:buffer";
@@ -818,6 +819,7 @@ export class PluginKernel {
     }
 
     if (granted.has("services.provide") || granted.has("services.consume")) {
+      const activation = ctx.signal;
       ctx.services = Object.freeze({
         provide(name, impl) {
           if (!granted.has("services.provide")) throw new Error(`插件 ${pluginId} 未获 services.provide 授权`);
@@ -829,7 +831,8 @@ export class PluginKernel {
         },
         get(name) {
           if (!granted.has("services.consume") && kernel.services.get(name)?.pluginId !== pluginId) return undefined;
-          return kernel.services.get(name)?.impl;
+          const service = kernel.services.get(name)?.impl;
+          return name === "hostAutomation" && service ? bindHostAutomation(service, activation) : service;
         },
       });
     }
@@ -3620,6 +3623,8 @@ export async function startPluginControlServer(kernel, options = {}) {
         }));
       }
       case "mobileStatus":
+      case "mobileObserve":
+      case "mobileBatch":
       case "mobileScreenshot":
       case "mobileUiTree":
       case "mobileTap":
@@ -3631,6 +3636,10 @@ export async function startPluginControlServer(kernel, options = {}) {
       case "mobileDevice":
       case "mobileIntent":
       case "mobileNotification":
+      case "mobileSms":
+      case "mobileContacts":
+      case "mobilePhone":
+      case "mobileData":
       case "mobileFiles":
       case "mobileHost": {
         if (typeof options.onMobileUse !== "function") {
@@ -3638,6 +3647,8 @@ export async function startPluginControlServer(kernel, options = {}) {
         }
         const mobileActionMap = {
           mobileStatus: "status",
+          mobileObserve: "observe",
+          mobileBatch: "batch",
           mobileScreenshot: "screenshot",
           mobileUiTree: "ui_tree",
           mobileTap: "tap",
@@ -3649,6 +3660,10 @@ export async function startPluginControlServer(kernel, options = {}) {
           mobileDevice: "device",
           mobileIntent: "intent",
           mobileNotification: "notification",
+          mobileSms: "sms",
+          mobileContacts: "contacts",
+          mobilePhone: "phone",
+          mobileData: "data",
           mobileFiles: "files",
           mobileHost: "host",
         };

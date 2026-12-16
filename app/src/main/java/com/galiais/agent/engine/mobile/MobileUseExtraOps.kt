@@ -2,11 +2,18 @@ package com.galiais.agent.engine.mobile
 
 import com.galiais.agent.BuildConfig.APP_NAME
 import android.app.Application
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.ComponentName
 import android.media.MediaScannerConnection
+import android.os.Build
 import android.os.Environment
+import androidx.core.app.NotificationCompat
+import com.galiais.agent.statusIcon
 import com.galiais.agent.engine.fs.RootFsDaemon
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -23,10 +30,10 @@ internal object MobileUseExtraOps {
         params: JSONObject,
         privilegedExec: suspend (String, Int) -> RootFsDaemon.ExecOutput?,
     ): JSONObject {
-        if (!cfg.allowNotifications) {
-            throw IllegalStateException("请在「设置 → 手机操控」中开启「允许读取与回复通知」")
-        }
         val op = params.optString("operation", "list").trim().lowercase()
+        if (op != "status" && op != "post" && !cfg.allowNotifications) {
+            throw IllegalStateException("请在「设置 → 手机操控」中开启「读取与回复通知」")
+        }
         val hasPriv = backend == MobileBackendKind.ROOT || backend == MobileBackendKind.SHIZUKU
         val listenerComp = ComponentName(app, GaliaisNotificationListenerService::class.java).flattenToString()
 
@@ -35,6 +42,29 @@ internal object MobileUseExtraOps {
                 .put("ok", true)
                 .put("connected", GaliaisNotificationListenerService.instance != null)
                 .put("settingEnabled", GaliaisNotificationListenerService.isEnabledInSystemSettings(app))
+        }
+        if (op == "post") {
+            val title = params.optString("title").trim().ifEmpty { APP_NAME }
+            val text = params.optString("text").trim()
+            require(text.isNotEmpty()) { "post 通知需要提供 text 正文" }
+            val nm = app.getSystemService(NotificationManager::class.java)
+                ?: throw IllegalStateException("NotificationManager 不可用")
+            val chId = "galiais_agent_reminders"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                nm.createNotificationChannel(
+                    NotificationChannel(chId, "$APP_NAME 智能提醒", NotificationManager.IMPORTANCE_DEFAULT),
+                )
+            }
+            val id = params.optInt("id", (System.currentTimeMillis() and 0x7fffffff).toInt())
+            val n = NotificationCompat.Builder(app, chId)
+                .setSmallIcon(app.statusIcon())
+                .setContentTitle(title.take(120))
+                .setContentText(text.take(400))
+                .setStyle(NotificationCompat.BigTextStyle().bigText(text.take(1200)))
+                .setAutoCancel(true)
+                .build()
+            nm.notify(id, n)
+            return JSONObject().put("ok", true).put("operation", "post").put("notificationId", id).put("title", title)
         }
         if (op == "auto_grant") {
             if (!hasPriv) throw IllegalStateException("免 Root 无障碍模式无法自动授权通知监听，请通过设置页手动开启「$APP_NAME 通知读取与回复」")
@@ -66,6 +96,29 @@ internal object MobileUseExtraOps {
                     if (hit != null) put("otp", hit)
                 }
             }
+            "wait" -> {
+                val timeoutSec = params.optInt("timeoutSec", 30).coerceIn(3, 120)
+                val query = params.optString("query").trim()
+                val pkg = params.optString("packageName").trim()
+                val startedAt = System.currentTimeMillis() - params.optLong("lookbackSec", 2L).coerceIn(0L, 30L) * 1000L
+                val deadline = System.currentTimeMillis() + timeoutSec * 1000L
+                while (System.currentTimeMillis() <= deadline) {
+                    currentCoroutineContext().ensureActive()
+                    val arr = activeSvc.listActiveNotifications(query = query, packageFilter = pkg, limit = 20)
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        if (item.optLong("postTime", 0L) >= startedAt) {
+                            return JSONObject()
+                                .put("ok", true)
+                                .put("found", true)
+                                .put("elapsedMs", System.currentTimeMillis() - startedAt)
+                                .put("notification", item)
+                        }
+                    }
+                    delay(900L)
+                }
+                JSONObject().put("ok", true).put("found", false).put("timedOut", true).put("timeoutSec", timeoutSec)
+            }
             "reply" -> {
                 val key = params.optString("key").trim()
                 val text = params.optString("text")
@@ -82,7 +135,7 @@ internal object MobileUseExtraOps {
                 key = params.optString("key"),
                 clearAll = params.optBoolean("clearAll", false),
             )
-            else -> throw IllegalArgumentException("不支持的通知操作：$op。可选 status / list / otp / reply / action / dismiss / auto_grant")
+            else -> throw IllegalArgumentException("不支持的通知操作：$op。可选 status / list / otp / wait / reply / action / dismiss / post / auto_grant")
         }
     }
 
@@ -173,8 +226,8 @@ internal object MobileUseExtraOps {
         sdcardRoot: String = defaultSdcardRoot(),
     ): ResolvedHostFileOp {
         val op = operation.trim().lowercase()
-        require(op in setOf("list", "pull", "push", "delete", "media_scan")) {
-            "不支持的 files 操作：$op。可选 list / pull / push / delete / media_scan"
+        require(op in setOf("list", "pull", "push", "delete", "media_scan", "stat", "mkdir", "search")) {
+            "不支持的 files 操作：$op。可选 list / stat / search / mkdir / pull / push / delete / media_scan"
         }
         val normSdcard = normalizeLexicalPath(sdcardRoot)
         val canonSdcard = runCatching { File(normSdcard).canonicalPath }
@@ -184,7 +237,7 @@ internal object MobileUseExtraOps {
 
         val trimmed = rawHostPath.trim()
         val effectiveRaw = if (trimmed.isEmpty()) {
-            if (op == "list") normSdcard
+            if (op == "list" || op == "search") normSdcard
             else throw IllegalArgumentException("files.$op 必须提供非空 hostPath")
         } else {
             trimmed
@@ -371,7 +424,48 @@ internal object MobileUseExtraOps {
                 MediaScannerConnection.scanFile(app, arrayOf(target.absolutePath), null, null)
                 JSONObject().put("ok", true).put("operation", "media_scan").put("hostPath", target.absolutePath)
             }
-            else -> throw IllegalArgumentException("不支持的 files 操作：$op。可选 list / pull / push / delete / media_scan")
+            "stat" -> {
+                val t = resolved.target
+                JSONObject()
+                    .put("ok", true)
+                    .put("operation", "stat")
+                    .put("hostPath", t.absolutePath)
+                    .put("exists", t.exists())
+                    .put("isDir", t.isDirectory)
+                    .put("isFile", t.isFile)
+                    .put("size", if (t.isFile) t.length() else 0L)
+                    .put("mtimeMs", t.lastModified())
+                    .put("canRead", t.canRead())
+                    .put("canWrite", t.canWrite())
+            }
+            "mkdir" -> {
+                val t = resolved.target
+                val ok = t.isDirectory || t.mkdirs() || (isRoot && privilegedExec("mkdir -p ${shQuote(t.absolutePath)}", 10)?.exitCode == 0)
+                if (!ok) throw IllegalStateException("创建目录失败：${t.absolutePath}")
+                JSONObject().put("ok", true).put("operation", "mkdir").put("hostPath", t.absolutePath)
+            }
+            "search" -> {
+                val q = params.optString("query").trim()
+                require(q.isNotEmpty()) { "search 操作需要提供 query 关键词" }
+                val limit = params.optInt("limit", 50).coerceIn(1, 200)
+                val maxDepth = params.optInt("maxDepth", 4).coerceIn(1, 8)
+                val rootDir = resolved.target
+                val hits = JSONArray()
+                fun walk(dir: File, depth: Int) {
+                    if (depth > maxDepth || hits.length() >= limit) return
+                    val list = dir.listFiles() ?: return
+                    for (f in list) {
+                        if (hits.length() >= limit) break
+                        if (f.name.contains(q, ignoreCase = true)) {
+                            hits.put(JSONObject().put("name", f.name).put("path", f.absolutePath).put("isDir", f.isDirectory).put("size", if (f.isFile) f.length() else 0L))
+                        }
+                        if (f.isDirectory && !java.nio.file.Files.isSymbolicLink(f.toPath())) walk(f, depth + 1)
+                    }
+                }
+                walk(rootDir, 0)
+                JSONObject().put("ok", true).put("operation", "search").put("hostPath", rootDir.absolutePath).put("count", hits.length()).put("entries", hits)
+            }
+            else -> throw IllegalArgumentException("不支持的 files 操作：$op。可选 list / stat / search / mkdir / pull / push / delete / media_scan")
         }
     }
 
@@ -441,8 +535,12 @@ internal object MobileUseExtraOps {
                 val q = params.optString("query").trim()
                 if (q.isEmpty()) "ps -A | head -n 120" else "ps -A | grep -iF ${shQuote(q)} | head -n 80"
             }
+            "service_list" -> {
+                val q = params.optString("query").trim()
+                if (q.isEmpty()) "service list | head -n 160" else "service list | grep -iF ${shQuote(q)} | head -n 100"
+            }
             else -> throw IllegalArgumentException(
-                "不支持的 host 操作：$op。可选 shell / logcat / settings_get / settings_put / getprop / setprop / dumpsys / ps",
+                "不支持的 host 操作：$op。可选 shell / logcat / settings_get / settings_put / getprop / setprop / dumpsys / ps / service_list",
             )
         }
 

@@ -68,13 +68,13 @@ internal class MobileUseGuardUi(
         runCatching {
             val nm = app.getSystemService(NotificationManager::class.java) ?: return
             nm.createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "AI 手机操控保护", NotificationManager.IMPORTANCE_LOW).apply {
-                    description = "AI 正在操作手机界面时提供实时提示与紧急停止入口"
+                NotificationChannel(CHANNEL_ID, "手机操控状态", NotificationManager.IMPORTANCE_LOW).apply {
+                    description = "操控手机时提供实时状态与紧急停止入口"
                 },
             )
             nm.createNotificationChannel(
-                NotificationChannel(CHANNEL_APPROVAL_ID, "AI 手机高危操作审批", NotificationManager.IMPORTANCE_HIGH).apply {
-                    description = "敏感或高危手机操控需要您确认时立即弹窗提醒"
+                NotificationChannel(CHANNEL_APPROVAL_ID, "手机操作确认", NotificationManager.IMPORTANCE_HIGH).apply {
+                    description = "敏感或高危操作需要确认时发送提醒"
                 },
             )
         }
@@ -137,7 +137,7 @@ internal class MobileUseGuardUi(
                 .setContentTitle(
                     when {
                         stopped -> "$APP_NAME 已停止手机操控"
-                        isApproval -> "$APP_NAME 请求高危手机操作确认"
+                        isApproval -> "$APP_NAME 请求操作确认"
                         else -> "$APP_NAME 正在操控手机"
                     },
                 )

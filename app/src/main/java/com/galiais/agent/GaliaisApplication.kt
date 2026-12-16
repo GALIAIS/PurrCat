@@ -167,6 +167,9 @@ class GaliaisApplication : Application() {
             }
         }
         runtime.bind()
+        if (settings.state.value.runtimeMode == com.galiais.agent.engine.RUNTIME_MODE_ROOT) {
+            runtime.probeRoot()
+        }
         if (settings.state.value.linuxEnvs.any { it.backup.enabled }) linuxEnvs.toString()
         conversations.toString() // 立即开始订阅运行服务事件
         dynamicIsland.toString() // 启动灵动岛 / 实时更新协调器

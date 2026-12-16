@@ -233,22 +233,28 @@ class GaliaisAccessibilityService : AccessibilityService() {
             node.getBoundsInScreen(rect)
             val text = node.text?.toString()?.trim().orEmpty()
             val desc = node.contentDescription?.toString()?.trim().orEmpty()
+            val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) node.hintText?.toString()?.trim().orEmpty() else ""
+            val stateDesc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) node.stateDescription?.toString()?.trim().orEmpty() else ""
             val resId = node.viewIdResourceName?.trim().orEmpty().substringAfterLast('/')
             val cls = node.className?.toString()?.trim().orEmpty()
             val clickable = node.isClickable
+            val longClickable = node.isLongClickable
             val editable = node.isEditable || cls.contains("EditText", ignoreCase = true)
             val scrollable = node.isScrollable
             @Suppress("DEPRECATION")
             val checked = node.isChecked
+            val selected = node.isSelected
             val focused = node.isFocused
             val enabled = node.isEnabled
             val isPassword = node.isPassword
             val validRect = rect.right > rect.left && rect.bottom > rect.top
-            if (validRect && (text.isNotEmpty() || desc.isNotEmpty() || clickable || editable || scrollable || focused || isPassword)) {
+            if (validRect && (text.isNotEmpty() || desc.isNotEmpty() || hint.isNotEmpty() || stateDesc.isNotEmpty() || clickable || editable || scrollable || focused || isPassword)) {
                 nodes += UiTreeNode(
                     index = idx++,
                     text = if (isPassword) "[REDACTED_PASSWORD]" else text.take(160),
                     contentDesc = if (isPassword) "[REDACTED_PASSWORD]" else desc.take(160),
+                    hintText = if (isPassword) "" else hint.take(120),
+                    stateDescription = stateDesc.take(80),
                     resourceId = resId,
                     className = cls,
                     packageName = nodePkg,
@@ -257,9 +263,11 @@ class GaliaisAccessibilityService : AccessibilityService() {
                     right = rect.right,
                     bottom = rect.bottom,
                     clickable = clickable,
+                    longClickable = longClickable,
                     editable = editable,
                     scrollable = scrollable,
                     checked = checked,
+                    selected = selected,
                     focused = focused,
                     enabled = enabled,
                     isPassword = isPassword,

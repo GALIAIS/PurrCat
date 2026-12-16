@@ -18,6 +18,19 @@
 - JVM `ProviderModelCapabilityTest.searchKeyBelongsToOneVendorAndEndpoint`
 - Node `tools/test-web-search-proxy.mjs`
 
+## 插件停用与急停后仍有手机请求
+
+2026-12-16 隔离复现。异步健康检查与排队操作可能晚于插件停用结束，旧批次也可能在急停恢复后重新取得许可。服务句柄绑定激活实例，出队前复核取消信号。批次固定启动代次并在急停时取消。常驻宿主检测断连并取消未完成的触点。写入后回执丢失或提交失败时，禁止再次发送。
+
+- Node `tools/self-test.mjs`
+- JVM `MobileUseAndParityTest.lostControlAcknowledgementNeverReplaysAMutation` `MobileUseAndParityTest.emergencyStopCancelsWaitingBatchAndRejectsOldGeneration`
+
+## 外发号码、短信正文与副屏回退不一致
+
+2026-12-16 隔离复现。号码后缀匹配和无效条目被丢弃会扩大允许范围，审批只显示前 500 字也会掩盖不同的结尾。按完整号码授权，清空名单需确认，审批和发送共用正文限制、卡槽与请求快照。草稿、联系人、日历和系统面板在打开前核对主屏权限。
+
+- JVM `MobileUseAndParityTest.outboundApprovalUsesExactRecipientAndEntireBody` `MobileUseAndParityTest.privateDisplayForbidsUiFallbackButAllowsBackgroundOperations`
+
 ## 升级探针未响应与子会话归属误判
 
 2026-12-16 隔离复现。超时被误判为后台已退出。升级时重试状态未知的通道，未确认空闲则保留任务。OpenCode 按 ID 回放曾跳过父会话检查，重名角色也会选中首项。改为同一读快照核对父子归属，并在提示不能区分时返回空结果。

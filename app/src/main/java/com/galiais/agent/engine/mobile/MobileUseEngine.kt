@@ -3,9 +3,11 @@ package com.galiais.agent.engine.mobile
 import com.galiais.agent.engine.galiaisPreferences
 import com.galiais.agent.BuildConfig.APP_NAME
 import com.galiais.bridge.PanelProtocol
+import android.Manifest
 import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -189,17 +191,23 @@ internal enum class SensitiveReadDecision {
 
 /**
  * 主屏与副屏共用的 Mobile-Use 安全策略（纯 JVM 可测）：
- * 1) 硬拒绝凭据/锁屏应用校验先于任何安全模式（包括 unrestricted）与普通确认；
- * 2) 敏感读取在未知前台时按保守原则拒绝（无界面驱动时需显式确认），绝不按非敏感静默放行；
- * 3) 多窗口 UI 树及轮询帧按包名过滤硬拒绝与未授权敏感窗口；
- * 4) 文件删除审批框展示规范化后的真实目标路径及递归范围。
+ * 1) 硬拒绝凭据/锁屏应用及用户自定义黑名单，校验先于任何安全模式（包括 unrestricted）与普通确认；
+ * 2) 分层能力域开关（自动启动、设备设置、应用管理、短信读/发、通讯录、通话、通知、宿主命令）均由用户独立控制；
+ * 3) 外发与不可逆高危操作（发短信、直拨电话、卸载/清数据、删文件、切飞行模式与写系统命令）受二次确认与频控保护；
+ * 4) 敏感读取在未知前台时按保守原则拒绝（无界面驱动时需显式确认），绝不按非敏感静默放行；
+ * 5) 多窗口 UI 树及轮询帧按包名过滤硬拒绝与未授权敏感窗口；
+ * 6) 文件删除及外发通信审批框展示规范化后的真实目标与完整内容摘要。
  */
 internal object MobileUseSecurityPolicy {
-    fun assertNotHardDenied(vararg packages: String?, context: String = "自动化操控") {
+    fun assertNotHardDenied(
+        vararg packages: String?,
+        context: String = "自动化操控",
+        userBlockedPackages: List<String> = emptyList(),
+    ) {
         for (pkg in packages) {
             val clean = pkg?.trim().orEmpty()
-            if (clean.isNotEmpty() && MobileUseLogic.isHardDeniedPackage(clean)) {
-                throw SecurityException("禁止${context}凭据或锁屏认证应用 $clean")
+            if (clean.isNotEmpty() && MobileUseLogic.isHardDeniedPackage(clean, userBlockedPackages)) {
+                throw SecurityException("禁止${context}受硬拒绝保护的应用 $clean")
             }
         }
     }
@@ -209,13 +217,14 @@ internal object MobileUseSecurityPolicy {
         safetyMode: String,
         customSensitivePackages: List<String> = emptyList(),
         hasUiDriver: Boolean = true,
+        userBlockedPackages: List<String> = emptyList(),
     ): SensitiveReadDecision {
         val clean = foregroundPackage?.trim().orEmpty()
         if (MobileUseLogic.isUnknownPackage(clean)) {
             return if (hasUiDriver) SensitiveReadDecision.DENY_UNKNOWN_FOREGROUND
             else SensitiveReadDecision.REQUIRE_CONFIRMATION
         }
-        if (MobileUseLogic.isHardDeniedPackage(clean)) {
+        if (MobileUseLogic.isHardDeniedPackage(clean, userBlockedPackages)) {
             return SensitiveReadDecision.DENY_HARD_PACKAGE
         }
         if (safetyMode == MOBILE_SAFETY_UNRESTRICTED) {
@@ -232,10 +241,11 @@ internal object MobileUseSecurityPolicy {
         safetyMode: String,
         customSensitivePackages: List<String> = emptyList(),
         authorizedPackages: Set<String> = emptySet(),
+        userBlockedPackages: List<String> = emptyList(),
     ): Boolean {
         val clean = packageName?.trim().orEmpty()
         if (MobileUseLogic.isUnknownPackage(clean)) return false
-        if (MobileUseLogic.isHardDeniedPackage(clean)) return false
+        if (MobileUseLogic.isHardDeniedPackage(clean, userBlockedPackages)) return false
         if (authorizedPackages.any { it.trim().equals(clean, ignoreCase = true) }) return true
         if (safetyMode == MOBILE_SAFETY_STRICT) return false
         if (MobileUseLogic.isSensitivePackage(clean, customSensitivePackages)) return false
@@ -246,12 +256,206 @@ internal object MobileUseSecurityPolicy {
         check(actual.isNotEmpty() && actual == expected) { "可见窗口范围已变化，请重新授权" }
     }
 
+    /** 检查对应能力域开关是否已由用户在「设置 → 手机操控」中显式开启。返回 null 表示放行，否则返回拒因。 */
+    fun checkDomainAllowed(cfg: MobileUseConfig, action: String, operation: String): String? {
+        val act = action.trim().lowercase()
+        val op = operation.trim().lowercase()
+        return when (act) {
+            "sms" -> when (op) {
+                "status" -> null
+                "send", "delete" -> if (!cfg.allowSmsSend) "请在「设置 → 手机操控」中开启「发送短信」" else null
+                "draft" -> if (!cfg.allowAutoLaunch) "请在「设置 → 手机操控」中开启「自动启动应用与浏览器」" else null
+                else -> if (!cfg.allowSmsRead) "请在「设置 → 手机操控」中开启「读取短信」" else null
+            }
+            "contacts" -> when (op) {
+                "status" -> null
+                else -> if (!cfg.allowContacts) "请在「设置 → 手机操控」中开启「通讯录管理」" else null
+            }
+            "phone" -> when (op) {
+                "status" -> null
+                else -> if (!cfg.allowPhoneCalls) "请在「设置 → 手机操控」中开启「通话记录与拨号」" else null
+            }
+            "data" -> when (op) {
+                "status" -> null
+                "calendar_list", "calendar_events", "calendar_add", "calendar_delete", "alarms", "media_list", "media_search", "downloads" ->
+                    if (!cfg.allowCalendarAndMedia) "请在「设置 → 手机操控」中开启「日历与媒体库」" else null
+                "content_query", "content_insert", "content_update", "content_delete" ->
+                    if (!cfg.allowHostShell) "通用 ContentProvider 访问需在「设置 → 手机操控」中开启「执行系统命令」" else null
+                else -> if (!cfg.allowCalendarAndMedia) "请在「设置 → 手机操控」中开启「日历与媒体库」" else null
+            }
+            "notification" -> when (op) {
+                "status", "post" -> null
+                else -> if (!cfg.allowNotifications) "请在「设置 → 手机操控」中开启「读取与回复通知」" else null
+            }
+            "intent" -> if (!cfg.allowAutoLaunch) {
+                "请在「设置 → 手机操控」中开启「自动启动应用与浏览器」"
+            } else null
+            "app" -> when (op) {
+                "launch" -> if (!cfg.allowAutoLaunch) "请在「设置 → 手机操控」中开启「自动启动应用与浏览器」" else null
+                "install", "uninstall", "stop", "clear_data", "clear_cache", "freeze", "unfreeze", "grant", "revoke", "appops", "battery_whitelist", "standby_bucket" ->
+                    if (!cfg.allowAppManagement) "请在「设置 → 手机操控」中开启「应用生命周期管理」" else null
+                else -> null
+            }
+            "device" -> when (op) {
+                "", "telemetry", "info", "network_info", "battery_stats", "sensors_thermal", "wifi_list", "bluetooth_devices" -> null
+                "get_location" -> if (!cfg.allowLocation) "请在「设置 → 手机操控」中开启「读取设备定位」" else null
+                else -> if (!cfg.allowDeviceControl) "请在「设置 → 手机操控」中开启「设备与系统设置」" else null
+            }
+            else -> null
+        }
+    }
+
+    /** 判断某动作是否属于外发或不可逆高危操作（需走高危二次确认流程）。 */
+    fun isHighRiskAction(action: String, operation: String, isMutating: Boolean): Boolean {
+        val act = action.trim().lowercase()
+        val op = operation.trim().lowercase()
+        return (act == "host" && isMutating) ||
+            (act == "files" && op == "delete") ||
+            (act == "app" && op in setOf("install", "uninstall", "clear_data", "freeze", "grant", "revoke", "appops", "battery_whitelist", "standby_bucket")) ||
+            (act == "sms" && op in setOf("send", "delete")) ||
+            (act == "contacts" && op in setOf("add", "delete")) ||
+            (act == "phone" && op in setOf("call", "answer", "end_call")) ||
+            (act == "data" && op in setOf("calendar_add", "calendar_delete", "content_insert", "content_update", "content_delete")) ||
+            (act == "device" && op in setOf("airplane", "wm_size", "wm_density", "location", "wifi_connect", "hotspot", "ime")) ||
+            (act == "intent" && op in setOf("broadcast", "start_service"))
+    }
+
+    /** 决定是否必须弹出人工确认框：高危操作在开启 requireConfirmHighRisk 时即使处于自由模式也会强制确认。 */
+    fun requiresHighRiskConfirmation(cfg: MobileUseConfig, action: String, operation: String, isMutating: Boolean): Boolean {
+        if (!isHighRiskAction(action, operation, isMutating)) return false
+        val act = action.trim().lowercase()
+        // 外发通信（发短信/直拨电话/接听挂断）与破坏性应用/文件/通讯录/数据写入操作优先遵守 requireConfirmHighRisk
+        if (cfg.requireConfirmHighRisk && act in setOf("sms", "phone", "files", "app", "data", "contacts")) return true
+        return cfg.safetyMode != MOBILE_SAFETY_UNRESTRICTED
+    }
+
+    /** 校验批量自动化步骤（禁止嵌套 batch、限制最大步数、校验动作名）。 */
+    fun validateBatchSteps(steps: JSONArray?, maxSteps: Int = 15): List<Pair<String, JSONObject>> {
+        require(steps != null && steps.length() > 0) { "batch 需要非空的 steps 数组" }
+        require(steps.length() <= maxSteps) { "单次 batch 最多执行 $maxSteps 步操作" }
+        val out = ArrayList<Pair<String, JSONObject>>(steps.length())
+        for (i in 0 until steps.length()) {
+            val step = steps.optJSONObject(i) ?: throw IllegalArgumentException("batch 第 ${i + 1} 步必须是 JSON 对象")
+            val act = step.optString("action").trim().lowercase()
+            require(act.isNotEmpty() && act != "batch") { "batch 第 ${i + 1} 步 action 非法或禁止嵌套 batch：$act" }
+            val stepParams = step.optJSONObject("params")?.let { JSONObject(it.toString()) } ?: JSONObject()
+            out += act to stepParams
+        }
+        return out
+    }
+
+    /** 校验短信发送 / 直接拨号号码格式及用户白名单。返回规范化后的号码。 */
+    fun validateOutboundRecipient(cfg: MobileUseConfig, rawPhone: String, context: String): String {
+        val norm = MobileUseLogic.normalizePhoneNumber(rawPhone)
+        require(MobileUseLogic.isValidDialablePhone(norm)) { "$context 需要有效的电话号码：$rawPhone" }
+        if (!MobileUseLogic.isRecipientAllowed(norm, cfg.allowedSmsRecipients)) {
+            throw SecurityException("号码 $norm 不在用户允许的短信/通话白名单中，已阻止$context")
+        }
+        return norm
+    }
+
+    fun smsBody(params: JSONObject): String = params.optString("body").also {
+        require(it.isNotBlank() && it.length <= 1000) { "短信正文不能为空且不能超过 1000 字" }
+    }
+
     fun formatFilesApprovalDetails(resolved: MobileUseExtraOps.ResolvedHostFileOp): String = buildString {
         append("操作：").append(resolved.operation)
         if (resolved.recursive) append("，将递归删除目录及其全部内容")
         append("\n目标路径：").append(resolved.normalizedPath)
         if (resolved.canonicalPath != resolved.normalizedPath) {
             append("\n真实路径：").append(resolved.canonicalPath)
+        }
+    }
+
+    fun formatHighRiskApprovalDetails(action: String, operation: String, params: JSONObject): String {
+        val act = action.trim().lowercase()
+        val op = operation.trim().lowercase()
+        return when {
+            act == "sms" && op == "send" -> buildString {
+                append("发送短信\n")
+                append("收件人：").append(params.optString("phone").trim())
+                val sim = params.optInt("simSlot", -1)
+                append("\nSIM 卡：").append(if (sim >= 0) "卡 ${sim + 1}" else "系统默认")
+                val body = smsBody(params)
+                append("\n正文共 ${body.length} 字\n").append(body)
+            }
+            act == "phone" && op == "call" -> buildString {
+                append("直接拨打电话\n")
+                append("号码：").append(params.optString("phone").trim())
+            }
+            act == "phone" && op in setOf("answer", "end_call") ->
+                if (op == "answer") "接听来电" else "挂断当前通话"
+            act == "contacts" && op == "add" -> buildString {
+                append("新建联系人\n姓名：").append(params.optString("name").trim())
+                append("\n电话：").append(params.optString("phone").trim())
+            }
+            act == "contacts" && op == "delete" ->
+                "删除联系人\nID：${params.optString("contactId").trim()}"
+            act == "data" && op == "calendar_delete" ->
+                "删除日历日程\n事件 ID：${params.optString("eventId").trim()}"
+            act == "device" && op == "wifi_connect" ->
+                "连接 Wi-Fi\n网络：${params.optString("ssid").trim()}（${params.optString("security", "wpa2")}）"
+            act == "device" && op == "hotspot" ->
+                if (params.optBoolean("enabled", true)) "开启个人热点" else "关闭个人热点"
+            act == "device" && op == "ime" ->
+                "切换系统输入法\n目标：${params.optString("imeId").trim()}"
+            else -> JSONObject(params.toString()).apply { remove("confirmSensitive") }.toString(2)
+        }
+    }
+}
+
+/** 内存滑动窗口频控器：防止异常循环自动狂发短信或反复拨号。 */
+internal class MobileOutboundRateLimiter(
+    private val maxPerWindow: Int = 3,
+    private val windowMs: Long = 60_000L,
+) {
+    private val stamps = HashMap<String, ArrayDeque<Long>>()
+
+    @Synchronized
+    fun checkAndRecord(bucket: String, nowMs: Long = System.currentTimeMillis(), label: String = bucket) {
+        val q = stamps.getOrPut(bucket) { ArrayDeque() }
+        while (q.isNotEmpty() && nowMs - q.first() > windowMs) {
+            q.removeFirst()
+        }
+        if (q.size >= maxPerWindow) {
+            throw SecurityException("安全频控拦截：$label 在 ${windowMs / 1000} 秒内已达上限（$maxPerWindow 次），请稍后再试")
+        }
+        q.addLast(nowMs)
+    }
+}
+
+internal class MobileOperationGuard(private val cfg: MobileUseConfig, private val verify: () -> Unit) {
+    fun checkActive() = verify()
+
+    fun requireMainScreen() {
+        verify()
+        check(cfg.allowForeground) { "此操作需要打开主屏界面，独立副屏下已阻止" }
+        check(cfg.allowAutoLaunch) { "请先开启自动启动应用与浏览器" }
+    }
+}
+
+internal class MobileBatchGuard {
+    private val generation = AtomicInteger()
+    private val jobs = java.util.concurrent.ConcurrentHashMap.newKeySet<Job>()
+    fun get() = generation.get()
+
+    fun checkCurrent(expected: Int) {
+        if (expected != get()) throw CancellationException("手机操控已停止，请重新发起任务")
+    }
+
+    fun stop() {
+        generation.incrementAndGet()
+        jobs.forEach { it.cancel(CancellationException("批量任务已停止")) }
+    }
+
+    suspend fun <T> run(expected: Int, block: suspend () -> T) = kotlinx.coroutines.coroutineScope {
+        val job = checkNotNull(currentCoroutineContext()[Job])
+        jobs.add(job)
+        try {
+            checkCurrent(expected)
+            block().also { checkCurrent(expected) }
+        } finally {
+            jobs.remove(job)
         }
     }
 }
@@ -307,7 +511,7 @@ class MobileUseEngine(
     @Volatile private var activeRoot: CommandHandle? = null
     private val emergencyStoppedFlag = AtomicBoolean(false)
     private val actionCounter = AtomicInteger(0)
-    private val stopGeneration = AtomicInteger(0)
+    private val stopGeneration = MobileBatchGuard()
     @Volatile private var activeJob: Job? = null
     @Volatile private var operationGeneration = 0
     private var guardedForeground: String? = null
@@ -325,9 +529,47 @@ class MobileUseEngine(
 
     private val guardUi = MobileUseGuardUi(app) { triggerEmergencyStop() }
     internal val shizuku = ShizukuBridge(app)
+    private val controlDaemon = MobileControlDaemon()
+    private val outboundRateLimiter = MobileOutboundRateLimiter()
+    private val auditEntries = ArrayDeque<MobileAuditEntry>()
     @Volatile private var lastUiNodes: List<UiTreeNode> = emptyList()
     private val uiTreeDiff = MobileUiTreeDiff()
     @Volatile private var cachedDaemonRootOk: Boolean = false
+
+    private fun recordAudit(
+        action: String,
+        operation: String,
+        summary: String,
+        backend: String,
+        outcome: String,
+        risk: String = "normal",
+        durationMs: Long = 0L,
+    ) {
+        synchronized(auditEntries) {
+            auditEntries.addFirst(
+                MobileAuditEntry(
+                    timestampMs = System.currentTimeMillis(),
+                    action = action,
+                    operation = operation,
+                    summary = summary.take(180),
+                    backend = backend,
+                    outcome = outcome,
+                    risk = risk,
+                    durationMs = durationMs.coerceAtLeast(0L),
+                ),
+            )
+            while (auditEntries.size > 100) auditEntries.removeLast()
+        }
+    }
+
+    fun clearAudit() {
+        synchronized(auditEntries) { auditEntries.clear() }
+        refreshStatus()
+    }
+
+    private fun recentAuditSnapshot(): List<MobileAuditEntry> = synchronized(auditEntries) {
+        auditEntries.toList()
+    }
 
     private val config: MobileUseConfig get() = settings.state.value.mobileUse
     private val runtimeMode: String get() = settings.state.value.effectiveRuntimeMode
@@ -336,7 +578,14 @@ class MobileUseEngine(
     val status: StateFlow<MobileUseStatus> = statusFlow.asStateFlow()
 
     private val recordingsSwept = AtomicBoolean(false)
-    init { scheduleRecordingSweep(status.value) }
+    init {
+        scheduleRecordingSweep(status.value)
+        selfBuildScope.launch {
+            runtime.rootAvailable.collect { probed ->
+                if (probed != null) refreshStatus()
+            }
+        }
+    }
 
     private fun scheduleRecordingSweep(status: MobileUseStatus) {
         val backend = when {
@@ -358,10 +607,25 @@ class MobileUseEngine(
 
     fun requestShizukuPermission(): Boolean = shizuku.requestPermission().also { refreshStatus() }
 
+    private suspend fun ensureControlDaemon(backend: MobileBackendKind): Boolean {
+        if (backend != MobileBackendKind.ROOT && backend != MobileBackendKind.SHIZUKU) return false
+        ensureOperationActive()
+        return controlDaemon.ensureConnected(backend, app.applicationInfo.sourceDir) { command ->
+            ensureOperationActive()
+            check(privilegedExec(backend, command, timeoutSec = 10)?.exitCode == 0) { "启动常驻 Binder 控制服务失败" }
+        }.also { ensureOperationActive() }
+    }
+
+    private fun currentDisplayId(): Int = if (operationForeground) 0 else checkNotNull(privateDisplay) { "独立副屏已关闭" }.id
+
     fun refreshStatus(): MobileUseStatus {
         if (!config.enabled || config.allowForeground || emergencyStoppedFlag.get()) closeDisplay()
+        if (!config.enabled || emergencyStoppedFlag.get()) controlDaemon.close()
         if (!config.enabled || !config.showOverlayPill) guardUi.hideButton()
-        if (!config.enabled) activeJob?.cancel(CancellationException("手机操控已关闭"))
+        if (!config.enabled) {
+            stopGeneration.stop()
+            activeJob?.cancel(CancellationException("手机操控已关闭"))
+        }
         val snap = computeStatus()
         statusFlow.value = snap
         scheduleRecordingSweep(snap)
@@ -370,8 +634,44 @@ class MobileUseEngine(
 
     private fun isRootEffectivelyAvailable(): Boolean {
         val probed = runtime.rootAvailable.value
-        if (probed == false) cachedDaemonRootOk = false
-        return probed ?: cachedDaemonRootOk
+        if (probed == true) return true
+        return cachedDaemonRootOk && (probed == null || (runtime.snapshot.value.ready && runtime.snapshot.value.mode == com.galiais.agent.engine.RUNTIME_MODE_ROOT))
+    }
+
+    /** 冷启动首帧按需完成 Root / Shizuku 探测，消除首次 host/status 轮询因尚未探测完成而误报未授权。 */
+    private suspend fun ensurePrivilegedChannelProbed(
+        cfg: MobileUseConfig,
+        waitForShizukuOnColdStart: Boolean = false,
+    ) {
+        val allowRootProbe = cfg.preferredBackend !in setOf(MOBILE_BACKEND_ACCESSIBILITY, MOBILE_BACKEND_SHIZUKU)
+        if (allowRootProbe && !isRootEffectivelyAvailable()) {
+            val probed = runtime.rootAvailable.value
+            val rootModeRunning = runtime.snapshot.value.ready && runtime.snapshot.value.mode == com.galiais.agent.engine.RUNTIME_MODE_ROOT
+            if (probed == null || rootModeRunning) {
+                runtime.probeRoot(force = probed == false && rootModeRunning)
+                val ok = runCatching {
+                    val res = fileManager.rootDaemon.exec("id -u", timeoutMs = 5_000L)
+                    res.exitCode == 0 && res.stdout.trim() == "0"
+                }.getOrDefault(false)
+                if (ok) {
+                    cachedDaemonRootOk = true
+                    refreshStatus()
+                }
+            }
+        }
+        if (waitForShizukuOnColdStart && !isRootEffectivelyAvailable() &&
+            cfg.preferredBackend != MOBILE_BACKEND_ROOT &&
+            shizuku.isShizukuAppInstalled() && !shizuku.refreshStatus().binderAlive
+        ) {
+            val deadline = System.currentTimeMillis() + 600L
+            while (System.currentTimeMillis() < deadline) {
+                if (shizuku.refreshStatus().binderAlive) {
+                    refreshStatus()
+                    break
+                }
+                delay(50L)
+            }
+        }
     }
 
     private fun computeStatus(): MobileUseStatus {
@@ -385,6 +685,17 @@ class MobileUseEngine(
         val notifEnabled = GaliaisNotificationListenerService.isEnabledInSystemSettings(app)
         val writeSettingsOk = Settings.System.canWrite(app)
         val overlayOk = Settings.canDrawOverlays(app)
+        val smsReadOk = MobileUsePhoneDataOps.hasPermission(app, Manifest.permission.READ_SMS)
+        val smsSendOk = MobileUsePhoneDataOps.hasPermission(app, Manifest.permission.SEND_SMS)
+        val contactsOk = MobileUsePhoneDataOps.hasPermission(app, Manifest.permission.READ_CONTACTS)
+        val callLogOk = MobileUsePhoneDataOps.hasPermission(app, Manifest.permission.READ_CALL_LOG)
+        val callPhoneOk = MobileUsePhoneDataOps.hasPermission(app, Manifest.permission.CALL_PHONE)
+        val phoneStateOk = MobileUsePhoneDataOps.hasPermission(app, Manifest.permission.READ_PHONE_STATE)
+        val answerCallsOk = MobileUsePhoneDataOps.hasPermission(app, Manifest.permission.ANSWER_PHONE_CALLS)
+        val calendarOk = MobileUsePhoneDataOps.hasPermission(app, Manifest.permission.READ_CALENDAR)
+        val locationOk = MobileUsePhoneDataOps.hasPermission(app, Manifest.permission.ACCESS_FINE_LOCATION) ||
+            MobileUsePhoneDataOps.hasPermission(app, Manifest.permission.ACCESS_COARSE_LOCATION)
+        val mediaOk = MobileUsePhoneDataOps.hasMediaReadPermission(app)
         val backend = MobileUseLogic.resolveBackend(
             preferred = cfg.preferredBackend,
             runtimeMode = mode,
@@ -415,17 +726,127 @@ class MobileUseEngine(
             overlayPermissionGranted = overlayOk,
             allowHostShell = cfg.allowHostShell,
             allowNotifications = cfg.allowNotifications,
+            allowAutoLaunch = cfg.allowAutoLaunch,
+            allowDeviceControl = cfg.allowDeviceControl,
+            allowAppManagement = cfg.allowAppManagement,
+            allowSmsRead = cfg.allowSmsRead,
+            allowSmsSend = cfg.allowSmsSend,
+            allowContacts = cfg.allowContacts,
+            allowPhoneCalls = cfg.allowPhoneCalls,
+            allowCalendarAndMedia = cfg.allowCalendarAndMedia,
+            allowLocation = cfg.allowLocation,
+            allowAutoGrantPermissions = cfg.allowAutoGrantPermissions,
+            requireConfirmHighRisk = cfg.requireConfirmHighRisk,
+            smsReadGranted = smsReadOk,
+            smsSendGranted = smsSendOk,
+            contactsGranted = contactsOk,
+            callLogGranted = callLogOk,
+            callPhoneGranted = callPhoneOk,
+            phoneStateGranted = phoneStateOk,
+            answerCallsGranted = answerCallsOk,
+            calendarGranted = calendarOk,
+            locationGranted = locationOk,
+            mediaGranted = mediaOk,
+            controlDaemonConnected = controlDaemon.snapshot().connected,
+            controlDaemonSummary = controlDaemon.snapshot().let { d ->
+                if (!d.connected) ""
+                else buildString {
+                    append(if (d.uid == 0) "Root" else "Shizuku")
+                    if (d.inputReady) append(" · 输入")
+                    if (d.screenshotReady) append(" · 截屏")
+                    if (d.clipboardReady) append(" · 剪贴板")
+                }
+            },
             emergencyStopped = emergencyStoppedFlag.get(),
             activeActionLabel = activeActionLabel,
             lastActionAtMs = lastActionAtMs,
             actionCount = actionCounter.get(),
+            recentAudit = recentAuditSnapshot(),
         )
+    }
+
+    /**
+     * Root/Shizuku 最小权限按需一键同步：
+     * 仅授予用户在「设置 → 手机操控」中已开启的能力域所需权限（绝不越权授予已关闭的敏感域）。
+     */
+    suspend fun bootstrapEnabledDomainPermissions(includeSystemServices: Boolean = true): JSONObject = withContext(Dispatchers.IO) {
+        val cfg = config
+        val st = refreshStatus()
+        val backend = when {
+            st.rootAvailable -> MobileBackendKind.ROOT
+            st.shizukuAlive && st.shizukuGranted -> MobileBackendKind.SHIZUKU
+            else -> throw IllegalStateException("一键自动授权需要已授权的 Root 或 Shizuku；PRoot 无 Shizuku 时请使用下方原生权限申请按钮")
+        }
+        val pkg = app.packageName
+        val granted = JSONArray()
+        val skipped = JSONArray()
+        suspend fun grantPerm(perm: String) {
+            val res = privilegedExec(backend, "pm grant ${shQuote(pkg)} ${shQuote(perm)}", timeoutSec = 10)
+            if (res != null && res.exitCode == 0) granted.put(perm)
+        }
+        if (cfg.allowSmsRead) grantPerm(Manifest.permission.READ_SMS) else skipped.put("sms_read")
+        if (cfg.allowSmsSend) grantPerm(Manifest.permission.SEND_SMS) else skipped.put("sms_send")
+        if (cfg.allowContacts) {
+            grantPerm(Manifest.permission.READ_CONTACTS)
+            grantPerm(Manifest.permission.WRITE_CONTACTS)
+        } else skipped.put("contacts")
+        if (cfg.allowPhoneCalls) {
+            grantPerm(Manifest.permission.READ_CALL_LOG)
+            grantPerm(Manifest.permission.CALL_PHONE)
+            grantPerm(Manifest.permission.READ_PHONE_STATE)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) grantPerm(Manifest.permission.ANSWER_PHONE_CALLS)
+        } else skipped.put("phone_calls")
+        if (cfg.allowCalendarAndMedia) {
+            grantPerm(Manifest.permission.READ_CALENDAR)
+            grantPerm(Manifest.permission.WRITE_CALENDAR)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                grantPerm(Manifest.permission.READ_MEDIA_IMAGES)
+                grantPerm(Manifest.permission.READ_MEDIA_VIDEO)
+                grantPerm(Manifest.permission.READ_MEDIA_AUDIO)
+            } else {
+                grantPerm(Manifest.permission.READ_EXTERNAL_STORAGE)
+            }
+        } else skipped.put("calendar_and_media")
+        if (cfg.allowLocation) {
+            grantPerm(Manifest.permission.ACCESS_COARSE_LOCATION)
+            grantPerm(Manifest.permission.ACCESS_FINE_LOCATION)
+        } else skipped.put("location")
+        if (includeSystemServices) {
+            privilegedExec(backend, "appops set ${shQuote(pkg)} WRITE_SETTINGS allow", timeoutSec = 10)
+            privilegedExec(backend, "appops set ${shQuote(pkg)} SYSTEM_ALERT_WINDOW allow", timeoutSec = 10)
+            privilegedExec(backend, "appops set ${shQuote(pkg)} READ_CLIPBOARD_IN_BACKGROUND allow", timeoutSec = 10)
+            privilegedExec(backend, "appops set ${shQuote(pkg)} MANAGE_EXTERNAL_STORAGE allow", timeoutSec = 10)
+            granted.put("appops:WRITE_SETTINGS,SYSTEM_ALERT_WINDOW,READ_CLIPBOARD_IN_BACKGROUND,MANAGE_EXTERNAL_STORAGE")
+            if (cfg.allowNotifications) {
+                val notifComp = ComponentName(app, GaliaisNotificationListenerService::class.java).flattenToString()
+                privilegedExec(backend, "cmd notification allow_listener ${shQuote(notifComp)}", timeoutSec = 10)
+                granted.put("notification_listener")
+            }
+            if (!GaliaisAccessibilityService.isEnabledInSystemSettings(app)) {
+                val a11yComp = ComponentName(app, GaliaisAccessibilityService::class.java).flattenToString()
+                val cur = privilegedExec(backend, "settings get secure enabled_accessibility_services", timeoutSec = 8)?.stdout?.trim().orEmpty()
+                val cleaned = if (cur == "null") "" else cur
+                val parts = cleaned.split(':').filter { it.isNotBlank() }.toMutableList()
+                if (parts.none { it.equals(a11yComp, ignoreCase = true) }) parts += a11yComp
+                privilegedExec(backend, "settings put secure enabled_accessibility_services ${shQuote(parts.joinToString(":"))}", timeoutSec = 8)
+                privilegedExec(backend, "settings put secure accessibility_enabled 1", timeoutSec = 8)
+                granted.put("accessibility_service")
+            }
+        }
+        recordAudit("system", "bootstrap_permissions", "同步已开启能力权限（${granted.length()} 项）", backend.id, "allowed", "normal")
+        refreshStatus()
+        JSONObject()
+            .put("ok", true)
+            .put("backend", backend.id)
+            .put("granted", granted)
+            .put("skippedDisabledDomains", skipped)
     }
 
     @Synchronized fun triggerEmergencyStop() {
         if (!emergencyStoppedFlag.compareAndSet(false, true)) return
-        stopGeneration.incrementAndGet()
+        stopGeneration.stop()
         driverStop.interrupt(activeRoot)
+        controlDaemon.close()
         shizuku.cancelCurrent()
         activeJob?.cancel(CancellationException("用户已紧急停止手机操控"))
         approvalDecision?.complete(false)
@@ -485,6 +906,7 @@ class MobileUseEngine(
             MobileUseSecurityPolicy.assertNotHardDenied(
                 actualPkg,
                 context = if (operationForeground) "主屏自动化操控" else "独立副屏自动化操控",
+                userBlockedPackages = config.blockedPackages,
             )
             if (expected != null && actualPkg != expected) {
                 throw IllegalStateException("前台应用已变化，请重新读取界面后操作")
@@ -495,7 +917,8 @@ class MobileUseEngine(
 
     private suspend fun <T> withActiveDriver(generation: Int, run: suspend () -> T): T = withContext(CommandHandle()) {
         opMutex.withLock {
-            check(!emergencyStoppedFlag.get() && generation == stopGeneration.get()) { "AI 手机操控已被用户紧急停止" }
+            stopGeneration.checkCurrent(generation)
+            check(!emergencyStoppedFlag.get()) { "AI 手机操控已被用户紧急停止" }
             operationGeneration = generation
             operationForeground = config.allowForeground
             activeRoot = currentCoroutineContext()[CommandHandle]
@@ -511,11 +934,18 @@ class MobileUseEngine(
     }
 
     /** 统一执行入口：供 Agent Hub 反向 RPC 与设置页现场烟测复用。 */
-    suspend fun execute(action: String, params: JSONObject = JSONObject()): JSONObject = withContext(Dispatchers.IO) {
+    suspend fun execute(action: String, params: JSONObject = JSONObject()): JSONObject {
+        val generation = stopGeneration.get()
+        return executeWithGeneration(action, JSONObject(params.toString()), generation)
+    }
+
+    private suspend fun executeWithGeneration(action: String, params: JSONObject, generation: Int): JSONObject = withContext(Dispatchers.IO) {
         val act = action.trim().lowercase()
-        if (act in setOf("app", "clipboard", "host", "files", "notification")) {
+        if (act in setOf("app", "clipboard", "host", "files", "notification", "sms", "contacts", "phone", "data")) {
             val defaultOperation = when (act) {
-                "app", "files", "notification" -> "list"
+                "app", "files", "notification", "sms", "contacts" -> "list"
+                "phone" -> "state"
+                "data" -> "status"
                 "host" -> "shell"
                 else -> "read"
             }
@@ -523,15 +953,8 @@ class MobileUseEngine(
         }
         if (act == "status") {
             val cfg = config
-            if (cfg.enabled && !emergencyStoppedFlag.get() &&
-                cfg.preferredBackend != MOBILE_BACKEND_SHIZUKU && cfg.preferredBackend != MOBILE_BACKEND_ACCESSIBILITY &&
-                !isRootEffectivelyAvailable() && runtime.rootAvailable.value == null
-            ) {
-                runtime.probeRoot()
-                cachedDaemonRootOk = runCatching {
-                    val res = fileManager.rootDaemon.exec("id -u")
-                    res.exitCode == 0 && res.stdout.trim() == "0"
-                }.getOrDefault(false)
+            if (cfg.enabled && !emergencyStoppedFlag.get()) {
+                ensurePrivilegedChannelProbed(cfg, waitForShizukuOnColdStart = false)
             }
             val st = refreshStatus()
             val (sw, sh) = currentScreenSize()
@@ -541,7 +964,7 @@ class MobileUseEngine(
                 put("screenHeight", sh)
             }
         }
-        val generation = stopGeneration.get()
+        stopGeneration.checkCurrent(generation)
         val cfg = config
         if (!cfg.enabled) {
             throw IllegalStateException("手机操控已关闭，请在「设置 → 手机操控」中开启")
@@ -550,52 +973,82 @@ class MobileUseEngine(
             throw IllegalStateException("手机操控已紧急停止，请在「设置 → 手机操控」中恢复")
         }
 
+        if (act == "batch") {
+            return@withContext stopGeneration.run(generation) { doBatch(params, generation) }
+        }
+
         // 剪贴板、设备遥测/硬件、Intent、通知、文件与部分应用操作可由 Android 原生 API 零依赖执行
         val opLower = params.optString("operation", "").trim().lowercase()
+        MobileUseSecurityPolicy.checkDomainAllowed(cfg, act, opLower)?.let { denyReason ->
+            recordAudit(act, opLower, denyReason, "policy", "denied", "normal")
+            refreshStatus()
+            throw IllegalStateException(denyReason)
+        }
         val isMutating = act in setOf("tap", "swipe", "type", "key", "intent") ||
-            (act == "app" && opLower !in setOf("", "list", "foreground", "info", "extract_apk")) ||
-            (act == "clipboard" && opLower == "write") ||
-            (act == "device" && opLower !in setOf("", "telemetry", "info")) ||
-            (act == "notification" && opLower in setOf("reply", "action", "dismiss", "auto_grant")) ||
-            (act == "files" && opLower in setOf("push", "delete")) ||
+            (act == "app" && opLower !in setOf("", "list", "foreground", "info", "extract_apk", "permissions", "running", "default_apps", "components", "usage_stats", "memory")) ||
+            (act == "clipboard" && opLower in setOf("write", "clear")) ||
+            (act == "device" && opLower !in setOf("", "telemetry", "info", "network_info", "battery_stats", "sensors_thermal", "wifi_list", "bluetooth_devices", "get_location")) ||
+            (act == "notification" && opLower in setOf("reply", "action", "dismiss", "auto_grant", "post")) ||
+            (act == "files" && opLower in setOf("push", "delete", "mkdir")) ||
+            (act == "sms" && opLower in setOf("send", "delete", "draft", "mark_read")) ||
+            (act == "contacts" && opLower in setOf("add", "delete")) ||
+            (act == "phone" && opLower in setOf("dial", "call", "answer", "end_call")) ||
+            (act == "data" && opLower in setOf("calendar_add", "calendar_delete", "content_insert", "content_update", "content_delete")) ||
             (act == "host" && (opLower in setOf("shell", "settings_put", "setprop") || (opLower == "logcat" && params.optBoolean("clear"))))
 
-        val isHighRiskConfirm = (act == "host" && isMutating) ||
-            (act == "files" && opLower == "delete") ||
-            (act == "app" && opLower in setOf("install", "uninstall", "clear_data", "freeze", "grant"))
-
-        val isSensitiveRead = act in setOf("screenshot", "ui_tree") ||
+        val isHighRiskConfirm = MobileUseSecurityPolicy.isHighRiskAction(act, opLower, isMutating)
+        val isSensitiveRead = act in setOf("screenshot", "ui_tree", "observe") ||
             (act == "clipboard" && opLower == "read") ||
-            (act == "notification" && opLower in setOf("", "list", "otp"))
-        val requireUiBackend = act in setOf("screenshot", "ui_tree", "tap", "swipe", "type", "key")
+            (act == "notification" && opLower in setOf("", "list", "otp", "wait"))
+        val requireUiBackend = act in setOf("screenshot", "ui_tree", "observe", "tap", "swipe", "type", "key")
+        val isNonScreenDomain = act in setOf("contacts", "data", "clipboard", "files") ||
+            (act == "sms" && opLower != "draft") ||
+            (act == "notification" && opLower != "action") ||
+            (act == "phone" && opLower in setOf("status", "state", "sim_info", "call_log", "answer", "end_call")) ||
+            (act == "device" && opLower in setOf("", "telemetry", "info", "network_info", "battery_stats", "sensors_thermal", "wifi_list", "wifi_connect", "hotspot", "bluetooth_devices", "ime", "tts", "get_location", "volume", "ringer_mode", "torch", "vibrate", "media", "brightness", "auto_rotate", "rotation", "screen_timeout", "wifi", "data", "bluetooth", "nfc", "dark_mode", "dnd", "location", "power_save", "stay_awake")) ||
+            (act == "app" && opLower in setOf("list", "info", "extract_apk", "permissions", "running", "default_apps", "components", "usage_stats", "memory", "clear_cache", "battery_whitelist", "standby_bucket", "stop", "clear_data", "freeze", "unfreeze", "grant", "revoke", "appops", "install", "uninstall"))
 
         return@withContext withActiveDriver(generation) {
             guardedForeground = null
             authorizedReadPackages = emptySet()
             enforceHardDenyOnCurrentOp = requireUiBackend || act in setOf("app", "clipboard", "intent", "notification")
             var showedGuard = false
+            var resolvedBackend = MobileBackendKind.NONE
+            val opStartMs = System.currentTimeMillis()
             try {
                 ensureOperationActive()
                 val liveConfig = config
+                MobileUseSecurityPolicy.checkDomainAllowed(liveConfig, act, opLower)?.let { denyReason ->
+                    throw IllegalStateException(denyReason)
+                }
                 check(!operationForeground || !params.has("displayId")) { "副屏请求不能用于当前屏幕" }
+                if (act == "host") {
+                    ensurePrivilegedChannelProbed(liveConfig, waitForShizukuOnColdStart = true)
+                }
                 val hostAccess = if (act == "host") computeStatus().hostShell.requireReady() else null
                 val backend = hostAccess?.backend ?: resolveActiveBackend(liveConfig, requireUiBackend = requireUiBackend)
+                resolvedBackend = backend
                 if (!operationForeground) {
                     if (act == "app" && opLower == "close_display") {
                         check(params.optInt("displayId", -1) == privateDisplay?.id) { "副屏已关闭或更换" }
                         awaitMainDisplayImeIdle(backend, showGuard = false)
                         closeDisplay()
+                        recordAudit(act, opLower, "关闭独立副屏", backend.id, "allowed", "low")
                         return@withActiveDriver JSONObject().put("ok", true)
                     }
-                    if (requireUiBackend || (act == "app" && opLower in setOf("launch", "foreground"))) {
+                    if (requireUiBackend ||
+                        (act == "app" && opLower in setOf("launch", "foreground")) ||
+                        (act == "intent" && opLower in setOf("open_url", "deep_link", "browser"))
+                    ) {
                         activeActionLabel = actionDisplayLabel(act, params)
                         actionCounter.incrementAndGet()
                         refreshStatus()
                         showedGuard = isMutating || act == "screenshot"
-                        return@withActiveDriver executeOnDisplay(backend, liveConfig, act, params, showedGuard)
+                        val displayRes = executeOnDisplay(backend, liveConfig, act, params, showedGuard)
+                        recordAudit(act, opLower, actionDisplayLabel(act, params), backend.id, "allowed", "normal")
+                        return@withActiveDriver displayRes
                     }
-                    check(act == "files" || (act == "device" && opLower in setOf("", "telemetry", "info")) ||
-                        (act == "app" && opLower in setOf("list", "info", "extract_apk"))) {
+                    check(isNonScreenDomain) {
                         "此操作会使用当前设备环境。请在手机操控设置中选择「控制当前屏幕」。"
                     }
                 }
@@ -606,8 +1059,21 @@ class MobileUseEngine(
                         params.optString("packageName").trim()
                     }
                     if (isMutating) {
-                        MobileUseSecurityPolicy.assertNotHardDenied(explicitAppPkg, context = "主屏应用操控")
+                        MobileUseSecurityPolicy.assertNotHardDenied(
+                            explicitAppPkg,
+                            context = "主屏应用操控",
+                            userBlockedPackages = liveConfig.blockedPackages,
+                        )
                     }
+                }
+                if (act == "intent") {
+                    val explicitIntentPkg = params.optString("packageName").trim()
+                    val compPkg = params.optString("component").trim().substringBefore('/', "")
+                    MobileUseSecurityPolicy.assertNotHardDenied(
+                        explicitIntentPkg, compPkg,
+                        context = "跨应用直达",
+                        userBlockedPackages = liveConfig.blockedPackages,
+                    )
                 }
                 val resolvedFilesOp = if (act == "files") {
                     MobileUseExtraOps.resolveHostPathForOperation(
@@ -622,12 +1088,31 @@ class MobileUseEngine(
                 if (act == "host" && opLower == "shell") {
                     MobileUseLogic.hostCommand(params)
                 }
-                if (isHighRiskConfirm && (hostAccess?.approvalRequired ?: (liveConfig.safetyMode != MOBILE_SAFETY_UNRESTRICTED))) {
+                val guard = MobileOperationGuard(liveConfig) {
+                    ensureOperationActive()
+                    check(config == liveConfig) { "手机操控设置已变更，请重新发起操作" }
+                }
+                if (act == "sms" && opLower == "send") {
+                    params.put("phone", MobileUseSecurityPolicy.validateOutboundRecipient(liveConfig, params.optString("phone"), "发送短信"))
+                    MobileUseSecurityPolicy.smsBody(params)
+                    if (params.has("simSlot")) {
+                        val slot = params.optString("simSlot").toIntOrNull()
+                        require(slot != null && slot in -1 until Int.MAX_VALUE) { "SIM 卡槽无效" }
+                        params.put("simSlot", slot)
+                    }
+                }
+                if (act == "notification" && opLower == "action") guard.requireMainScreen()
+                val needConfirmHighRisk = if (act == "host") {
+                    isHighRiskConfirm && hostAccess?.approvalRequired == true
+                } else {
+                    MobileUseSecurityPolicy.requiresHighRiskConfirmation(liveConfig, act, opLower, isMutating)
+                }
+                if (needConfirmHighRisk) {
                     val targetPkg = params.optString("packageName").trim().ifEmpty { app.packageName }
                     val confirmDetails = if (act == "files" && resolvedFilesOp != null) {
                         MobileUseSecurityPolicy.formatFilesApprovalDetails(resolvedFilesOp)
                     } else {
-                        JSONObject(params.toString()).apply { remove("confirmSensitive") }.toString(2)
+                        MobileUseSecurityPolicy.formatHighRiskApprovalDetails(act, opLower, params)
                     }
                     requestUserConfirmation(
                         Approval(
@@ -638,9 +1123,13 @@ class MobileUseEngine(
                             returnToApp = false,
                         ),
                     )
-                } else if (isMutating && act != "host" && act != "files" && !(act == "device" && opLower in setOf("volume", "torch", "vibrate", "media"))) {
+                } else if (isMutating && act !in setOf("host", "files", "sms", "contacts", "phone", "data") &&
+                    !(act == "device" && opLower in setOf("volume", "ringer_mode", "torch", "vibrate", "media")) &&
+                    !(act == "notification" && opLower == "post") &&
+                    operationForeground
+                ) {
                     checkSensitiveGuard(liveConfig, backend, act, params)
-                } else if (isSensitiveRead) {
+                } else if (isSensitiveRead && operationForeground) {
                     val fgPkg = runCatching { detectForegroundPackage(backend) }.getOrDefault("").trim()
                         .takeUnless(MobileUseLogic::isUnknownPackage).orEmpty()
                     val hasUiDriver = backend != MobileBackendKind.NONE
@@ -650,10 +1139,11 @@ class MobileUseEngine(
                             safetyMode = liveConfig.safetyMode,
                             customSensitivePackages = liveConfig.customSensitivePackages,
                             hasUiDriver = hasUiDriver,
+                            userBlockedPackages = liveConfig.blockedPackages,
                         )
                     ) {
                         SensitiveReadDecision.DENY_HARD_PACKAGE ->
-                            MobileUseSecurityPolicy.assertNotHardDenied(fgPkg, context = "敏感读取")
+                            MobileUseSecurityPolicy.assertNotHardDenied(fgPkg, context = "敏感读取", userBlockedPackages = liveConfig.blockedPackages)
                         SensitiveReadDecision.DENY_UNKNOWN_FOREGROUND ->
                             throw SecurityException("无法确认前台应用，已阻止${actionDisplayLabel(act, params)}。请解锁屏幕或检查权限")
                         SensitiveReadDecision.REQUIRE_CONFIRMATION -> {
@@ -689,7 +1179,7 @@ class MobileUseEngine(
                         }
                     }
                 }
-                ensureOperationActive()
+                guard.checkActive()
                 val label = actionDisplayLabel(act, params)
                 activeActionLabel = label
                 lastActionAtMs = System.currentTimeMillis()
@@ -700,36 +1190,49 @@ class MobileUseEngine(
                     guardUi.showActive(label, showPill = liveConfig.showOverlayPill)
                 }
                 suspend fun verifyReadForeground() {
-                    if (isSensitiveRead) {
+                    if (isSensitiveRead && operationForeground) {
                         val current = detectForegroundPackage(backend)
                         val stillUnknown = MobileUseLogic.isUnknownPackage(current) && authorizedReadPackages.isEmpty()
                         check(stillUnknown || current in authorizedReadPackages) { "前台应用已变化，读取授权失效" }
                     }
                 }
                 verifyReadForeground()
-                when (act) {
+                val out = when (act) {
                     "screenshot" -> doScreenshot(backend, liveConfig, params)
                     "ui_tree" -> doUiTree(backend, liveConfig, params)
+                    "observe" -> doObserve(backend, liveConfig, params)
                     "tap" -> doTap(backend, params)
                     "swipe" -> doSwipe(backend, params)
                     "type" -> doType(backend, params)
                     "key" -> doKey(backend, params)
                     "app" -> doApp(backend, params)
                     "clipboard" -> {
-                        if (isMutating) ensureMutationAllowed(backend)
-                        doClipboard(params)
+                        if (isMutating && operationForeground) ensureMutationAllowed(backend)
+                        doClipboard(backend, params)
                     }
-                    "device" -> MobileUseDeviceOps.execute(app, backend, params) { cmd, timeoutSec ->
-                        privilegedExec(backend, cmd, timeoutSec, mutating = isMutating)
+                    "device" -> MobileUseDeviceOps.execute(app, backend, params, guard) { cmd, timeoutSec ->
+                        privilegedExec(backend, cmd, timeoutSec, mutating = isMutating && operationForeground)
                     }
                     "intent" -> MobileUseIntentOps.execute(app, backend, activeLinuxRootDir(), params) { cmd, timeoutSec ->
                         privilegedExec(backend, cmd, timeoutSec, mutating = true)
                     }
                     "notification" -> MobileUseExtraOps.executeNotification(app, liveConfig, backend, params) { cmd, timeoutSec ->
-                        privilegedExec(backend, cmd, timeoutSec, mutating = opLower != "list" && opLower != "otp" && opLower != "status")
+                        privilegedExec(backend, cmd, timeoutSec, mutating = false)
                     }
                     "files" -> MobileUseExtraOps.executeFiles(app, backend, activeLinuxRootDir(), params, resolvedHostOp = resolvedFilesOp) { cmd, timeoutSec ->
-                        privilegedExec(backend, cmd, timeoutSec, mutating = opLower in setOf("push", "delete"))
+                        privilegedExec(backend, cmd, timeoutSec, mutating = false)
+                    }
+                    "sms" -> MobileUsePhoneDataOps.executeSms(app, liveConfig, backend, params, outboundRateLimiter, guard) { cmd, timeoutSec ->
+                        privilegedExec(backend, cmd, timeoutSec, mutating = false)
+                    }
+                    "contacts" -> MobileUsePhoneDataOps.executeContacts(app, liveConfig, backend, params, guard) { cmd, timeoutSec ->
+                        privilegedExec(backend, cmd, timeoutSec, mutating = false)
+                    }
+                    "phone" -> MobileUsePhoneDataOps.executePhone(app, liveConfig, backend, params, outboundRateLimiter, guard) { cmd, timeoutSec ->
+                        privilegedExec(backend, cmd, timeoutSec, mutating = false)
+                    }
+                    "data" -> MobileUsePhoneDataOps.executeData(app, liveConfig, backend, params, guard) { cmd, timeoutSec ->
+                        privilegedExec(backend, cmd, timeoutSec, mutating = false)
                     }
                     "host" -> {
                         val approved = checkNotNull(hostAccess)
@@ -741,6 +1244,12 @@ class MobileUseEngine(
                     }
                     else -> throw IllegalArgumentException("不支持的 Mobile-Use 动作：$act")
                 }.also { verifyReadForeground() }
+                recordAudit(act, opLower, label, backend.id, "allowed", if (isHighRiskConfirm) "high" else if (isMutating) "normal" else "low", System.currentTimeMillis() - opStartMs)
+                out
+            } catch (e: Throwable) {
+                val outcome = if (e is SecurityException || e.message?.contains("拒绝") == true) "denied" else "failed"
+                recordAudit(act, opLower, e.message?.take(120) ?: e.javaClass.simpleName, resolvedBackend.id, outcome, if (isHighRiskConfirm) "high" else "normal", System.currentTimeMillis() - opStartMs)
+                throw e
             } finally {
                 guardedForeground = null
                 authorizedReadPackages = emptySet()
@@ -754,14 +1263,8 @@ class MobileUseEngine(
     }
 
     private suspend fun resolveActiveBackend(cfg: MobileUseConfig, requireUiBackend: Boolean): MobileBackendKind {
-        var rootOk = isRootEffectivelyAvailable()
-        if (!rootOk && runtime.rootAvailable.value == null && cfg.preferredBackend !in setOf(MOBILE_BACKEND_ACCESSIBILITY, MOBILE_BACKEND_SHIZUKU)) {
-            rootOk = runCatching {
-                val res = rootAndroidExec("id -u")
-                res.exitCode == 0 && res.stdout.trim() == "0"
-            }.getOrDefault(false)
-            if (rootOk) cachedDaemonRootOk = true
-        }
+        ensurePrivilegedChannelProbed(cfg, waitForShizukuOnColdStart = false)
+        val rootOk = isRootEffectivelyAvailable()
         val shizukuOk = shizuku.refreshStatus().ready
         val a11yOk = GaliaisAccessibilityService.instance != null
         val backend = MobileUseLogic.resolveBackend(cfg.preferredBackend, runtimeMode, rootOk, a11yOk, shizukuOk, !cfg.allowForeground)
@@ -781,6 +1284,8 @@ class MobileUseEngine(
     private fun actionDisplayLabel(act: String, params: JSONObject): String = when (act) {
         "screenshot" -> if (params.optInt("recordSec", 0) > 0) "录屏" else if (params.optBoolean("annotate", false)) "标注截屏" else "截屏"
         "ui_tree" -> if (params.optString("waitFor").isNotBlank()) "等待元素" else "读取界面"
+        "observe" -> "感知当前界面"
+        "batch" -> "批量执行手机步骤"
         "tap" -> when {
             params.optBoolean("doubleTap", false) -> "双击屏幕"
             params.optBoolean("longPress", false) -> "长按屏幕"
@@ -800,20 +1305,30 @@ class MobileUseEngine(
         "intent" -> "直达 ${params.optString("operation", "open_url")}"
         "notification" -> "通知 ${params.optString("operation", "list")}"
         "files" -> "手机文件 ${params.optString("operation", "list")}"
+        "sms" -> "短信 ${params.optString("operation", "list")}"
+        "contacts" -> "通讯录 ${params.optString("operation", "list")}"
+        "phone" -> "电话 ${params.optString("operation", "state")}"
+        "data" -> "手机数据 ${params.optString("operation", "status")}"
         "host" -> "Android 系统命令"
         else -> act
     }
 
     private suspend fun checkSensitiveGuard(cfg: MobileUseConfig, backend: MobileBackendKind, act: String, params: JSONObject) {
         val fgPkg = detectForegroundPackage(backend)
-        MobileUseSecurityPolicy.assertNotHardDenied(fgPkg, context = "主屏自动化操控")
+        MobileUseSecurityPolicy.assertNotHardDenied(fgPkg, context = "主屏自动化操控", userBlockedPackages = cfg.blockedPackages)
         if (cfg.safetyMode == MOBILE_SAFETY_UNRESTRICTED) return
-        check(fgPkg.isNotBlank()) { "无法确认前台应用，请检查手机操控权限后重试" }
-        guardedForeground = fgPkg
+        // 主动启动应用/直达 URL/打开设置时允许当前屏幕位于锁屏桌面或未聚焦状态，但仍检查目标包名
+        val isSelfLaunch = (act == "app" && params.optString("operation") == "launch") || act == "intent"
+        if (!isSelfLaunch) {
+            check(fgPkg.isNotBlank()) { "无法确认前台应用，请检查手机操控权限后重试" }
+            guardedForeground = fgPkg
+        } else if (fgPkg.isNotBlank()) {
+            guardedForeground = fgPkg
+        }
         val targetPkg = if (act == "app" && params.optString("operation") == "launch") {
             resolveLaunchPackage(params).also { params.put("packageName", it) }
-        } else if (act == "app") params.optString("packageName").trim() else ""
-        MobileUseSecurityPolicy.assertNotHardDenied(targetPkg, context = "主屏应用操控")
+        } else if (act == "app" || act == "intent") params.optString("packageName").trim() else ""
+        MobileUseSecurityPolicy.assertNotHardDenied(targetPkg, context = "主屏应用操控", userBlockedPackages = cfg.blockedPackages)
         val blockedPkg = listOf(fgPkg, targetPkg).firstOrNull {
             MobileUseLogic.isSensitivePackage(it, cfg.customSensitivePackages)
         }
@@ -849,14 +1364,26 @@ class MobileUseEngine(
             "独立副屏需要 Android 14 及以上和已授权的 Root 或 Shizuku"
         }
         val operation = params.optString("operation").trim().lowercase()
-        val launch = act == "app" && operation == "launch"
+        val isUrlLaunch = act == "intent" && operation in setOf("open_url", "deep_link", "browser")
+        val launch = (act == "app" && operation == "launch") || isUrlLaunch
         if (!launch) check(privateDisplay != null && params.optInt("displayId", -1) == privateDisplay?.id) {
             "请使用启动目标应用时返回的 displayId，副屏关闭后需重新启动应用"
         }
-        val pkg = if (launch) resolveLaunchPackage(params) else displayPackage ?: error("请先在副屏启动目标应用")
-        MobileUseSecurityPolicy.assertNotHardDenied(pkg, context = "独立副屏操控")
+        val launchUrl = params.optString("url").trim()
+        val pkg = when {
+            isUrlLaunch -> {
+                require(launchUrl.isNotEmpty() && "://" in launchUrl) { "请提供有效的 URL，如 https://example.com" }
+                val explicit = params.optString("packageName").trim()
+                explicit.ifEmpty { MobileUseIntentOps.resolveBrowserPackage(app) }.ifEmpty {
+                    error("未检测到可用的浏览器应用，请指定 packageName")
+                }
+            }
+            launch -> resolveLaunchPackage(params)
+            else -> displayPackage ?: error("请先在副屏启动目标应用")
+        }
+        MobileUseSecurityPolicy.assertNotHardDenied(pkg, context = "独立副屏操控", userBlockedPackages = cfg.blockedPackages)
         if (cfg.safetyMode != MOBILE_SAFETY_UNRESTRICTED && (cfg.safetyMode == MOBILE_SAFETY_STRICT || MobileUseLogic.isSensitivePackage(pkg, cfg.customSensitivePackages))) {
-            if (!launch) MobileUseSecurityPolicy.assertNotHardDenied(detectForegroundPackage(backend), context = "独立副屏操控")
+            if (!launch) MobileUseSecurityPolicy.assertNotHardDenied(detectForegroundPackage(backend), context = "独立副屏操控", userBlockedPackages = cfg.blockedPackages)
             // The approval dialog itself can take focus, even for a read-only request.
             awaitMainDisplayImeIdle(backend, showGuard = false)
             requestUserConfirmation(Approval(UUID.randomUUID().toString(), actionDisplayLabel(act, params), pkg, "操作独立副屏中的 $pkg", returnToApp = false))
@@ -866,14 +1393,12 @@ class MobileUseEngine(
         if (showGuard) guardUi.showActive("副屏 · $activeActionLabel", config.showOverlayPill, MobileStopMode.SECONDARY)
         if (launch) {
             awaitMainDisplayImeIdle(backend)
-            val component = app.packageManager.getLaunchIntentForPackage(pkg)?.component ?: error("目标应用缺少启动入口")
-            val tasks = privilegedExec(backend, "dumpsys activity activities") ?: error("无法检查目标应用的任务")
-            check(tasks.exitCode == 0 && tasks.stdout.contains("Display #0")) { "无法确认任务所在屏幕" }
-            var screen: Int? = null
-            for (line in tasks.stdout.lineSequence()) {
-                Regex("""^\s*Display #(\d+)""").find(line)?.let { screen = it.groupValues[1].toInt() }
-                if (screen != privateDisplay?.id && line.contains("ActivityRecord{") && line.contains(" $pkg/"))
-                    error("目标应用在其他屏幕已有任务，请先关闭该任务或选择其他应用")
+            val component = if (!isUrlLaunch && launchUrl.isEmpty()) {
+                app.packageManager.getLaunchIntentForPackage(pkg)?.component ?: error("目标应用缺少启动入口")
+            } else null
+            val mainFg = detectForegroundPackage(backend, DisplayTarget.MAIN_DISPLAY)
+            if (mainFg == pkg) {
+                error("目标应用正在主屏前台使用中，请切离该应用、开启「控制当前屏幕」或选择其他应用")
             }
             if (displayPackage != null && displayPackage != pkg) closeDisplay()
             val create = privateDisplay == null
@@ -889,15 +1414,22 @@ class MobileUseEngine(
                 awaitMainDisplayImeIdle(backend)
                 val id = requireNotNull(privateDisplay).id
                 launching = true
-                val start = privilegedExec(backend, "am start -W --display $id -f 0x18000000 -n ${shQuote(component.flattenToString())}")
+                val startCmd = if (launchUrl.isNotEmpty()) {
+                    "am start -W --display $id --activity-multiple-task -f 0x18000000 -a android.intent.action.VIEW -d ${shQuote(launchUrl)} -p ${shQuote(pkg)}"
+                } else {
+                    "am start -W --display $id --activity-multiple-task -f 0x18000000 -n ${shQuote(requireNotNull(component).flattenToString())}"
+                }
+                val start = privilegedExec(backend, startCmd)
                 check(start?.exitCode == 0 && !start.stdout.contains("Error:")) { "副屏启动失败：${start?.stdout?.take(240).orEmpty()}" }
                 check(withTimeoutOrNull(5000) {
                     while (detectForegroundPackage(backend) != pkg) { ensureOperationActive(); delay(120) }
                     true
-                } == true) { "系统未将目标窗口放在副屏" }
+                } == true) { "系统未将目标窗口放在副屏（该应用可能在主屏存在单实例任务，请开启「控制当前屏幕」或关闭其主屏任务）" }
                 displayPackage = pkg
                 lastUiNodes = emptyList()
-                return JSONObject().put("ok", true).put("displayId", id).put("packageName", pkg)
+                return JSONObject().put("ok", true).put("displayId", id).put("packageName", pkg).apply {
+                    if (launchUrl.isNotEmpty()) put("url", launchUrl)
+                }
             } catch (e: Throwable) {
                 if (create || launching) closeDisplay()
                 throw e
@@ -915,26 +1447,34 @@ class MobileUseEngine(
                 doScreenshot(backend, cfg, params)
             }
             "ui_tree" -> doUiTree(backend, cfg, params)
+            "observe" -> doObserve(backend, cfg, params)
             "tap" -> doTap(backend, params)
-            "swipe" -> {
-                require(!params.has("scale") && !params.has("pinch")) { "副屏不支持双指缩放" }
-                doSwipe(backend, params)
-            }
+            "swipe" -> doSwipe(backend, params)
             "type" -> {
+                focusTypeTargetIfSpecified(backend, params)
                 val text = params.getString("text")
+                val clearFirst = params.optBoolean("clearFirst")
                 val submit = params.optBoolean("submit")
                 val svc = GaliaisAccessibilityService.instance
                 if (svc != null) {
-                    check(svc.performTextInput(text, params.optBoolean("clearFirst"), submit,
+                    check(svc.performTextInput(text, clearFirst, submit,
                         ::ensureOperationActive, display.id, pkg)) { "副屏没有可编辑的输入框" }
                 } else {
-                    require(text.isNotEmpty() && text.all { it.code in 32..126 } && !text.contains("%s")) { "副屏输入此文本需要开启 $APP_NAME 无障碍服务" }
-                    val commands = buildList {
-                        if (params.optBoolean("clearFirst")) { add("$input keycombination 113 29"); add("$input keyevent 67") }
-                        add("$input text ${shQuote(text.replace(" ", "%s"))}")
-                        if (submit) add("$input keyevent 66")
+                    val isAscii = text.isNotEmpty() && text.all { it.code in 32..126 } && !text.contains("%s")
+                    ensureMutationAllowed(backend)
+                    val daemonTyped = if (ensureControlDaemon(backend)) {
+                        if (!isAscii) controlDaemon.typeUnicode(display.id, text, clearFirst, submit)
+                        else controlDaemon.textAscii(display.id, text, clearFirst, submit) || controlDaemon.typeUnicode(display.id, text, clearFirst, submit)
+                    } else false
+                    if (!daemonTyped) {
+                        require(isAscii) { "副屏输入此文本需要开启 $APP_NAME 无障碍服务或常驻 Binder 控制引擎" }
+                        val commands = buildList {
+                            if (clearFirst) { add("$input keycombination 113 29"); add("$input keyevent 67") }
+                            add("$input text ${shQuote(text.replace(" ", "%s"))}")
+                            if (submit) add("$input keyevent 66")
+                        }
+                        for (cmd in commands) check(privilegedExec(backend, cmd, mutating = true)?.exitCode == 0) { "副屏输入失败" }
                     }
-                    for (cmd in commands) check(privilegedExec(backend, cmd, mutating = true)?.exitCode == 0) { "副屏输入失败" }
                 }
                 JSONObject().put("ok", true).put("length", text.length)
             }
@@ -942,7 +1482,11 @@ class MobileUseEngine(
                 val key = MobileUseLogic.normalizeKeyName(params.getString("key"))
                 require(key in setOf("back", "enter", "delete", "tab", "escape")) { "该按键作用于整台设备，副屏无法执行" }
                 val code = MobileUseLogic.toAndroidKeyCode(key) ?: error("副屏不支持此按键")
-                check(privilegedExec(backend, "$input keyevent $code", mutating = true)?.exitCode == 0) { "副屏按键失败" }
+                ensureMutationAllowed(backend)
+                val daemonKey = ensureControlDaemon(backend) && controlDaemon.key(display.id, code)
+                if (!daemonKey) {
+                    check(privilegedExec(backend, "$input keyevent $code", mutating = true)?.exitCode == 0) { "副屏按键失败" }
+                }
                 JSONObject().put("ok", true)
             }
             else -> error("副屏不支持此操作")
@@ -1073,6 +1617,7 @@ class MobileUseEngine(
         timeoutSec: Int = 12,
         mutating: Boolean = false,
     ): com.galiais.agent.engine.fs.RootFsDaemon.ExecOutput? = withContext(Dispatchers.IO) {
+        ensurePrivilegedChannelProbed(config, waitForShizukuOnColdStart = false)
         val status = refreshStatus()
         if (mutating) {
             check(!status.emergencyStopped) { "手机操控处于急停状态，已禁止写入操作" }
@@ -1183,6 +1728,7 @@ class MobileUseEngine(
             if (arr.length() >= 4) intArrayOf(arr.optInt(0), arr.optInt(1), arr.optInt(2), arr.optInt(3)) else null
         }
 
+        var daemonFastShot: DaemonScreenshotResult? = null
         val (decodedBitmap, origW, origH) = if (!operationForeground) {
             val bmp = requireNotNull(privateDisplay).screenshot()
             Triple(bmp, bmp.width, bmp.height)
@@ -1192,8 +1738,17 @@ class MobileUseEngine(
                 val bmp = svc.captureScreenshotBitmap()
                 Triple(bmp, bmp.width, bmp.height)
             }
-            MobileBackendKind.ROOT, MobileBackendKind.SHIZUKU ->
-                captureScreenshotBitmapViaPriv(backend, targetMaxWidth = if (cropArr == null) maxWidth else 0)
+            MobileBackendKind.ROOT, MobileBackendKind.SHIZUKU -> {
+                val direct = if (ensureControlDaemon(backend)) {
+                    controlDaemon.screenshot(maxWidth = maxWidth, quality = quality, crop = cropArr)
+                } else null
+                if (direct != null) {
+                    daemonFastShot = direct
+                    Triple(direct.bitmap, direct.screenWidth, direct.screenHeight)
+                } else {
+                    captureScreenshotBitmapViaPriv(backend, targetMaxWidth = if (cropArr == null) maxWidth else 0)
+                }
+            }
             MobileBackendKind.NONE -> throw IllegalStateException("手机操控驱动未就绪")
         }
         var currentBitmap: Bitmap = decodedBitmap
@@ -1203,40 +1758,46 @@ class MobileUseEngine(
         val jpegBytes: ByteArray
         var somNodes: List<UiTreeNode> = emptyList()
         try {
-            if (annotate && cropArr == null) {
-                val (_, nodes) = runCatching {
-                    dumpNodesRaw(backend, 140, windowFilter = { pkg ->
-                        MobileUseSecurityPolicy.isUiWindowPackageAuthorized(pkg, cfg.safetyMode, cfg.customSensitivePackages, authorizedReadPackages)
-                    })
-                }.getOrDefault("" to emptyList())
-                lastUiNodes = nodes
-                somNodes = MobileUseLogic.filterInteractiveNodesForSoM(nodes, maxLabels = 45)
-            }
+            if (daemonFastShot != null && !annotate) {
+                outW = daemonFastShot.width
+                outH = daemonFastShot.height
+                jpegBytes = daemonFastShot.jpegBytes
+            } else {
+                if (annotate && cropArr == null) {
+                    val (_, nodes) = runCatching {
+                        dumpNodesRaw(backend, 140, windowFilter = { pkg ->
+                            MobileUseSecurityPolicy.isUiWindowPackageAuthorized(pkg, cfg.safetyMode, cfg.customSensitivePackages, authorizedReadPackages, cfg.blockedPackages)
+                        })
+                    }.getOrDefault("" to emptyList())
+                    lastUiNodes = nodes
+                    somNodes = MobileUseLogic.filterInteractiveNodesForSoM(nodes, maxLabels = 45)
+                }
 
-            if (cropArr != null) {
-                val cropped = MobileUseAnnotator.cropBitmap(currentBitmap, cropArr)
-                if (cropped !== currentBitmap) currentBitmap.recycle()
-                currentBitmap = cropped
-            }
+                if (cropArr != null && daemonFastShot == null) {
+                    val cropped = MobileUseAnnotator.cropBitmap(currentBitmap, cropArr)
+                    if (cropped !== currentBitmap) currentBitmap.recycle()
+                    currentBitmap = cropped
+                }
 
-            if (currentBitmap.width > maxWidth) {
-                val targetH = ((currentBitmap.height.toFloat() * maxWidth) / currentBitmap.width).toInt().coerceAtLeast(1)
-                val scaled = Bitmap.createScaledBitmap(currentBitmap, maxWidth, targetH, true)
-                if (scaled !== currentBitmap) currentBitmap.recycle()
-                currentBitmap = scaled
-            }
+                if (currentBitmap.width > maxWidth) {
+                    val targetH = ((currentBitmap.height.toFloat() * maxWidth) / currentBitmap.width).toInt().coerceAtLeast(1)
+                    val scaled = Bitmap.createScaledBitmap(currentBitmap, maxWidth, targetH, true)
+                    if (scaled !== currentBitmap) currentBitmap.recycle()
+                    currentBitmap = scaled
+                }
 
-            if (annotate && somNodes.isNotEmpty()) {
-                val annotated = MobileUseAnnotator.drawSetOfMark(currentBitmap, somNodes, origW, origH)
-                if (annotated !== currentBitmap) currentBitmap.recycle()
-                currentBitmap = annotated
-            }
+                if (annotate && somNodes.isNotEmpty()) {
+                    val annotated = MobileUseAnnotator.drawSetOfMark(currentBitmap, somNodes, origW, origH)
+                    if (annotated !== currentBitmap) currentBitmap.recycle()
+                    currentBitmap = annotated
+                }
 
-            outW = currentBitmap.width
-            outH = currentBitmap.height
-            val baos = ByteArrayOutputStream()
-            currentBitmap.compress(Bitmap.CompressFormat.JPEG, quality, baos)
-            jpegBytes = baos.toByteArray()
+                outW = currentBitmap.width
+                outH = currentBitmap.height
+                val baos = ByteArrayOutputStream()
+                currentBitmap.compress(Bitmap.CompressFormat.JPEG, quality, baos)
+                jpegBytes = baos.toByteArray()
+            }
         } finally {
             if (!currentBitmap.isRecycled) currentBitmap.recycle()
         }
@@ -1323,9 +1884,22 @@ class MobileUseEngine(
         displayTarget: DisplayTarget = DisplayTarget.OPERATION,
     ): Pair<String, List<UiTreeNode>> {
         if (displayTarget.usesPrivateDisplay(operationForeground)) {
-            val service = GaliaisAccessibilityService.instance ?: error("读取副屏控件需要开启 $APP_NAME 无障碍服务")
-            val dump = service.dumpUiTree(maxNodes, displayId = requireNotNull(privateDisplay).id, targetPackage = displayPackage, windowPackageFilter = windowFilter, expectedWindows = expectedWindows)
-            return dump.packageName to dump.nodes
+            val dispId = requireNotNull(privateDisplay).id
+            val service = GaliaisAccessibilityService.instance
+            if (service != null) {
+                val dump = service.dumpUiTree(maxNodes, displayId = dispId, targetPackage = displayPackage, windowPackageFilter = windowFilter, expectedWindows = expectedWindows)
+                return dump.packageName to dump.nodes
+            }
+            if (expectedWindows == null && (backend == MobileBackendKind.ROOT || backend == MobileBackendKind.SHIZUKU) && ensureControlDaemon(backend)) {
+                controlDaemon.uiTree(maxNodes, allWindows = true, displayId = dispId)?.let { (dPkg, dNodes) ->
+                    val target = displayPackage.orEmpty()
+                    val scoped = dNodes.filter { n ->
+                        (target.isEmpty() || n.packageName == target) && (windowFilter == null || windowFilter(n.packageName))
+                    }
+                    if (scoped.isNotEmpty()) return (dPkg.ifEmpty { target }) to scoped
+                }
+            }
+            error("读取副屏控件需要开启 $APP_NAME 无障碍服务")
         }
         if (expectedWindows != null || allWindows) {
             val service = GaliaisAccessibilityService.instance ?: error("读取多窗口界面树需要开启 $APP_NAME 无障碍服务")
@@ -1339,6 +1913,15 @@ class MobileUseEngine(
                 dump.packageName to dump.nodes
             }
             MobileBackendKind.ROOT, MobileBackendKind.SHIZUKU -> {
+                // 1) 优先常驻 Binder 非破坏性 UiAutomation 毫秒级内存读树（零 uiautomator 子进程、零磁盘 XML）
+                if (ensureControlDaemon(backend)) {
+                    controlDaemon.uiTree(maxNodes, allWindows = false, displayId = 0)?.let { (dPkg, dNodes) ->
+                        val pkg = dPkg.ifEmpty { dNodes.firstOrNull { it.packageName.isNotEmpty() }?.packageName ?: detectForegroundPackage(backend, displayTarget) }
+                        val filtered = if (windowFilter == null) dNodes else dNodes.filter { windowFilter(it.packageName) }
+                        if (filtered.isNotEmpty()) return pkg to filtered
+                    }
+                }
+                // 2) 回退 uiautomator dump 与无障碍
                 val tmpXml = "/data/local/tmp/galiais-ui-${System.currentTimeMillis()}.xml"
                 val qXml = shQuote(tmpXml)
                 val res = privilegedExec(
@@ -1393,7 +1976,7 @@ class MobileUseEngine(
         suspend fun readFrame(): Pair<String, List<UiTreeNode>> {
             verifyFrame()
             val frame = dumpNodesRaw(backend, maxNodes, allWindows, expectedWindows = if (service != null) initialWindows else null, windowFilter = { pkg ->
-                MobileUseSecurityPolicy.isUiWindowPackageAuthorized(pkg, cfg.safetyMode, cfg.customSensitivePackages, setOf(expected))
+                MobileUseSecurityPolicy.isUiWindowPackageAuthorized(pkg, cfg.safetyMode, cfg.customSensitivePackages, setOf(expected), cfg.blockedPackages)
             })
             check(frame.first == expected) { "采集窗口与授权前台不一致" }
             verifyFrame()
@@ -1462,6 +2045,134 @@ class MobileUseEngine(
             .put("nodes", if (diffPayload?.optString("mode") == "diff") JSONArray() else arr)
     }
 
+    private suspend fun doBatch(params: JSONObject, generation: Int): JSONObject {
+        val steps = MobileUseSecurityPolicy.validateBatchSteps(params.optJSONArray("steps"))
+        val stopOnError = params.optBoolean("stopOnError", true)
+        val defaultDelayMs = params.optLong("delayMs", 180L).coerceIn(0L, 5_000L)
+        val inheritedDisplayId = if (params.has("displayId") && !params.isNull("displayId")) params.optInt("displayId", -1) else -1
+        val results = JSONArray()
+        var succeeded = 0
+        var stoppedAt = -1
+        for ((idx, pair) in steps.withIndex()) {
+            stopGeneration.checkCurrent(generation)
+            val (stepAct, stepParams) = pair
+            if (emergencyStoppedFlag.get() || !config.enabled) {
+                throw CancellationException("手机操控已停止，批量任务中止于第 ${idx + 1} 步")
+            }
+            val stepDelay = stepParams.optLong("afterDelayMs", defaultDelayMs).coerceIn(0L, 10_000L)
+            stepParams.remove("afterDelayMs")
+            if (inheritedDisplayId >= 0 && !stepParams.has("displayId")) {
+                stepParams.put("displayId", inheritedDisplayId)
+            }
+            val stepStart = System.currentTimeMillis()
+            try {
+                val res = executeWithGeneration(stepAct, stepParams, generation)
+                stopGeneration.checkCurrent(generation)
+                val stepOk = res.optBoolean("ok", true)
+                if (stepOk) succeeded++
+                results.put(
+                    JSONObject()
+                        .put("step", idx)
+                        .put("action", stepAct)
+                        .put("ok", stepOk)
+                        .put("elapsedMs", System.currentTimeMillis() - stepStart)
+                        .put("result", JSONObject(res.toString()).apply { remove("_mcpImageBase64") }),
+                )
+                if (!stepOk && stopOnError) {
+                    stoppedAt = idx
+                    break
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (unknown: MobileOutcomeUnknown) {
+                throw unknown
+            } catch (err: Throwable) {
+                stopGeneration.checkCurrent(generation)
+                results.put(
+                    JSONObject()
+                        .put("step", idx)
+                        .put("action", stepAct)
+                        .put("ok", false)
+                        .put("elapsedMs", System.currentTimeMillis() - stepStart)
+                        .put("error", err.message ?: err.javaClass.simpleName),
+                )
+                if (stopOnError) {
+                    stoppedAt = idx
+                    break
+                }
+            }
+            if (idx < steps.lastIndex && stepDelay > 0L) delay(stepDelay)
+        }
+        return JSONObject()
+            .put("ok", stoppedAt < 0 && succeeded == steps.size)
+            .put("totalSteps", steps.size)
+            .put("executedSteps", results.length())
+            .put("succeededSteps", succeeded)
+            .apply { if (stoppedAt >= 0) put("failedStep", stoppedAt) }
+            .put("results", results)
+    }
+
+    private suspend fun doObserve(backend: MobileBackendKind, cfg: MobileUseConfig, params: JSONObject): JSONObject {
+        val includeTree = params.optBoolean("includeUiTree", true)
+        val includeShot = params.optBoolean("includeScreenshot", false)
+        val annotate = params.optBoolean("annotate", includeShot)
+        val useDiff = params.optBoolean("diff", true)
+        val maxNodes = params.optInt("maxNodes", 120).coerceIn(10, 240)
+        val fgPkg = detectForegroundPackage(backend)
+        val pm = app.packageManager
+        val fgLabel = fgPkg.takeIf { it.isNotEmpty() }?.let {
+            runCatching { pm.getApplicationLabel(pm.getApplicationInfo(it, 0)).toString() }.getOrNull()
+        }.orEmpty()
+        val (sw, sh) = currentScreenSize()
+        val powerMgr = app.getSystemService(android.os.PowerManager::class.java)
+        val km = app.getSystemService(android.app.KeyguardManager::class.java)
+        val out = JSONObject()
+            .put("ok", true)
+            .put("backend", backend.id)
+            .put("controlMode", if (operationForeground) "foreground" else "background")
+            .put("displayId", currentDisplayId())
+            .put("packageName", fgPkg)
+            .put("appLabel", fgLabel)
+            .put("screenOn", powerMgr?.isInteractive ?: true)
+            .put("keyguardLocked", km?.isKeyguardLocked ?: false)
+            .put("screenWidth", sw)
+            .put("screenHeight", sh)
+        if (includeTree) {
+            val treeParams = JSONObject()
+                .put("maxNodes", maxNodes)
+                .put("diff", useDiff)
+                .put("forceFull", params.optBoolean("forceFull", false))
+                .put("allWindows", params.optBoolean("allWindows", false))
+            val tree = doUiTree(backend, cfg, treeParams)
+            out.put("uiTree", tree)
+        }
+        if (includeShot) {
+            val shotParams = JSONObject()
+                .put("includeImage", params.optBoolean("includeImage", true))
+                .put("annotate", annotate)
+                .put("maxWidth", params.optInt("maxWidth", cfg.screenshotMaxWidth))
+                .put("quality", params.optInt("quality", cfg.screenshotQuality))
+            val shot = doScreenshot(backend, cfg, shotParams)
+            shot.optString("_mcpImageBase64").takeIf { it.isNotEmpty() }?.let { b64 ->
+                out.put("_mcpImageBase64", b64)
+                out.put("_mcpMimeType", shot.optString("_mcpMimeType", "image/jpeg"))
+                shot.remove("_mcpImageBase64")
+                shot.remove("_mcpMimeType")
+            }
+            out.put("screenshot", shot)
+        }
+        if (cfg.allowNotifications) {
+            GaliaisNotificationListenerService.instance?.let { svc ->
+                val active = svc.listActiveNotifications(limit = 10)
+                out.put("activeNotificationCount", active.length())
+                if (params.optBoolean("includeOtp", false)) {
+                    svc.findRecentOtp(180_000L)?.let { out.put("recentOtp", it) }
+                }
+            }
+        }
+        return out
+    }
+
     private suspend fun doTap(backend: MobileBackendKind, params: JSONObject): JSONObject {
         val longPress = params.optBoolean("longPress", false)
         val doubleTap = params.optBoolean("doubleTap", false)
@@ -1482,19 +2193,45 @@ class MobileUseEngine(
             else -> {
                 val text = params.optString("text").trim().takeIf { it.isNotEmpty() }
                 val desc = params.optString("contentDesc").trim().takeIf { it.isNotEmpty() }
+                val hint = params.optString("hint").trim().takeIf { it.isNotEmpty() }
                 val resId = params.optString("resourceId").trim().takeIf { it.isNotEmpty() }
                 val cls = params.optString("className").trim().takeIf { it.isNotEmpty() }
                 val matchIndex = params.optInt("matchIndex", 0).coerceAtLeast(0)
-                if (text == null && desc == null && resId == null && cls == null) {
-                    throw IllegalArgumentException("点击需要坐标 x 和 y、nodeIndex 或 text、contentDesc、resourceId 中的一项")
+                val waitMs = params.optLong("waitMs", 0L).coerceIn(0L, 15_000L)
+                val scrollIfNotFound = params.optBoolean("scrollIfNotFound", false)
+                val maxScrolls = params.optInt("maxScrolls", 5).coerceIn(1, 15)
+                val scrollDir = params.optString("scrollDirection", "up").trim().ifEmpty { "up" }
+                if (text == null && desc == null && hint == null && resId == null && cls == null) {
+                    throw IllegalArgumentException("点击需要坐标 x 和 y、nodeIndex 或 text、hint、contentDesc、resourceId 中的一项")
                 }
-                val (_, nodes) = dumpNodesRaw(backend, 200)
-                lastUiNodes = nodes
-                val hits = MobileUseLogic.findMatchingNodes(nodes, text = text, contentDesc = desc, resourceId = resId, className = cls)
-                val pick = hits.getOrNull(matchIndex)
-                    ?: throw IllegalStateException("未找到匹配元素 · text=$text · contentDesc=$desc · resourceId=$resId")
-                matchedNode = pick
-                pick.centerX to pick.centerY
+                val deadline = System.currentTimeMillis() + waitMs
+                var pick: UiTreeNode? = null
+                var scrollsDone = 0
+                while (true) {
+                    ensureOperationActive()
+                    val (_, nodes) = dumpNodesRaw(backend, 200)
+                    lastUiNodes = nodes
+                    val hits = MobileUseLogic.findMatchingNodes(nodes, text = text, contentDesc = desc, resourceId = resId, className = cls, hintText = hint)
+                    pick = hits.getOrNull(matchIndex)
+                    if (pick != null) break
+                    if (System.currentTimeMillis() < deadline) {
+                        delay(350L)
+                        continue
+                    }
+                    if (scrollIfNotFound && scrollsDone < maxScrolls) {
+                        val (sw, sh) = currentScreenSize()
+                        val sc = MobileUseLogic.computeSwipeCoords(scrollDir, sw, sh, 0.5f)
+                        performRawSwipe(backend, sc[0], sc[1], sc[2], sc[3], 340L, drag = false)
+                        scrollsDone++
+                        delay(420L)
+                        continue
+                    }
+                    break
+                }
+                val chosen = pick
+                    ?: throw IllegalStateException("未找到匹配元素 · text=$text · hint=$hint · contentDesc=$desc · resourceId=$resId")
+                matchedNode = chosen
+                chosen.centerX to chosen.centerY
             }
         }
 
@@ -1529,14 +2266,23 @@ class MobileUseEngine(
                 if (a11yClicked) {
                     true
                 } else {
-                    val cmd = when {
-                        doubleTap -> "${inputCommand()} tap $tx $ty && ${inputCommand()} tap $tx $ty"
-                        longPress -> "${inputCommand()} swipe $tx $ty $tx $ty $durationMs"
-                        else -> "${inputCommand()} tap $tx $ty"
+                    ensureMutationAllowed(backend)
+                    val daemonReady = ensureControlDaemon(backend)
+                    val semanticOk = useNodeAction && matchedNode != null && daemonReady &&
+                        controlDaemon.nodeAction(currentDisplayId(), matchedNode, if (longPress) "long_click" else "click")
+                    val fastOk = semanticOk || (daemonReady && controlDaemon.tap(currentDisplayId(), tx, ty, durationMs, doubleTap))
+                    if (fastOk) {
+                        true
+                    } else {
+                        val cmd = when {
+                            doubleTap -> "${inputCommand()} tap $tx $ty && ${inputCommand()} tap $tx $ty"
+                            longPress -> "${inputCommand()} swipe $tx $ty $tx $ty $durationMs"
+                            else -> "${inputCommand()} tap $tx $ty"
+                        }
+                        val res = privilegedExec(backend, cmd, timeoutSec = 15, mutating = true)
+                        if (res == null || res.exitCode != 0) throw IllegalStateException("${backend.label} 点击失败：${res?.stdout}")
+                        true
                     }
-                    val res = privilegedExec(backend, cmd, timeoutSec = 15, mutating = true)
-                    if (res == null || res.exitCode != 0) throw IllegalStateException("${backend.label} 点击失败：${res?.stdout}")
-                    true
                 }
             }
             MobileBackendKind.NONE -> throw IllegalStateException("手机操控驱动未就绪")
@@ -1553,10 +2299,8 @@ class MobileUseEngine(
     }
 
     private suspend fun doSwipe(backend: MobileBackendKind, params: JSONObject): JSONObject {
-        // 1. 双指缩放模式（pinch / scale）
+        // 1. 双指缩放模式（pinch / scale：支持 Root/Shizuku 常驻 Binder 真多点触控及无障碍手势）
         if (params.has("scale") || params.optBoolean("pinch", false)) {
-            val svc = GaliaisAccessibilityService.instance
-                ?: throw IllegalStateException("双指缩放需要启用 $APP_NAME 无障碍服务")
             val (sw, sh) = currentScreenSize()
             val cx = params.optInt("cx", sw / 2)
             val cy = params.optInt("cy", sh / 2)
@@ -1566,8 +2310,16 @@ class MobileUseEngine(
             val endDist = if (scale >= 1.0) (baseDist * scale.coerceAtMost(2.5)).toInt() else (baseDist * scale).toInt()
             val paths = MobileUseLogic.computePinchCoords(cx, cy, startDist, endDist, sw, sh)
             val dur = params.optLong("durationMs", 380L)
-            guardUi.avoidGesture(paths[0], paths[1])
+            if (operationForeground) guardUi.avoidGesture(paths[0], paths[1])
             ensureMutationAllowed(backend)
+            if ((backend == MobileBackendKind.ROOT || backend == MobileBackendKind.SHIZUKU) &&
+                ensureControlDaemon(backend) &&
+                controlDaemon.pinch(currentDisplayId(), paths[0], paths[1], dur)
+            ) {
+                return JSONObject().put("ok", true).put("backend", "${backend.id}_binder").put("gesture", "pinch").put("scale", scale)
+            }
+            val svc = GaliaisAccessibilityService.instance
+                ?: throw IllegalStateException("双指缩放需要常驻 Binder 驱动（Root/Shizuku）或启用 $APP_NAME 无障碍服务")
             val ok = svc.performPinch(paths[0], paths[1], dur, ::ensureOperationActive)
             return JSONObject().put("ok", ok).put("backend", "accessibility").put("gesture", "pinch").put("scale", scale)
         }
@@ -1645,13 +2397,44 @@ class MobileUseEngine(
                 else svc.performSwipe(x1, y1, x2, y2, durationMs, ::ensureOperationActive)
             }
             MobileBackendKind.ROOT, MobileBackendKind.SHIZUKU -> {
-                val cmd = if (drag) "${inputCommand()} draganddrop $x1 $y1 $x2 $y2 ${durationMs.coerceAtLeast(500L)}" else "${inputCommand()} swipe $x1 $y1 $x2 $y2 $durationMs"
-                val res = privilegedExec(backend, cmd, timeoutSec = 15, mutating = true)
-                if (res == null || res.exitCode != 0) throw IllegalStateException("${backend.label} 滑动失败：${res?.stdout}")
-                true
+                ensureMutationAllowed(backend)
+                val holdMs = if (drag) 450L else 0L
+                val fastOk = ensureControlDaemon(backend) && controlDaemon.swipe(currentDisplayId(), x1, y1, x2, y2, holdMs, durationMs)
+                if (fastOk) {
+                    true
+                } else {
+                    val cmd = if (drag) "${inputCommand()} draganddrop $x1 $y1 $x2 $y2 ${durationMs.coerceAtLeast(500L)}" else "${inputCommand()} swipe $x1 $y1 $x2 $y2 $durationMs"
+                    val res = privilegedExec(backend, cmd, timeoutSec = 15, mutating = true)
+                    if (res == null || res.exitCode != 0) throw IllegalStateException("${backend.label} 滑动失败：${res?.stdout}")
+                    true
+                }
             }
             MobileBackendKind.NONE -> throw IllegalStateException("手机操控驱动未就绪")
         }
+    }
+
+    private suspend fun focusTypeTargetIfSpecified(backend: MobileBackendKind, params: JSONObject) {
+        val hasTarget = (params.has("x") && params.has("y") && !params.isNull("x") && !params.isNull("y")) ||
+            (params.has("nodeIndex") && !params.isNull("nodeIndex")) ||
+            params.optString("targetText").isNotBlank() ||
+            params.optString("hint").isNotBlank() ||
+            params.optString("contentDesc").isNotBlank() ||
+            params.optString("resourceId").isNotBlank()
+        if (!hasTarget) return
+        val tapParams = JSONObject().apply {
+            if (params.has("x") && params.has("y") && !params.isNull("x") && !params.isNull("y")) {
+                put("x", params.getInt("x"))
+                put("y", params.getInt("y"))
+            }
+            if (params.has("nodeIndex") && !params.isNull("nodeIndex")) put("nodeIndex", params.getInt("nodeIndex"))
+            if (params.optString("targetText").isNotBlank()) put("text", params.optString("targetText"))
+            if (params.optString("hint").isNotBlank()) put("hint", params.optString("hint"))
+            if (params.optString("contentDesc").isNotBlank()) put("contentDesc", params.optString("contentDesc"))
+            if (params.optString("resourceId").isNotBlank()) put("resourceId", params.optString("resourceId"))
+            if (params.has("waitMs")) put("waitMs", params.optLong("waitMs"))
+        }
+        doTap(backend, tapParams)
+        delay(180L)
     }
 
     private suspend fun doType(backend: MobileBackendKind, params: JSONObject): JSONObject {
@@ -1659,6 +2442,8 @@ class MobileUseEngine(
         if (text.isEmpty()) throw IllegalArgumentException("输入文本不能为空")
         val clearFirst = params.optBoolean("clearFirst", false)
         val submit = params.optBoolean("submit", false)
+        // 支持在单次 mobile_type 中直接指定目标输入框（坐标 / nodeIndex / targetText / hint / contentDesc / resourceId）先点击聚焦再输入
+        focusTypeTargetIfSpecified(backend, params)
         val isPureSafeAscii = text.all { it.code in 0x20..0x7E && it != '\'' && it != '"' && it != '\\' && it != '$' && it != '`' }
         if (lastUiNodes.any { it.focused && it.isPassword }) {
             throw SecurityException("当前焦点位于密码输入框，已阻止自动输入")
@@ -1674,8 +2459,15 @@ class MobileUseEngine(
             }
             MobileBackendKind.ROOT, MobileBackendKind.SHIZUKU -> {
                 val a11y = GaliaisAccessibilityService.instance
+                val dispId = currentDisplayId()
                 if (a11y != null && !isPureSafeAscii && a11y.performTextInput(text, clearFirst, submit, ::ensureOperationActive)) {
                     methodUsed = "accessibility_unicode_assist"
+                    true
+                } else if (!isPureSafeAscii && ensureControlDaemon(backend) && controlDaemon.typeUnicode(dispId, text, clearFirst, submit)) {
+                    methodUsed = "${backend.id}_binder_unicode"
+                    true
+                } else if (isPureSafeAscii && ensureControlDaemon(backend) && controlDaemon.textAscii(dispId, text, clearFirst, submit)) {
+                    methodUsed = "${backend.id}_binder_ascii"
                     true
                 } else {
                     if (clearFirst) {
@@ -1689,15 +2481,21 @@ class MobileUseEngine(
                         if (res == null || res.exitCode != 0) throw IllegalStateException("${backend.label} 输入文本失败：${res?.stdout}")
                         methodUsed = "${backend.id}_input_text"
                     } else {
-                        writeClipboardInternal(text)
+                        if (!(ensureControlDaemon(backend) && controlDaemon.clipboardWrite(text))) {
+                            writeClipboardInternal(text)
+                        }
                         delay(90)
-                        val res = privilegedExec(backend, "input keyevent 279", timeoutSec = 10, mutating = true)
-                        if (res == null || res.exitCode != 0) throw IllegalStateException("${backend.label} 粘贴中文文本失败：${res?.stdout}")
+                        if (!(ensureControlDaemon(backend) && controlDaemon.key(dispId, 279))) {
+                            val res = privilegedExec(backend, "input keyevent 279", timeoutSec = 10, mutating = true)
+                            if (res == null || res.exitCode != 0) throw IllegalStateException("${backend.label} 粘贴中文文本失败：${res?.stdout}")
+                        }
                         methodUsed = "${backend.id}_clipboard_paste"
                     }
                     if (submit) {
                         delay(60)
-                        privilegedExec(backend, "input keyevent 66", timeoutSec = 10, mutating = true)
+                        if (!(ensureControlDaemon(backend) && controlDaemon.key(dispId, 66))) {
+                            privilegedExec(backend, "input keyevent 66", timeoutSec = 10, mutating = true)
+                        }
                     }
                     true
                 }
@@ -1733,6 +2531,10 @@ class MobileUseEngine(
                     else -> {
                         val code = MobileUseLogic.toAndroidKeyCode(canonical)
                             ?: throw IllegalArgumentException("无法识别的按键名称：$rawKey")
+                        ensureMutationAllowed(backend)
+                        if (ensureControlDaemon(backend) && controlDaemon.key(currentDisplayId(), code)) {
+                            return JSONObject().put("ok", true).put("backend", "${backend.id}_binder").put("key", canonical)
+                        }
                         "input keyevent $code"
                     }
                 }
@@ -1807,6 +2609,38 @@ class MobileUseEngine(
             }
             "launch" -> {
                 val pkg = resolveLaunchPackage(params)
+                val url = params.optString("url").trim()
+                val hasPriv = backend == MobileBackendKind.ROOT || backend == MobileBackendKind.SHIZUKU
+                if (hasPriv) {
+                    val wake = params.optBoolean("wakeScreen", true)
+                    MobileUseIntentOps.maybeWakeNonSecureScreen(app, true, wake) { cmd, timeout ->
+                        privilegedExec(backend, cmd, timeoutSec = timeout)
+                    }
+                    if (url.isNotEmpty()) {
+                        val res = privilegedExec(backend, "am start -W --user 0 -a android.intent.action.VIEW -d ${shQuote(url)} -p ${shQuote(pkg)}", timeoutSec = 18, mutating = true)
+                        if (res != null && res.exitCode == 0 && !res.stdout.contains("Error:")) {
+                            return JSONObject().put("ok", true).put("method", "${backend.id}_am_url").put("packageName", pkg).put("url", url)
+                        }
+                    }
+                    val comp = pm.getLaunchIntentForPackage(pkg)?.component
+                    if (comp != null) {
+                        val res = privilegedExec(backend, "am start -W --user 0 -n ${shQuote(comp.flattenToString())}", timeoutSec = 18, mutating = true)
+                        if (res != null && res.exitCode == 0 && !res.stdout.contains("Error:")) {
+                            return JSONObject().put("ok", true).put("method", "${backend.id}_am").put("packageName", pkg).put("component", comp.flattenToShortString())
+                        }
+                    }
+                    val monkeyRes = privilegedExec(backend, "monkey -p ${shQuote(pkg)} -c android.intent.category.LAUNCHER 1", timeoutSec = 15, mutating = true)
+                    if (monkeyRes != null && monkeyRes.exitCode == 0) {
+                        return JSONObject().put("ok", true).put("method", "${backend.id}_monkey").put("packageName", pkg)
+                    }
+                }
+                if (url.isNotEmpty()) {
+                    val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)).setPackage(pkg)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    ensureMutationAllowed(backend)
+                    withContext(Dispatchers.Main) { ensureOperationActive(); app.startActivity(intent) }
+                    return JSONObject().put("ok", true).put("method", "android_intent_url").put("packageName", pkg).put("url", url)
+                }
                 val launchIntent = pm.getLaunchIntentForPackage(pkg)
                 if (launchIntent != null) {
                     launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
@@ -1814,12 +2648,134 @@ class MobileUseEngine(
                     withContext(Dispatchers.Main) { ensureOperationActive(); app.startActivity(launchIntent) }
                     return JSONObject().put("ok", true).put("method", "android_intent").put("packageName", pkg)
                 }
-                if (backend == MobileBackendKind.ROOT || backend == MobileBackendKind.SHIZUKU) {
-                    val res = privilegedExec(backend, "monkey -p ${shQuote(pkg)} -c android.intent.category.LAUNCHER 1", timeoutSec = 15, mutating = true)
-                    if (res == null || res.exitCode != 0) throw IllegalStateException("启动应用失败：$pkg")
-                    return JSONObject().put("ok", true).put("method", "${backend.id}_monkey").put("packageName", pkg)
-                }
                 throw IllegalStateException("无法获取应用启动入口：$pkg")
+            }
+            "permissions" -> {
+                val pkg = params.optString("packageName").trim().ifEmpty { app.packageName }
+                val pi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(PackageManager.GET_PERMISSIONS.toLong()))
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.getPackageInfo(pkg, PackageManager.GET_PERMISSIONS)
+                }
+                val granted = JSONArray()
+                val denied = JSONArray()
+                val names = pi.requestedPermissions.orEmpty()
+                val flags = pi.requestedPermissionsFlags
+                for (i in names.indices) {
+                    val isGranted = flags != null && i < flags.size &&
+                        (flags[i] and android.content.pm.PackageInfo.REQUESTED_PERMISSION_GRANTED) != 0
+                    if (isGranted) granted.put(names[i]) else denied.put(names[i])
+                }
+                return JSONObject().put("ok", true).put("packageName", pkg).put("granted", granted).put("denied", denied)
+            }
+            "default_apps" -> {
+                fun resolveDefault(intent: Intent): String = runCatching {
+                    val ri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        pm.resolveActivity(intent, PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong()))
+                    } else {
+                        @Suppress("DEPRECATION")
+                        pm.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)
+                    }
+                    ri?.activityInfo?.packageName.orEmpty()
+                }.getOrDefault("")
+                return JSONObject()
+                    .put("ok", true)
+                    .put("browser", MobileUseIntentOps.resolveBrowserPackage(app))
+                    .put("launcher", resolveDefault(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)))
+                    .put("dialer", resolveDefault(Intent(Intent.ACTION_DIAL, android.net.Uri.parse("tel:10086"))))
+                    .put("sms", runCatching { android.provider.Telephony.Sms.getDefaultSmsPackage(app).orEmpty() }.getOrDefault(""))
+            }
+            "running" -> {
+                val hasPriv = backend == MobileBackendKind.ROOT || backend == MobileBackendKind.SHIZUKU
+                if (!hasPriv) throw IllegalStateException("查询当前运行任务列表需要 Root 或 Shizuku 驱动")
+                val dump = privilegedExec(backend, "dumpsys activity recents | grep -E 'Recent #|realActivity=|baseIntent=' | head -n 60", timeoutSec = 10)
+                return JSONObject().put("ok", dump?.exitCode == 0).put("backend", backend.id).put("output", dump?.stdout?.trim().orEmpty().take(12_000))
+            }
+            "components" -> {
+                val pkg = params.optString("packageName").trim()
+                require(pkg.isNotEmpty()) { "components 操作必须提供 packageName" }
+                val flags = (PackageManager.GET_ACTIVITIES or PackageManager.GET_SERVICES).toLong()
+                val pi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(flags))
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.getPackageInfo(pkg, flags.toInt())
+                }
+                val exportedOnly = params.optBoolean("exportedOnly", true)
+                val acts = JSONArray()
+                pi.activities?.filter { !exportedOnly || it.exported }?.take(80)?.forEach { acts.put(it.name) }
+                val svcs = JSONArray()
+                pi.services?.filter { !exportedOnly || it.exported }?.take(60)?.forEach { svcs.put(it.name) }
+                return JSONObject().put("ok", true).put("packageName", pkg).put("activities", acts).put("services", svcs)
+            }
+            "usage_stats" -> {
+                val hasPriv = backend == MobileBackendKind.ROOT || backend == MobileBackendKind.SHIZUKU
+                if (!hasPriv) throw IllegalStateException("查询应用使用统计需要 Root 或 Shizuku 驱动")
+                val dump = privilegedExec(backend, "dumpsys usagestats | grep -E 'package=|totalTime=' | head -n 100", timeoutSec = 12)
+                return JSONObject().put("ok", dump?.exitCode == 0).put("backend", backend.id).put("output", dump?.stdout?.trim().orEmpty().take(12_000))
+            }
+            "memory" -> {
+                val hasPriv = backend == MobileBackendKind.ROOT || backend == MobileBackendKind.SHIZUKU
+                if (!hasPriv) throw IllegalStateException("查询应用内存占用需要 Root 或 Shizuku 驱动")
+                val pkg = params.optString("packageName").trim()
+                val cmd = if (pkg.isNotEmpty()) "dumpsys meminfo ${shQuote(pkg)} | head -n 80" else "dumpsys meminfo | head -n 80"
+                val dump = privilegedExec(backend, cmd, timeoutSec = 12)
+                return JSONObject().put("ok", dump?.exitCode == 0).put("backend", backend.id).put("output", dump?.stdout?.trim().orEmpty().take(12_000))
+            }
+            "clear_cache" -> {
+                val hasPriv = backend == MobileBackendKind.ROOT || backend == MobileBackendKind.SHIZUKU
+                if (!hasPriv) throw IllegalStateException("清理应用缓存需要 Root 或 Shizuku 驱动")
+                val pkg = params.optString("packageName").trim()
+                val cmd = if (pkg.isNotEmpty()) {
+                    require(Regex("^[a-zA-Z0-9._]+$").matches(pkg)) { "非法包名：$pkg" }
+                    if (backend == MobileBackendKind.ROOT) {
+                        "rm -rf /data/user/0/${shQuote(pkg)}/cache/* /data/data/${shQuote(pkg)}/cache/* 2>/dev/null; echo OK"
+                    } else {
+                        "pm trim-caches 128M"
+                    }
+                } else {
+                    "pm trim-caches 512M"
+                }
+                val res = privilegedExec(backend, cmd, timeoutSec = 20, mutating = true)
+                return JSONObject().put("ok", res?.exitCode == 0).put("backend", backend.id).put("packageName", pkg).put("output", res?.stdout?.trim().orEmpty())
+            }
+            "battery_whitelist" -> {
+                val hasPriv = backend == MobileBackendKind.ROOT || backend == MobileBackendKind.SHIZUKU
+                if (!hasPriv) throw IllegalStateException("管理电池优化白名单需要 Root 或 Shizuku 驱动")
+                val mode = params.optString("mode", "list").trim().lowercase()
+                val pkg = params.optString("packageName").trim()
+                val cmd = when (mode) {
+                    "list" -> "dumpsys deviceidle whitelist | head -n 100"
+                    "add" -> {
+                        require(Regex("^[a-zA-Z0-9._]+$").matches(pkg)) { "请提供有效的 packageName" }
+                        "dumpsys deviceidle whitelist +${shQuote(pkg)}"
+                    }
+                    "remove" -> {
+                        require(Regex("^[a-zA-Z0-9._]+$").matches(pkg)) { "请提供有效的 packageName" }
+                        "dumpsys deviceidle whitelist -${shQuote(pkg)}"
+                    }
+                    else -> throw IllegalArgumentException("battery_whitelist mode 须为 list / add / remove")
+                }
+                val res = privilegedExec(backend, cmd, timeoutSec = 12, mutating = mode != "list")
+                return JSONObject().put("ok", res?.exitCode == 0).put("backend", backend.id).put("mode", mode).put("output", res?.stdout?.trim().orEmpty().take(8000))
+            }
+            "standby_bucket" -> {
+                val hasPriv = backend == MobileBackendKind.ROOT || backend == MobileBackendKind.SHIZUKU
+                if (!hasPriv) throw IllegalStateException("读写应用后台待机分桶需要 Root 或 Shizuku 驱动")
+                val pkg = params.optString("packageName").trim()
+                require(Regex("^[a-zA-Z0-9._]+$").matches(pkg)) { "请提供有效的 packageName" }
+                val bucket = params.optString("bucket").trim().lowercase()
+                val cmd = if (bucket.isEmpty()) {
+                    "am get-standby-bucket ${shQuote(pkg)}"
+                } else {
+                    require(bucket in setOf("active", "working_set", "frequent", "rare", "restricted")) {
+                        "bucket 须为 active / working_set / frequent / rare / restricted"
+                    }
+                    "am set-standby-bucket ${shQuote(pkg)} $bucket"
+                }
+                val res = privilegedExec(backend, cmd, timeoutSec = 12, mutating = bucket.isNotEmpty())
+                return JSONObject().put("ok", res?.exitCode == 0).put("backend", backend.id).put("packageName", pkg).put("output", res?.stdout?.trim().orEmpty())
             }
             "info" -> {
                 val pkg = params.optString("packageName").trim()
@@ -1848,7 +2804,7 @@ class MobileUseEngine(
                 val pkg = params.optString("packageName").trim().ifEmpty { app.packageName }
                 val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:$pkg"))
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                withContext(Dispatchers.Main) { app.startActivity(intent) }
+                withContext(Dispatchers.Main) { MobileOperationGuard(config, ::ensureOperationActive).requireMainScreen(); app.startActivity(intent) }
                 return JSONObject().put("ok", true).put("operation", "open_settings").put("packageName", pkg)
             }
             "extract_apk" -> {
@@ -1910,6 +2866,7 @@ class MobileUseEngine(
                         runCatching { staged.delete() }
                     }
                 }
+                MobileOperationGuard(config, ::ensureOperationActive).requireMainScreen()
                 val stageDir = File(app.cacheDir, "self-build-apks").apply { mkdirs() }
                 val staged = File(stageDir, "galiais-${UUID.randomUUID()}.apk")
                 try {
@@ -1924,7 +2881,7 @@ class MobileUseEngine(
                     setDataAndType(uri, "application/vnd.android.package-archive")
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
-                withContext(Dispatchers.Main) { app.startActivity(intent) }
+                withContext(Dispatchers.Main) { MobileOperationGuard(config, ::ensureOperationActive).requireMainScreen(); app.startActivity(intent) }
                 return JSONObject().put("ok", true).put("method", "android_system_installer").put("apkPath", apkPath)
             }
             "uninstall" -> {
@@ -1936,11 +2893,12 @@ class MobileUseEngine(
                     if (res == null || res.exitCode != 0) throw IllegalStateException("静默卸载失败：${res?.stdout}")
                     return JSONObject().put("ok", true).put("backend", backend.id).put("packageName", pkg).put("output", res.stdout.trim())
                 }
+                MobileOperationGuard(config, ::ensureOperationActive).requireMainScreen()
                 val intent = Intent(Intent.ACTION_DELETE, android.net.Uri.parse("package:$pkg")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                withContext(Dispatchers.Main) { app.startActivity(intent) }
+                withContext(Dispatchers.Main) { MobileOperationGuard(config, ::ensureOperationActive).requireMainScreen(); app.startActivity(intent) }
                 return JSONObject().put("ok", true).put("method", "android_uninstall_prompt").put("packageName", pkg)
             }
-            "stop", "clear_data", "freeze", "unfreeze", "grant", "revoke" -> {
+            "stop", "clear_data", "freeze", "unfreeze", "grant", "revoke", "appops" -> {
                 val pkg = params.optString("packageName").trim()
                 require(pkg.isNotEmpty()) { "请提供目标 packageName" }
                 if (pkg == app.packageName && op in setOf("stop", "clear_data", "freeze")) {
@@ -1960,35 +2918,73 @@ class MobileUseEngine(
                         require(Regex("^[a-zA-Z0-9._]+$").matches(perm)) { "请填写有效的 Android 权限名，如 android.permission.CAMERA" }
                         "pm $op ${shQuote(pkg)} ${shQuote(perm)}"
                     }
+                    "appops" -> {
+                        val opName = params.optString("opName").trim()
+                        val mode = params.optString("mode", "get").trim().lowercase()
+                        require(Regex("^[A-Za-z0-9_:]+$").matches(opName)) { "请提供有效的 AppOps 名称，如 SYSTEM_ALERT_WINDOW" }
+                        if (mode == "get") {
+                            "appops get ${shQuote(pkg)} ${shQuote(opName)}"
+                        } else {
+                            require(mode in setOf("allow", "ignore", "deny", "default", "foreground")) { "mode 须为 get/allow/ignore/deny/default/foreground" }
+                            "appops set ${shQuote(pkg)} ${shQuote(opName)} $mode"
+                        }
+                    }
                     else -> error("unreachable")
                 }
-                val res = privilegedExec(backend, cmd, timeoutSec = 20, mutating = true)
+                val res = privilegedExec(backend, cmd, timeoutSec = 20, mutating = op != "appops" || params.optString("mode", "get") != "get")
                 if (res == null || res.exitCode != 0) throw IllegalStateException("执行 $op 失败：${res?.stdout}")
                 return JSONObject().put("ok", true).put("backend", backend.id).put("operation", op).put("packageName", pkg).put("output", res.stdout.trim())
             }
             else -> throw IllegalArgumentException(
-                "不支持的 app 操作：$op。可选 list / launch / foreground / info / open_settings / extract_apk / install / uninstall / stop / clear_data / freeze / unfreeze / grant / revoke",
+                "不支持的 app 操作：$op。可选 list / launch / foreground / info / permissions / components / default_apps / running / usage_stats / memory / open_settings / extract_apk / install / uninstall / stop / clear_cache / clear_data / freeze / unfreeze / grant / revoke / appops / battery_whitelist / standby_bucket",
             )
         }
     }
 
-    private suspend fun doClipboard(params: JSONObject): JSONObject {
+    private suspend fun doClipboard(backend: MobileBackendKind, params: JSONObject): JSONObject {
         val op = params.optString("operation", "read").trim().lowercase()
+        val hasPriv = backend == MobileBackendKind.ROOT || backend == MobileBackendKind.SHIZUKU
         return when (op) {
             "write" -> {
                 val text = params.optString("text")
-                writeClipboardInternal(text)
-                JSONObject().put("ok", true).put("operation", "write").put("length", text.length)
+                val usedDaemon = hasPriv && ensureControlDaemon(backend) && controlDaemon.clipboardWrite(text)
+                if (!usedDaemon) writeClipboardInternal(text)
+                JSONObject().put("ok", true).put("operation", "write").put("method", if (usedDaemon) "${backend.id}_binder" else "android_clipboard").put("length", text.length)
+            }
+            "clear" -> {
+                val usedDaemon = hasPriv && ensureControlDaemon(backend) && controlDaemon.clipboardClear()
+                if (!usedDaemon) {
+                    withContext(Dispatchers.Main) {
+                        val cm = app.getSystemService(ClipboardManager::class.java)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) cm?.clearPrimaryClip()
+                        else cm?.setPrimaryClip(ClipData.newPlainText("", ""))
+                    }
+                }
+                JSONObject().put("ok", true).put("operation", "clear").put("method", if (usedDaemon) "${backend.id}_binder" else "android_clipboard")
             }
             "read" -> {
-                val text = withContext(Dispatchers.Main) {
+                if (hasPriv && ensureControlDaemon(backend)) {
+                    controlDaemon.clipboardRead()?.let { daemonText ->
+                        return JSONObject().put("ok", true).put("operation", "read").put("method", "${backend.id}_binder").put("text", daemonText)
+                    }
+                }
+                var text = withContext(Dispatchers.Main) {
                     val cm = app.getSystemService(ClipboardManager::class.java)
                     val clip = cm?.primaryClip
                     if (clip != null && clip.itemCount > 0) clip.getItemAt(0).coerceToText(app).toString() else ""
                 }
-                JSONObject().put("ok", true).put("operation", "read").put("text", text)
+                if (text.isEmpty() && hasPriv && config.allowAutoGrantPermissions) {
+                    // Android 10+ 限制后台读取剪贴板：已开启自动授权时授予本应用 READ_CLIPBOARD_IN_BACKGROUND 后重读
+                    privilegedExec(backend, "appops set ${shQuote(app.packageName)} READ_CLIPBOARD_IN_BACKGROUND allow", timeoutSec = 8)
+                    text = withContext(Dispatchers.Main) {
+                        val cm = app.getSystemService(ClipboardManager::class.java)
+                        val clip = cm?.primaryClip
+                        if (clip != null && clip.itemCount > 0) clip.getItemAt(0).coerceToText(app).toString() else ""
+                    }
+                }
+                JSONObject().put("ok", true).put("operation", "read").put("method", "android_clipboard").put("text", text)
             }
-            else -> throw IllegalArgumentException("不支持的剪贴板操作：$op。可选 read / write")
+            else -> throw IllegalArgumentException("不支持的剪贴板操作：$op。可选 read / write / clear")
         }
     }
 
