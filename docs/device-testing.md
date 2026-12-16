@@ -54,6 +54,12 @@ Run `CloneEnvironmentAcceptanceTest` in the isolated acceptance app. It covers t
 
 `WorkspaceLayoutAcceptanceTest` opens the file browser, an empty terminal and an editor on a temporary file. These tests require no login or live terminal session.
 
+## Settings navigation
+
+Run the two settings cases in `SectionSpacingTest` with the isolated acceptance app. `settingsFocusScrollsOnceAndEachTabKeepsItsPosition` uses a 320 dp layout, 1.3 font scale and the shared settings scaffold. It checks the fixed action and independent scroll positions. `inboxDeepLinkSelectsDropModeWithoutStartingServers` opens the production transfer screen through navigation, switches to MCP and back, and compares server and share state.
+
+On the same isolated build, check that returning from a result preserves the query. Try both screen choices and emergency stop with a disposable session. Confirm that leaving a partially filled clone form to manage Linux environments preserves its inputs. Check that canceling stop and restart keeps a test task running. Keep the production host out of these checks.
+
 ## Tabs and predictive back
 
 `FilesScreenTest` uses the isolated display and app-owned temporary directories. Keep broad storage access disabled. Measure folder entry and return at three frames. Check grid scroll restoration after a cancelled gesture, a completed return and a search. Delay one directory response beyond the animation duration and deliver a cancelled response last. Verify that pending rows stay visible but cannot receive input. With a built-in backdrop, compare a full scanline below the file rows while dragging from each edge and after cancellation or commit. The test checks the file row displacement and saves `folder-*.png`.
@@ -110,6 +116,10 @@ Check `desktop-accounts.png` with the runtime stopped and `desktop-pair.png` wit
 For account tests use a disposable profile. Confirm the host and workspace in ChatGPT after scanning a desktop pairing QR. Verify the Google dashboard using the same Google account on the desktop. Neither flow should mark a native chat as connected. For Claude SDK checks use a temporary HOME and local HTTP fixtures. Check the outer session ID, one-shot approvals, delivery acknowledgements, a forced disconnect and replay of a previously delivered sequence. Do not use a production profile.
 
 Run `python3 tools/regressions.py device-plan DesktopConnectTest` on the isolated package. The secondary display checks a rejected probe, SSH port edits across protocol and engine changes, saving without connecting, a duplicate PC identifier and access to the seventh discovery result. Inspect `desktop-draft.png` and `desktop-list.png` for narrow screens, visible errors and independent action labels.
+
+On the isolated installation, leave the phone CLIs uninstalled. Confirm the three active targets are accessible from the conversation list, the new conversation sheet and the connection page. Check the inactive and busy states. Try a desktop-only working directory, switch devices and verify an older conversation keeps its original device label. For Claude SSH, confirm project trust before opening. For Claude cloud, use a test profile with the Claude SDK installed and check that reopening the same target reuses its conversation. Check that an inactive target rejects sending and the phone project list remains unchanged.
+
+On Linux the desktop suite also starts the real Codex multiplexer, Claude host and Agent Hub in a temporary home. A loopback WebSocket and disposable SSH process stand in for desktop applications. It verifies the first message, the selected directory and rejection of stale targets. These fixtures do not exercise Android UI or a live model.
 
 Run `node tools/test-desktop-parity.mjs` and `node tools/test-pc-usb-autodetect.mjs` with a temporary HOME. The WebSocket, socket and USB fixtures run on loopback. SSH commands use temporary CLI fixtures. Claude session discovery and verification use sample responses. These checks do not verify real accounts or desktop operating systems. For a live Codex check, start an isolated app-server on loopback and repeat with `--listen unix://` in a temporary CODEX_HOME. Verify initialization through the signed endpoint and the stdio bridge without sending a user turn. The socket tests cover the hashed Codex link, private permissions and legacy line-delimited JSON. Never use a live development session or export its credentials.
 

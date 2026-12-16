@@ -1262,12 +1262,31 @@ class AppSettings(context: Context) {
         catch (error: Exception) { throw IllegalStateException("无法读取此会话的模型设置", error) }
     }
 
+    // SSH 和云会话没有本地 Claude transcript，单独保留包装会话 ID，按运行环境隔离。
+    private val desktopClaudeIndex get() = "desktop.claude.${stateFlow.value.effectiveRuntimeMode}"
+
+    internal fun desktopClaudeSessions(): List<Pair<ConversationKey, DesktopTarget>> =
+        prefs.getStringSet(desktopClaudeIndex, null).orEmpty().mapNotNull { id ->
+            val key = ConversationKey(EngineKind.CLAUDE, id)
+            conversationOptions(key)?.desktop?.let { key to it }
+        }
+
     internal fun saveConversationOptions(key: ConversationKey, options: ConversationOptions) {
-        prefs.edit().putString(conversationOptionsKey(key), options.toJson().toString()).apply()
+        val editor = prefs.edit().putString(conversationOptionsKey(key), options.toJson().toString())
+        if (key.engine == EngineKind.CLAUDE && options.desktop != null) {
+            val ids = prefs.getStringSet(desktopClaudeIndex, null).orEmpty()
+            if (key.id !in ids) editor.putStringSet(desktopClaudeIndex, ids + key.id)
+        }
+        editor.apply()
     }
 
     internal fun removeConversationOptions(key: ConversationKey) {
-        prefs.edit().remove(conversationOptionsKey(key)).apply()
+        val editor = prefs.edit().remove(conversationOptionsKey(key))
+        if (key.engine == EngineKind.CLAUDE) {
+            val ids = prefs.getStringSet(desktopClaudeIndex, null).orEmpty()
+            if (key.id in ids) editor.putStringSet(desktopClaudeIndex, ids - key.id)
+        }
+        editor.apply()
     }
 
     private fun asyncQuestionKey(key: ConversationKey, itemId: String) =
@@ -1423,14 +1442,11 @@ class AppSettings(context: Context) {
             "general.streamAnimationStyle",
             "general.streamSpeed",
             "general.keepUnsentDrafts",
-            "general.fileEditorWordWrap",
-            "general.editorTabSize",
+            WORKSPACE_UI_MODE_KEY,
             "chat.autoScroll",
             "chat.anchorTopStreaming",
             "ui.progressiveGlassChrome",
-            "chat.approvalSoundEnabled",
             "chat.streamingHaptics",
-            "debug.hudEnabled",
             "chat.expandThinking",
             "chat.showTokenUsage",
             "chat.enterToSend",

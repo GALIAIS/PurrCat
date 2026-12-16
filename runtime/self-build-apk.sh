@@ -621,8 +621,15 @@ cmd_build() {
     if [ "$heap_mb" -lt 1536 ]; then heap_mb=1536; fi
     if [ "$heap_mb" -gt 8192 ]; then heap_mb=8192; fi
 
+    local cpu_cores workers
+    cpu_cores="$(nproc 2>/dev/null || echo 4)"
+    case "$cpu_cores" in ''|*[!0-9]*) cpu_cores=4 ;; esac
+    workers=3
+    if [ "$cpu_cores" -ge 6 ]; then workers=4; fi
+    if [ "$cpu_cores" -le 2 ]; then workers=2; fi
+
     local gradle_args=(
-        "--max-workers=3"
+        "--max-workers=$workers"
         "--build-cache"
         "-Pkotlin.compiler.execution.strategy=in-process"
         "-PgaliaisAbis=$abis"
@@ -631,11 +638,27 @@ cmd_build() {
     if [ "$fast" = true ]; then
         gradle_args+=("-PgaliaisR8=false" "-PgaliaisAot=true")
     fi
+    local passwd_home=""
+    passwd_home="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6 || true)"
+    local default_debug_signing="$HOME_DIR/.galiais/self-build-signing.properties"
+    local default_release_signing="$HOME_DIR/.galiais/release-signing.properties"
+    local unset_env=()
     if [ -r "$SIGNING_PROPERTIES" ]; then
-        gradle_args+=("-PgaliaisSigningProperties=$SIGNING_PROPERTIES")
+        if [ -n "$passwd_home" ] && [ "$HOME_DIR" = "$passwd_home" ] && [ "$SIGNING_PROPERTIES" = "$default_debug_signing" ] && [ ! -f "$repo_dir/signing.properties" ]; then
+            # build.gradle.kts 默认自动发现 ~/.galiais/self-build-signing.properties；避免附加多余属性导致 Configuration Cache 失效。
+            unset_env+=(-u GALIAIS_SIGNING_PROPERTIES)
+        else
+            gradle_args+=("-PgaliaisSigningProperties=$SIGNING_PROPERTIES")
+        fi
     fi
     if [ "$variant" = "release" ] && [ -n "$release_signing" ]; then
-        gradle_args+=("-PgaliaisReleaseSigningProperties=$release_signing")
+        if [ -n "$passwd_home" ] && [ "$HOME_DIR" = "$passwd_home" ] && [ "$release_signing" = "$default_release_signing" ] && [ ! -f "$repo_dir/release-signing.properties" ]; then
+            unset_env+=(-u GALIAIS_RELEASE_SIGNING_PROPERTIES)
+        elif [ "$release_signing" = "$repo_dir/release-signing.properties" ]; then
+            unset_env+=(-u GALIAIS_RELEASE_SIGNING_PROPERTIES)
+        else
+            gradle_args+=("-PgaliaisReleaseSigningProperties=$release_signing")
+        fi
     fi
     if [ "${GALIAIS_GRADLE_NO_DAEMON:-0}" = "1" ] || [ "${GALIAIS_KEEP_GRADLE_DAEMON:-1}" = "0" ]; then
         gradle_args+=("--no-daemon")
@@ -673,9 +696,13 @@ cmd_build() {
         tasks+=(":app:assembleDebug")
     fi
 
-    echo "[self-build] repo=$repo_dir arch=$arch abis=$abis heap=${heap_mb}m tasks=${tasks[*]}"
+    echo "[self-build] repo=$repo_dir arch=$arch abis=$abis heap=${heap_mb}m workers=$workers tasks=${tasks[*]}"
     # Kotlin 使用同一个 Gradle 进程。取消时只通知本次构建的客户端。
-    (cd "$repo_dir" && exec bash ./gradlew "${tasks[@]}" "${gradle_args[@]}") &
+    if [ "${#unset_env[@]}" -gt 0 ]; then
+        (cd "$repo_dir" && exec env "${unset_env[@]}" bash ./gradlew "${tasks[@]}" "${gradle_args[@]}") &
+    else
+        (cd "$repo_dir" && exec bash ./gradlew "${tasks[@]}" "${gradle_args[@]}") &
+    fi
     local client=$!
     trap 'kill -TERM "$client" 2>/dev/null || true; wait "$client" 2>/dev/null || true; exit 130' INT TERM
     wait "$client"

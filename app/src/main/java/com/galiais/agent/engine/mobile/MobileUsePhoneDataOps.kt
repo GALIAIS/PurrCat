@@ -47,18 +47,22 @@ internal object MobileUsePhoneDataOps {
     internal fun hasPermission(app: Application, perm: String): Boolean =
         ContextCompat.checkSelfPermission(app, perm) == PackageManager.PERMISSION_GRANTED
 
-    /** 校验通用 ContentProvider URI 合法性，硬拒绝凭据、密钥库、锁屏及用户黑名单包对应的 URI。 */
-    internal fun validateContentUri(rawUri: String, userBlockedPackages: List<String> = emptyList()): String {
+    /** 校验通用 ContentProvider URI 合法性，默认硬拒绝凭据、密钥库、锁屏及用户黑名单包对应的 URI；用户解除内置硬限制后仅保留用户黑名单。 */
+    internal fun validateContentUri(
+        rawUri: String,
+        userBlockedPackages: List<String> = emptyList(),
+        bypassBuiltinGuards: Boolean = false,
+    ): String {
         val clean = rawUri.trim()
         require(SAFE_CONTENT_URI_RE.matches(clean) && !clean.contains("..")) {
             "无效的 ContentProvider URI：$rawUri"
         }
         val lower = clean.lowercase()
         val authority = lower.removePrefix("content://").substringBefore('/')
-        if (MobileUseLogic.isHardDeniedPackage(authority, userBlockedPackages)) {
+        if (MobileUseLogic.isHardDeniedPackage(authority, userBlockedPackages, bypassBuiltinGuards = bypassBuiltinGuards)) {
             throw SecurityException("禁止访问受硬拒绝保护的 ContentProvider：$authority")
         }
-        if (SENSITIVE_URI_KEYWORDS.any { kw -> authority.contains(kw) || lower.contains("/$kw") }) {
+        if (!bypassBuiltinGuards && SENSITIVE_URI_KEYWORDS.any { kw -> authority.contains(kw) || lower.contains("/$kw") }) {
             throw SecurityException("安全护栏禁止通过通用 ContentProvider 访问凭据/锁屏敏感数据：$clean")
         }
         return clean
@@ -253,7 +257,7 @@ internal object MobileUsePhoneDataOps {
             "send" -> {
                 val phone = MobileUseSecurityPolicy.validateOutboundRecipient(cfg, params.optString("phone"), "发送短信")
                 val body = MobileUseSecurityPolicy.smsBody(params)
-                rateLimiter.checkAndRecord("sms_send", label = "发送短信")
+                if (!cfg.bypassBuiltinGuards) rateLimiter.checkAndRecord("sms_send", label = "发送短信")
                 val granted = ensurePermissionOrAutoGrant(app, cfg, backend, Manifest.permission.SEND_SMS, privilegedExec)
                 if (!granted) {
                     if (params.optBoolean("draftFallback", false)) {
@@ -612,8 +616,7 @@ internal object MobileUsePhoneDataOps {
             }
             "call" -> {
                 val phone = MobileUseSecurityPolicy.validateOutboundRecipient(cfg, params.optString("phone"), "直接拨打电话")
-                guard.requireMainScreen()
-                rateLimiter.checkAndRecord("phone_call", label = "直接拨打电话")
+                if (!cfg.bypassBuiltinGuards) rateLimiter.checkAndRecord("phone_call", label = "直接拨打电话")
                 if (hasPriv) {
                     val res = privilegedExec("am start -W --user 0 -a android.intent.action.CALL -d ${shQuote("tel:$phone")}", 15)
                     if (res != null && res.exitCode == 0 && !res.stdout.contains("Error:")) {
@@ -630,7 +633,7 @@ internal object MobileUsePhoneDataOps {
                     throw IllegalStateException("缺少直接拨号权限（CALL_PHONE），请在「设置 → 手机操控」授予")
                 }
                 val intent = Intent(Intent.ACTION_CALL, Uri.parse("tel:${Uri.encode(phone)}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                withContext(Dispatchers.Main) { guard.requireMainScreen(); app.startActivity(intent) }
+                withContext(Dispatchers.Main) { guard.checkActive(); app.startActivity(intent) }
                 JSONObject().put("ok", true).put("operation", "call").put("method", "android_call").put("phone", phone)
             }
             "answer", "end_call" -> {
@@ -986,7 +989,7 @@ internal object MobileUsePhoneDataOps {
         privilegedExec: suspend (String, Int) -> RootFsDaemon.ExecOutput?,
     ): JSONObject {
         if (!hasPriv) throw IllegalStateException("通用 ContentProvider 操作需要 Root 或 Shizuku 驱动")
-        val uri = validateContentUri(params.optString("uri"), cfg.blockedPackages)
+        val uri = validateContentUri(params.optString("uri"), cfg.blockedPackages, bypassBuiltinGuards = cfg.bypassBuiltinGuards)
         val sub = op.removePrefix("content_")
         val sb = StringBuilder("content ").append(sub).append(" --uri ").append(shQuote(uri))
         val proj = params.optString("projection").trim()

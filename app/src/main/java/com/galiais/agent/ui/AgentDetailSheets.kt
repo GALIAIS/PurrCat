@@ -77,7 +77,7 @@ fun UniversalAgentDetailScreen(
     snackbar: SnackbarHostState,
     onBack: () -> Unit,
     onOpenProviders: () -> Unit,
-    onOpenExtensions: () -> Unit = {},
+    onOpenExtensions: (() -> Unit)? = null,
 ) {
     val runtime by app.runtime.snapshot.collectAsState()
     val settings by app.settings.state.collectAsState()
@@ -333,7 +333,7 @@ fun UniversalAgentDetailScreen(
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text("Pi 多服务商与协议特性", style = SolTheme.typography.titleSmall, color = G.ink)
                         Text(
-                            "Pi 通过 JSONL RPC 使用本地网关和自定义服务商，支持引导、排队、上下文压缩和推理强度设置。扩展目录为 ~/.pi/agent。",
+                            "基于本地网关与自定义服务商，支持引导、排队、压缩与推理强度；扩展目录 ~/.pi/agent",
                             style = SolTheme.typography.bodySmall,
                             color = G.inkMuted,
                         )
@@ -841,7 +841,9 @@ fun UniversalAgentDetailScreen(
                                 }
                             }) else null)
                             CompactActionButton(text = "刷新", tonal = true, onClick = { refreshTick++ })
-                            CompactActionButton(text = "资源库", onClick = onOpenExtensions)
+                            if (onOpenExtensions != null) {
+                                CompactActionButton(text = "资源库", onClick = onOpenExtensions)
+                            }
                         }
                         if (agyPlugins.isEmpty()) {
                             Text("暂无已安装插件，资源库的 MCP 与技能会自动同步。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
@@ -993,7 +995,6 @@ fun UniversalAgentDetailScreen(
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text("可用模型 · ${agyModels.size}", style = SolTheme.typography.labelMedium, color = G.success, modifier = Modifier.weight(1f))
                             CompactActionButton(text = "刷新", tonal = true, onClick = { refreshTick++ })
-                            CompactActionButton(text = "资源库", onClick = onOpenExtensions)
                         }
                         Spacer(Modifier.height(6.dp))
                         Box {

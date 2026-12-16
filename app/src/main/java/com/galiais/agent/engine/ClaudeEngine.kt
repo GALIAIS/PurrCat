@@ -27,6 +27,10 @@ class ClaudeEngine(
     private val modelCatalogs = mutableMapOf<String?, List<ModelOption>>()
     /** 每个会话当前流式输出的 API 消息 id，用于把 stream_event 与最终 assistant 消息对齐。 */
     private val streaming = mutableMapOf<String, String>()
+    /** 追踪运行中引导时乐观插入的用户消息 ID（等待服务端 live `user` 回显时重定位到真实消费位置）。 */
+    private val pendingSteerUserIds = mutableMapOf<String, LinkedHashSet<String>>()
+    /** 记录发起引导时已在进行中的旧 `api_message_id -> steerUserMsgId` 边界，确保该旧消息后续分块严格插在引导消息之前。 */
+    private val preSteerMessageBoundaries = mutableMapOf<String, MutableMap<String, String>>()
     private val pendingSubmits = mutableMapOf<ConversationKey, PendingSubmit>()
     private val turnWaiters = mutableMapOf<String, CompletableDeferred<String>>()
     private val dialogRequests = mutableSetOf<String>()
@@ -134,6 +138,7 @@ class ClaudeEngine(
     }
 
     private fun refreshTitle(key: ConversationKey) {
+        if (repo.state(key)?.desktop != null) return
         val previous = repo.state(key)?.summary ?: return
         repo.scope.launch {
             try {
@@ -149,6 +154,16 @@ class ClaudeEngine(
 
     private suspend fun listSessions(includeArchived: Boolean): List<ConversationSummary> {
         val summaries = linkedMapOf<ConversationKey, ConversationSummary>()
+        if (kind == EngineKind.CLAUDE) {
+            for ((key, target) in settings.desktopClaudeSessions()) {
+                summaries[key] = repo.state(key)?.summary ?: ConversationSummary(
+                    key, target.name, "", target.cwd, target.updatedAt,
+                )
+            }
+            if (!repo.hub.isInstalled(kind.id) && repo.runtime.snapshot.value.engineInfo?.optJSONObject(kind.id) == null) {
+                return summaries.values.toList()
+            }
+        }
         val busyIds = mutableSetOf<String>()
         var offset = 0
         while (true) {
@@ -203,6 +218,13 @@ class ClaudeEngine(
 
     override suspend fun load(key: ConversationKey) {
         val before = repo.state(key)
+        if (before?.desktop != null) {
+            // 远端没有手机上的 transcript，保留已预载的消息快照。
+            val active = repo.desktops.state.value.activeEndpointFor(kind.id)
+            if (before.desktop.matches(active) && active?.kind == RemoteEndpointKind.CLAUDE_CCR) ensureOpen(key)
+            repo.update(key) { it.copy(loaded = true, historyCursor = null) }
+            return
+        }
         refreshTitle(key)
         val history = readHistoryPage(key, null)
         val savedProvider = settings.claudeSessionProvider(key.id)
@@ -544,7 +566,7 @@ class ClaudeEngine(
                 ?: provider.models.firstOrNull()
                 ?: error("请先为服务商「${provider.name}」添加或填写模型")
             return jsonOf(
-                "cwd" to normCwd, "trustProject" to true,
+                "cwd" to normCwd, "trustProject" to true, "forceLocal" to true,
                 "apiKey" to token,
                 "baseUrl" to "http://127.0.0.1:$port/anthropic/${provider.id}",
                 "customProvider" to true,
@@ -567,7 +589,7 @@ class ClaudeEngine(
             )
         }
         val officialModel = model?.takeIf { it.isNotBlank() }
-        return jsonOf("cwd" to normCwd, "trustProject" to true, "apiKey" to settings.claudeApiKey(),
+        return jsonOf("cwd" to normCwd, "trustProject" to true, "forceLocal" to true, "apiKey" to settings.claudeApiKey(),
             "oauthToken" to settings.claudeOauthToken(),
             "baseUrl" to state.claudeBaseUrl, "model" to officialModel, "effort" to effort,
             "permissionMode" to resolvedMode, "thinkingDisplay" to thinkingDisplay, "fastMode" to fastMode,
@@ -639,6 +661,10 @@ class ClaudeEngine(
 
     internal suspend fun resumeOptions(key: ConversationKey, forTerminal: Boolean = false): JSONObject {
         val state = repo.state(key) ?: error("会话不存在")
+        state.desktop?.let { target ->
+            check(!forTerminal) { "请在电脑上打开此会话的终端" }
+            return desktopOptions(target).put(if (key.id in newSessions) "sessionId" else "resume", key.id)
+        }
         val cwd = state.summary.cwd ?: error("会话缺少工作目录，无法恢复")
         val providerId = settings.claudeSessionProvider(key.id)
         if (providerId != null) repo.syncProvidersNow()
@@ -658,17 +684,32 @@ class ClaudeEngine(
     }
 
     private suspend fun ensureOpen(key: ConversationKey, submission: PendingSubmit? = null) {
+        val desktop = repo.state(key)?.desktop
+        if (desktop != null) {
+            check(desktop.matches(repo.desktops.state.value.activeEndpointFor(kind.id))) { "请先重新连接 ${desktop.name}" }
+        }
         if (key.id in connected) return
         val opts = resumeOptions(key)
         submission?.checkPreparing()
         val providerId = settings.claudeSessionProvider(key.id)
-        repo.envSsh.syncBeforeLaunch()
-        val delegation = settings.state.value.delegationEnabled && repo.state(key)?.summary?.parent == null
+        if (desktop == null) repo.envSsh.syncBeforeLaunch()
+        val delegation = desktop == null && settings.state.value.delegationEnabled && repo.state(key)?.summary?.parent == null
         submission?.checkPreparing()
         val opened = call("session/open", opts.put("allowDelegation", delegation))
+        checkDesktopOpen(opened, desktop)
         connected += key.id
         repo.update(key) { it.copy(providerId = providerId) }
         applyInitMetadata(key, opened.optJSONObject("initialization"))
+    }
+
+    private fun desktopOptions(target: DesktopTarget) = jsonOf(
+        "remoteEndpointId" to target.id, "remoteUpdatedAt" to target.updatedAt, "cwd" to target.cwd,
+        "trustProject" to true, "allowDelegation" to false, "permissionMode" to "default",
+    )
+
+    private fun checkDesktopOpen(opened: JSONObject, target: DesktopTarget?) {
+        check(if (target == null) !opened.optBoolean("remote")
+            else opened.optBoolean("remote") && opened.str("endpointId") == target.id) { "Claude Code 未连接到所选目标" }
     }
 
     override suspend fun create(cwd: String, options: CreateOptions): ConversationKey {
@@ -704,11 +745,12 @@ class ClaudeEngine(
                 "当前模型不支持所选推理强度"
             }
         }
-        val opts = sessionOptions(cwd, providerId, model, effort, permissionMode,
+        val opts = options.desktop?.let(::desktopOptions) ?: sessionOptions(cwd, providerId, model, effort, permissionMode,
             reasoningSummary, fastMode, webSearch).put("allowDelegation", options.allowDelegation)
         if (providerId != null) repo.syncProvidersNow()
-        repo.envSsh.syncBeforeLaunch()
+        if (options.desktop == null) repo.envSsh.syncBeforeLaunch()
         val opened = call("session/open", opts)
+        checkDesktopOpen(opened, options.desktop)
         val key = key(opened.getString("sessionId"))
         connected += key.id
         newSessions += key.id
@@ -716,7 +758,8 @@ class ClaudeEngine(
         settings.setClaudeSessionProvider(key.id, providerId)
         repo.update(key) {
             it.copy(
-                summary = ConversationSummary(key, "新会话", "", opened.str("cwd") ?: cwd, System.currentTimeMillis(), parent = options.parent, parentKind = options.parentKind),
+                desktop = options.desktop,
+                summary = ConversationSummary(key, options.desktop?.name ?: "新会话", "", opened.str("cwd") ?: cwd, System.currentTimeMillis(), parent = options.parent, parentKind = options.parentKind),
                 loaded = true,
                 providerId = providerId,
                 model = opts.str("model") ?: it.model,
@@ -876,19 +919,36 @@ class ClaudeEngine(
             }
             if (text.isNotBlank()) put(jsonOf("type" to "text", "text" to text))
         }
+        val activePreSteerMsgId = streaming[key.id]?.takeIf { it.isNotBlank() }
         val alreadyInserted = repo.findItem(key, clientId) != null
         val outgoing = if (alreadyInserted) null else repo.retainSentImages(key, clientId, text, attachments)
+        pendingSteerUserIds.getOrPut(key.id) { LinkedHashSet() }.add(clientId)
+        if (activePreSteerMsgId != null) {
+            preSteerMessageBoundaries.getOrPut(key.id) { mutableMapOf() }.putIfAbsent(activePreSteerMsgId, clientId)
+        }
         if (outgoing != null) repo.upsertItem(key, outgoing)
         try {
             val started = call("turn/steer", jsonOf("sessionId" to key.id, "clientMessageId" to clientId, "content" to content))
             val messageId = started.str("messageId") ?: clientId
-            if (messageId != clientId) repo.mutateItem(key, clientId, { null }) {
-                if (it is TimelineItem.UserMessage) it.copy(id = messageId) else it
+            if (messageId != clientId) {
+                pendingSteerUserIds[key.id]?.let { pending ->
+                    if (pending.remove(clientId)) pending.add(messageId)
+                }
+                preSteerMessageBoundaries[key.id]?.let { boundaries ->
+                    for ((msgKey, targetUserId) in boundaries.entries.toList()) {
+                        if (targetUserId == clientId) boundaries[msgKey] = messageId
+                    }
+                }
+                repo.mutateItem(key, clientId, { null }) {
+                    if (it is TimelineItem.UserMessage) it.copy(id = messageId) else it
+                }
             }
         } catch (unknown: SubmitResultUnknown) {
             repo.reconcileSubmission(key, clientId)
             throw unknown
         } catch (error: Throwable) {
+            pendingSteerUserIds[key.id]?.remove(clientId)
+            preSteerMessageBoundaries[key.id]?.entries?.removeAll { it.value == clientId }
             if (outgoing != null) {
                 repo.update(key) { st -> st.copy(items = st.items.filterNot { it.id == clientId }) }
             }
@@ -1072,7 +1132,7 @@ class ClaudeEngine(
         cancelNetworkRetry(key.id)
         runCatching { call("session/close", jsonOf("sessionId" to key.id)) }
         connected -= key.id
-        if (key.id !in brandNewLocalSessions) {
+        if (key.id !in brandNewLocalSessions && repo.state(key)?.desktop == null) {
             call("session/delete", jsonOf("sessionId" to key.id, "cwd" to repo.state(key)?.summary?.cwd))
         }
         newSessions -= key.id
@@ -2501,6 +2561,8 @@ class ClaudeEngine(
             }
             "conversation_reset" -> {
                 streaming.remove(key.id)
+                pendingSteerUserIds.remove(key.id)
+                preSteerMessageBoundaries.remove(key.id)
                 uncommittedStreamMsgIds.remove(key.id)
                 streamToolIdsByBlock.remove(key.id)
                 blockIdTrackers.remove(key.id)
@@ -2610,6 +2672,7 @@ class ClaudeEngine(
                     return
                 }
                 val tracker = blockIdTrackers.getOrPut(key.id) { ClaudeBlockIdTracker() }
+                val preSteerBoundaryId = if (live) preSteerMessageBoundaries[key.id]?.get(messageId) else null
                 body.arr("content").objects().forEachIndexed { index, block ->
                     val blockType = block.optString("type")
                     val id = when (blockType) {
@@ -2620,7 +2683,7 @@ class ClaudeEngine(
                         "text" -> {
                             val txt = block.optString("text")
                             if (!isSyntheticInterruptMarkerText(txt)) {
-                                repo.upsertItem(key, TimelineItem.AgentMessage(id, txt, aborted = isAborted))
+                                repo.upsertItem(key, TimelineItem.AgentMessage(id, txt, aborted = isAborted), beforeItemId = preSteerBoundaryId)
                                 if (live) recordClaudeUuidItem(key.id, msgUuid, id)
                             }
                         }
@@ -2633,7 +2696,7 @@ class ClaudeEngine(
                                 streaming = false,
                                 startedAtMs = prev?.startedAtMs,
                                 completedAtMs = prev?.completedAtMs ?: if (live) now else null,
-                            ))
+                            ), beforeItemId = preSteerBoundaryId)
                             if (live) recordClaudeUuidItem(key.id, msgUuid, id)
                         }
                         "tool_use" -> {
@@ -2716,7 +2779,7 @@ class ClaudeEngine(
                                         else st.copy(claudeBackgroundedToolIds = st.claudeBackgroundedToolIds + toolUseId)
                                     }
                                 }
-                                repo.upsertItem(key, toolItem(block, live).preserveToolDetails(repo.findItem(key, toolUseId), preserveStatus = true))
+                                repo.upsertItem(key, toolItem(block, live).preserveToolDetails(repo.findItem(key, toolUseId), preserveStatus = true), beforeItemId = preSteerBoundaryId)
                                 if (live && toolUseId.isNotBlank()) recordClaudeUuidItem(key.id, msgUuid, toolUseId)
                             }
                         }
@@ -2738,7 +2801,32 @@ class ClaudeEngine(
                 }
                 claudeUserMessage(message)?.takeUnless { isSyntheticNonUserTimelineMessage(it.text) }
                     ?.let { u ->
-                        repo.upsertItem(key, u)
+                        val pending = if (live) pendingSteerUserIds[key.id] else null
+                        val matchedPendingId = if (!pending.isNullOrEmpty()) {
+                            when {
+                                u.id in pending -> u.id
+                                else -> repo.state(key)?.items
+                                    ?.filterIsInstance<TimelineItem.UserMessage>()
+                                    ?.firstOrNull { candidate ->
+                                        candidate.id in pending &&
+                                            candidate.text.trim() == u.text.trim() &&
+                                            candidate.imageCount == u.imageCount
+                                    }?.id
+                            }
+                        } else null
+                        if (matchedPendingId != null && pending != null) {
+                            pending.remove(matchedPendingId)
+                            val remaining = pending.toSet()
+                            if (pending.isEmpty()) pendingSteerUserIds.remove(key.id)
+                            repo.relocatePendingUserMessageToTail(
+                                key = key,
+                                matchIds = setOf(matchedPendingId, u.id),
+                                confirmed = u,
+                                otherPendingIds = remaining,
+                            )
+                        } else {
+                            repo.upsertItem(key, u)
+                        }
                         if (live) recordClaudeUuidItem(key.id, message.str("uuid"), u.id)
                     }
                 val blocks = (content as? JSONArray)?.objects() ?: return
@@ -2947,6 +3035,8 @@ class ClaudeEngine(
                     userInterruptedSessions.remove(key.id)
                     turnSawUserInterruptMarker.remove(key.id)
                     streaming.remove(key.id)
+                    pendingSteerUserIds.remove(key.id)
+                    preSteerMessageBoundaries.remove(key.id)
                     uncommittedStreamMsgIds.remove(key.id)
                     streamToolIdsByBlock.remove(key.id)
                     streamToolPreviews.remove(key.id)
@@ -3161,6 +3251,7 @@ class ClaudeEngine(
             }
             "content_block_start" -> {
                 val messageId = streaming[key.id] ?: outerApiMsgId ?: return
+                val preSteerBoundaryId = preSteerMessageBoundaries[key.id]?.get(messageId)
                 val block = event.optJSONObject("content_block") ?: return
                 val blockType = block.optString("type")
                 val idx = event.optInt("index")
@@ -3174,11 +3265,11 @@ class ClaudeEngine(
                     msgLastTokenAt[key.id] = now
                     val initialThinking = block.optString("thinking")
                     if (initialThinking.isNotEmpty()) {
-                        repo.appendStreamingDelta(key, id, initialThinking, "reasoning") {
+                        repo.appendStreamingDelta(key, id, initialThinking, "reasoning", beforeItemId = preSteerBoundaryId) {
                             TimelineItem.Reasoning(id, "", true, startedAtMs = now)
                         }
                     } else if (repo.findItem(key, id) == null) {
-                        repo.upsertItem(key, TimelineItem.Reasoning(id, "", true, startedAtMs = now))
+                        repo.upsertItem(key, TimelineItem.Reasoning(id, "", true, startedAtMs = now), beforeItemId = preSteerBoundaryId)
                     }
                 } else if (blockType == "tool_use") {
                     repo.finishStreamingItems(key, now) { it is TimelineItem.Reasoning || it is TimelineItem.AgentMessage }
@@ -3195,7 +3286,7 @@ class ClaudeEngine(
                         tracker.recordToolBlock(messageId, idx, toolUseId)
                         streamToolPreviews.getOrPut(key.id) { mutableMapOf() }["$messageId:$idx"] =
                             StreamToolPreviewState(toolUseId = toolUseId, toolName = tName)
-                        repo.upsertItem(key, toolItem(block, live = true))
+                        repo.upsertItem(key, toolItem(block, live = true), beforeItemId = preSteerBoundaryId)
                     }
                 } else if (blockType == "text") {
                     tracker.allocateStreamBlock(messageId, idx, "text")
@@ -3268,6 +3359,7 @@ class ClaudeEngine(
             }
             "content_block_delta" -> {
                 val messageId = streaming[key.id] ?: return
+                val preSteerBoundaryId = preSteerMessageBoundaries[key.id]?.get(messageId)
                 val idx = event.optInt("index")
                 val delta = event.optJSONObject("delta") ?: return
                 clearTransientNetworkFocusIfPresent(repo, key)
@@ -3285,7 +3377,9 @@ class ClaudeEngine(
                                 st.copy(items = st.items.map { if (it is TimelineItem.Reasoning && it.streaming) it.copy(streaming = false, completedAtMs = it.completedAtMs ?: now) else it })
                             }
                         }
-                        repo.appendStreamingDelta(key, id, chunk, "agent") { TimelineItem.AgentMessage(id, "", true) }
+                        repo.appendStreamingDelta(key, id, chunk, "agent", beforeItemId = preSteerBoundaryId) {
+                            TimelineItem.AgentMessage(id, "", true)
+                        }
                     }
                     "thinking_delta" -> {
                         val chunk = delta.optString("thinking")
@@ -3294,7 +3388,9 @@ class ClaudeEngine(
                         val now = System.currentTimeMillis()
                         msgFirstTokenAt.putIfAbsent(key.id, now)
                         msgLastTokenAt[key.id] = now
-                        repo.appendStreamingDelta(key, id, chunk, "reasoning") { TimelineItem.Reasoning(id, "", true, startedAtMs = now) }
+                        repo.appendStreamingDelta(key, id, chunk, "reasoning", beforeItemId = preSteerBoundaryId) {
+                            TimelineItem.Reasoning(id, "", true, startedAtMs = now)
+                        }
                     }
                     "input_json_delta" -> {
                         val partial = delta.optString("partial_json")
@@ -3515,6 +3611,8 @@ class ClaudeEngine(
             "claude/sessionClosed", "claude/sessionError" -> sessionKey?.let { key ->
                 connected -= key.id
                 streaming.remove(key.id)
+                pendingSteerUserIds.remove(key.id)
+                preSteerMessageBoundaries.remove(key.id)
                 repo.finishStreamingItems(key)
                 // 若正在等待网络重连任务，仅标记会话需重新打开，不提前终止轮次或弹断开错误。
                 if (networkRetryJobs.containsKey(key.id)) return
@@ -3664,7 +3762,7 @@ class ClaudeEngine(
             newSessions.clear()
             brandNewLocalSessions.clear()
         }
-        connected.clear(); modelCatalogs.clear(); streaming.clear(); dialogRequests.clear(); commandStartedAt.clear(); sessionCumulativeTokens.clear()
+        connected.clear(); modelCatalogs.clear(); streaming.clear(); pendingSteerUserIds.clear(); preSteerMessageBoundaries.clear(); dialogRequests.clear(); commandStartedAt.clear(); sessionCumulativeTokens.clear()
         msgStartedAt.clear(); msgFirstTokenAt.clear(); msgLastTokenAt.clear(); msgTimingById.clear(); turnBilledMsgIds.clear()
         turnTtftSum.clear(); turnTtftCount.clear(); turnGenMsSum.clear()
         claudeTasks.clear(); latestPlanFile.clear(); committedAssistantMsgIds.clear()

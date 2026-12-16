@@ -85,8 +85,12 @@ class MobileUseAndParityTest {
         assertFalse(shell.toJson().getBoolean("root"))
         assertTrue(shizuku.copy(shizukuUid = 0).hostShell.toJson().getBoolean("root"))
         assertTrue(shizuku.copy(shizukuUid = -1).hostShell.toJson().isNull("root"))
+        val bgAllowed = base.copy(foreground = false, displaySupported = true)
+        assertTrue(bgAllowed.hostShell.ready)
+        assertEquals(0, bgAllowed.hostShell.requireReady().uid)
+        root.verifyCurrent(bgAllowed.hostShell)
         for (blocked in listOf(base.copy(allowHostShell = false), base.copy(emergencyStopped = true),
-            base.copy(enabled = false), base.copy(foreground = false, displaySupported = true),
+            base.copy(enabled = false),
             base.copy(rootAvailable = false), shizuku.copy(shizukuGranted = false), shizuku.copy(shizukuAlive = false))) {
             assertFalse(blocked.hostShell.ready)
             assertTrue(blocked.hostShell.reason.orEmpty().isNotBlank())
@@ -859,8 +863,166 @@ class MobileUseAndParityTest {
         val engineSrc = java.io.File(repo, "app/src/main/java/com/galiais/agent/engine/mobile/MobileUseEngine.kt").readText()
         val probePos = engineSrc.indexOf("ensurePrivilegedChannelProbed(liveConfig, waitForShizukuOnColdStart = true)")
         val hostReqPos = engineSrc.indexOf("computeStatus().hostShell.requireReady()")
+        assertTrue(
+            "独立副屏模式下 host 系统命令必须归入非屏幕域，避免在 allowForeground=false 时被屏幕守卫拦截",
+            engineSrc.contains("""val isNonScreenDomain = act in setOf("host","""),
+        )
         assertTrue("host 动作执行前必须先探测 Root/Shizuku，防止冷启动首次轮询误报未授权", probePos in 1 until hostReqPos)
         val appSrc = java.io.File(repo, "app/src/main/java/com/galiais/agent/GaliaisApplication.kt").readText()
         assertTrue("Root 模式冷启动须预触发 runtime.probeRoot()", appSrc.contains("runtime.probeRoot()"))
+    }
+
+    @Test
+    fun bypassBuiltinGuardsUnlocksBuiltinRestrictionsWhilePreservingUserBlacklistAndEmergencyStop() {
+        val raw = MobileUseConfig(
+            enabled = true,
+            allowForeground = false,
+            allowHostShell = true,
+            allowAutoLaunch = true,
+            safetyMode = MOBILE_SAFETY_UNRESTRICTED,
+            bypassBuiltinGuards = true,
+            blockedPackages = listOf("com.user.custom.blocked"),
+        )
+        val roundtrip = MobileUseConfig.fromJson(raw.toJson().toString())
+        assertTrue(roundtrip.bypassBuiltinGuards)
+        assertEquals(listOf("com.user.custom.blocked"), roundtrip.blockedPackages)
+
+        // 1. 默认开启内置硬限制；开启 bypassBuiltinGuards 后内置 1Password/锁屏与宿主命令黑名单放行，但用户自定义黑名单仍拦截
+        assertTrue(MobileUseLogic.isHardDeniedPackage("com.x8bit.bitwarden"))
+        assertFalse(MobileUseLogic.isHardDeniedPackage("com.x8bit.bitwarden", roundtrip.blockedPackages, bypassBuiltinGuards = true))
+        assertTrue(MobileUseLogic.isHardDeniedPackage("com.user.custom.blocked", roundtrip.blockedPackages, bypassBuiltinGuards = true))
+
+        assertTrue(runCatching { MobileUseLogic.hostCommand(JSONObject().put("command", "reboot recovery")) }.isFailure)
+        assertEquals("reboot recovery", MobileUseLogic.hostCommand(JSONObject().put("command", "reboot recovery"), bypassBuiltinGuards = true))
+
+        // 2. 未知前台、敏感窗口、ContentProvider 敏感关键词在 bypassBuiltinGuards=true 时放行，用户黑名单仍受保护
+        assertEquals(
+            com.galiais.agent.engine.mobile.SensitiveReadDecision.ALLOW,
+            com.galiais.agent.engine.mobile.MobileUseSecurityPolicy.evaluateSensitiveRead(
+                foregroundPackage = "",
+                safetyMode = com.galiais.agent.engine.mobile.MOBILE_SAFETY_BALANCED,
+                bypassBuiltinGuards = true,
+            ),
+        )
+        assertTrue(
+            com.galiais.agent.engine.mobile.MobileUseSecurityPolicy.isUiWindowPackageAuthorized(
+                packageName = "com.x8bit.bitwarden",
+                safetyMode = MOBILE_SAFETY_STRICT,
+                userBlockedPackages = roundtrip.blockedPackages,
+                bypassBuiltinGuards = true,
+            ),
+        )
+        assertFalse(
+            com.galiais.agent.engine.mobile.MobileUseSecurityPolicy.isUiWindowPackageAuthorized(
+                packageName = "com.user.custom.blocked",
+                safetyMode = MOBILE_SAFETY_UNRESTRICTED,
+                userBlockedPackages = roundtrip.blockedPackages,
+                bypassBuiltinGuards = true,
+            ),
+        )
+        assertEquals(
+            "content://com.android.settings/locksettings",
+            com.galiais.agent.engine.mobile.MobileUsePhoneDataOps.validateContentUri(
+                "content://com.android.settings/locksettings",
+                roundtrip.blockedPackages,
+                bypassBuiltinGuards = true,
+            ),
+        )
+        assertTrue(runCatching {
+            com.galiais.agent.engine.mobile.MobileUsePhoneDataOps.validateContentUri(
+                "content://com.user.custom.blocked/items",
+                roundtrip.blockedPackages,
+                bypassBuiltinGuards = true,
+            )
+        }.isFailure)
+
+        // 3. 解除内置硬限制后支持更高批量步数上限，且 MobileOperationGuard 在副屏下不再强拦主屏校验（急停仍生效）
+        val twentySteps = org.json.JSONArray().apply { repeat(20) { put(JSONObject().put("action", "key")) } }
+        assertEquals(20, com.galiais.agent.engine.mobile.MobileUseSecurityPolicy.validateBatchSteps(twentySteps, maxSteps = 60).size)
+        var active = true
+        val guard = MobileOperationGuard(roundtrip) { check(active) }
+        guard.requireMainScreen()
+        active = false
+        assertTrue(runCatching { guard.requireMainScreen() }.isFailure)
+    }
+
+    @Test
+    fun privilegeStabilityHardeningAndErrorDiagnosticsContractsHold() = kotlinx.coroutines.runBlocking {
+        // 1. executeHost 在非零退出且 stdout 为空时必须填充明确 error（防插件误报「手机桥接通道未就绪」）
+        val rootStatus = MobileUseStatus(
+            foreground = false,
+            displaySupported = true,
+            allowHostShell = true,
+            rootAvailable = true,
+            activeBackend = MobileBackendKind.ROOT,
+        )
+        val timeoutRes = com.galiais.agent.engine.mobile.MobileUseExtraOps.executeHost(
+            rootStatus.hostShell,
+            JSONObject("""{"operation":"shell","command":"sleep 99"}"""),
+        ) { _, _ -> com.galiais.agent.engine.fs.RootFsDaemon.ExecOutput(124, "") }
+        assertFalse(timeoutRes.getBoolean("ok"))
+        assertEquals(124, timeoutRes.getInt("exitCode"))
+        assertTrue(timeoutRes.getString("error").contains("超时"))
+
+        val silentFailRes = com.galiais.agent.engine.mobile.MobileUseExtraOps.executeHost(
+            rootStatus.hostShell,
+            JSONObject("""{"operation":"shell","command":"false"}"""),
+        ) { _, _ -> com.galiais.agent.engine.fs.RootFsDaemon.ExecOutput(1, "") }
+        assertFalse(silentFailRes.getBoolean("ok"))
+        assertTrue(silentFailRes.getString("error").contains("退出码 1"))
+
+        val okRes = com.galiais.agent.engine.mobile.MobileUseExtraOps.executeHost(
+            rootStatus.hostShell,
+            JSONObject("""{"operation":"shell","command":"id"}"""),
+        ) { _, _ -> com.galiais.agent.engine.fs.RootFsDaemon.ExecOutput(0, "uid=0(root)") }
+        assertTrue(okRes.getBoolean("ok"))
+        assertFalse(okRes.has("error"))
+
+        // 2. 通知使用权在「系统已开启但尚未绑定」时必须区分 rebinding 状态，不误报「尚未开启」
+        val notifRebinding = MobileUseStatus(
+            enabled = true,
+            allowNotifications = true,
+            notificationListenerEnabled = true,
+            notificationListenerConnected = false,
+        ).capabilitiesJson().getJSONObject("notifications")
+        assertFalse(notifRebinding.getBoolean("ready"))
+        assertEquals("rebinding", notifRebinding.getString("mode"))
+        assertTrue(notifRebinding.getString("reason").contains("重新绑定"))
+
+        // 3. Manifest、Root 常驻可中断执行、冷启动反向 RPC 订阅门控、Binder 存活检测与悬浮护栏防竞态回归校验
+        val cwd = java.io.File(System.getProperty("user.dir") ?: ".")
+        val repo = if (java.io.File(cwd, "app/src/main/AndroidManifest.xml").isFile) cwd else cwd.parentFile ?: cwd
+        val manifest = java.io.File(repo, "app/src/main/AndroidManifest.xml").readText()
+        val a11yBlock = manifest.substringAfter("GaliaisAccessibilityService").substringBefore("</service>")
+        val notifBlock = manifest.substringAfter("GaliaisNotificationListenerService").substringBefore("</service>")
+        assertTrue("无障碍服务必须 android:exported=\"true\"（受 BIND_ACCESSIBILITY_SERVICE 保护）",
+            a11yBlock.contains("""android:exported="true"""") && a11yBlock.contains("BIND_ACCESSIBILITY_SERVICE"))
+        assertTrue("通知监听服务必须 android:exported=\"true\"（受 BIND_NOTIFICATION_LISTENER_SERVICE 保护）",
+            notifBlock.contains("""android:exported="true"""") && notifBlock.contains("BIND_NOTIFICATION_LISTENER_SERVICE"))
+
+        val rootFsSrc = java.io.File(repo, "app/src/main/java/com/galiais/agent/engine/fs/RootFsDaemon.kt").readText()
+        assertTrue(rootFsSrc.contains("HANDSHAKE_TIMEOUT_MS"))
+        assertTrue(rootFsSrc.contains("handle: CommandHandle? = null"))
+
+        val engineSrc = java.io.File(repo, "app/src/main/java/com/galiais/agent/engine/mobile/MobileUseEngine.kt").readText()
+        assertTrue(engineSrc.contains("ACCESS_RESTRICTED_SETTINGS allow"))
+        assertTrue(engineSrc.contains("GaliaisNotificationListenerService.requestRebindIfEnabled"))
+        assertTrue(engineSrc.contains("shizuku.status.collect"))
+        assertTrue(engineSrc.contains("GaliaisAccessibilityService.connected.collect"))
+        assertTrue(engineSrc.contains("GaliaisNotificationListenerService.connected.collect"))
+        assertTrue(engineSrc.contains("verifyScreenTarget = false"))
+
+        val runtimeClientSrc = java.io.File(repo, "app/src/main/java/com/galiais/agent/engine/RuntimeClient.kt").readText()
+        assertTrue(runtimeClientSrc.contains("primaryHubControlReady.first { it }"))
+        assertTrue(runtimeClientSrc.contains("suspend fun awaitRootProbe"))
+
+        val universalSrc = java.io.File(repo, "app/src/main/java/com/galiais/agent/engine/UniversalAgentEngine.kt").readText()
+        assertTrue(universalSrc.contains("runtime.markPrimaryHubControlSubscribed()"))
+
+        val daemonSrc = java.io.File(repo, "app/src/main/java/com/galiais/agent/engine/mobile/MobileControlDaemon.kt").readText()
+        assertTrue(daemonSrc.contains("isSocketHealthyLocked"))
+
+        val overlaySrc = java.io.File(repo, "app/src/main/java/com/galiais/agent/engine/mobile/MobileUseOverlay.kt").readText()
+        assertTrue(overlaySrc.contains("uiGeneration"))
     }
 }

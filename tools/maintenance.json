@@ -78,7 +78,7 @@
       "jvm": [
         "ActivityStatusTest", "AsyncUserQuestionsTest", "ChatAgentsDrawerModelTest", "ChatComposerAndDraftTest",
         "ChatEntryPerfTest", "ChatFileLinksTest", "ChatInteractionSuiteTest", "ChatReadingLayoutTest",
-        "CodexCollaborationTest", "CodexGoalTest", "ConversationImagesTest", "ConversationListFilterTest",
+        "CodexCollaborationTest", "CodexGoalTest", "CodexImageAndComposerUxTest", "ConversationImagesTest", "ConversationListFilterTest",
         "ConversationRevertRetryEditTest", "DelegationConfigurationTest", "DelegationCoordinatorTest",
         "DelegationLaunchGuardsTest", "EffortLabelAndTimelineListTest", "ExecutionPlanLifecycleTest",
         "MessageImageGalleryMathTest", "PlanProgressTest", "StreamingLifecycleTest", "StreamingOutputTest",
@@ -125,7 +125,7 @@
         "MainActivity.kt", "app/src/catalogBenchmark/*"
       ],
       "jvm": [
-        "BackdropFilesTest", "ChoiceGridTest", "DynamicIslandTest", "PerfAndFlickerTest",
+        "BackdropFilesTest", "ChoiceGridTest", "DynamicIslandTest", "PerfAndFlickerTest", "SettingsAndProviderUiTest",
         "RetryPauseRecallAndThemeTest", "SolAtomicComponentsTest", "SolComponentContractTest",
         "SolDesignSystemTest", "SolDesignV3Test", "ThemeContrastAndDesignTest", "ThemeInlineStyleTest",
         "UiTransitionAndTabStabilityTest", "YarnGlyphTest", "YarnThemeTest", "AuditBatch2M3IslandTest"
@@ -183,7 +183,7 @@
         "runtime/*mobile*", "runtime/*ctl*", "tools/test-native-ctl.mjs", "runtime/*ui-tree*",
         "runtime/galiais-cli.mjs", "runtime/plugin-kernel.mjs", "runtime/plugin-mcp.mjs",
         "runtime/extension-sync.mjs", "runtime/agent-hub.mjs", "engine/CodexEngine.kt",
-        "app/src/main/aidl/*", "engine/server/*", "ui/QrScannerDialog.kt", "runtime/*remote-*", "tools/test-desktop-parity.mjs", "tools/test-pc-usb-autodetect.mjs",
+        "app/src/main/aidl/*", "engine/server/*", "ui/QrScannerDialog.kt", "runtime/*remote-*", "tools/test-desktop-parity.mjs", "tools/test-pc-usb-autodetect.mjs", "tools/test-computer-use-guard.mjs",
         "runtime/security-policy.mjs", "app/src/androidTest/java/com/galiais/agent/displaytest/*",
         "app/src/androidTest/*/IsolatedTestDisplay.kt", "app/src/catalogBenchmark/*/AcceptanceIme.kt"
       ],

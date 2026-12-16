@@ -119,6 +119,13 @@ fun GaliaisApp(app: GaliaisApplication) {
     fun safePopBack() {
         if (navigation.previousBackStackEntry != null) navigation.popBackStack()
     }
+    fun openRelated(route: String) {
+        if (navigation.previousBackStackEntry?.destination?.route?.substringBefore('?') == route) {
+            safePopBack()
+        } else {
+            safeNavigate(route)
+        }
+    }
     val activeCodePalette = D.code
     val activeRenderMath = settings.renderMathFormulas
     val latestCodePalette by rememberUpdatedState(activeCodePalette)
@@ -195,7 +202,7 @@ fun GaliaisApp(app: GaliaisApplication) {
     }
     val hostPlugins by app.extensions.hostPlugins.collectAsState()
     val navTabSlots = remember(hostPlugins) { app.extensions.activePluginUiSlots("nav.tab").take(2) }
-    val extraNavLabels = remember(navTabSlots) { navTabSlots.map { it.label.take(4) } }
+    val extraNavLabels = remember(navTabSlots) { navTabSlots.map { it.label.trim().ifBlank { it.id } } }
     LaunchedEffect(navTabSlots.size) {
         if (tab >= 4 + navTabSlots.size) tab = 0
     }
@@ -294,6 +301,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                                                 onConsumePendingCreate = { pendingCreate = null },
                                                 pendingAddProject = pendingAddProject,
                                                 onConsumePendingAddProject = { pendingAddProject = false },
+                                                onOpenDesktops = { safeNavigate("settings/remote") },
                                                 onOpenAgents = { safeNavigate("settings/agents") },
                                                 onOpenDirectory = { dir -> pendingBrowseDir = dir; tab = 2 },
                                                 onOpenSuperAgentSettings = { safeNavigate("settings/superagent") },
@@ -307,6 +315,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                                                 onOpenTerminal = { dir, host -> openTerminal(dir, host, null, null) },
                                                 onOpenTerminalSession = { sid -> openTerminal(settings.defaultCwd, null, sid, null) },
                                                 onNavigateAgent = { id -> safeNavigate("agent/${java.net.URLEncoder.encode(id, "UTF-8").replace("+", "%20")}") },
+                                                onOpenConversation = openConversation,
                                                 onOpenComputerUse = { safeNavigate("settings/computeruse") },
                                             )
                                         }
@@ -333,10 +342,8 @@ fun GaliaisApp(app: GaliaisApplication) {
                                             SettingsScreen(
                                                 app = app,
                                                 modifier = modifier,
-                                                onNavigate = { route ->
-                                                    if (route == "tab/ssh") tab = 1
-                                                    else safeNavigate(route)
-                                                },
+                                                onNavigate = ::safeNavigate,
+                                                onOpenSsh = { tab = 1 },
                                             )
                                         }
                                         else -> {
@@ -352,10 +359,8 @@ fun GaliaisApp(app: GaliaisApplication) {
                                                 SettingsScreen(
                                                     app = app,
                                                     modifier = modifier,
-                                                    onNavigate = { route ->
-                                                        if (route == "tab/ssh") tab = 1
-                                                        else safeNavigate(route)
-                                                    },
+                                                    onNavigate = ::safeNavigate,
+                                                    onOpenSsh = { tab = 1 },
                                                 )
                                             }
                                         }
@@ -426,6 +431,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                                             onConsumePendingCreate = { pendingCreate = null },
                                             pendingAddProject = pendingAddProject,
                                             onConsumePendingAddProject = { pendingAddProject = false },
+                                            onOpenDesktops = { safeNavigate("settings/remote") },
                                             onOpenAgents = { safeNavigate("settings/agents") },
                                             onOpenDirectory = { dir -> pendingBrowseDir = dir; tab = 2 },
                                             onOpenSuperAgentSettings = { safeNavigate("settings/superagent") },
@@ -439,6 +445,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                                             onOpenTerminal = { dir, host -> openTerminal(dir, host, null, null) },
                                             onOpenTerminalSession = { sid -> openTerminal(settings.defaultCwd, null, sid, null) },
                                             onNavigateAgent = { id -> safeNavigate("agent/${java.net.URLEncoder.encode(id, "UTF-8").replace("+", "%20")}") },
+                                            onOpenConversation = openConversation,
                                             onOpenComputerUse = { safeNavigate("settings/computeruse") },
                                         )
                                     }
@@ -465,10 +472,8 @@ fun GaliaisApp(app: GaliaisApplication) {
                                         SettingsScreen(
                                             app = app,
                                             modifier = modifier,
-                                            onNavigate = { route ->
-                                                if (route == "tab/ssh") tab = 1
-                                                else safeNavigate(route)
-                                            },
+                                            onNavigate = ::safeNavigate,
+                                            onOpenSsh = { tab = 1 },
                                         )
                                     }
                                     else -> {
@@ -484,10 +489,8 @@ fun GaliaisApp(app: GaliaisApplication) {
                                             SettingsScreen(
                                                 app = app,
                                                 modifier = modifier,
-                                                onNavigate = { route ->
-                                                    if (route == "tab/ssh") tab = 1
-                                                    else safeNavigate(route)
-                                                },
+                                                onNavigate = ::safeNavigate,
+                                                onOpenSsh = { tab = 1 },
                                             )
                                         }
                                     }
@@ -504,13 +507,14 @@ fun GaliaisApp(app: GaliaisApplication) {
                         app, snackbar,
                         onBack = ::safePopBack,
                         onOpenProviders = { safeNavigate("settings/providers") },
-                        onOpenExtensions = { safeNavigate("settings/extensions") },
+                        onOpenExtensions = { openRelated("settings/extensions") },
+                        onOpenComputerUse = { openRelated("settings/computeruse") },
                     )
                     "claude" -> ClaudeSettingsScreen(
                         app, snackbar,
                         onBack = ::safePopBack,
                         onOpenProviders = { safeNavigate("settings/providers") },
-                        onOpenExtensions = { safeNavigate("settings/extensions") },
+                        onOpenExtensions = { openRelated("settings/extensions") },
                     )
                     else -> UniversalAgentDetailScreen(
                         app = app,
@@ -518,7 +522,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                         snackbar = snackbar,
                         onBack = ::safePopBack,
                         onOpenProviders = { safeNavigate("settings/providers") },
-                        onOpenExtensions = { safeNavigate("settings/extensions") },
+                        onOpenExtensions = { openRelated("settings/extensions") },
                     )
                 }
             }
@@ -528,7 +532,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                     modifier = Modifier.fillMaxSize(),
                     snackbar = snackbar,
                     onOpenAgent = { id -> safeNavigate("agent/${java.net.URLEncoder.encode(id, "UTF-8").replace("+", "%20")}") },
-                    onOpenDesktopConnect = { safeNavigate("settings/remote") },
+                    onOpenDesktopConnect = { openRelated("settings/remote") },
                     onBack = ::safePopBack,
                 )
             }
@@ -538,6 +542,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                     snackbar = snackbar,
                     onBack = ::safePopBack,
                     onOpenConversation = openConversation,
+                    // A pending clone belongs to this entry, even when Linux management opened it.
                     onOpenLinuxEnvs = { safeNavigate("settings/linux-envs") },
                 )
             }
@@ -548,7 +553,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                     onBack = ::safePopBack,
                     onOpenDetail = { id -> safeNavigate("settings/linux-envs/$id") },
                     onOpenEnvTerminal = openEnvTerminal,
-                    onOpenAgentClones = { safeNavigate("settings/clones") },
+                    onOpenAgentClones = { openRelated("settings/clones") },
                 )
             }
             composable("settings/linux-envs/{envId}", arguments = listOf(navArgument("envId") { type = NavType.StringType })) { entry ->
@@ -567,11 +572,12 @@ fun GaliaisApp(app: GaliaisApplication) {
                     snackbar = snackbar,
                     onBack = ::safePopBack,
                     onNavigateAgent = { id -> safeNavigate("agent/${java.net.URLEncoder.encode(id, "UTF-8").replace("+", "%20")}") },
-                    onOpenComputerUse = { safeNavigate("settings/computeruse") },
+                    onOpenConversation = openConversation,
+                    onOpenComputerUse = { openRelated("settings/computeruse") },
                 )
             }
-            composable("settings/general") { GeneralSettingsScreen(app, snackbar, onBack = ::safePopBack) }
-            composable("settings/island") { DynamicIslandSettingsScreen(app, snackbar, onBack = ::safePopBack) }
+            settingsDestination("settings/general") { GeneralSettingsScreen(app, snackbar, onBack = ::safePopBack) }
+            settingsDestination("settings/island") { DynamicIslandSettingsScreen(app, snackbar, onBack = ::safePopBack) }
             composable("settings/env") { EnvironmentHubScreen(app, snackbar, onBack = ::safePopBack) }
             composable("settings/theme") { ThemeSettingsScreen(app, snackbar, onBack = ::safePopBack) }
             composable("settings/providers") { ProvidersSettingsScreen(app, snackbar, onBack = ::safePopBack) }
@@ -606,7 +612,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                     app, snackbar,
                     onBack = ::safePopBack,
                     onOpenProviders = { safeNavigate("settings/providers") },
-                    onOpenExtensions = { safeNavigate("settings/extensions") },
+                    onOpenExtensions = { openRelated("settings/extensions") },
                 )
             }
             composable("settings/claude") {
@@ -614,37 +620,30 @@ fun GaliaisApp(app: GaliaisApplication) {
                     app, snackbar,
                     onBack = ::safePopBack,
                     onOpenProviders = { safeNavigate("settings/providers") },
-                    onOpenExtensions = { safeNavigate("settings/extensions") },
+                    onOpenExtensions = { openRelated("settings/extensions") },
                 )
             }
-            composable("settings/workspace") { WorkspaceSettingsScreen(app, snackbar, onBack = ::safePopBack) }
-            composable("settings/mobileuse") { MobileUseSettingsScreen(app, snackbar, onBack = ::safePopBack) }
+            settingsDestination("settings/workspace") { WorkspaceSettingsScreen(app, snackbar, onBack = ::safePopBack) }
+            settingsDestination("settings/mobileuse") { MobileUseSettingsScreen(app, snackbar, onBack = ::safePopBack) }
             composable("settings/computeruse") { ComputerUseScreen(app, snackbar, onBack = ::safePopBack) }
             composable("settings/toolchains") { ToolchainStudioScreen(app, snackbar, onBack = ::safePopBack) }
-            composable("settings/runtime") {
+            settingsDestination("settings/runtime") {
                 RuntimeSettingsScreen(
                     app = app,
                     snackbar = snackbar,
                     onBack = ::safePopBack,
-                    onOpenLinuxEnvs = { safeNavigate("settings/linux-envs") },
+                    onOpenLinuxEnvs = { openRelated("settings/linux-envs") },
                 )
             }
-            composable("settings/selfbuild") { SelfBuildSettingsScreen(app, snackbar, onBack = ::safePopBack) }
-            composable("settings/mobile-server") { MobileServerConsoleScreen(app, snackbar, onBack = ::safePopBack) }
+            settingsDestination("settings/selfbuild") { SelfBuildSettingsScreen(app, snackbar, onBack = ::safePopBack) }
+            settingsDestination("settings/mobile-server") { MobileServerConsoleScreen(app, snackbar, onBack = ::safePopBack) }
             composable("settings/debug") {
                 DebugToolboxScreen(
                     app = app,
                     snackbar = snackbar,
                     onBack = ::safePopBack,
                     onOpenTerminal = { cwd, ssh -> openTerminal(cwd, ssh, null, null) },
-                    onNavigate = { route ->
-                        if (route == "tab/ssh") {
-                            tab = 1
-                            navigation.popBackStack("home", inclusive = false)
-                        } else {
-                            safeNavigate(route)
-                        }
-                    },
+                    onNavigate = ::safeNavigate,
                 )
             }
             composable("settings/about") {
@@ -857,20 +856,62 @@ fun GaliaisApp(app: GaliaisApplication) {
         }
         val pcApproval by app.computerUse.pendingApproval.collectAsState()
         pcApproval?.let { req ->
-            GaliaisAlertDialog(
-                title = "确认高危电脑操作",
-                confirmText = "允许本次",
-                dismissText = "拒绝",
-                onConfirm = { app.computerUse.resolveApproval(req.id, true) },
-                onDismissRequest = { app.computerUse.resolveApproval(req.id, false) },
-            ) {
-                Text("${req.hostName} · ${req.action}${if (req.subAction.isNotBlank()) ".${req.subAction}" else ""}", color = G.ink, fontWeight = FontWeight.SemiBold)
-                Text(req.reason, style = SolTheme.typography.bodySmall, color = G.danger)
-                if (req.summary.isNotBlank()) {
-                    Text(req.summary, fontFamily = Mono, style = SolTheme.typography.bodySmall, color = G.inkMuted)
+            var dwellReady by remember(req.id) { mutableStateOf(req.requiresDwellMs <= 0) }
+            LaunchedEffect(req.id, req.requiresDwellMs) {
+                if (req.requiresDwellMs > 0) {
+                    dwellReady = false
+                    kotlinx.coroutines.delay(req.requiresDwellMs.toLong())
+                    dwellReady = true
                 }
-                Text("仅本次操作有效，60 秒无响应自动拒绝。", style = SolTheme.typography.labelSmall, color = G.inkSubtle)
             }
+            val isCritical = req.riskLevel.equals("critical", ignoreCase = true)
+            GaliaisAlertDialog(
+                onDismissRequest = { app.computerUse.resolveApproval(req.id, false) },
+                title = if (isCritical) "确认极高危电脑操作" else "确认高危电脑操作",
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            TagPill(
+                                text = if (isCritical) "极高危" else "高危",
+                                fg = if (isCritical) G.danger else G.warning,
+                                bg = if (isCritical) G.dangerTint else G.warningTint,
+                            )
+                            if (req.ruleTitle.isNotBlank()) {
+                                TagPill(req.ruleTitle, fg = G.inkMuted, bg = G.surfaceSubtle)
+                            }
+                        }
+                        Text(
+                            "${req.hostName} · ${req.action}${if (req.subAction.isNotBlank()) ".${req.subAction}" else ""}",
+                            color = G.ink,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(req.reason, style = SolTheme.typography.bodySmall, color = G.danger)
+                        if (req.summary.isNotBlank()) {
+                            Text(req.summary, fontFamily = Mono, style = SolTheme.typography.bodySmall, color = G.inkMuted)
+                        }
+                        Text(
+                            "仅本次生效，60 秒超时拒绝；规则可在「电脑操控 → 安全审计」调整。",
+                            style = SolTheme.typography.labelSmall,
+                            color = G.inkSubtle,
+                        )
+                    }
+                },
+                dismissButton = {
+                    CompactActionButton("拒绝", onClick = { app.computerUse.resolveApproval(req.id, false) })
+                },
+                confirmButton = {
+                    CompactActionButton(
+                        text = if (dwellReady) "允许本次" else "请确认…",
+                        primary = true,
+                        danger = isCritical,
+                        enabled = dwellReady,
+                        onClick = { app.computerUse.resolveApproval(req.id, true) },
+                    )
+                },
+            )
         }
         // 全局 SSH 交互式主机指纹确认（TOFU/MITM）与 2FA/OTP/密码质询弹窗
         SshPromptDialogHost(app.envSsh.nativeSsh)

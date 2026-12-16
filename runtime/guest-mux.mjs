@@ -229,25 +229,19 @@ async function resolveCodexBinaryWithFallback() {
 }
 
 async function resolveCodexChannelSpec() {
-  try {
-    const envEndpointId = String(process.env.GALIAIS_CODEX_REMOTE_ENDPOINT || "").trim();
-    const store = new RemoteEndpointStore();
-    const snap = await store.list({includeSecrets: false});
-    const activeId = envEndpointId || (snap.verified ? String(snap.activeByEngine?.codex || "").trim() : "");
-    if (activeId) {
-      const ep = (snap.endpoints || []).find(e => e.id === activeId && e.engine === "codex");
-      if (ep) {
-        const bridgeScript = path.join(path.dirname(fileURLToPath(import.meta.url)), "native-remote-bridges.mjs");
-        if (fs.existsSync(bridgeScript)) {
-          return {
-            cmd: process.execPath,
-            args: [bridgeScript, "--stdio-codex-endpoint", activeId],
-          };
-        }
-      }
-    }
-  } catch {}
-  return {...CHANNELS.codex, cmd: await resolveCodexBinaryWithFallback()};
+  const envId = String(process.env.GALIAIS_CODEX_REMOTE_ENDPOINT || "").trim();
+  const snapshot = await new RemoteEndpointStore().list({includeSecrets: false});
+  const id = envId || snapshot.activeByEngine?.codex;
+  if (!id && !snapshot.tampered) return {...CHANNELS.codex, cmd: await resolveCodexBinaryWithFallback()};
+  const ep = snapshot.endpoints.find(e => e.id === id && e.engine === "codex");
+  if (!snapshot.verified || snapshot.tampered || !ep) throw new Error("Codex 桌面连接无效，请检查连接设置");
+  const bridge = path.join(path.dirname(fileURLToPath(import.meta.url)), "native-remote-bridges.mjs");
+  if (!fs.existsSync(bridge)) throw new Error("未安装 Codex 桌面连接组件");
+  return {
+    cmd: process.execPath,
+    args: [bridge, "--stdio-codex-endpoint", id, ...(envId ? [] : [String(ep.updatedAt)])],
+    desktop: {id, updatedAt: ep.updatedAt},
+  };
 }
 
 export async function acquireStartupLock(lockPath, timeoutMs = 8000) {
@@ -285,7 +279,7 @@ async function resolveChannelSpec(channel) {
     return dir;
   };
   if (baseEngine === "codex") {
-    const baseSpec = await resolveCodexChannelSpec();
+    const baseSpec = {...CHANNELS.codex, cmd: await resolveCodexBinaryWithFallback()};
     const codexHome = directory("codex");
     const virtualHome = directory("home");
     return {...baseSpec, controlAgentId: profileId, extraEnv: {CODEX_HOME: codexHome, HOME: virtualHome, GALIAIS_PROFILE_ID: profileId, GALIAIS_PROFILE_ROOT: profileRoot}};
@@ -592,7 +586,7 @@ async function runDaemon(channel) {
       }
       if (terminating) return;
     }
-    if (spec.controlAgentId) {
+    if (spec.controlAgentId && !spec.desktop) {
       const ctrl = readLaunchControlSync(spec.controlAgentId, {home: HOME});
       if (effectiveArgs.includes("app-server")) {
         effectiveArgs = buildCodexLaunchArgs(effectiveArgs, ctrl);
@@ -621,7 +615,7 @@ async function runDaemon(channel) {
         silentReinitId = null;
         clearTimeout(reinitTimer);
         if (msg.result) {
-          cachedInitResult = {...msg.result, galiaisGeneration: `${proc.pid}-${Date.now()}`};
+          cachedInitResult = {...msg.result, galiaisDesktop: spec.desktop || null, galiaisGeneration: `${proc.pid}-${Date.now()}`};
           if (channel === "gateway") gatewayEndpoint = {port: msg.result.port, token: msg.result.token};
           sendToChild(JSON.stringify({method: "initialized", params: {}}));
           pushClientStateToBackend();
@@ -647,10 +641,12 @@ async function runDaemon(channel) {
       }
 
       // 缓存首次 initialize 握手响应，并唤醒并发等待的初始化请求（含失败响应清理，防 initReqId 永久卡死）
+      let justCompletedInit = false;
       if (initReqId !== null && msg.id === initReqId) {
         initReqId = null;
         if (msg.result !== undefined) {
-          cachedInitResult = {...msg.result, galiaisGeneration: `${proc.pid}-${Date.now()}`};
+          justCompletedInit = true;
+          cachedInitResult = {...msg.result, galiaisDesktop: spec.desktop || null, galiaisGeneration: `${proc.pid}-${Date.now()}`};
           if (channel === "gateway") gatewayEndpoint = {port: msg.result.port, token: msg.result.token};
           line = JSON.stringify({...msg, result: cachedInitResult});
           sendToChild(JSON.stringify({method: "initialized", params: {}}));
@@ -713,6 +709,9 @@ async function runDaemon(channel) {
         }
       }
       if (msg.id !== undefined && msg.result !== undefined && initReqId === null && replay.size) pumpReplay();
+      if (justCompletedInit && activeClient && !activeClient.destroyed && pendingServerReqs.size > 0) {
+        replayRequests(activeClient);
+      }
     });
 
     proc.stderr.on("data", chunk => {
@@ -910,6 +909,15 @@ async function runDaemon(channel) {
         }
         return;
       }
+      if (channel === "codex" && msg.method && msg.params && Object.hasOwn(msg.params, "galiaisDesktop")) {
+        const expected = msg.params.galiaisDesktop;
+        if ((expected?.id || "") !== (spec.desktop?.id || "") || expected?.updatedAt !== spec.desktop?.updatedAt) {
+          sendClient(socket, JSON.stringify({id: msg.id, error: {code: -32001, message: "Codex 连接已改变，请重新选择设备"}}));
+          return;
+        }
+        delete msg.params.galiaisDesktop;
+        line = JSON.stringify(msg);
+      }
       trackWork(msg, "in");
 
       // 客户端回复了反向审批请求 -> 从未决表移除
@@ -920,7 +928,7 @@ async function runDaemon(channel) {
       if (channel === "gateway" && msg.method === "providers/sync" && Object.hasOwn(msg, "id")) {
         gatewaySyncRequests.set(String(msg.id), msg.params);
       }
-      if ((spec.controlAgentId === "codex" || spec.controlAgentId?.startsWith("cx_")) && (msg.method === "thread/start" || msg.method === "thread/resume" ||
+      if (!spec.desktop && (spec.controlAgentId === "codex" || spec.controlAgentId?.startsWith("cx_")) && (msg.method === "thread/start" || msg.method === "thread/resume" ||
           msg.method === "turn/start" || msg.method === "thread/settings/update")) {
         const ctrl = readLaunchControlSync(spec.controlAgentId, {home: HOME});
         const config = msg.params?.config;

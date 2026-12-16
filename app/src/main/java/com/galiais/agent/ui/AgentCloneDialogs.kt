@@ -21,6 +21,8 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -37,6 +39,11 @@ import kotlinx.coroutines.launch
 
 private val CLONE_BADGE_COLORS = listOf("#4F46E5", "#0EA5E9", "#10B981", "#F59E0B", "#EC4899", "#8B5CF6", "#EF4444")
 
+private val CloneOptionsSaver = Saver<AgentProfileCloneOptions, String>(
+    save = { it.toJson().toString() },
+    restore = { AgentProfileCloneOptions.fromJson(org.json.JSONObject(it)) },
+)
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun CreateAgentCloneDialog(
@@ -45,34 +52,36 @@ fun CreateAgentCloneDialog(
     suiteModeInitial: Boolean = false,
     onDismiss: () -> Unit,
     onCreated: () -> Unit,
+    onOpenLinuxEnvs: (() -> Unit)? = null,
 ) {
     val settings by app.settings.state.collectAsState()
     val scope = rememberCoroutineScope()
-    var suiteMode by remember { mutableStateOf(suiteModeInitial) }
-    var baseEngineId by remember { mutableStateOf(initialBaseEngineId) }
-    var name by remember { mutableStateOf("") }
-    var groupName by remember { mutableStateOf(if (suiteModeInitial) "独立工作区" else "") }
-    var sourceProfileId by remember { mutableStateOf<String?>(null) }
+    var suiteMode by rememberSaveable { mutableStateOf(suiteModeInitial) }
+    var baseEngineId by rememberSaveable { mutableStateOf(initialBaseEngineId) }
+    var name by rememberSaveable { mutableStateOf("") }
+    var groupName by rememberSaveable { mutableStateOf(if (suiteModeInitial) "独立工作区" else "") }
+    var sourceProfileId by rememberSaveable { mutableStateOf<String?>(null) }
     val bases = remember { listOf("codex", "claude", "antigravity", "pi", "opencode2", "omp").map { it to AgentProfile.baseEngineLabel(it) } }
-    var members by remember { mutableStateOf(bases.take(3).map { it.first }) }
+    var members by rememberSaveable { mutableStateOf(bases.take(3).map { it.first }) }
     val sources = settings.agentProfiles.filter { it.baseEngineId == baseEngineId }
     val validSource = sourceProfileId == null || sources.any { it.id == sourceProfileId }
-    var targetLinuxEnvId by remember { mutableStateOf(settings.linuxEnvs.firstOrNull { it.isDefault }?.id ?: DEFAULT_LINUX_ENV_ID) }
-    var defaultCwd by remember { mutableStateOf(DEFAULT_WORKSPACE) }
-    var badgeHex by remember { mutableStateOf(CLONE_BADGE_COLORS.first()) }
-    var opts by remember { mutableStateOf(AgentProfileCloneOptions()) }
+    var targetLinuxEnvId by rememberSaveable { mutableStateOf(settings.linuxEnvs.firstOrNull { it.isDefault }?.id ?: DEFAULT_LINUX_ENV_ID) }
+    var defaultCwd by rememberSaveable { mutableStateOf(DEFAULT_WORKSPACE) }
+    var badgeHex by rememberSaveable { mutableStateOf(CLONE_BADGE_COLORS.first()) }
+    var opts by rememberSaveable(stateSaver = CloneOptionsSaver) { mutableStateOf(AgentProfileCloneOptions()) }
+    val validEnvironment = settings.linuxEnvs.any { it.id == targetLinuxEnvId }
     var busy by remember { mutableStateOf(false) }
     var errorText by remember { mutableStateOf<String?>(null) }
 
     GaliaisSheetScaffold(
-        title = if (suiteMode) "创建分身套装" else "新建克隆分身",
+        title = if (suiteMode) "创建分身套装" else "新建 Agent 分身",
         subtitle = "分身使用独立配置和会话",
         onDismiss = { if (!busy) onDismiss() },
         footer = {
             SecondaryPillButton("取消", enabled = !busy, onClick = onDismiss)
             PrimaryPillButton(
                 text = if (busy) "正在创建…" else if (suiteMode) "创建 ${members.size} 个分身" else "创建分身",
-                enabled = !busy && (if (suiteMode) members.isNotEmpty() else validSource),
+                enabled = !busy && validEnvironment && (if (suiteMode) members.isNotEmpty() else validSource),
                 modifier = Modifier.weight(1f),
                 onClick = {
                     busy = true
@@ -113,7 +122,7 @@ fun CreateAgentCloneDialog(
         },
     ) {
         SegmentedPillBar(
-            options = listOf(false to "单个克隆", true to "分身套装"),
+            options = listOf(false to "单个分身", true to "分身套装"),
             selected = suiteMode,
             onSelect = { suiteMode = it },
             enabled = !busy,
@@ -164,8 +173,14 @@ fun CreateAgentCloneDialog(
             modifier = Modifier.fillMaxWidth(),
         )
 
-        if (settings.linuxEnvs.size > 1) {
-            ModelOptionGroup("默认 Linux 环境", GaliaisIcons.Terminal) {
+        if (settings.linuxEnvs.size > 1 || onOpenLinuxEnvs != null || !validEnvironment) {
+            SectionHeader("默认 Linux 环境") {
+                if (onOpenLinuxEnvs != null) {
+                    CompactActionButton(LINUX_MANAGEMENT_TITLE, ghost = true, enabled = !busy, onClick = onOpenLinuxEnvs)
+                }
+            }
+            if (!validEnvironment) Text("原环境已删除，请重新选择", color = G.danger)
+            if (settings.linuxEnvs.isNotEmpty()) {
                 SolChoiceGrid(settings.linuxEnvs.map { it.id to it.name }, isSelected = { it == targetLinuxEnvId }, enabled = !busy) {
                     targetLinuxEnvId = it
                 }

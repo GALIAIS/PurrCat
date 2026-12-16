@@ -34,7 +34,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -61,6 +60,56 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.util.Locale
 
+internal enum class RuntimeChange(val label: String) { STOP("停止"), RESTART("重启") }
+
+internal class RuntimeChangeGuard(
+    private val hasRunningTasks: () -> Boolean,
+    private val execute: (RuntimeChange) -> Unit,
+) {
+    var pending by mutableStateOf<RuntimeChange?>(null)
+        private set
+
+    fun request(change: RuntimeChange) {
+        if (pending != null) return
+        if (hasRunningTasks()) pending = change else execute(change)
+    }
+
+    fun cancel() { pending = null }
+
+    fun confirm() {
+        val change = pending ?: return
+        pending = null
+        execute(change)
+    }
+}
+
+/** Read the live conversation list on tap, including recovery actions outside the runtime page. */
+@Composable
+internal fun rememberRuntimeChange(app: GaliaisApplication): (RuntimeChange) -> Unit {
+    val guard = remember(app) {
+        RuntimeChangeGuard({ app.conversations.conversations.value.values.any { it.running } }) { change ->
+            when (change) {
+                RuntimeChange.STOP -> app.runtime.stop()
+                RuntimeChange.RESTART -> app.runtime.restart()
+            }
+        }
+    }
+    guard.pending?.let { change ->
+        val conversations by app.conversations.conversations.collectAsState()
+        val runningCount = conversations.values.count { it.running }
+        ConfirmDialog(
+            title = "${change.label}运行环境？",
+            body = if (runningCount > 0) "将中断 $runningCount 个运行中的任务，以及当前终端与隧道。"
+                   else "当前终端与隧道将中断。",
+            confirm = "确认${change.label}",
+            danger = true,
+            onDismiss = guard::cancel,
+            onConfirm = guard::confirm,
+        )
+    }
+    return guard::request
+}
+
 /** 本地运行环境控制中心：运行模式切换（Root 优先 / 免 Root PRoot）、配置进度、启动/后台策略、存储与重置。 */
 @Composable
 fun RuntimeSettingsScreen(
@@ -75,7 +124,9 @@ fun RuntimeSettingsScreen(
     val rootAvailable by app.runtime.rootAvailable.collectAsState()
     val rootAccess by app.runtime.rootAccess.collectAsState()
     val requestingRoot by app.runtime.requestingRoot.collectAsState()
-    val conversations by app.conversations.conversations.collectAsState()
+    val requestChange = rememberRuntimeChange(app)
+    // An explicit operation must outlive the temporary tab content. Probes stay local to the tab.
+    val keepAliveAction = remember { mutableStateOf<String?>(null) }
     val cliStates by app.conversations.cliUpdates.states.collectAsState()
     val cliRestarting by app.conversations.cliUpdates.restarting.collectAsState()
     val hubStatuses by app.conversations.hub.statuses.collectAsState()
@@ -90,7 +141,6 @@ fun RuntimeSettingsScreen(
 
     val activeMode = settings.effectiveRuntimeMode
     val isProot = activeMode == RUNTIME_MODE_PROOT
-    val hasRunningTasks = conversations.values.any { it.running }
 
     LaunchedEffect(activeMode) {
         app.runtime.refreshEnvironment(activeMode)
@@ -105,30 +155,29 @@ fun RuntimeSettingsScreen(
         }
     }
 
-    SubPageScaffold(title = "运行环境", onBack = onBack, snackbar = snackbar) {
+    SettingsTabs("运行环境", listOf("模式与组件", "启动与保活", "存储与维护"), onBack, snackbar,
+        loading = keepAliveAction.value != null, first = {
         RuntimeCard(
             runtime = runtime.copy(mode = if (runtime.idle) activeMode else runtime.mode),
             onStart = app.runtime::start,
-            onStop = app.runtime::stop,
+            onStop = { requestChange(RuntimeChange.STOP) },
             installed = env.isInstalledFor(activeMode),
-            onRestart = {
-                if (hasRunningTasks) dialog = "restart" else app.runtime.restart()
-            },
+            onRestart = { requestChange(RuntimeChange.RESTART) },
             onExitStandby = app.runtime::exitStandby,
         )
         if (runtime.ready && (runtime.reattached || settings.keepRuntimeOnExit)) {
             CrispCard(background = G.successTint, borderColor = G.success.copy(alpha = 0.35f)) {
                 Text(
-                    if (runtime.reattached) "已重新连接后台引擎。"
-                    else if (isProot) "后台运行已开启。可从通知栏返回或停止；系统可能限制后台进程。"
-                    else "后台运行已开启。再次打开应用时会尝试重新连接。",
+                    if (runtime.reattached) "已重新连接后台引擎"
+                    else if (isProot) "后台运行已开启，可由通知栏返回或停止"
+                    else "后台运行已开启，重启应用自动重连",
                     style = SolTheme.typography.bodySmall,
                     color = G.ink,
                 )
             }
         }
 
-        SectionLabel("运行模式")
+        SectionLabel("运行模式", Modifier.settingsAnchor(SettingsTarget.MODE))
         CrispCard {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -183,7 +232,7 @@ fun RuntimeSettingsScreen(
                         if (next == activeMode) return@SegmentedPillBar
                         val targetName = if (next == RUNTIME_MODE_PROOT) "免 Root 模式" else "Root 模式"
                         val targetInstalled = env.isInstalledFor(next)
-                        if (hasRunningTasks) {
+                        if (app.conversations.conversations.value.values.any { it.running }) {
                             pendingMode = next
                             dialog = "switch-mode"
                         } else {
@@ -218,7 +267,7 @@ fun RuntimeSettingsScreen(
             }
         }
 
-        SectionLabel("下载与网络")
+        SectionLabel("下载与网络", Modifier.settingsAnchor(SettingsTarget.DOWNLOAD))
         CrispCard(padding = PaddingValues(0.dp)) {
             val net = settings.downloadNetwork
             val netSummary = buildString {
@@ -243,10 +292,18 @@ fun RuntimeSettingsScreen(
             )
         }
 
-        SectionLabel("启动与后台运行")
+        SectionLabel("运行组件", Modifier.settingsAnchor(SettingsTarget.COMPONENTS))
+        ArchitectureCard(
+            env = env,
+            distroLabel = settings.linuxEnv(DEFAULT_LINUX_ENV_ID)?.distroLabel ?: "Ubuntu 24.04 LTS",
+            onOpenLinuxEnvs = onOpenLinuxEnvs,
+        )
+    }, second = {
+        SectionLabel("启动与保活", Modifier.settingsAnchor(SettingsTarget.KEEP_ALIVE))
         CrispCard {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 SettingsToggleRow(
+                    modifier = Modifier.settingsAnchor(SettingsTarget.AUTO_START),
                     title = "打开应用时自动启动",
                     subtitle = "环境已安装时自动启动",
                     checked = settings.autoStartRuntime,
@@ -255,6 +312,7 @@ fun RuntimeSettingsScreen(
                 )
                 Hairline()
                 SettingsToggleRow(
+                    modifier = Modifier.settingsAnchor(SettingsTarget.KEEP_RUNNING),
                     title = "关闭应用后保持运行",
                     subtitle = if (settings.keepRuntimeOnExit) {
                         if (isProot) "移出最近任务后尝试继续运行，强行停止会中断任务"
@@ -269,11 +327,12 @@ fun RuntimeSettingsScreen(
                 )
                 Hairline()
                 SettingsToggleRow(
+                    modifier = Modifier.settingsAnchor(SettingsTarget.STANDBY),
                     title = "停止环境后保持常驻待命",
                     subtitle = if (settings.residentStandby) {
-                        "停止运行环境仅关闭 Agent 与耗电模块；宿主保留通知栏与控制中心磁贴入口，随时可重新启动"
+                        "停止后仅关闭运行环境，仍可由通知栏或控制中心磁贴重启"
                     } else {
-                        "停止运行环境时同时退出后台待命服务"
+                        "停止运行环境时同时退出待命服务"
                     },
                     checked = settings.residentStandby,
                     onCheckedChange = { value ->
@@ -291,16 +350,11 @@ fun RuntimeSettingsScreen(
             activeMode = activeMode,
             rootAvailable = rootAvailable,
             runtimeReady = runtime.ready,
+            scope = scope,
+            actionStatus = keepAliveAction,
         )
-
-        SectionLabel("运行组件")
-        ArchitectureCard(
-            env = env,
-            distroLabel = settings.linuxEnv(DEFAULT_LINUX_ENV_ID)?.distroLabel ?: "Ubuntu 24.04 LTS",
-            onOpenLinuxEnvs = onOpenLinuxEnvs,
-        )
-
-        SectionLabel("存储占用")
+    }, third = {
+        SectionLabel("存储占用", Modifier.settingsAnchor(SettingsTarget.STORAGE))
         StorageCard(
             env = env,
             canClean = env.cacheBytes > 0 && runtime.state in setOf("stopped", "standby", "error", "ready"),
@@ -310,7 +364,7 @@ fun RuntimeSettingsScreen(
             onCleanAppCache = { dialog = "app-cache" },
         )
 
-        SectionLabel("核心通道与 CLI 状态")
+        SectionLabel("核心通道与 CLI 状态", Modifier.settingsAnchor(SettingsTarget.CHANNELS))
         CrispCard {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 val gw = app.runtime.gatewayEndpoint
@@ -360,7 +414,7 @@ fun RuntimeSettingsScreen(
                         )
                     }
                     if (runtime.ready && hubErr != null) {
-                        CompactActionButton("重启恢复", danger = true, onClick = app.runtime::restart)
+                        CompactActionButton("重启恢复", danger = true, onClick = { requestChange(RuntimeChange.RESTART) })
                     }
                 }
 
@@ -410,7 +464,7 @@ fun RuntimeSettingsScreen(
             }
         }
 
-        SectionLabel("诊断与快捷维护")
+        SectionLabel("诊断与快捷维护", Modifier.settingsAnchor(SettingsTarget.DIAGNOSIS))
         CrispCard {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("检测服务连通性与存储，或同步全部配置。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
@@ -592,7 +646,7 @@ fun RuntimeSettingsScreen(
             }
         }
 
-        SectionLabel("重置与删除")
+        SectionLabel("重置与删除", Modifier.settingsAnchor(SettingsTarget.RESET))
         CrispCard(borderColor = G.danger.copy(alpha = 0.35f)) {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (env.legacyBackupPresent) {
@@ -628,19 +682,9 @@ fun RuntimeSettingsScreen(
                 }
             }
         }
-    }
+    })
 
     when (dialog) {
-        "restart" -> ConfirmDialog(
-            title = "重启运行环境？",
-            body = "有任务正在执行，重启将中断任务并拉起全部服务。",
-            confirm = "立即重启",
-            onDismiss = { dialog = null },
-            onConfirm = {
-                dialog = null
-                app.runtime.restart()
-            },
-        )
         "cli-restart" -> ConfirmDialog(
             title = "重启应用 CLI 更新？",
             body = "重启后生效，运行中的会话、终端与隧道将中断。",

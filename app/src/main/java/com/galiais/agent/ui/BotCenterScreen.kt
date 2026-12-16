@@ -165,7 +165,7 @@ private fun BotGettingStarted(rooms: Boolean, create: () -> Unit) {
         item {
             BotWelcome(
                 if (rooms) "还没有房间" else "创建第一位 Bot",
-                if (rooms) "先创建 Bot，再邀请成员加入房间" else "选择 Agent，写下职责。你可以单独对话，也可以邀请多位 Bot 一起讨论。",
+                if (rooms) "先创建 Bot，再邀请成员加入房间" else "选择 Agent 并设定职责，支持单聊或多 Bot 协作",
                 if (rooms) GaliaisIcons.Comments else GaliaisIcons.Bot,
             ) {
                 SolButton("新建 Bot", create, Modifier.testTag("bot-create"), leadingIcon = GaliaisIcons.Add)

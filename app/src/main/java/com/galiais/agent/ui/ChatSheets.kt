@@ -104,19 +104,25 @@ private fun readStreamBounded(input: java.io.InputStream, maxBytes: Int): ByteAr
     return out.toByteArray()
 }
 
-/** 将系统图库选中的图片在 IO 线程安全有界读入、按 EXIF 纠正方向并缩放到安全尺寸（最长边 ≤1600px JPEG）以便直传 Codex / Claude。 */
-suspend fun loadScaledImageAttachment(context: Context, uri: Uri): ImageAttachment? = withContext(Dispatchers.IO) {
+/** 将系统图库选中的图片在 IO 线程安全有界读入、按 EXIF 纠正方向，并按 Codex 式迭代自适应策略压缩至目标预算（默认 ≤ 4 MiB）。 */
+suspend fun loadScaledImageAttachment(
+    context: Context,
+    uri: Uri,
+    targetBytes: Int = CODEX_IMAGE_TARGET_BYTES,
+): ImageAttachment? = withContext(Dispatchers.IO) {
+    if (targetBytes <= 0) return@withContext null
     val resolver = context.contentResolver
     val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
         if (c.moveToFirst()) c.getString(0) else null
     } ?: "image.jpg"
-    val raw = resolver.openInputStream(uri)?.use { readStreamBounded(it, 24 * 1024 * 1024) } ?: return@withContext null
+    val sourceMime = resolver.getType(uri)
+    val raw = resolver.openInputStream(uri)?.use { readStreamBounded(it, MAX_SOURCE_IMAGE_BYTES) } ?: return@withContext null
     if (raw.isEmpty()) return@withContext null
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(raw, 0, raw.size, bounds)
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@withContext null
     var sample = 1
-    while (max(bounds.outWidth, bounds.outHeight) / sample > 1600) sample *= 2
+    while (max(bounds.outWidth, bounds.outHeight) / sample > INITIAL_DECODE_MAX_EDGE) sample *= 2
     val opts = BitmapFactory.Options().apply { inSampleSize = sample }
     var decoded = BitmapFactory.decodeByteArray(raw, 0, raw.size, opts) ?: return@withContext null
     val rotationDeg = runCatching {
@@ -134,23 +140,25 @@ suspend fun loadScaledImageAttachment(context: Context, uri: Uri): ImageAttachme
         if (rotated !== decoded) decoded.recycle()
         decoded = rotated
     }
-    val scaled = if (max(decoded.width, decoded.height) > 1600) {
-        val ratio = 1600f / max(decoded.width, decoded.height)
+    val scaled = if (max(decoded.width, decoded.height) > INITIAL_DECODE_MAX_EDGE) {
+        val ratio = INITIAL_DECODE_MAX_EDGE.toFloat() / max(decoded.width, decoded.height)
         Bitmap.createScaledBitmap(decoded, (decoded.width * ratio).toInt().coerceAtLeast(1), (decoded.height * ratio).toInt().coerceAtLeast(1), true)
             .also { if (it !== decoded) decoded.recycle() }
     } else decoded
-    val out = ByteArrayOutputStream()
-    scaled.compress(Bitmap.CompressFormat.JPEG, 82, out)
-    scaled.recycle()
-    val bytes = out.toByteArray()
-    if (bytes.size > 3 * 1024 * 1024) return@withContext null
-    ImageAttachment(
+    val encoded = try {
+        compressBitmapIteratively(scaled, sourceMime, targetBytes)
+    } finally {
+        if (!scaled.isRecycled) scaled.recycle()
+    } ?: return@withContext null
+    val attachment = ImageAttachment(
         id = newId(),
         name = name,
-        mimeType = "image/jpeg",
-        base64 = Base64.encodeToString(bytes, Base64.NO_WRAP),
-        bytes = bytes.size,
+        mimeType = encoded.mimeType,
+        base64 = Base64.encodeToString(encoded.bytes, Base64.NO_WRAP),
+        bytes = encoded.bytes.size,
     )
+    ImageDimensionMemory.record(attachment.dataUrl, encoded.width, encoded.height)
+    attachment
 }
 
 data class DocumentAttachment(

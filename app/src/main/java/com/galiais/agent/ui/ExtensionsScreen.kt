@@ -436,9 +436,9 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
                                         }
                                         Text(
                                             if (isNativeMode) {
-                                                "Antigravity 使用原生 CLI，Codex 使用 dynamicTools，Claude 使用进程内 SDK，避免额外子进程与 MCP 超时。"
+                                                "通过原生 CLI、dynamicTools 与进程内 SDK 直连，减少子进程开销"
                                             } else {
-                                                "兼容模式为旧版提示词和外部工具加载内置 MCP 服务。"
+                                                "兼容模式，为旧版提示词与外部工具加载内置 MCP 服务"
                                             },
                                             style = SolTheme.typography.bodySmall,
                                             color = G.inkMuted,

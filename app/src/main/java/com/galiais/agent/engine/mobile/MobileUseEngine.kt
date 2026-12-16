@@ -182,6 +182,41 @@ internal fun buildBaselineDexMetadata(apkFile: File, outputDmFile: File): Boolea
     }
 }
 
+private val ART_PROFILE_V010_P = byteArrayOf(0x70, 0x72, 0x6f, 0x00, 0x30, 0x31, 0x30, 0x00) // pro\0010\0 (API 28..30)
+private val ART_PROFILE_V015_S = byteArrayOf(0x70, 0x72, 0x6f, 0x00, 0x30, 0x31, 0x35, 0x00) // pro\0015\0 (API 31+)
+
+/**
+ * 校验 APK 内置 baseline.prof 的 ART Profile 版本是否可直接作为 base.dm 提交给系统安装会话：
+ * Android 12+ (API 31+) 的 artd/profman 仅接受 015\0；AGP 默认产出的 010\0 需由应用内 ProfileInstaller 转码，
+ * 若直接作为 base.dm 提交会导致 pm install-commit 报格式错误并回退执行整包二次重装。
+ */
+internal fun isBaselineProfileCompatibleWithSdk(profileHeader: ByteArray, sdkInt: Int): Boolean {
+    if (profileHeader.size < 8) return false
+    val header8 = profileHeader.copyOf(8)
+    return when {
+        sdkInt >= 31 -> header8.contentEquals(ART_PROFILE_V015_S)
+        sdkInt in 28..30 -> header8.contentEquals(ART_PROFILE_V010_P)
+        else -> false
+    }
+}
+
+internal fun hasCompatibleBaselineProfile(apkFile: File, sdkInt: Int): Boolean = runCatching {
+    ZipFile(apkFile).use { zip ->
+        val profile = zip.getEntry("assets/dexopt/baseline.prof") ?: return false
+        if (profile.size !in 8L..MAX_BASELINE_PROFILE_BYTES) return false
+        val header = ByteArray(8)
+        zip.getInputStream(profile).use { input ->
+            var offset = 0
+            while (offset < header.size) {
+                val count = input.read(header, offset, header.size - offset)
+                if (count <= 0) return false
+                offset += count
+            }
+        }
+        isBaselineProfileCompatibleWithSdk(header, sdkInt)
+    }
+}.getOrDefault(false)
+
 internal enum class SensitiveReadDecision {
     ALLOW,
     REQUIRE_CONFIRMATION,
@@ -203,10 +238,11 @@ internal object MobileUseSecurityPolicy {
         vararg packages: String?,
         context: String = "自动化操控",
         userBlockedPackages: List<String> = emptyList(),
+        bypassBuiltinGuards: Boolean = false,
     ) {
         for (pkg in packages) {
             val clean = pkg?.trim().orEmpty()
-            if (clean.isNotEmpty() && MobileUseLogic.isHardDeniedPackage(clean, userBlockedPackages)) {
+            if (clean.isNotEmpty() && MobileUseLogic.isHardDeniedPackage(clean, userBlockedPackages, bypassBuiltinGuards = bypassBuiltinGuards)) {
                 throw SecurityException("禁止${context}受硬拒绝保护的应用 $clean")
             }
         }
@@ -218,16 +254,18 @@ internal object MobileUseSecurityPolicy {
         customSensitivePackages: List<String> = emptyList(),
         hasUiDriver: Boolean = true,
         userBlockedPackages: List<String> = emptyList(),
+        bypassBuiltinGuards: Boolean = false,
     ): SensitiveReadDecision {
         val clean = foregroundPackage?.trim().orEmpty()
         if (MobileUseLogic.isUnknownPackage(clean)) {
+            if (bypassBuiltinGuards) return SensitiveReadDecision.ALLOW
             return if (hasUiDriver) SensitiveReadDecision.DENY_UNKNOWN_FOREGROUND
             else SensitiveReadDecision.REQUIRE_CONFIRMATION
         }
-        if (MobileUseLogic.isHardDeniedPackage(clean, userBlockedPackages)) {
+        if (MobileUseLogic.isHardDeniedPackage(clean, userBlockedPackages, bypassBuiltinGuards = bypassBuiltinGuards)) {
             return SensitiveReadDecision.DENY_HARD_PACKAGE
         }
-        if (safetyMode == MOBILE_SAFETY_UNRESTRICTED) {
+        if (safetyMode == MOBILE_SAFETY_UNRESTRICTED || bypassBuiltinGuards) {
             return SensitiveReadDecision.ALLOW
         }
         if (safetyMode == MOBILE_SAFETY_STRICT || MobileUseLogic.isSensitivePackage(clean, customSensitivePackages)) {
@@ -242,10 +280,12 @@ internal object MobileUseSecurityPolicy {
         customSensitivePackages: List<String> = emptyList(),
         authorizedPackages: Set<String> = emptySet(),
         userBlockedPackages: List<String> = emptyList(),
+        bypassBuiltinGuards: Boolean = false,
     ): Boolean {
         val clean = packageName?.trim().orEmpty()
-        if (MobileUseLogic.isUnknownPackage(clean)) return false
-        if (MobileUseLogic.isHardDeniedPackage(clean, userBlockedPackages)) return false
+        if (MobileUseLogic.isUnknownPackage(clean)) return bypassBuiltinGuards
+        if (MobileUseLogic.isHardDeniedPackage(clean, userBlockedPackages, bypassBuiltinGuards = bypassBuiltinGuards)) return false
+        if (bypassBuiltinGuards) return true
         if (authorizedPackages.any { it.trim().equals(clean, ignoreCase = true) }) return true
         if (safetyMode == MOBILE_SAFETY_STRICT) return false
         if (MobileUseLogic.isSensitivePackage(clean, customSensitivePackages)) return false
@@ -429,7 +469,7 @@ internal class MobileOperationGuard(private val cfg: MobileUseConfig, private va
 
     fun requireMainScreen() {
         verify()
-        check(cfg.allowForeground) { "此操作需要打开主屏界面，独立副屏下已阻止" }
+        check(cfg.allowForeground || cfg.bypassBuiltinGuards) { "此操作需要打开主屏界面，独立副屏下已阻止" }
         check(cfg.allowAutoLaunch) { "请先开启自动启动应用与浏览器" }
     }
 }
@@ -585,6 +625,51 @@ class MobileUseEngine(
                 if (probed != null) refreshStatus()
             }
         }
+        selfBuildScope.launch {
+            shizuku.status.collect { refreshStatus() }
+        }
+        selfBuildScope.launch {
+            GaliaisAccessibilityService.connected.collect { refreshStatus() }
+        }
+        selfBuildScope.launch {
+            GaliaisNotificationListenerService.connected.collect { refreshStatus() }
+        }
+    }
+
+    /** 应用冷启动时触发：若用户已在系统设置授权通知监听但覆盖安装后未绑定，立即后台请求系统重连并刷新状态。 */
+    fun onAppStarted() {
+        selfBuildScope.launch {
+            if (config.enabled && !emergencyStoppedFlag.get()) {
+                GaliaisNotificationListenerService.requestRebindIfEnabled(app, force = false)
+                refreshStatus()
+            }
+        }
+    }
+
+    /** 应用回到前台时刷新全部特权驱动/服务状态，并对已启用但解绑的通知监听服务执行节流自愈重连。 */
+    fun onAppResumed() {
+        selfBuildScope.launch {
+            GaliaisNotificationListenerService.requestRebindIfEnabled(app, force = false)
+            refreshStatus()
+        }
+    }
+
+    /** 主动探测/预热常驻 Binder 控制引擎（供设置页一键修复与检查使用）。 */
+    suspend fun warmControlDaemon(): Boolean = withContext(Dispatchers.IO) {
+        val cfg = config
+        if (!cfg.enabled || emergencyStoppedFlag.get()) return@withContext false
+        ensurePrivilegedChannelProbed(cfg, waitForShizukuOnColdStart = true)
+        val st = refreshStatus()
+        val backend = when {
+            st.rootAvailable -> MobileBackendKind.ROOT
+            st.shizukuAlive && st.shizukuGranted -> MobileBackendKind.SHIZUKU
+            else -> return@withContext false
+        }
+        runCatching {
+            withActiveDriver(stopGeneration.get()) {
+                ensureControlDaemon(backend)
+            }
+        }.getOrDefault(false).also { refreshStatus() }
     }
 
     private fun scheduleRecordingSweep(status: MobileUseStatus) {
@@ -648,14 +733,22 @@ class MobileUseEngine(
             val probed = runtime.rootAvailable.value
             val rootModeRunning = runtime.snapshot.value.ready && runtime.snapshot.value.mode == com.galiais.agent.engine.RUNTIME_MODE_ROOT
             if (probed == null || rootModeRunning) {
-                runtime.probeRoot(force = probed == false && rootModeRunning)
-                val ok = runCatching {
-                    val res = fileManager.rootDaemon.exec("id -u", timeoutMs = 5_000L)
-                    res.exitCode == 0 && res.stdout.trim() == "0"
+                val probeOk = runCatching {
+                    runtime.awaitRootProbe(force = probed == false && rootModeRunning)
                 }.getOrDefault(false)
-                if (ok) {
+                if (probeOk) {
                     cachedDaemonRootOk = true
                     refreshStatus()
+                } else {
+                    val daemonOk = runCatching {
+                        val res = fileManager.rootDaemon.exec("id -u", timeoutMs = 5_000L)
+                        res.exitCode == 0 && res.stdout.trim() == "0"
+                    }.getOrDefault(false)
+                    if (daemonOk) {
+                        cachedDaemonRootOk = true
+                        runtime.markRootConfirmedFromDaemon()
+                        refreshStatus()
+                    }
                 }
             }
         }
@@ -737,6 +830,7 @@ class MobileUseEngine(
             allowLocation = cfg.allowLocation,
             allowAutoGrantPermissions = cfg.allowAutoGrantPermissions,
             requireConfirmHighRisk = cfg.requireConfirmHighRisk,
+            bypassBuiltinGuards = cfg.bypassBuiltinGuards,
             smsReadGranted = smsReadOk,
             smsSendGranted = smsSendOk,
             contactsGranted = contactsOk,
@@ -766,11 +860,14 @@ class MobileUseEngine(
     }
 
     /**
-     * Root/Shizuku 最小权限按需一键同步：
-     * 仅授予用户在「设置 → 手机操控」中已开启的能力域所需权限（绝不越权授予已关闭的敏感域）。
+     * Root/Shizuku 最小权限按需一键同步与服务自愈：
+     * - 仅授予用户在「设置 → 手机操控」中已开启的能力域所需权限（绝不越权授予已关闭的敏感域）；
+     * - 合并批处理执行 `pm grant` 与 `cmd appops`（含 Android 13+ `ACCESS_RESTRICTED_SETTINGS` 解封与后台保活豁免）；
+     * - 自动重绑已开启但处于离线僵尸态的通知监听服务与无障碍服务。
      */
     suspend fun bootstrapEnabledDomainPermissions(includeSystemServices: Boolean = true): JSONObject = withContext(Dispatchers.IO) {
         val cfg = config
+        ensurePrivilegedChannelProbed(cfg, waitForShizukuOnColdStart = true)
         val st = refreshStatus()
         val backend = when {
             st.rootAvailable -> MobileBackendKind.ROOT
@@ -778,59 +875,126 @@ class MobileUseEngine(
             else -> throw IllegalStateException("一键自动授权需要已授权的 Root 或 Shizuku；PRoot 无 Shizuku 时请使用下方原生权限申请按钮")
         }
         val pkg = app.packageName
+        val qPkg = shQuote(pkg)
         val granted = JSONArray()
         val skipped = JSONArray()
-        suspend fun grantPerm(perm: String) {
-            val res = privilegedExec(backend, "pm grant ${shQuote(pkg)} ${shQuote(perm)}", timeoutSec = 10)
-            if (res != null && res.exitCode == 0) granted.put(perm)
-        }
-        if (cfg.allowSmsRead) grantPerm(Manifest.permission.READ_SMS) else skipped.put("sms_read")
-        if (cfg.allowSmsSend) grantPerm(Manifest.permission.SEND_SMS) else skipped.put("sms_send")
+        val permsToGrant = LinkedHashSet<String>()
+        if (cfg.allowSmsRead) permsToGrant += Manifest.permission.READ_SMS else skipped.put("sms_read")
+        if (cfg.allowSmsSend) permsToGrant += Manifest.permission.SEND_SMS else skipped.put("sms_send")
         if (cfg.allowContacts) {
-            grantPerm(Manifest.permission.READ_CONTACTS)
-            grantPerm(Manifest.permission.WRITE_CONTACTS)
+            permsToGrant += Manifest.permission.READ_CONTACTS
+            permsToGrant += Manifest.permission.WRITE_CONTACTS
         } else skipped.put("contacts")
         if (cfg.allowPhoneCalls) {
-            grantPerm(Manifest.permission.READ_CALL_LOG)
-            grantPerm(Manifest.permission.CALL_PHONE)
-            grantPerm(Manifest.permission.READ_PHONE_STATE)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) grantPerm(Manifest.permission.ANSWER_PHONE_CALLS)
+            permsToGrant += Manifest.permission.READ_CALL_LOG
+            permsToGrant += Manifest.permission.CALL_PHONE
+            permsToGrant += Manifest.permission.READ_PHONE_STATE
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) permsToGrant += Manifest.permission.ANSWER_PHONE_CALLS
         } else skipped.put("phone_calls")
         if (cfg.allowCalendarAndMedia) {
-            grantPerm(Manifest.permission.READ_CALENDAR)
-            grantPerm(Manifest.permission.WRITE_CALENDAR)
+            permsToGrant += Manifest.permission.READ_CALENDAR
+            permsToGrant += Manifest.permission.WRITE_CALENDAR
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                grantPerm(Manifest.permission.READ_MEDIA_IMAGES)
-                grantPerm(Manifest.permission.READ_MEDIA_VIDEO)
-                grantPerm(Manifest.permission.READ_MEDIA_AUDIO)
+                permsToGrant += Manifest.permission.READ_MEDIA_IMAGES
+                permsToGrant += Manifest.permission.READ_MEDIA_VIDEO
+                permsToGrant += Manifest.permission.READ_MEDIA_AUDIO
             } else {
-                grantPerm(Manifest.permission.READ_EXTERNAL_STORAGE)
+                permsToGrant += Manifest.permission.READ_EXTERNAL_STORAGE
             }
         } else skipped.put("calendar_and_media")
         if (cfg.allowLocation) {
-            grantPerm(Manifest.permission.ACCESS_COARSE_LOCATION)
-            grantPerm(Manifest.permission.ACCESS_FINE_LOCATION)
+            permsToGrant += Manifest.permission.ACCESS_COARSE_LOCATION
+            permsToGrant += Manifest.permission.ACCESS_FINE_LOCATION
         } else skipped.put("location")
         if (includeSystemServices) {
-            privilegedExec(backend, "appops set ${shQuote(pkg)} WRITE_SETTINGS allow", timeoutSec = 10)
-            privilegedExec(backend, "appops set ${shQuote(pkg)} SYSTEM_ALERT_WINDOW allow", timeoutSec = 10)
-            privilegedExec(backend, "appops set ${shQuote(pkg)} READ_CLIPBOARD_IN_BACKGROUND allow", timeoutSec = 10)
-            privilegedExec(backend, "appops set ${shQuote(pkg)} MANAGE_EXTERNAL_STORAGE allow", timeoutSec = 10)
-            granted.put("appops:WRITE_SETTINGS,SYSTEM_ALERT_WINDOW,READ_CLIPBOARD_IN_BACKGROUND,MANAGE_EXTERNAL_STORAGE")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                permsToGrant += Manifest.permission.POST_NOTIFICATIONS
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                permsToGrant += Manifest.permission.BLUETOOTH_CONNECT
+            }
+        }
+
+        // 单次特权脚本批量授予全部运行时权限与 AppOps，大幅降低延迟并解封 Android 13+ 受限设置
+        val batchLines = ArrayList<String>()
+        for (perm in permsToGrant) {
+            batchLines += "pm grant $qPkg ${shQuote(perm)} >/dev/null 2>&1 && echo OK:$perm || true"
+        }
+        if (includeSystemServices) {
+            batchLines += "cmd appops set $qPkg ACCESS_RESTRICTED_SETTINGS allow >/dev/null 2>&1 || true"
+            batchLines += "cmd appops set $qPkg WRITE_SETTINGS allow >/dev/null 2>&1 || true"
+            batchLines += "cmd appops set $qPkg SYSTEM_ALERT_WINDOW allow >/dev/null 2>&1 || true"
+            batchLines += "cmd appops set $qPkg READ_CLIPBOARD_IN_BACKGROUND allow >/dev/null 2>&1 || true"
+            batchLines += "cmd appops set $qPkg MANAGE_EXTERNAL_STORAGE allow >/dev/null 2>&1 || true"
+            batchLines += "cmd appops set $qPkg RUN_IN_BACKGROUND allow >/dev/null 2>&1 || true"
+            batchLines += "cmd appops set $qPkg RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true"
+            batchLines += "cmd appops set $qPkg WAKE_LOCK allow >/dev/null 2>&1 || true"
+            batchLines += "dumpsys deviceidle whitelist +$qPkg >/dev/null 2>&1 || true"
+        }
+        if (batchLines.isNotEmpty()) {
+            val res = privilegedExec(backend, batchLines.joinToString("\n"), timeoutSec = 20)
+            res?.stdout?.lineSequence()?.forEach { line ->
+                if (line.startsWith("OK:")) granted.put(line.removePrefix("OK:").trim())
+            }
+        }
+        if (includeSystemServices) {
+            granted.put("appops:RESTRICTED_SETTINGS,WRITE_SETTINGS,OVERLAY,CLIPBOARD,STORAGE,BACKGROUND")
             if (cfg.allowNotifications) {
                 val notifComp = ComponentName(app, GaliaisNotificationListenerService::class.java).flattenToString()
-                privilegedExec(backend, "cmd notification allow_listener ${shQuote(notifComp)}", timeoutSec = 10)
+                val qNotif = shQuote(notifComp)
+                privilegedExec(backend, "cmd notification allow_listener $qNotif", timeoutSec = 10)
+                GaliaisNotificationListenerService.requestRebindIfEnabled(app, force = true)
+                val deadline = System.currentTimeMillis() + 1_500L
+                while (GaliaisNotificationListenerService.instance == null && System.currentTimeMillis() < deadline) {
+                    delay(100)
+                }
+                if (GaliaisNotificationListenerService.instance == null) {
+                    privilegedExec(
+                        backend,
+                        "cmd notification disallow_listener $qNotif 2>/dev/null || true; sleep 0.2; cmd notification allow_listener $qNotif",
+                        timeoutSec = 10,
+                    )
+                    GaliaisNotificationListenerService.requestRebindIfEnabled(app, force = true)
+                    val retryDeadline = System.currentTimeMillis() + 1_200L
+                    while (GaliaisNotificationListenerService.instance == null && System.currentTimeMillis() < retryDeadline) {
+                        delay(100)
+                    }
+                }
                 granted.put("notification_listener")
             }
-            if (!GaliaisAccessibilityService.isEnabledInSystemSettings(app)) {
+            if (!GaliaisAccessibilityService.connected.value) {
                 val a11yComp = ComponentName(app, GaliaisAccessibilityService::class.java).flattenToString()
+                val a11yShort = ComponentName(app, GaliaisAccessibilityService::class.java).flattenToShortString()
                 val cur = privilegedExec(backend, "settings get secure enabled_accessibility_services", timeoutSec = 8)?.stdout?.trim().orEmpty()
                 val cleaned = if (cur == "null") "" else cur
                 val parts = cleaned.split(':').filter { it.isNotBlank() }.toMutableList()
-                if (parts.none { it.equals(a11yComp, ignoreCase = true) }) parts += a11yComp
-                privilegedExec(backend, "settings put secure enabled_accessibility_services ${shQuote(parts.joinToString(":"))}", timeoutSec = 8)
-                privilegedExec(backend, "settings put secure accessibility_enabled 1", timeoutSec = 8)
+                val alreadyListed = parts.any { it.equals(a11yComp, ignoreCase = true) || it.equals(a11yShort, ignoreCase = true) }
+                if (alreadyListed) {
+                    // 已列入系统设置但未连接（常见于覆盖安装后僵死）：先移出再写回触发 AccessibilityManagerService 重绑
+                    val without = parts.filterNot { it.equals(a11yComp, ignoreCase = true) || it.equals(a11yShort, ignoreCase = true) }
+                    val withoutVal = without.joinToString(":")
+                    val restoredVal = (without + a11yComp).joinToString(":")
+                    privilegedExec(
+                        backend,
+                        "settings put secure enabled_accessibility_services ${shQuote(withoutVal)}; sleep 0.25; " +
+                            "settings put secure enabled_accessibility_services ${shQuote(restoredVal)}; " +
+                            "settings put secure accessibility_enabled 1",
+                        timeoutSec = 10,
+                    )
+                } else {
+                    parts += a11yComp
+                    privilegedExec(
+                        backend,
+                        "settings put secure enabled_accessibility_services ${shQuote(parts.joinToString(":"))}; " +
+                            "settings put secure accessibility_enabled 1",
+                        timeoutSec = 10,
+                    )
+                }
                 granted.put("accessibility_service")
+            }
+            // 顺手预热常驻 Binder 控制引擎，确保后续界面/剪贴板操作毫秒级响应
+            if (cfg.enabled && !emergencyStoppedFlag.get()) {
+                runCatching { warmControlDaemon() }
             }
         }
         recordAudit("system", "bootstrap_permissions", "同步已开启能力权限（${granted.length()} 项）", backend.id, "allowed", "normal")
@@ -840,6 +1004,9 @@ class MobileUseEngine(
             .put("backend", backend.id)
             .put("granted", granted)
             .put("skippedDisabledDomains", skipped)
+            .put("notificationListenerConnected", GaliaisNotificationListenerService.instance != null)
+            .put("accessibilityConnected", GaliaisAccessibilityService.instance != null)
+            .put("controlDaemonConnected", controlDaemon.snapshot().connected)
     }
 
     @Synchronized fun triggerEmergencyStop() {
@@ -907,6 +1074,7 @@ class MobileUseEngine(
                 actualPkg,
                 context = if (operationForeground) "主屏自动化操控" else "独立副屏自动化操控",
                 userBlockedPackages = config.blockedPackages,
+                bypassBuiltinGuards = config.bypassBuiltinGuards,
             )
             if (expected != null && actualPkg != expected) {
                 throw IllegalStateException("前台应用已变化，请重新读取界面后操作")
@@ -1001,11 +1169,11 @@ class MobileUseEngine(
             (act == "clipboard" && opLower == "read") ||
             (act == "notification" && opLower in setOf("", "list", "otp", "wait"))
         val requireUiBackend = act in setOf("screenshot", "ui_tree", "observe", "tap", "swipe", "type", "key")
-        val isNonScreenDomain = act in setOf("contacts", "data", "clipboard", "files") ||
+        val isNonScreenDomain = act in setOf("host", "contacts", "data", "clipboard", "files", "notification") ||
             (act == "sms" && opLower != "draft") ||
-            (act == "notification" && opLower != "action") ||
-            (act == "phone" && opLower in setOf("status", "state", "sim_info", "call_log", "answer", "end_call")) ||
-            (act == "device" && opLower in setOf("", "telemetry", "info", "network_info", "battery_stats", "sensors_thermal", "wifi_list", "wifi_connect", "hotspot", "bluetooth_devices", "ime", "tts", "get_location", "volume", "ringer_mode", "torch", "vibrate", "media", "brightness", "auto_rotate", "rotation", "screen_timeout", "wifi", "data", "bluetooth", "nfc", "dark_mode", "dnd", "location", "power_save", "stay_awake")) ||
+            (act == "phone" && opLower in setOf("status", "state", "sim_info", "call_log", "call", "answer", "end_call")) ||
+            (act == "intent" && opLower in setOf("broadcast", "start_service")) ||
+            (act == "device" && opLower in setOf("", "telemetry", "info", "network_info", "battery_stats", "sensors_thermal", "wifi_list", "wifi_connect", "hotspot", "bluetooth_devices", "ime", "tts", "get_location", "volume", "ringer_mode", "torch", "vibrate", "media", "brightness", "auto_rotate", "rotation", "screen_timeout", "wifi", "data", "bluetooth", "nfc", "airplane", "dark_mode", "dnd", "wake", "sleep", "dismiss_keyguard", "location", "power_save", "stay_awake", "wm_size", "wm_density")) ||
             (act == "app" && opLower in setOf("list", "info", "extract_apk", "permissions", "running", "default_apps", "components", "usage_stats", "memory", "clear_cache", "battery_whitelist", "standby_bucket", "stop", "clear_data", "freeze", "unfreeze", "grant", "revoke", "appops", "install", "uninstall"))
 
         return@withContext withActiveDriver(generation) {
@@ -1048,8 +1216,8 @@ class MobileUseEngine(
                         recordAudit(act, opLower, actionDisplayLabel(act, params), backend.id, "allowed", "normal")
                         return@withActiveDriver displayRes
                     }
-                    check(isNonScreenDomain) {
-                        "此操作会使用当前设备环境。请在手机操控设置中选择「控制当前屏幕」。"
+                    check(isNonScreenDomain || liveConfig.bypassBuiltinGuards) {
+                        "此操作需要主屏。请在「手机操控 → 作用屏幕」中选择主屏。"
                     }
                 }
                 if (act == "app") {
@@ -1063,6 +1231,7 @@ class MobileUseEngine(
                             explicitAppPkg,
                             context = "主屏应用操控",
                             userBlockedPackages = liveConfig.blockedPackages,
+                            bypassBuiltinGuards = liveConfig.bypassBuiltinGuards,
                         )
                     }
                 }
@@ -1073,6 +1242,7 @@ class MobileUseEngine(
                         explicitIntentPkg, compPkg,
                         context = "跨应用直达",
                         userBlockedPackages = liveConfig.blockedPackages,
+                        bypassBuiltinGuards = liveConfig.bypassBuiltinGuards,
                     )
                 }
                 val resolvedFilesOp = if (act == "files") {
@@ -1086,7 +1256,7 @@ class MobileUseEngine(
                     )
                 } else null
                 if (act == "host" && opLower == "shell") {
-                    MobileUseLogic.hostCommand(params)
+                    MobileUseLogic.hostCommand(params, bypassBuiltinGuards = liveConfig.bypassBuiltinGuards)
                 }
                 val guard = MobileOperationGuard(liveConfig) {
                     ensureOperationActive()
@@ -1101,7 +1271,6 @@ class MobileUseEngine(
                         params.put("simSlot", slot)
                     }
                 }
-                if (act == "notification" && opLower == "action") guard.requireMainScreen()
                 val needConfirmHighRisk = if (act == "host") {
                     isHighRiskConfirm && hostAccess?.approvalRequired == true
                 } else {
@@ -1140,10 +1309,16 @@ class MobileUseEngine(
                             customSensitivePackages = liveConfig.customSensitivePackages,
                             hasUiDriver = hasUiDriver,
                             userBlockedPackages = liveConfig.blockedPackages,
+                            bypassBuiltinGuards = liveConfig.bypassBuiltinGuards,
                         )
                     ) {
                         SensitiveReadDecision.DENY_HARD_PACKAGE ->
-                            MobileUseSecurityPolicy.assertNotHardDenied(fgPkg, context = "敏感读取", userBlockedPackages = liveConfig.blockedPackages)
+                            MobileUseSecurityPolicy.assertNotHardDenied(
+                                fgPkg,
+                                context = "敏感读取",
+                                userBlockedPackages = liveConfig.blockedPackages,
+                                bypassBuiltinGuards = liveConfig.bypassBuiltinGuards,
+                            )
                         SensitiveReadDecision.DENY_UNKNOWN_FOREGROUND ->
                             throw SecurityException("无法确认前台应用，已阻止${actionDisplayLabel(act, params)}。请解锁屏幕或检查权限")
                         SensitiveReadDecision.REQUIRE_CONFIRMATION -> {
@@ -1185,9 +1360,20 @@ class MobileUseEngine(
                 lastActionAtMs = System.currentTimeMillis()
                 actionCounter.incrementAndGet()
                 refreshStatus()
-                if (isMutating || act == "screenshot") {
+                val isScreenGuardAction = requireUiBackend || act == "intent" || (act == "app" && opLower == "launch")
+                var delayedGuardJob: Job? = null
+                if (isScreenGuardAction && (isMutating || act == "screenshot")) {
                     showedGuard = true
                     guardUi.showActive(label, showPill = liveConfig.showOverlayPill)
+                } else if (isMutating) {
+                    // 无界面后台系统命令/数据写入不闪现悬浮窗，仅在耗时超过 1.5s 时展示通知栏急停入口
+                    delayedGuardJob = selfBuildScope.launch {
+                        delay(1_500L)
+                        if (!emergencyStoppedFlag.get()) {
+                            showedGuard = true
+                            guardUi.showActive(label, showPill = false)
+                        }
+                    }
                 }
                 suspend fun verifyReadForeground() {
                     if (isSensitiveRead && operationForeground) {
@@ -1197,7 +1383,8 @@ class MobileUseEngine(
                     }
                 }
                 verifyReadForeground()
-                val out = when (act) {
+                val out = try {
+                    when (act) {
                     "screenshot" -> doScreenshot(backend, liveConfig, params)
                     "ui_tree" -> doUiTree(backend, liveConfig, params)
                     "observe" -> doObserve(backend, liveConfig, params)
@@ -1211,39 +1398,42 @@ class MobileUseEngine(
                         doClipboard(backend, params)
                     }
                     "device" -> MobileUseDeviceOps.execute(app, backend, params, guard) { cmd, timeoutSec ->
-                        privilegedExec(backend, cmd, timeoutSec, mutating = isMutating && operationForeground)
+                        privilegedExec(backend, cmd, timeoutSec, mutating = isMutating, verifyScreenTarget = isMutating && operationForeground)
                     }
                     "intent" -> MobileUseIntentOps.execute(app, backend, activeLinuxRootDir(), params) { cmd, timeoutSec ->
-                        privilegedExec(backend, cmd, timeoutSec, mutating = true)
+                        privilegedExec(backend, cmd, timeoutSec, mutating = true, verifyScreenTarget = operationForeground)
                     }
                     "notification" -> MobileUseExtraOps.executeNotification(app, liveConfig, backend, params) { cmd, timeoutSec ->
-                        privilegedExec(backend, cmd, timeoutSec, mutating = false)
+                        privilegedExec(backend, cmd, timeoutSec, mutating = false, verifyScreenTarget = false)
                     }
                     "files" -> MobileUseExtraOps.executeFiles(app, backend, activeLinuxRootDir(), params, resolvedHostOp = resolvedFilesOp) { cmd, timeoutSec ->
-                        privilegedExec(backend, cmd, timeoutSec, mutating = false)
+                        privilegedExec(backend, cmd, timeoutSec, mutating = false, verifyScreenTarget = false)
                     }
                     "sms" -> MobileUsePhoneDataOps.executeSms(app, liveConfig, backend, params, outboundRateLimiter, guard) { cmd, timeoutSec ->
-                        privilegedExec(backend, cmd, timeoutSec, mutating = false)
+                        privilegedExec(backend, cmd, timeoutSec, mutating = false, verifyScreenTarget = false)
                     }
                     "contacts" -> MobileUsePhoneDataOps.executeContacts(app, liveConfig, backend, params, guard) { cmd, timeoutSec ->
-                        privilegedExec(backend, cmd, timeoutSec, mutating = false)
+                        privilegedExec(backend, cmd, timeoutSec, mutating = false, verifyScreenTarget = false)
                     }
                     "phone" -> MobileUsePhoneDataOps.executePhone(app, liveConfig, backend, params, outboundRateLimiter, guard) { cmd, timeoutSec ->
-                        privilegedExec(backend, cmd, timeoutSec, mutating = false)
+                        privilegedExec(backend, cmd, timeoutSec, mutating = false, verifyScreenTarget = false)
                     }
                     "data" -> MobileUsePhoneDataOps.executeData(app, liveConfig, backend, params, guard) { cmd, timeoutSec ->
-                        privilegedExec(backend, cmd, timeoutSec, mutating = false)
+                        privilegedExec(backend, cmd, timeoutSec, mutating = false, verifyScreenTarget = false)
                     }
                     "host" -> {
                         val approved = checkNotNull(hostAccess)
-                        MobileUseExtraOps.executeHost(approved, params) { cmd, timeoutSec ->
+                        MobileUseExtraOps.executeHost(approved, params, bypassBuiltinGuards = liveConfig.bypassBuiltinGuards) { cmd, timeoutSec ->
                             ensureOperationActive()
                             approved.verifyCurrent(computeStatus().hostShell)
-                            privilegedExec(backend, cmd, timeoutSec, mutating = isMutating)
+                            privilegedExec(backend, cmd, timeoutSec, mutating = isMutating, verifyScreenTarget = false)
                         }
                     }
                     else -> throw IllegalArgumentException("不支持的 Mobile-Use 动作：$act")
-                }.also { verifyReadForeground() }
+                    }.also { verifyReadForeground() }
+                } finally {
+                    delayedGuardJob?.cancel()
+                }
                 recordAudit(act, opLower, label, backend.id, "allowed", if (isHighRiskConfirm) "high" else if (isMutating) "normal" else "low", System.currentTimeMillis() - opStartMs)
                 out
             } catch (e: Throwable) {
@@ -1315,8 +1505,13 @@ class MobileUseEngine(
 
     private suspend fun checkSensitiveGuard(cfg: MobileUseConfig, backend: MobileBackendKind, act: String, params: JSONObject) {
         val fgPkg = detectForegroundPackage(backend)
-        MobileUseSecurityPolicy.assertNotHardDenied(fgPkg, context = "主屏自动化操控", userBlockedPackages = cfg.blockedPackages)
-        if (cfg.safetyMode == MOBILE_SAFETY_UNRESTRICTED) return
+        MobileUseSecurityPolicy.assertNotHardDenied(
+            fgPkg,
+            context = "主屏自动化操控",
+            userBlockedPackages = cfg.blockedPackages,
+            bypassBuiltinGuards = cfg.bypassBuiltinGuards,
+        )
+        if (cfg.safetyMode == MOBILE_SAFETY_UNRESTRICTED || cfg.bypassBuiltinGuards) return
         // 主动启动应用/直达 URL/打开设置时允许当前屏幕位于锁屏桌面或未聚焦状态，但仍检查目标包名
         val isSelfLaunch = (act == "app" && params.optString("operation") == "launch") || act == "intent"
         if (!isSelfLaunch) {
@@ -1328,7 +1523,12 @@ class MobileUseEngine(
         val targetPkg = if (act == "app" && params.optString("operation") == "launch") {
             resolveLaunchPackage(params).also { params.put("packageName", it) }
         } else if (act == "app" || act == "intent") params.optString("packageName").trim() else ""
-        MobileUseSecurityPolicy.assertNotHardDenied(targetPkg, context = "主屏应用操控", userBlockedPackages = cfg.blockedPackages)
+        MobileUseSecurityPolicy.assertNotHardDenied(
+            targetPkg,
+            context = "主屏应用操控",
+            userBlockedPackages = cfg.blockedPackages,
+            bypassBuiltinGuards = cfg.bypassBuiltinGuards,
+        )
         val blockedPkg = listOf(fgPkg, targetPkg).firstOrNull {
             MobileUseLogic.isSensitivePackage(it, cfg.customSensitivePackages)
         }
@@ -1381,9 +1581,19 @@ class MobileUseEngine(
             launch -> resolveLaunchPackage(params)
             else -> displayPackage ?: error("请先在副屏启动目标应用")
         }
-        MobileUseSecurityPolicy.assertNotHardDenied(pkg, context = "独立副屏操控", userBlockedPackages = cfg.blockedPackages)
-        if (cfg.safetyMode != MOBILE_SAFETY_UNRESTRICTED && (cfg.safetyMode == MOBILE_SAFETY_STRICT || MobileUseLogic.isSensitivePackage(pkg, cfg.customSensitivePackages))) {
-            if (!launch) MobileUseSecurityPolicy.assertNotHardDenied(detectForegroundPackage(backend), context = "独立副屏操控", userBlockedPackages = cfg.blockedPackages)
+        MobileUseSecurityPolicy.assertNotHardDenied(
+            pkg,
+            context = "独立副屏操控",
+            userBlockedPackages = cfg.blockedPackages,
+            bypassBuiltinGuards = cfg.bypassBuiltinGuards,
+        )
+        if (!cfg.bypassBuiltinGuards && cfg.safetyMode != MOBILE_SAFETY_UNRESTRICTED && (cfg.safetyMode == MOBILE_SAFETY_STRICT || MobileUseLogic.isSensitivePackage(pkg, cfg.customSensitivePackages))) {
+            if (!launch) MobileUseSecurityPolicy.assertNotHardDenied(
+                detectForegroundPackage(backend),
+                context = "独立副屏操控",
+                userBlockedPackages = cfg.blockedPackages,
+                bypassBuiltinGuards = cfg.bypassBuiltinGuards,
+            )
             // The approval dialog itself can take focus, even for a read-only request.
             awaitMainDisplayImeIdle(backend, showGuard = false)
             requestUserConfirmation(Approval(UUID.randomUUID().toString(), actionDisplayLabel(act, params), pkg, "操作独立副屏中的 $pkg", returnToApp = false))
@@ -1398,7 +1608,7 @@ class MobileUseEngine(
             } else null
             val mainFg = detectForegroundPackage(backend, DisplayTarget.MAIN_DISPLAY)
             if (mainFg == pkg) {
-                error("目标应用正在主屏前台使用中，请切离该应用、开启「控制当前屏幕」或选择其他应用")
+                error("目标应用正在主屏前台使用中，请切离该应用、改用主屏或选择其他应用")
             }
             if (displayPackage != null && displayPackage != pkg) closeDisplay()
             val create = privateDisplay == null
@@ -1424,7 +1634,7 @@ class MobileUseEngine(
                 check(withTimeoutOrNull(5000) {
                     while (detectForegroundPackage(backend) != pkg) { ensureOperationActive(); delay(120) }
                     true
-                } == true) { "系统未将目标窗口放在副屏（该应用可能在主屏存在单实例任务，请开启「控制当前屏幕」或关闭其主屏任务）" }
+                } == true) { "系统未将目标窗口放在副屏。请改用主屏或先关闭该应用的主屏任务" }
                 displayPackage = pkg
                 lastUiNodes = emptyList()
                 return JSONObject().put("ok", true).put("displayId", id).put("packageName", pkg).apply {
@@ -1457,14 +1667,19 @@ class MobileUseEngine(
                 val submit = params.optBoolean("submit")
                 val svc = GaliaisAccessibilityService.instance
                 if (svc != null) {
-                    check(svc.performTextInput(text, clearFirst, submit,
-                        ::ensureOperationActive, display.id, pkg)) { "副屏没有可编辑的输入框" }
+                    check(svc.performTextInput(
+                        text, clearFirst, submit,
+                        ::ensureOperationActive, display.id, pkg,
+                        bypassBuiltinGuards = cfg.bypassBuiltinGuards,
+                        userBlockedPackages = cfg.blockedPackages,
+                    )) { "副屏没有可编辑的输入框" }
                 } else {
                     val isAscii = text.isNotEmpty() && text.all { it.code in 32..126 } && !text.contains("%s")
                     ensureMutationAllowed(backend)
                     val daemonTyped = if (ensureControlDaemon(backend)) {
-                        if (!isAscii) controlDaemon.typeUnicode(display.id, text, clearFirst, submit)
-                        else controlDaemon.textAscii(display.id, text, clearFirst, submit) || controlDaemon.typeUnicode(display.id, text, clearFirst, submit)
+                        if (!isAscii) controlDaemon.typeUnicode(display.id, text, clearFirst, submit, allowPasswordInput = cfg.bypassBuiltinGuards)
+                        else controlDaemon.textAscii(display.id, text, clearFirst, submit) ||
+                            controlDaemon.typeUnicode(display.id, text, clearFirst, submit, allowPasswordInput = cfg.bypassBuiltinGuards)
                     } else false
                     if (!daemonTyped) {
                         require(isAscii) { "副屏输入此文本需要开启 $APP_NAME 无障碍服务或常驻 Binder 控制引擎" }
@@ -1555,25 +1770,21 @@ class MobileUseEngine(
         command: String,
         timeoutSec: Int = 25,
         mutating: Boolean = false,
+        verifyScreenTarget: Boolean = mutating,
     ): com.galiais.agent.engine.fs.RootFsDaemon.ExecOutput {
         currentCoroutineContext().ensureActive()
-        if (mutating) ensureMutationAllowed(MobileBackendKind.ROOT)
+        if (verifyScreenTarget) ensureMutationAllowed(MobileBackendKind.ROOT)
         val operationJob = currentCoroutineContext()[Job]
         val handle = currentCoroutineContext()[CommandHandle]
-        if (handle != null) {
-            return fileManager.rootDaemon.execInterruptible(androidHostCommand(command), timeoutSec * 1000L, handle) {
-                operationJob?.ensureActive()
-                ensureOperationActive()
-            }
-        }
         return fileManager.rootDaemon.exec(
             script = androidHostCommand(command),
             retryOnDisconnect = !mutating,
             timeoutMs = (timeoutSec.coerceAtLeast(1) * 1000L),
             beforeExecute = {
                 operationJob?.ensureActive()
-                if (mutating) ensureOperationActive()
+                if (handle != null || mutating) ensureOperationActive()
             },
+            handle = handle,
         )
     }
 
@@ -1597,16 +1808,26 @@ class MobileUseEngine(
         command: String,
         timeoutSec: Int = 25,
         mutating: Boolean = false,
+        verifyScreenTarget: Boolean = mutating,
     ): com.galiais.agent.engine.fs.RootFsDaemon.ExecOutput? = when (backend) {
-        MobileBackendKind.ROOT -> rootAndroidExec(command, timeoutSec = timeoutSec, mutating = mutating)
+        MobileBackendKind.ROOT -> rootAndroidExec(
+            command,
+            timeoutSec = timeoutSec,
+            mutating = mutating,
+            verifyScreenTarget = verifyScreenTarget,
+        )
         MobileBackendKind.SHIZUKU -> {
             currentCoroutineContext().ensureActive()
-            if (mutating) ensureMutationAllowed(backend)
-            shizuku.exec(command, timeoutSec)
+            if (verifyScreenTarget) ensureMutationAllowed(backend)
+            shizuku.exec(command, timeoutSec, retryOnDisconnect = !mutating)
         }
         else -> {
-            if (isRootEffectivelyAvailable()) rootAndroidExec(command, timeoutSec = timeoutSec, mutating = mutating)
-            else if (shizuku.refreshStatus().ready) shizuku.exec(command, timeoutSec)
+            if (isRootEffectivelyAvailable()) rootAndroidExec(
+                command,
+                timeoutSec = timeoutSec,
+                mutating = mutating,
+                verifyScreenTarget = verifyScreenTarget,
+            ) else if (shizuku.refreshStatus().ready) shizuku.exec(command, timeoutSec, retryOnDisconnect = !mutating)
             else null
         }
     }
@@ -1887,7 +2108,11 @@ class MobileUseEngine(
             val dispId = requireNotNull(privateDisplay).id
             val service = GaliaisAccessibilityService.instance
             if (service != null) {
-                val dump = service.dumpUiTree(maxNodes, displayId = dispId, targetPackage = displayPackage, windowPackageFilter = windowFilter, expectedWindows = expectedWindows)
+                val dump = service.dumpUiTree(
+                    maxNodes, displayId = dispId, targetPackage = displayPackage,
+                    windowPackageFilter = windowFilter, expectedWindows = expectedWindows,
+                    bypassBuiltinGuards = config.bypassBuiltinGuards, userBlockedPackages = config.blockedPackages,
+                )
                 return dump.packageName to dump.nodes
             }
             if (expectedWindows == null && (backend == MobileBackendKind.ROOT || backend == MobileBackendKind.SHIZUKU) && ensureControlDaemon(backend)) {
@@ -1903,13 +2128,19 @@ class MobileUseEngine(
         }
         if (expectedWindows != null || allWindows) {
             val service = GaliaisAccessibilityService.instance ?: error("读取多窗口界面树需要开启 $APP_NAME 无障碍服务")
-            val dump = service.dumpUiTree(maxNodes, allWindows = allWindows, windowPackageFilter = windowFilter, expectedWindows = expectedWindows)
+            val dump = service.dumpUiTree(
+                maxNodes, allWindows = allWindows, windowPackageFilter = windowFilter, expectedWindows = expectedWindows,
+                bypassBuiltinGuards = config.bypassBuiltinGuards, userBlockedPackages = config.blockedPackages,
+            )
             return dump.packageName to dump.nodes
         }
         return when (backend) {
             MobileBackendKind.ACCESSIBILITY -> {
                 val svc = GaliaisAccessibilityService.instance ?: throw IllegalStateException("无障碍服务未连接")
-                val dump = svc.dumpUiTree(maxNodes, allWindows = allWindows, windowPackageFilter = windowFilter, expectedWindows = expectedWindows)
+                val dump = svc.dumpUiTree(
+                    maxNodes, allWindows = allWindows, windowPackageFilter = windowFilter, expectedWindows = expectedWindows,
+                    bypassBuiltinGuards = config.bypassBuiltinGuards, userBlockedPackages = config.blockedPackages,
+                )
                 dump.packageName to dump.nodes
             }
             MobileBackendKind.ROOT, MobileBackendKind.SHIZUKU -> {
@@ -1933,7 +2164,10 @@ class MobileUseEngine(
                     // 若系统上同时开了无障碍导致 uiautomator dump 冲突，自动回退无障碍毫秒级读树
                     val a11y = GaliaisAccessibilityService.instance
                     if (a11y != null) {
-                        val dump = a11y.dumpUiTree(maxNodes, allWindows = allWindows, windowPackageFilter = windowFilter, expectedWindows = expectedWindows)
+                        val dump = a11y.dumpUiTree(
+                            maxNodes, allWindows = allWindows, windowPackageFilter = windowFilter, expectedWindows = expectedWindows,
+                            bypassBuiltinGuards = config.bypassBuiltinGuards, userBlockedPackages = config.blockedPackages,
+                        )
                         return dump.packageName to dump.nodes
                     }
                     throw IllegalStateException("${backend.label} 读取 UI 树失败：${res?.stdout?.take(240)?.ifBlank { "uiautomator dump 失败" }}")
@@ -1954,7 +2188,8 @@ class MobileUseEngine(
         val waitGone = params.optString("waitGone").trim().takeIf { it.isNotEmpty() }
         val timeoutMs = params.optLong("timeoutMs", 10_000L).coerceIn(500L, 30_000L)
 
-        val expected = authorizedReadPackages.singleOrNull() ?: error("缺少本次读取的前台应用授权")
+        val expected = authorizedReadPackages.singleOrNull()
+        if (expected == null && !cfg.bypassBuiltinGuards) error("缺少本次读取的前台应用授权")
         val displayId = if (operationForeground) 0 else requireNotNull(privateDisplay).id
         val polling = waitFor != null || waitGone != null
         val service = GaliaisAccessibilityService.instance
@@ -1965,20 +2200,28 @@ class MobileUseEngine(
             check(dump?.exitCode == 0) { "无法核验屏幕上的窗口集合" }
             return MobileUseLogic.windowScopeFromDump(requireNotNull(dump).stdout, displayId)
         }
-        val initialWindows = if (polling || allWindows) windowScope() else null
+        val initialWindows = if ((polling || allWindows) && !cfg.bypassBuiltinGuards) windowScope() else null
         suspend fun verifyFrame() {
             ensureOperationActive()
-            check(detectForegroundPackage(backend) == expected) { "前台应用已变化，读取授权失效" }
+            if (expected != null && !cfg.bypassBuiltinGuards) {
+                check(detectForegroundPackage(backend) == expected) { "前台应用已变化，读取授权失效" }
+            }
             if (initialWindows != null) {
                 MobileUseSecurityPolicy.requireSameWindows(initialWindows, windowScope())
             }
         }
         suspend fun readFrame(): Pair<String, List<UiTreeNode>> {
             verifyFrame()
+            val authSet = if (expected != null) setOf(expected) else emptySet()
             val frame = dumpNodesRaw(backend, maxNodes, allWindows, expectedWindows = if (service != null) initialWindows else null, windowFilter = { pkg ->
-                MobileUseSecurityPolicy.isUiWindowPackageAuthorized(pkg, cfg.safetyMode, cfg.customSensitivePackages, setOf(expected), cfg.blockedPackages)
+                MobileUseSecurityPolicy.isUiWindowPackageAuthorized(
+                    pkg, cfg.safetyMode, cfg.customSensitivePackages, authSet, cfg.blockedPackages,
+                    bypassBuiltinGuards = cfg.bypassBuiltinGuards,
+                )
             })
-            check(frame.first == expected) { "采集窗口与授权前台不一致" }
+            if (expected != null && !cfg.bypassBuiltinGuards) {
+                check(frame.first == expected) { "采集窗口与授权前台不一致" }
+            }
             verifyFrame()
             return frame
         }
@@ -2046,7 +2289,10 @@ class MobileUseEngine(
     }
 
     private suspend fun doBatch(params: JSONObject, generation: Int): JSONObject {
-        val steps = MobileUseSecurityPolicy.validateBatchSteps(params.optJSONArray("steps"))
+        val steps = MobileUseSecurityPolicy.validateBatchSteps(
+            params.optJSONArray("steps"),
+            maxSteps = if (config.bypassBuiltinGuards) 60 else 15,
+        )
         val stopOnError = params.optBoolean("stopOnError", true)
         val defaultDelayMs = params.optLong("delayMs", 180L).coerceIn(0L, 5_000L)
         val inheritedDisplayId = if (params.has("displayId") && !params.isNull("displayId")) params.optInt("displayId", -1) else -1
@@ -2445,7 +2691,7 @@ class MobileUseEngine(
         // 支持在单次 mobile_type 中直接指定目标输入框（坐标 / nodeIndex / targetText / hint / contentDesc / resourceId）先点击聚焦再输入
         focusTypeTargetIfSpecified(backend, params)
         val isPureSafeAscii = text.all { it.code in 0x20..0x7E && it != '\'' && it != '"' && it != '\\' && it != '$' && it != '`' }
-        if (lastUiNodes.any { it.focused && it.isPassword }) {
+        if (!config.bypassBuiltinGuards && lastUiNodes.any { it.focused && it.isPassword }) {
             throw SecurityException("当前焦点位于密码输入框，已阻止自动输入")
         }
 
@@ -2455,15 +2701,25 @@ class MobileUseEngine(
             MobileBackendKind.ACCESSIBILITY -> {
                 val svc = GaliaisAccessibilityService.instance ?: throw IllegalStateException("无障碍服务未连接")
                 methodUsed = "accessibility_set_text"
-                svc.performTextInput(text, clearFirst, submit, ::ensureOperationActive)
+                svc.performTextInput(
+                    text, clearFirst, submit, ::ensureOperationActive,
+                    bypassBuiltinGuards = config.bypassBuiltinGuards,
+                    userBlockedPackages = config.blockedPackages,
+                )
             }
             MobileBackendKind.ROOT, MobileBackendKind.SHIZUKU -> {
                 val a11y = GaliaisAccessibilityService.instance
                 val dispId = currentDisplayId()
-                if (a11y != null && !isPureSafeAscii && a11y.performTextInput(text, clearFirst, submit, ::ensureOperationActive)) {
+                if (a11y != null && !isPureSafeAscii && a11y.performTextInput(
+                        text, clearFirst, submit, ::ensureOperationActive,
+                        bypassBuiltinGuards = config.bypassBuiltinGuards,
+                        userBlockedPackages = config.blockedPackages,
+                    )) {
                     methodUsed = "accessibility_unicode_assist"
                     true
-                } else if (!isPureSafeAscii && ensureControlDaemon(backend) && controlDaemon.typeUnicode(dispId, text, clearFirst, submit)) {
+                } else if (!isPureSafeAscii && ensureControlDaemon(backend) &&
+                    controlDaemon.typeUnicode(dispId, text, clearFirst, submit, allowPasswordInput = config.bypassBuiltinGuards)
+                ) {
                     methodUsed = "${backend.id}_binder_unicode"
                     true
                 } else if (isPureSafeAscii && ensureControlDaemon(backend) && controlDaemon.textAscii(dispId, text, clearFirst, submit)) {
@@ -2855,8 +3111,8 @@ class MobileUseEngine(
                     try {
                         checkExternalTarget(staged)
                         staged.setReadable(true, false)
-                        // 移除 -g，防止静默安装时自动授予全部危险运行时权限
-                        val cmd = "cp -f ${shQuote(staged.absolutePath)} ${shQuote(tmpApk)} && pm install -r ${shQuote(tmpApk)}; __rc=\$?; rm -f ${shQuote(tmpApk)}; (exit \$__rc)"
+                        val grantFlag = if (params.optBoolean("grantPermissions", false) && (config.bypassBuiltinGuards || config.allowAutoGrantPermissions)) " -g" else ""
+                        val cmd = "cp -f ${shQuote(staged.absolutePath)} ${shQuote(tmpApk)} && pm install -r$grantFlag ${shQuote(tmpApk)}; __rc=\$?; rm -f ${shQuote(tmpApk)}; (exit \$__rc)"
                         val res = privilegedExec(backend, cmd, timeoutSec = 90, mutating = true)
                         if (res == null || res.exitCode != 0 || !res.stdout.contains("Success", ignoreCase = true)) {
                             throw IllegalStateException("静默安装失败：${res?.stdout}")
@@ -3108,14 +3364,16 @@ class MobileUseEngine(
         val stagedDm = File(stageDir, staged.name.removeSuffix(".apk") + ".dm")
         stagedLeases.acquire(staged)
         try {
-            src.copyTo(staged)
-            val verified = verifyStagedSelfBuildApk(staged)
+            val stagedSha256 = copyFileWithSha256Hex(src, staged)
+            val verified = verifyStagedSelfBuildApk(staged, precomputedSha256 = stagedSha256)
             verified.target.verifySelection(target, expectedSha256, verified.candidateSha256)
             if (verified.target == UpdateTarget.PANEL) {
                 return@withContext executeVerifiedStagedApk(staged, clean, requireConfirmation,
                     "仅更新独立会话界面，主程序和任务继续运行。", verified)
             }
-            runCatching { buildBaselineDexMetadata(staged, stagedDm) }
+            if (hasCompatibleBaselineProfile(staged, Build.VERSION.SDK_INT)) {
+                runCatching { buildBaselineDexMetadata(staged, stagedDm) }
+            }
             val resolvedDetails = details?.takeIf { it.isNotBlank() } ?: buildDefaultSelfBuildDetails(clean, src.length(), cfg)
             if (!coreBusy() && !deferUntilIdle) {
                 selfBuildCoordinator.cancel()
@@ -3164,7 +3422,7 @@ class MobileUseEngine(
         val candidateSha256: String,
     )
 
-    private fun verifyStagedSelfBuildApk(staged: File): VerifiedSelfBuildApk {
+    private fun verifyStagedSelfBuildApk(staged: File, precomputedSha256: String? = null): VerifiedSelfBuildApk {
         val pm = app.packageManager
         val candidate = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             pm.getPackageArchiveInfo(staged.absolutePath, PackageManager.PackageInfoFlags.of((PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_META_DATA).toLong()))
@@ -3186,7 +3444,7 @@ class MobileUseEngine(
             target = target,
             candidateVersionCode = candidate.longVersionCode,
             installedVersionCode = installed.longVersionCode,
-            candidateSha256 = computeFileSha256Hex(staged),
+            candidateSha256 = precomputedSha256?.takeIf { it.isNotEmpty() } ?: computeFileSha256Hex(staged),
         )
     }
 

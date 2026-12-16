@@ -750,7 +750,7 @@ export const PLUGIN_MCP_TOOLS = [
   },
   {
     name: "galiais_mobile_host",
-    description: "在当前屏幕模式下执行 Android 系统命令。先查 mobileStatus 的 hostShell。Root 驱动可直接执行 Root 命令，Shizuku 以授权 UID 执行。Linux 权限独立。用户须开启「执行系统命令」。支持 shell、logcat、settings_get、settings_put、getprop、setprop、dumpsys、ps 和 service_list。",
+    description: "执行 Android 系统命令（主屏与独立副屏均可用）。先查 mobileStatus 的 hostShell。Root 驱动可直接执行 Root 命令，Shizuku 以授权 UID 执行。Linux 权限独立。用户须开启「执行系统命令」。支持 shell、logcat、settings_get、settings_put、getprop、setprop、dumpsys、ps 和 service_list。",
     inputSchema: {
       type: "object",
       properties: {

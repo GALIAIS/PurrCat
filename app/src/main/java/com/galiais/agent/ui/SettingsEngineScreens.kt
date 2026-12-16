@@ -176,7 +176,7 @@ fun ProvidersSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
     }
 
     SubPageScaffold(
-        title = "服务商",
+        title = "服务商与模型",
         onBack = onBack,
         snackbar = snackbar,
         actions = {
@@ -547,12 +547,12 @@ fun ProvidersSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                         editingProvider = null
                         addingProvider = true
                     } else {
-                        importError = "未能识别有效配置：支持 JSON 导出包、cURL、.env、Claude settings、OpenCode、galiais:// 链接或“地址+Key”"
+                        importError = "未能识别配置，支持 JSON、cURL、.env、Claude/OpenCode 配置、链接或“地址+Key”"
                     }
                 }
             },
         ) {
-            Text("可粘贴导出的 JSON、cURL、.env、export、Claude settings.json、opencode.json、galiais:// 链接或地址和 API Key。导入单条配置时可先编辑再确认。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+            Text("支持 JSON、cURL、.env、export、Claude/OpenCode 配置、galiais:// 链接或地址+Key；单条导入可先编辑。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
             GaliaisTextField(
                 value = importJsonText,
                 onValueChange = { importJsonText = it; importError = null },
@@ -818,7 +818,8 @@ fun CodexSettingsScreen(
     snackbar: SnackbarHostState,
     onBack: () -> Unit,
     onOpenProviders: () -> Unit,
-    onOpenExtensions: () -> Unit = {},
+    onOpenExtensions: (() -> Unit)? = null,
+    onOpenComputerUse: (() -> Unit)? = null,
 ) {
     val runtime by app.runtime.snapshot.collectAsState()
     if (runtime.ready && runtime.engineInfo?.has("codex") != true) {
@@ -1283,7 +1284,7 @@ fun CodexSettingsScreen(
                     app.settings.setApprovalPolicy("on-request")
                     app.settings.setApprovalsReviewer("auto_review")
                 }
-                RadioChoiceRow("Guardian 子代理审校", activePosture == "guardian_subagent") {
+                RadioChoiceRow("Guardian 子代理审校（仅限 Codex）", activePosture == "guardian_subagent") {
                     app.settings.setApprovalPolicy("on-request")
                     app.settings.setApprovalsReviewer("guardian_subagent")
                 }
@@ -1291,7 +1292,20 @@ fun CodexSettingsScreen(
                     app.settings.setApprovalPolicy("never")
                     app.settings.setApprovalsReviewer("user")
                 }
-                Text("下轮生效，可在对话中按会话切换。", style = SolTheme.typography.bodySmall, color = G.inkSubtle)
+                Text(
+                    "下轮生效，可按会话切换。仅控制 Codex 审批，不影响「电脑操控」安全护栏。",
+                    style = SolTheme.typography.bodySmall,
+                    color = G.inkSubtle,
+                )
+                if (onOpenComputerUse != null) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Start) {
+                        CompactActionButton(
+                            text = "管理电脑操控安全护栏 →",
+                            tonal = true,
+                            onClick = onOpenComputerUse,
+                        )
+                    }
+                }
             }
         }
         }
@@ -1381,7 +1395,9 @@ fun CodexSettingsScreen(
                                 skills = app.conversations.codex.skills(settings.defaultCwd, forceReload = true)
                             }
                         })
-                        CompactActionButton(text = "资源库", tonal = true, onClick = onOpenExtensions)
+                        if (onOpenExtensions != null) {
+                            CompactActionButton(text = "资源库", tonal = true, onClick = onOpenExtensions)
+                        }
                     }
                     if (skills.isEmpty()) {
                         Text("当前工作区未发现 Codex 技能。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
@@ -1423,7 +1439,9 @@ fun CodexSettingsScreen(
                                 codexApps = app.conversations.codex.listApps(forceRefetch = true)
                             }
                         })
-                        CompactActionButton(text = "资源库", onClick = onOpenExtensions)
+                        if (onOpenExtensions != null) {
+                            CompactActionButton(text = "资源库", onClick = onOpenExtensions)
+                        }
                     }
                     if (nativePlugins.isEmpty()) {
                         Text("暂无可用的 Codex 原生插件。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
@@ -1675,7 +1693,7 @@ fun WebSearchProxySheet(app: GaliaisApplication, onDismiss: () -> Unit) {
             }
             SettingsToggleRow(
                 title = "由本机代搜",
-                subtitle = "自定义服务商的上游无法联网时，由本机调用搜索 API，把找到的网页交给模型",
+                subtitle = "上游无法联网时由本机调用搜索 API 并回传结果",
                 checked = settings.webSearchEnabled,
                 onCheckedChange = app.settings::setWebSearchEnabled,
             )
@@ -1741,7 +1759,7 @@ fun ClaudeSettingsScreen(
     snackbar: SnackbarHostState,
     onBack: () -> Unit,
     onOpenProviders: () -> Unit,
-    onOpenExtensions: () -> Unit = {},
+    onOpenExtensions: (() -> Unit)? = null,
 ) {
     val runtime by app.runtime.snapshot.collectAsState()
     if (runtime.ready && runtime.engineInfo?.has("claude") != true) {

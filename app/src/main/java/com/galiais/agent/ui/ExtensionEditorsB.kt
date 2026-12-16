@@ -332,7 +332,7 @@ internal fun SubagentEditorSheet(
                     )
                     ScopePicker(scopeVal, projects, defaultCwd) { scopeVal = it }
                     TargetAgentsPicker(targetAll, selectedTargets, SUBAGENT_AGENT_TARGETS) { all, set -> targetAll = all; selectedTargets = set }
-                    Text("Pi 核心无原生子代理发现机制，子代理会投影到 Codex、Claude Code、Antigravity、OpenCode 与 OMP。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+                    Text("同步至 Codex、Claude Code、Antigravity、OpenCode 与 OMP（Pi 不支持原生子代理）", style = SolTheme.typography.bodySmall, color = G.inkMuted)
                 } else {
                     CrispCard(background = G.surfaceSubtle, padding = PaddingValues(12.dp)) {
                         SelectionContainer {
@@ -408,7 +408,7 @@ internal fun HookEditorSheet(
 
     GaliaisSheetScaffold(
         title = if (initial == null) "新建生命周期钩子" else "编辑钩子 · ${initial.name}",
-        subtitle = "同步至 Claude Code / Codex / Antigravity；Stdin 传入事件 JSON，退出码 2 表示阻断",
+        subtitle = "同步至 Claude Code / Codex / Antigravity；Stdin 传 JSON，退出码 2 阻断",
         onDismiss = onDismiss,
         footer = {
             SecondaryPillButton(
@@ -512,7 +512,7 @@ internal fun HookEditorSheet(
         )
         ScopePicker(scopeVal, projects, defaultCwd) { scopeVal = it }
         TargetAgentsPicker(targetAll, selectedTargets, HOOK_AGENT_TARGETS) { all, set -> targetAll = all; selectedTargets = set }
-        Text("OpenCode / Pi / OMP 使用各自的扩展 API，Claude 风格 Shell 钩子目前仅投影到 Codex、Claude Code 与 Antigravity。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+        Text("Shell 钩子仅同步至 Codex、Claude Code 与 Antigravity", style = SolTheme.typography.bodySmall, color = G.inkMuted)
         error?.let { Text(it, style = SolTheme.typography.bodySmall, color = G.danger) }
     }
 }
@@ -646,7 +646,7 @@ internal fun ExtensionSyncTargetsDialog(onDismiss: () -> Unit) {
             }
         }
         Text(
-            "Pi/OMP 的指令目录遵循 PI_CODING_AGENT_DIR、OMP_PROFILE 与 PI_CONFIG_DIR；OpenCode 遵循 XDG_CONFIG_HOME。项目级指令共享 <project>/AGENTS.md，OMP 使用 <project>/.omp/AGENTS.md。Claude 风格 Shell 钩子仅投影到 Codex、Claude Code 与 Antigravity。",
+            "项目级指令共享 <project>/AGENTS.md（OMP 为 .omp/AGENTS.md）；Shell 钩子仅同步至 Codex、Claude Code 与 Antigravity。",
             style = SolTheme.typography.bodySmall,
             color = G.inkMuted,
         )

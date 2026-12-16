@@ -1,11 +1,14 @@
 package com.galiais.agent.ui
 
 import com.galiais.agent.ui.ds.SolTextRole
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.CancellationException
@@ -15,9 +18,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import com.galiais.agent.engine.PcHostInfo
 import com.galiais.agent.engine.RemoteQrParser
 import com.galiais.agent.engine.ParsedRemoteQr
 import com.galiais.agent.engine.RemoteEndpointConfig
@@ -33,6 +38,8 @@ private class DesktopConnectionForm(initial: RemoteEndpointConfig) {
 @Composable
 internal fun AddRemoteEndpointDialog(
     initial: RemoteEndpointConfig? = null,
+    pcHosts: List<PcHostInfo> = emptyList(),
+    onCopyCommand: ((String) -> Unit)? = null,
     onDismiss: () -> Unit,
     onSave: suspend (RemoteEndpointConfig, Boolean, Boolean) -> Unit,
 ) {
@@ -175,6 +182,19 @@ internal fun AddRemoteEndpointDialog(
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
+                if (!isClaude && !editing) {
+                    CodexWsDirectHelper(
+                        url = draft.url,
+                        bearerToken = draft.bearerToken,
+                        pcHosts = pcHosts,
+                        enabled = idle,
+                        onApply = { nextUrl, nextToken ->
+                            clearToken = false
+                            update(draft.copy(url = nextUrl, bearerToken = nextToken))
+                        },
+                        onCopyCommand = onCopyCommand,
+                    )
+                }
             }
             RemoteEndpointKind.CODEX_DAEMON -> GaliaisTextField(
                 value = draft.socketPath, onValueChange = { update(draft.copy(socketPath = it)) },
@@ -297,10 +317,94 @@ internal fun QuickSshDesktopDialog(
 }
 
 @Composable
+private fun CodexWsDirectHelper(
+    url: String,
+    bearerToken: String,
+    pcHosts: List<PcHostInfo>,
+    enabled: Boolean,
+    onApply: (String, String) -> Unit,
+    onCopyCommand: ((String) -> Unit)?,
+) {
+    var mode by remember { mutableStateOf(if (url.contains("127.0.0.1") || url.contains("localhost")) "usb" else "lan") }
+    val port = remember(url) { RemoteQrParser.extractWsPort(url) }
+    val lanHosts = remember(pcHosts) {
+        pcHosts.filter { it.transport == "lan" && it.address.isNotBlank() && it.address != "127.0.0.1" }.distinctBy { it.address }
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(D.shape(10.dp))
+            .background(G.surfaceSubtle)
+            .border(0.75.dp, G.border, D.shape(10.dp))
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text("电脑端一键启动指引", style = SolTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = G.ink)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            SelectableChip("局域网 Wi-Fi", selected = mode == "lan", enabled = enabled, onClick = { mode = "lan" })
+            SelectableChip("USB 数据线", selected = mode == "usb", enabled = enabled, onClick = { mode = "usb" })
+        }
+        if (mode == "lan") {
+            if (lanHosts.isNotEmpty()) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    lanHosts.take(4).forEach { host ->
+                        val target = "ws://${host.address}:$port"
+                        SelectableChip(
+                            text = "${host.name.ifBlank { host.address }} · :$port",
+                            selected = url.trim() == target,
+                            enabled = enabled,
+                            onClick = { onApply(target, bearerToken) },
+                        )
+                    }
+                }
+            }
+            if (bearerToken.isBlank()) {
+                Text("局域网监听需要认证令牌。先生成随机令牌，再把下方命令复制到电脑终端运行。", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+                CompactActionButton(
+                    text = "生成令牌与电脑命令",
+                    tonal = true,
+                    enabled = enabled,
+                    onClick = {
+                        val auth = RemoteQrParser.generateCodexDirectAuth()
+                        val nextUrl = url.ifBlank { lanHosts.firstOrNull()?.let { "ws://${it.address}:$port" }.orEmpty() }
+                        onApply(nextUrl, auth.token)
+                    },
+                )
+            } else {
+                val sha = remember(bearerToken) { RemoteQrParser.sha256Hex(bearerToken) }
+                val cmd = remember(port, sha) { RemoteQrParser.codexLanCommand(port, sha) }
+                Text("在电脑终端运行下方命令，地址填 ws://电脑局域网IP:$port 后点「验证并连接」。", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+                Text(cmd, style = SolTextRole.CodeCaption.style(), color = G.ink)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (onCopyCommand != null) {
+                        CompactActionButton("复制电脑命令", tonal = true, enabled = enabled, onClick = { onCopyCommand(cmd) })
+                    }
+                    CompactActionButton("更换随机令牌", enabled = enabled, onClick = {
+                        onApply(url, RemoteQrParser.generateCodexDirectAuth().token)
+                    })
+                }
+            }
+        } else {
+            val usbUrl = "ws://127.0.0.1:$port"
+            val cmd = remember(port) { RemoteQrParser.codexUsbCommand(port) }
+            Text("USB 转发仅监听本机回环，无需令牌与局域网防火墙放行。", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+            Text(cmd, style = SolTextRole.CodeCaption.style(), color = G.ink)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                CompactActionButton("填入 USB 地址", tonal = true, enabled = enabled, onClick = { onApply(usbUrl, "") })
+                if (onCopyCommand != null) {
+                    CompactActionButton("复制电脑命令", enabled = enabled, onClick = { onCopyCommand(cmd) })
+                }
+            }
+        }
+    }
+}
+
+@Composable
 internal fun QrParsedActionDialog(
     parsed: ParsedRemoteQr.OpenWeb,
     onDismiss: () -> Unit,
     onOpenWebFallback: ((String) -> Unit)? = null,
+    onDirectConnect: (() -> Unit)? = null,
     onOpenBrowser: (String) -> Unit,
 ) {
     val isCodexPair = parsed.engine == "codex" && parsed.webUrl.startsWith("https://chatgpt.com/codex/pair?")
@@ -328,7 +432,10 @@ internal fun QrParsedActionDialog(
             Text(parsed.detail, style = SolTheme.typography.bodySmall, color = G.ink)
             Text(parsed.webUrl.substringBefore('?').substringBefore('#'), style = SolTextRole.CodeCaption.style(), color = G.accent)
             if (isCodexPair) {
-                Text("若 ChatGPT 应用登录报错（login_failed），请改用浏览器打开。", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+                Text("浏览器打开仅可查看 ChatGPT 网页，不会将配对结果回传到本应用。", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+                if (onDirectConnect != null) {
+                    CompactActionButton("改用应用内直连", primary = true, onClick = onDirectConnect)
+                }
             }
         }
     }

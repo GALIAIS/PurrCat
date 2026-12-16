@@ -263,6 +263,15 @@ export class RemoteEndpointStore {
     return (res.data?.endpoints || []).find(e => e.id === id) || null;
   }
 
+  async requireActive(engine, id, updatedAt) {
+    const snapshot = await this.list({includeSecrets: true});
+    const ep = snapshot.endpoints.find(item => item.id === id && item.engine === engine);
+    if (!snapshot.verified || snapshot.tampered || !ep || snapshot.activeByEngine[engine] !== id ||
+        (updatedAt != null && updatedAt !== ep.updatedAt)) throw new Error("桌面连接已变更，请重新连接原设备");
+    assertExecutableRemoteEndpoint(ep);
+    return ep;
+  }
+
   async upsert(raw) {
     return await this._serializeWrite(async () => {
       if (!raw || typeof raw !== "object") throw new Error("远端端点配置必须是对象");
@@ -468,11 +477,21 @@ export class CodexRemoteTransport {
       try { ws.binaryType = "arraybuffer"; } catch {}
       this.ws = ws;
       let opened = false;
+      let settled = false;
+      const failHandshake = message => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.ws = null;
+        reject(new Error(message));
+      };
       const timer = setTimeout(() => {
-        reject(new Error("Codex WebSocket 握手超时"));
-        ws.close();
+        failHandshake("Codex WebSocket 握手超时");
+        try { ws.close(); } catch {}
       }, 15_000);
       const onOpen = () => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
         opened = true;
         this.onStatus({state: "connected", ...target});
@@ -489,17 +508,19 @@ export class CodexRemoteTransport {
           if (trimmed) this.onMessage(trimmed);
         }
       });
+      // Do not call ws.close() inside the error listener: Node 22 undici re-enters error recursively.
       ws.addEventListener("error", err => {
         if (!opened) {
-          clearTimeout(timer);
-          reject(new Error(`连接 Codex WebSocket 失败：${err?.message || "握手失败"}`));
-          ws.close();
+          failHandshake(`连接 Codex WebSocket 失败：${err?.message || "请确认电脑已启动 app-server 且地址与令牌正确"}`);
         }
       });
       ws.addEventListener("close", ev => {
         clearTimeout(timer);
         this.ws = null;
-        if (!opened) reject(new Error(`Codex WebSocket 握手未完成 · ${ev.code}`));
+        if (!opened) {
+          failHandshake(`Codex WebSocket 握手未完成 · ${ev.code}`);
+          return;
+        }
         const reason = this.closed ? "closed" : "connection_lost";
         this.closed = true;
         this.pendingQueue.length = 0;
@@ -620,10 +641,10 @@ export class ClaudeRemoteTransport {
     this.closed = false;
   }
 
-  async connect({resumeSessionId = "", model = "", permissionMode = ""} = {}) {
+  async connect({sessionId = "", resumeSessionId = "", model = "", permissionMode = ""} = {}) {
     this.closed = false;
     if (this.endpoint.kind === "claude_ssh") {
-      return this._connectSsh({resumeSessionId, model, permissionMode});
+      return this._connectSsh({sessionId, resumeSessionId, model, permissionMode});
     }
     if (this.endpoint.kind === "claude_ccr") {
       return this._connectCcr();
@@ -631,10 +652,11 @@ export class ClaudeRemoteTransport {
     throw new Error(`ClaudeRemoteTransport 不支持类型：${this.endpoint.kind}`);
   }
 
-  _connectSsh({resumeSessionId, model, permissionMode}) {
+  _connectSsh({sessionId, resumeSessionId, model, permissionMode}) {
     const bin = this.endpoint.remoteBinary || "claude";
     const cliParts = [shellSingleQuote(bin), "-p", "--output-format", "stream-json", "--input-format", "stream-json", "--include-partial-messages", "--verbose"];
     if (resumeSessionId) cliParts.push("--resume", shellSingleQuote(resumeSessionId));
+    else if (sessionId) cliParts.push("--session-id", shellSingleQuote(sessionId));
     if (model) cliParts.push("--model", shellSingleQuote(model));
     if (permissionMode) cliParts.push("--permission-mode", shellSingleQuote(permissionMode));
     const remoteCmd = this.endpoint.remoteCwd
@@ -1000,7 +1022,7 @@ async function probeCodex(endpoint) {
         capabilities: {experimentalApi: true},
       }}));
       return outcome;
-    });
+    }).catch(err => (err instanceof Error ? err : new Error(String(err))));
     const error = await Promise.race([request, outcome]);
     if (error) throw error;
     tr.sendLine(JSON.stringify({method: "initialized", params: {}}));
@@ -1083,7 +1105,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   if (idx >= 0 && process.argv[idx + 1]) {
     const endpointId = process.argv[idx + 1];
     const store = new RemoteEndpointStore();
-    const ep = await store.get(endpointId);
+    const ep = process.argv[idx + 2] === undefined
+      ? await store.get(endpointId)
+      : await store.requireActive("codex", endpointId, Number(process.argv[idx + 2]));
     if (!ep) {
       process.stderr.write(`Codex 远端端点不存在：${endpointId}\n`);
       process.exit(2);

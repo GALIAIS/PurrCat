@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -68,13 +69,55 @@ internal fun PcHostEditorSheet(
     var permissionLevel by remember(initDraft) { mutableStateOf(initDraft.permissionLevel) }
     var allowForeground by remember(initDraft) { mutableStateOf(initDraft.allowForeground) }
     var token by remember(initDraft) { mutableStateOf(initDraft.token) }
+    var usbAutoFilledToken by remember(initDraft) { mutableStateOf(false) }
+    var usbFetchingToken by remember { mutableStateOf(false) }
+    var usbAutoFillStatus by remember { mutableStateOf<String?>(null) }
+    var usbAutoFillError by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     var saving by remember { mutableStateOf(false) }
 
+    suspend fun autoFillUsbToken(silentFailure: Boolean) {
+        if (transport != "usb" || usbFetchingToken) return
+        val targetPort = portText.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: 29840
+        usbFetchingToken = true
+        usbAutoFillError = null
+        try {
+            val res = app.computerUse.fetchUsbPairingDraft(port = targetPort, pairId = pairId)
+            if (transport != "usb") return
+            val d = res.draft
+            token = d.token
+            usbAutoFilledToken = true
+            if (name.isBlank()) name = d.name
+            if (initial == null && idDraft.isBlank()) idDraft = d.id
+            if (osVal == "auto" && d.os.isNotBlank()) osVal = d.os
+            if (pairId.isBlank() && d.pairId.isNotBlank()) pairId = d.pairId
+            if (mac.isBlank() && d.mac.isNotBlank()) mac = d.mac
+            tls = d.tls
+            if (d.tls && d.tlsFingerprint.isNotBlank()) tlsFingerprint = d.tlsFingerprint
+            usbAutoFillStatus = "已通过 USB 直连自动填入配对令牌 · ${res.latencyMs} ms"
+            error = null
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            throw cancel
+        } catch (e: Exception) {
+            usbAutoFillStatus = null
+            if (!silentFailure) {
+                usbAutoFillError = e.message ?: "未检测到 USB 直连电脑"
+            }
+        } finally {
+            usbFetchingToken = false
+        }
+    }
+
+    LaunchedEffect(initial, transport, initDraft) {
+        if (initial == null && transport == "usb" && token.isBlank() && app.runtime.hubAvailable) {
+            autoFillUsbToken(silentFailure = true)
+        }
+    }
+
     GaliaisSheetScaffold(
         title = if (initial == null) "添加远程电脑" else "编辑电脑 · ${initial.name}",
-        subtitle = "使用电脑代理提供的配对令牌连接。",
+        subtitle = if (transport == "usb") "USB 直连会自动获取并填入配对令牌。" else "局域网与远程连接需手动输入电脑端配对令牌。",
         onDismiss = { if (!saving) onDismiss() },
         footer = {
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -155,8 +198,17 @@ internal fun PcHostEditorSheet(
                 "relay" to "公网中继",
             ).forEach { (id, label) ->
                 SelectableChip(label, enabled = !saving, selected = transport == id, onClick = {
+                    val prevTransport = transport
                     transport = id
                     if (id == "lan" && address == "127.0.0.1") address = ""
+                    if (prevTransport == "usb" && id != "usb") {
+                        if (usbAutoFilledToken) {
+                            token = ""
+                            usbAutoFilledToken = false
+                        }
+                        usbAutoFillStatus = null
+                        usbAutoFillError = null
+                    }
                 })
             }
         }
@@ -182,12 +234,41 @@ internal fun PcHostEditorSheet(
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(D.space(10.dp))) {
                 when (method) {
                     "usb" -> {
-                        CrispCard(background = G.surfaceSubtle, padding = PaddingValues(10.dp)) {
-                            Text(
-                                "在电脑上运行 adb reverse tcp:${portText.ifBlank { "29840" }} tcp:${portText.ifBlank { "29840" }}，将手机端口转发到电脑。",
-                                style = SolTheme.typography.bodySmall,
-                                color = G.inkMuted,
-                            )
+                        CrispCard(
+                            background = if (usbAutoFilledToken) G.successTint else G.surfaceSubtle,
+                            borderColor = if (usbAutoFilledToken) G.success.copy(alpha = 0.45f) else G.border,
+                            padding = PaddingValues(10.dp),
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(
+                                        when {
+                                            usbFetchingToken -> "正在通过 USB 直连获取配对令牌…"
+                                            usbAutoFilledToken -> usbAutoFillStatus ?: "已通过 USB 直连自动填入配对令牌"
+                                            else -> "USB 插线连接后可自动读取配对令牌，无需手动抄写。"
+                                        },
+                                        style = SolTheme.typography.bodySmall,
+                                        color = if (usbAutoFilledToken) G.success else G.inkMuted,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    CompactActionButton(
+                                        text = if (usbFetchingToken) "获取中…" else if (usbAutoFilledToken) "重新获取" else "自动填入",
+                                        tonal = true,
+                                        enabled = !saving && !usbFetchingToken && app.runtime.hubAvailable,
+                                        onClick = { scope.launch { autoFillUsbToken(silentFailure = false) } },
+                                    )
+                                }
+                                if (usbAutoFillError != null) {
+                                    Text(usbAutoFillError!!, style = SolTheme.typography.labelSmall, color = G.danger)
+                                }
+                                if (!usbAutoFilledToken) {
+                                    Text(
+                                        "如未自动建立通道，可在电脑运行 adb reverse tcp:${portText.ifBlank { "29840" }} tcp:${portText.ifBlank { "29840" }}。",
+                                        style = SolTheme.typography.labelSmall,
+                                        color = G.inkSubtle,
+                                    )
+                                }
+                            }
                         }
                     }
                     "ssh" -> {
@@ -266,8 +347,22 @@ internal fun PcHostEditorSheet(
         }
         GaliaisTextField(
             enabled = !saving,
-            value = token, onValueChange = { token = it.trim() },
-            label = { Text(if (initial != null) "配对令牌，留空不变" else "电脑端显示的配对令牌") },
+            value = token,
+            onValueChange = {
+                token = it.trim()
+                usbAutoFilledToken = false
+                usbAutoFillStatus = null
+            },
+            label = {
+                Text(
+                    when {
+                        initial != null -> "配对令牌，留空不变"
+                        transport == "usb" && usbAutoFilledToken -> "配对令牌 · USB 自动填入"
+                        transport == "usb" -> "配对令牌 · USB 自动填入或手填"
+                        else -> "电脑端配对令牌"
+                    },
+                )
+            },
             singleLine = true, visualTransformation = PasswordVisualTransformation(),
             shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.fillMaxWidth(),
         )
@@ -278,7 +373,7 @@ internal fun PcHostEditorSheet(
             onSelect = { permissionLevel = it },
         )
         SettingsToggleRow(
-            title = "允许 Agent 控制当前桌面", subtitle = "关闭后使用后台浏览器。控制独立桌面需以 --dedicated-desktop 启动。",
+            title = "允许 Agent 控制当前桌面", subtitle = "关闭后使用后台浏览器；独立桌面需 --dedicated-desktop",
             enabled = !saving, checked = allowForeground, onCheckedChange = { allowForeground = it },
         )
         Text("目标操作系统", style = SolTheme.typography.labelMedium, color = G.inkMuted)
@@ -357,22 +452,22 @@ internal fun PcAgentSetupGuideDialog(app: GaliaisApplication, onDismiss: () -> U
     val blocks = listOf(
         Triple(
             "启用原生版自启动和系统托盘",
-            "安装后随系统登录自动后台运行并最小化到托盘，插线自动识别运行 $APP_NAME 的手机",
+            "开机后台驻留托盘；USB 自动配对，局域网或远程请复制令牌",
             "galiais-desktop.exe --host 0.0.0.0 --port 29840 --auto-tls --permission operate --install",
         ),
         Triple(
             "Windows 安装脚本",
-            "配置登录自启、无窗口后台驻留、托盘复制配对 JSON 与 USB 自动识别",
+            "配置登录自启、托盘驻留与 USB 自动识别",
             "powershell -ExecutionPolicy Bypass -File pc-agent/install-windows.ps1 -BindHost 0.0.0.0 -Port 29840",
         ),
         Triple(
             "macOS / Linux 安装后台自启守护",
-            "注册登录自启动并启用 USB 识别。使用 --uninstall-service 卸载",
+            "注册登录自启与 USB 识别；卸载请加 --uninstall-service",
             "./galiais-desktop --host 0.0.0.0 --port 29840 --auto-tls --install",
         ),
         Triple(
             "公网中继",
-            "在公网服务器启动中继，在电脑启动代理。两端与手机使用同一中继密钥。",
+            "公网服务器、电脑代理与手机需使用同一中继密钥",
             "node pc-agent/galiais-relay.mjs --port 29845 --secret YOUR_RELAY_SECRET\ngaliais-desktop --relay https://your-relay --pair-id my-pc --relay-secret YOUR_RELAY_SECRET --install",
         ),
     )

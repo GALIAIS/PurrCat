@@ -193,12 +193,20 @@ fun Markdown(
     onOpenArtifact: ((ChatArtifact) -> Unit)? = null,
     streamStyleOverride: String? = null,
 ) {
-    var selectedImage by remember(sourceItemId) { mutableStateOf<MessageImage?>(null) }
-    val openImage: (MessageImage) -> Unit = remember(sourceItemId) { { selectedImage = it } }
+    val galleryImages = remember(text) { extractMarkdownImages(text) }
+    var previewGallery by remember(sourceItemId) { mutableStateOf<Pair<List<MessageImage>, Int>?>(null) }
+    val openImage: (MessageImage) -> Unit = remember(sourceItemId, galleryImages) {
+        { clicked ->
+            val idx = galleryImages.indexOfFirst { it.source == clicked.source }
+            previewGallery = if (idx >= 0) galleryImages to idx else listOf(clicked) to 0
+        }
+    }
     CompositionLocalProvider(LocalMarkdownImagePreview provides openImage) {
         MarkdownContent(text, modifier, compact, sourceItemId, streaming, overrideTextColor, onOpenArtifact, streamStyleOverride)
     }
-    selectedImage?.let { MessageImagePreview(it) { selectedImage = null } }
+    previewGallery?.let { (imgs, idx) ->
+        MessageImagePreview(images = imgs, initialIndex = idx) { previewGallery = null }
+    }
 }
 
 @Composable

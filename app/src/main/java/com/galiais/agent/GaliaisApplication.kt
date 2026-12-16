@@ -104,7 +104,7 @@ class GaliaisApplication : Application() {
     val toolchains: ToolchainRepository by nonReentrantLazy("toolchains") { ToolchainRepository(runtime, settings) { conversations.notify(it) } }
     val extensions: ExtensionRepository by nonReentrantLazy("extensions") { conversations.extensions }
     val envSsh: EnvSshRepository by nonReentrantLazy("envSsh") { conversations.envSsh }
-    val remoteConnections: RemoteConnectionRepository by nonReentrantLazy("remoteConnections") { RemoteConnectionRepository(runtime) { conversations.notify(it) } }
+    val remoteConnections: RemoteConnectionRepository get() = conversations.desktops
     val superAgent: SuperAgentCoordinator by nonReentrantLazy("superAgent") { conversations.superAgent }
     val linuxEnvs: LinuxEnvManager by nonReentrantLazy("linuxEnvs") { LinuxEnvManager(this, runtime, settings) { conversations.notify(it) } }
     val agentProfiles: AgentProfileManager by nonReentrantLazy("agentProfiles") { AgentProfileManager(this, runtime, settings, conversations) }
@@ -170,6 +170,9 @@ class GaliaisApplication : Application() {
         if (settings.state.value.runtimeMode == com.galiais.agent.engine.RUNTIME_MODE_ROOT) {
             runtime.probeRoot()
         }
+        if (settings.state.value.mobileUse.enabled) {
+            mobileUse.onAppStarted()
+        }
         if (settings.state.value.linuxEnvs.any { it.backup.enabled }) linuxEnvs.toString()
         conversations.toString() // 立即开始订阅运行服务事件
         dynamicIsland.toString() // 启动灵动岛 / 实时更新协调器
@@ -177,6 +180,9 @@ class GaliaisApplication : Application() {
             dynamicIsland.isAppForeground.collect { fg ->
                 runtime.setAppForeground(fg)
                 if (fg) launch {
+                    if (settings.state.value.mobileUse.enabled) {
+                        runCatching { mobileUse.onAppResumed() }
+                    }
                     try {
                         recheckExternalGrants()
                     } catch (cancel: kotlinx.coroutines.CancellationException) {

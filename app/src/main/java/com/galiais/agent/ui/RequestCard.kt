@@ -256,7 +256,7 @@ fun DockedApprovalPanel(
         modifier = modifier
             .fillMaxWidth()
             .heightIn(max = 480.dp)
-            .padding(horizontal = 12.dp, vertical = 4.dp),
+            .padding(horizontal = 10.dp, vertical = 3.dp),
     ) {
         val isCompactHeight = maxHeight < 270.dp
         val availableBodyHeight = (maxHeight - if (isCompactHeight) 140.dp else 172.dp).coerceIn(72.dp, 320.dp)

@@ -49,7 +49,7 @@ internal fun BotBoardSheet(
                 CompactActionButton("新增条目", { adding = true }, primary = true, icon = GaliaisIcons.Add)
                 SolIconButton(GaliaisIcons.Close, "关闭黑板", onDismiss, size = SolSize.Sm)
             }
-            BotHint("未解决的条目会自动注入房间上下文，替代人工复制粘贴长记忆。运行中也可随时增改。")
+            BotHint("未解决条目自动注入房间上下文，运行中可增改")
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 SolChip("全部", { filter = null }, selected = filter == null, role = Role.RadioButton)
                 BotBoardKind.entries.forEach { kind ->
@@ -379,7 +379,7 @@ internal fun BotArenaComparisonCard(
             Text("方案竞技对比", Modifier.weight(1f), style = SolTheme.typography.titleSmall, color = G.ink)
             SolBadge("${candidates.size} 个隔离分支", tone = SolTone.Accent)
         }
-        BotHint("各成员在独立 Git 工作树中完成实现。对比 Diff 与测试结果后，择优合并并丢弃其余分支。")
+        BotHint("各成员在独立工作树实现，对比 Diff 与测试后择优合并")
         candidates.forEach { step ->
             val wt = step.worktree ?: return@forEach
             val trace = step.trace

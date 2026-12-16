@@ -332,7 +332,7 @@ private fun ThemeSettingsContent(
             options = listOf("presets" to "预设", "color" to "色彩", "style" to "外观", "typo" to "排版"),
             selected = activeTab,
             onSelect = { activeTab = it },
-            modifier = Modifier.padding(horizontal = 16.dp),
+            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp),
         )
         KeepAliveTabHost(
             activeTab = activeTab,

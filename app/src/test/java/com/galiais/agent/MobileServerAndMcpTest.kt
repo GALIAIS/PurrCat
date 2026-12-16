@@ -323,6 +323,104 @@ class MobileServerAndMcpTest {
         }
     }
 
+    @Test fun sharePagesProtectedAccessFolderZipDropBoxReadOnlyAndFilenameRestore() {
+        val shareHtml = "<html>share-page</html>"
+        val server = LanWebManagerServer(home) { name ->
+            when (name) {
+                "web-workbench/index.html" -> "<html>workbench</html>".toByteArray()
+                "web-workbench/share.html" -> shareHtml.toByteArray()
+                else -> throw IllegalArgumentException("unexpected asset $name")
+            }
+        }
+        val base = "http://127.0.0.1:${server.start(0, false)}"
+        try {
+            // 1. Password-protected file share + maxDownloads limit + /share/{token} page + original filename restore
+            val report = File(home, "quarterly-report.md").apply { writeText("# Q4 Summary\nAll green.") }
+            val lockedShare = server.createQuickShareFile(
+                "workspace", "/quarterly-report.md",
+                QuickShareOptions(ttlMs = 300_000L, accessCode = "8848", maxDownloads = 2, note = "审阅用"),
+            )
+            assertTrue(lockedShare.shareUrl.contains("/share/${lockedShare.token}"))
+            assertEquals(shareHtml, request(lockedShare.shareUrl).text)
+            val lockedMeta = request(lockedShare.url).json()
+            assertTrue(lockedMeta.getBoolean("locked"))
+            assertFalse(lockedMeta.has("sha256"))
+            assertFalse(lockedMeta.has("textPreview"))
+            assertEquals(401, request(lockedShare.url + "?download=1").code)
+            assertEquals(401, request("${lockedShare.url}/unlock", "POST", body = json("code" to "0000").toString().toByteArray()).code)
+
+            val unlock = request("${lockedShare.url}/unlock", "POST", body = json("code" to "8848").toString().toByteArray()).json()
+            assertTrue(unlock.getBoolean("ok"))
+            val accessTok = unlock.getString("accessToken")
+            val unlockedMeta = request(lockedShare.url, headers = mapOf("X-Share-Token" to accessTok)).json()
+            assertFalse(unlockedMeta.getBoolean("locked"))
+            assertEquals(lockedShare.sha256, unlockedMeta.getString("sha256"))
+            assertTrue(unlockedMeta.getString("textPreview").contains("Q4 Summary"))
+
+            // Download via /share/{token} restoring original filename + deduplicating second download
+            val recvDir = temp.newFolder("received")
+            val r1 = server.receiveQuickTransferToDirectory(lockedShare.shareUrl, recvDir, accessCode = "8848")
+            assertEquals("quarterly-report.md", r1.file.name)
+            assertEquals("# Q4 Summary\nAll green.", r1.file.readText())
+            val r2 = server.receiveQuickTransferToDirectory(lockedShare.shareUrl, recvDir, accessCode = "8848")
+            assertEquals("quarterly-report (1).md", r2.file.name)
+            // 3rd download hits maxDownloads=2 -> 410 Gone
+            assertEquals(410, request("${lockedShare.url}?download=1&access=$accessTok").code)
+
+            // 2. Folder share entries, traversal guard, inline preview & ZIP download
+            val folder = File(home, "album").apply { mkdirs() }
+            File(folder, "readme.txt").writeText("hello folder")
+            val folderShare = server.createQuickShareFolder("workspace", "/album")
+            val entriesRes = request("${folderShare.url}/entries?path=").json().getJSONArray("entries")
+            assertEquals(1, entriesRes.length())
+            assertEquals("readme.txt", entriesRes.getJSONObject(0).getString("name"))
+            assertEquals(400, request("${folderShare.url}/entries?path=../").code)
+            assertEquals("hello folder", request("${folderShare.url}?entry=readme.txt&inline=1").text)
+            val folderZip = request("${folderShare.url}?zip=1")
+            assertEquals(200, folderZip.code)
+            ZipInputStream(folderZip.bytes.inputStream()).use { zis ->
+                val names = generateSequence { zis.nextEntry?.name }.toList()
+                assertTrue(names.contains("album/readme.txt"))
+            }
+
+            // 3. Guest Drop Box upload + text drop
+            val dropDir = File(home, "inbox").apply { mkdirs() }
+            val drop = server.createDropBox("workspace", "/inbox", QuickShareOptions(ttlMs = 300_000L, accessCode = "2468"))
+            assertTrue(drop.shareUrl.contains("/drop/${drop.token}"))
+            assertEquals(shareHtml, request(drop.shareUrl).text)
+            assertEquals(401, request("$base/api/drop/${drop.token}/upload?fileName=note.bin", "POST", body = "abc".toByteArray()).code)
+            val dropUnlock = request("${drop.url}/unlock", "POST", body = json("code" to "2468").toString().toByteArray()).json().getString("accessToken")
+            val upRes = request("$base/api/drop/${drop.token}/upload?fileName=hello.txt", "POST",
+                headers = mapOf("X-Share-Token" to dropUnlock), body = "from-pc".toByteArray())
+            assertEquals(200, upRes.code)
+            assertEquals("from-pc", File(dropDir, "hello.txt").readText())
+            val txtDrop = request("$base/api/drop/${drop.token}/text", "POST",
+                headers = mapOf("X-Share-Token" to dropUnlock), body = json("title" to "clip.md", "text" to "hi phone").toString().toByteArray())
+            assertEquals(200, txtDrop.code)
+            assertEquals("hi phone", File(dropDir, "clip.md").readText())
+            assertEquals(2, server.droppedItems.value.size)
+
+            // 4. Workbench /api/server/info, /api/shares, and Read-Only protection
+            val pair = request("$base/api/auth/pair", "POST", body = json("code" to server.pairingCode, "deviceName" to "PC").toString().toByteArray()).json()
+            val auth = mapOf("X-Galiais-Token" to pair.getString("token"))
+            val info = request("$base/api/server/info", headers = auth).json()
+            assertFalse(info.getBoolean("readOnly"))
+            assertTrue(info.getInt("shareCount") >= 3)
+            val createdViaApi = request("$base/api/shares", "POST", headers = auth,
+                body = json("kind" to "text", "title" to "snippet.kt", "text" to "fun main() {}").toString().toByteArray()).json().getJSONObject("share")
+            assertEquals("snippet.kt", createdViaApi.getString("name"))
+            assertEquals(200, request("$base/api/shares/${createdViaApi.getString("token")}", "DELETE", headers = auth).code)
+            assertEquals(404, request(createdViaApi.getString("url")).code)
+
+            server.setReadOnly(true)
+            assertTrue(request("$base/api/server/info", headers = auth).json().getBoolean("readOnly"))
+            assertEquals(403, request("$base/api/fs/write", "PUT", headers = auth,
+                body = json("scope" to "workspace", "path" to "/blocked.txt", "content" to "no").toString().toByteArray()).code)
+            assertEquals(403, request("$base/api/fs/upload?scope=workspace&dirPath=/&fileName=no.txt", "POST", headers = auth, body = "no".toByteArray()).code)
+            assertEquals(200, request("$base/api/fs/list?scope=workspace&path=/", headers = auth).code)
+        } finally { server.stop() }
+    }
+
     @Test fun loopbackMediaHonorsRangeHeadEmptyAndUnregister() {
         val server = LocalMediaStreamServer()
         try {

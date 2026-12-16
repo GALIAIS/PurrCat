@@ -49,6 +49,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.galiais.agent.GaliaisApplication
+import com.galiais.agent.engine.ConversationKey
 import com.galiais.agent.engine.SshHostConfig
 import com.galiais.agent.engine.SshTunnelPreset
 import com.galiais.agent.engine.WorkspaceFiles
@@ -87,6 +88,7 @@ fun SshScreen(
     onOpenTerminalSession: (sessionId: String) -> Unit = {},
     onNavigateAgent: ((String) -> Unit)? = null,
     onOpenComputerUse: (() -> Unit)? = null,
+    onOpenConversation: ((ConversationKey) -> Unit)? = null,
 ) {
     val runtime by app.runtime.snapshot.collectAsState()
     val remoteConnState by app.remoteConnections.state.collectAsState()
@@ -174,7 +176,7 @@ fun SshScreen(
                         if (runtime.ready) {
                             CompactActionButton("本地终端", icon = GaliaisIcons.Terminal, onClick = { onOpenTerminal(settings.defaultCwd, null) })
                         }
-                        TagPill("环境中心", fg = G.accent, bg = G.accentContainer, onClick = onOpenEnvironmentHub)
+                        TagPill("环境变量与 Git", fg = G.accent, bg = G.accentContainer, onClick = onOpenEnvironmentHub)
                     }
                     IconButton(
                         enabled = !refreshing,
@@ -215,7 +217,7 @@ fun SshScreen(
                                         )
                                     }
                                     GaliaisMenuRow(
-                                        title = "环境中心",
+                                        title = "环境变量与 Git",
                                         icon = GaliaisIcons.Server,
                                         onClick = { showMoreActions = false; onOpenEnvironmentHub() },
                                     )
@@ -370,6 +372,7 @@ fun SshScreen(
                             defaultCwd = settings.defaultCwd,
                             runtimeReady = runtime.ready,
                             onNavigateAgent = onNavigateAgent,
+                            onOpenConversation = onOpenConversation,
                             onOpenComputerUse = onOpenComputerUse,
                         )
                     }

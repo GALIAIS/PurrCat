@@ -32,7 +32,7 @@ import com.galiais.agent.engine.USER_RENDER_ALWAYS_PLAIN
 import com.galiais.agent.engine.USER_RENDER_ALWAYS_RICH
 import com.galiais.agent.engine.USER_RENDER_FOLLOW_EDITOR
 
-/** 常规设置子页面：集中管理用户编辑器（纯文本 / 自动渲染）、消息渲染、工作区编辑与通用交互偏好。 */
+/** 对话输入、消息渲染和会话列表偏好。 */
 @Composable
 fun GeneralSettingsScreen(
     app: GaliaisApplication,
@@ -42,9 +42,9 @@ fun GeneralSettingsScreen(
     val settings by app.settings.state.collectAsState()
     var confirmReset by remember { mutableStateOf(false) }
 
-    SubPageScaffold(title = "常规", onBack = onBack, snackbar = snackbar) {
-        // 1. 用户编辑器与输入渲染
-        SectionLabel("用户编辑器")
+    SubPageScaffold(title = "对话与输入", onBack = onBack, snackbar = snackbar) {
+        // 1. 输入框与编辑器
+        SectionLabel("输入框与编辑器", Modifier.settingsAnchor(SettingsTarget.EDITOR))
         CrispCard {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 SettingsToggleRow(
@@ -108,6 +108,7 @@ fun GeneralSettingsScreen(
 
                 Hairline()
                 SettingsToggleRow(
+                    modifier = Modifier.settingsAnchor(SettingsTarget.MONOSPACE),
                     title = "输入框使用等宽字体",
                     subtitle = "对齐代码缩进、JSON 与表格",
                     checked = settings.editorMonospace,
@@ -115,6 +116,7 @@ fun GeneralSettingsScreen(
                 )
                 Hairline()
                 SettingsToggleRow(
+                    modifier = Modifier.settingsAnchor(SettingsTarget.WORD_COUNT),
                     title = "显示字数与 Token 估算",
                     subtitle = "在输入框右上角显示字符数与估算 Token",
                     checked = settings.showComposerWordCount,
@@ -122,44 +124,33 @@ fun GeneralSettingsScreen(
                 )
                 Hairline()
                 SettingsToggleRow(
+                    modifier = Modifier.settingsAnchor(SettingsTarget.ENTER),
                     title = "Enter 直接发送",
                     subtitle = "Enter 发送，Shift+Enter 换行",
                     checked = settings.enterToSend,
                     onCheckedChange = app.settings::setEnterToSend,
                 )
                 Hairline()
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("会话筛选方式", style = SolTheme.typography.titleSmall, color = G.ink)
-                    Text(
-                        if (settings.workspaceUiMode == com.galiais.agent.engine.WORKSPACE_UI_MODE_SWITCHER) {
-                            "从下拉菜单选择分身或 Linux 环境"
-                        } else {
-                            "在列表顶部按分身或 Linux 环境筛选"
-                        },
-                        style = SolTheme.typography.bodySmall,
-                        color = G.inkMuted,
-                    )
-                    SegmentedPillBar(
-                        options = listOf(
-                            com.galiais.agent.engine.WORKSPACE_UI_MODE_PILLS to "标签栏",
-                            com.galiais.agent.engine.WORKSPACE_UI_MODE_SWITCHER to "下拉菜单",
-                        ),
-                        selected = settings.workspaceUiMode,
-                        onSelect = app.settings::setWorkspaceUiMode,
-                    )
-                }
-                Hairline()
                 SettingsToggleRow(
+                    modifier = Modifier.settingsAnchor(SettingsTarget.DRAFT),
                     title = "保留未发送草稿",
                     subtitle = "切换会话或重启后恢复未发送内容",
                     checked = settings.keepUnsentDrafts,
                     onCheckedChange = app.settings::setKeepUnsentDrafts,
                 )
+                Hairline()
+                SettingsToggleRow(
+                    modifier = Modifier.settingsAnchor(SettingsTarget.SHADOW),
+                    title = "输入框阴影",
+                    subtitle = "在输入框边缘显示柔和阴影，需 Android 13 及以上版本",
+                    checked = settings.progressiveGlassChrome,
+                    onCheckedChange = app.settings::setProgressiveGlassChrome,
+                )
             }
         }
 
         // 2. 消息与内容渲染
-        SectionLabel("消息与内容渲染")
+        SectionLabel("消息与内容渲染", Modifier.settingsAnchor(SettingsTarget.RENDER))
         CrispCard {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -188,7 +179,7 @@ fun GeneralSettingsScreen(
                     )
                 }
                 Hairline()
-                Column(Modifier.fillMaxWidth()) {
+                Column(Modifier.fillMaxWidth().settingsAnchor(SettingsTarget.RICH_TEXT)) {
                     SettingsToggleRow(
                         title = "助手回复富文本渲染",
                         subtitle = "渲染 Markdown、表格与代码块",
@@ -221,7 +212,7 @@ fun GeneralSettingsScreen(
         }
 
         // 3. 流式输出动效与流速
-        SectionLabel("流式输出动效")
+        SectionLabel("流式输出动效", Modifier.settingsAnchor(SettingsTarget.STREAM))
         CrispCard {
             val activeStreamOpt = remember(settings.streamAnimationStyle) {
                 STREAM_ANIMATION_OPTIONS.firstOrNull { it.id == settings.streamAnimationStyle } ?: STREAM_ANIMATION_OPTIONS.first()
@@ -348,6 +339,7 @@ fun GeneralSettingsScreen(
                 }
                 Hairline()
                 SettingsToggleRow(
+                    modifier = Modifier.settingsAnchor(SettingsTarget.HAPTICS),
                     title = "流式输出微触觉",
                     subtitle = "流式显示文字时提供轻微振动反馈",
                     checked = settings.streamingHaptics,
@@ -356,34 +348,41 @@ fun GeneralSettingsScreen(
             }
         }
 
-        // 4. 文件编辑器与对话显示
-        SectionLabel("文件编辑器与对话体验")
+        // 4. 对话与列表体验
+        SectionLabel("对话与列表体验")
         CrispCard {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                SettingsToggleRow(
-                    title = "工作区文件自动换行",
-                    subtitle = "预览与编辑代码时自动折行",
-                    checked = settings.fileEditorWordWrap,
-                    onCheckedChange = app.settings::setFileEditorWordWrap,
-                )
-                Hairline()
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("编辑器缩进宽度", style = SolTheme.typography.titleSmall, color = G.ink)
+                Column(Modifier.settingsAnchor(SettingsTarget.FILTER), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("会话筛选方式", style = SolTheme.typography.titleSmall, color = G.ink)
+                    Text(
+                        if (settings.workspaceUiMode == com.galiais.agent.engine.WORKSPACE_UI_MODE_SWITCHER) {
+                            "从下拉菜单选择分身或 Linux 环境"
+                        } else {
+                            "在列表顶部按分身或 Linux 环境筛选"
+                        },
+                        style = SolTheme.typography.bodySmall,
+                        color = G.inkMuted,
+                    )
                     SegmentedPillBar(
-                        options = listOf(2 to "2 空格", 4 to "4 空格", 0 to "Tab"),
-                        selected = settings.editorTabSize,
-                        onSelect = app.settings::setEditorTabSize,
+                        options = listOf(
+                            com.galiais.agent.engine.WORKSPACE_UI_MODE_PILLS to "标签栏",
+                            com.galiais.agent.engine.WORKSPACE_UI_MODE_SWITCHER to "下拉菜单",
+                        ),
+                        selected = settings.workspaceUiMode,
+                        onSelect = app.settings::setWorkspaceUiMode,
                     )
                 }
                 Hairline()
                 SettingsToggleRow(
+                    modifier = Modifier.settingsAnchor(SettingsTarget.ANCHOR_TOP),
                     title = "提问置顶流式阅读",
-                    subtitle = "发消息后将问题置顶、下方留白随回复自然收缩，避免流式追字疲劳",
+                    subtitle = "发消息后置顶问题，随回复收缩留白",
                     checked = settings.anchorTopStreaming,
                     onCheckedChange = app.settings::setAnchorTopStreaming,
                 )
                 Hairline()
                 SettingsToggleRow(
+                    modifier = Modifier.settingsAnchor(SettingsTarget.FOLLOW),
                     title = "自动跟随新消息",
                     subtitle = "接近底部时自动滚动到最新内容",
                     checked = settings.autoScroll,
@@ -391,20 +390,7 @@ fun GeneralSettingsScreen(
                 )
                 Hairline()
                 SettingsToggleRow(
-                    title = "输入框阴影",
-                    subtitle = "在输入框边缘显示柔和阴影，需 Android 13 及以上版本",
-                    checked = settings.progressiveGlassChrome,
-                    onCheckedChange = app.settings::setProgressiveGlassChrome,
-                )
-                Hairline()
-                SettingsToggleRow(
-                    title = "审批与提问轻提示音",
-                    subtitle = "等待确认或回答时播放提示音，系统静音时不播放",
-                    checked = settings.approvalSoundEnabled,
-                    onCheckedChange = app.settings::setApprovalSoundEnabled,
-                )
-                Hairline()
-                SettingsToggleRow(
+                    modifier = Modifier.settingsAnchor(SettingsTarget.THINKING),
                     title = "默认展开执行过程",
                     subtitle = "任务完成后展开执行记录和推理摘要",
                     checked = settings.expandThinking,
@@ -412,6 +398,7 @@ fun GeneralSettingsScreen(
                 )
                 Hairline()
                 SettingsToggleRow(
+                    modifier = Modifier.settingsAnchor(SettingsTarget.USAGE_RING),
                     title = "显示上下文用量环",
                     subtitle = "底栏显示上下文占用进度环",
                     checked = settings.showTokenUsage,
@@ -428,13 +415,13 @@ fun GeneralSettingsScreen(
     if (confirmReset) {
         GaliaisConfirmDialog(
             title = "恢复默认设置？",
-            message = "将重置编辑、渲染与交互偏好，不影响服务商与工作区数据。",
+            message = "将恢复对话输入、消息显示和会话筛选的默认设置。",
             confirmText = "确认恢复",
             danger = true,
             onConfirm = {
                 confirmReset = false
                 app.settings.resetGeneralSettings()
-                app.conversations.notify("已恢复常规默认设置")
+                app.conversations.notify("已恢复对话与输入设置")
             },
             onDismiss = { confirmReset = false },
         )

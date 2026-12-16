@@ -193,7 +193,7 @@ internal fun ClaudeEcosystemSection(
     app: GaliaisApplication,
     cwd: String,
     runtimeReady: Boolean,
-    onOpenExtensions: () -> Unit,
+    onOpenExtensions: (() -> Unit)? = null,
 ) {
     val scope = rememberCoroutineScope()
     var refreshTick by remember { mutableStateOf(0) }
@@ -248,7 +248,9 @@ internal fun ClaudeEcosystemSection(
                         }
                     }
                 })
-                CompactActionButton(text = "资源库", tonal = true, onClick = onOpenExtensions)
+                if (onOpenExtensions != null) {
+                    CompactActionButton(text = "资源库", tonal = true, onClick = onOpenExtensions)
+                }
             }
             AgentSkillsListBlock(
                 app = app,
@@ -432,7 +434,7 @@ internal fun UniversalAgentEcosystemSection(
     isPi: Boolean,
     runtimeReady: Boolean,
     installed: Boolean,
-    onOpenExtensions: () -> Unit,
+    onOpenExtensions: (() -> Unit)? = null,
 ) {
     val scope = rememberCoroutineScope()
     var refreshTick by remember { mutableStateOf(0) }
@@ -473,7 +475,9 @@ internal fun UniversalAgentEcosystemSection(
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("MCP 服务器 · ${eco.mcpServers.size}", style = SolTheme.typography.titleSmall, color = G.ink, modifier = Modifier.weight(1f))
                 CompactActionButton(text = "刷新", onClick = { refreshTick++ })
-                CompactActionButton(text = "资源库", tonal = true, onClick = onOpenExtensions)
+                if (onOpenExtensions != null) {
+                    CompactActionButton(text = "资源库", tonal = true, onClick = onOpenExtensions)
+                }
             }
             val isAgyAgent = eco.baseEngineId == "antigravity"
             AgentMcpListBlock(
@@ -674,7 +678,9 @@ internal fun UniversalAgentEcosystemSection(
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Hooks · ${eco.hooks.size}", style = SolTheme.typography.titleSmall, color = G.ink, modifier = Modifier.weight(1f))
-                CompactActionButton(text = "管理钩子", tonal = true, onClick = onOpenExtensions)
+                if (onOpenExtensions != null) {
+                    CompactActionButton(text = "管理钩子", tonal = true, onClick = onOpenExtensions)
+                }
             }
             AgentHooksListBlock(
                 hooks = eco.hooks,

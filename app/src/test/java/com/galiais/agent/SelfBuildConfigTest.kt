@@ -16,6 +16,8 @@ import org.json.JSONObject
 import com.galiais.agent.engine.mobile.DeferredInstallPhase
 import com.galiais.agent.engine.mobile.PendingSelfBuildInstall
 import com.galiais.agent.engine.mobile.SelfBuildInstallCoordinator
+import com.galiais.agent.engine.mobile.computeFileSha256Hex
+import com.galiais.agent.engine.mobile.copyFileWithSha256Hex
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -291,6 +293,23 @@ class SelfBuildConfigTest {
             assertNull(coordinator.pendingInstall.value)
         } finally {
             scope.cancel()
+        }
+    }
+
+    @Test
+    fun copyFileWithSha256HexMatchesIndependentDigestAndBytes() {
+        val dir = java.nio.file.Files.createTempDirectory("galiais-copy-sha-").toFile()
+        try {
+            val src = java.io.File(dir, "src.apk")
+            val dst = java.io.File(dir, "dst.apk")
+            val payload = ByteArray(300_000) { idx -> (idx * 31 + 7).toByte() }
+            src.writeBytes(payload)
+            val streamSha = copyFileWithSha256Hex(src, dst)
+            assertEquals(computeFileSha256Hex(src), streamSha)
+            assertEquals(streamSha, computeFileSha256Hex(dst))
+            assertTrue(dst.readBytes().contentEquals(payload))
+        } finally {
+            dir.deleteRecursively()
         }
     }
 }

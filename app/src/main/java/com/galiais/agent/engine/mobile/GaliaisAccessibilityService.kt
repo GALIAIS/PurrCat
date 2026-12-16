@@ -172,17 +172,19 @@ class GaliaisAccessibilityService : AccessibilityService() {
         targetPackage: String? = null,
         windowPackageFilter: ((String) -> Boolean)? = null,
         expectedWindows: Set<Pair<Int, String>>? = null,
+        bypassBuiltinGuards: Boolean = false,
+        userBlockedPackages: List<String> = emptyList(),
     ): UiTreeDump = withContext(Dispatchers.Main) {
         val activeRoot = displayRoot(displayId, targetPackage)
         if (windowPackageFilter != null) check(activeRoot != null) { "无法确认当前活动窗口" }
         val activeRootPkg = activeRoot?.packageName?.toString()?.trim().orEmpty()
         if (windowPackageFilter != null) check(windowPackageFilter(activeRootPkg)) { "活动窗口缺少本次授权" }
-        if (activeRootPkg.isNotEmpty() && MobileUseLogic.isHardDeniedPackage(activeRootPkg)) {
+        if (activeRootPkg.isNotEmpty() && MobileUseLogic.isHardDeniedPackage(activeRootPkg, userBlockedPackages, bypassBuiltinGuards = bypassBuiltinGuards)) {
             throw SecurityException("禁止读取凭据或锁屏窗口 $activeRootPkg")
         }
         fun isWindowAllowed(pkgName: String): Boolean {
             val clean = pkgName.trim()
-            if (clean.isEmpty() || MobileUseLogic.isHardDeniedPackage(clean)) return false
+            if (clean.isEmpty() || MobileUseLogic.isHardDeniedPackage(clean, userBlockedPackages, bypassBuiltinGuards = bypassBuiltinGuards)) return false
             if (windowPackageFilter != null && !windowPackageFilter(clean)) return false
             return true
         }
@@ -371,7 +373,13 @@ class GaliaisAccessibilityService : AccessibilityService() {
     }
 
     // Recheck on the service thread after resolving a node and before each individual action.
-    private fun verifySecondaryTarget(displayId: Int, targetPackage: String?, target: AccessibilityNodeInfo) {
+    private fun verifySecondaryTarget(
+        displayId: Int,
+        targetPackage: String?,
+        target: AccessibilityNodeInfo,
+        bypassBuiltinGuards: Boolean = false,
+        userBlockedPackages: List<String> = emptyList(),
+    ) {
         check(displayId > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
         val windows = windowsOnAllDisplays
         check(windows[Display.DEFAULT_DISPLAY].orEmpty().none {
@@ -379,7 +387,12 @@ class GaliaisAccessibilityService : AccessibilityService() {
         }) { "主屏正在输入，副屏操作已暂停" }
         val focused = windows[displayId].orEmpty().firstOrNull { it.isFocused }
         val actual = focused?.root?.packageName?.toString()
-        MobileUseSecurityPolicy.assertNotHardDenied(actual, context = "独立副屏操作")
+        MobileUseSecurityPolicy.assertNotHardDenied(
+            actual,
+            context = "独立副屏操作",
+            userBlockedPackages = userBlockedPackages,
+            bypassBuiltinGuards = bypassBuiltinGuards,
+        )
         check(!actual.isNullOrBlank() && actual == targetPackage && target.packageName?.toString() == actual &&
             focused.id == target.windowId) { "副屏操作窗口已变化" }
     }
@@ -454,11 +467,20 @@ class GaliaisAccessibilityService : AccessibilityService() {
         }
 
     /** 原生中文/Unicode 文本输入：自动寻找当前聚焦或可见可编辑输入框并执行 ACTION_SET_TEXT。 */
-    suspend fun performTextInput(text: String, clearFirst: Boolean, submit: Boolean, beforeAction: () -> Unit = {}, displayId: Int? = null, targetPackage: String? = null): Boolean =
+    suspend fun performTextInput(
+        text: String,
+        clearFirst: Boolean,
+        submit: Boolean,
+        beforeAction: () -> Unit = {},
+        displayId: Int? = null,
+        targetPackage: String? = null,
+        bypassBuiltinGuards: Boolean = false,
+        userBlockedPackages: List<String> = emptyList(),
+    ): Boolean =
         withContext(Dispatchers.Main) {
             val root = displayRoot(displayId, targetPackage) ?: return@withContext false
             val rootPkg = root.packageName?.toString()?.trim().orEmpty()
-            if (rootPkg.isNotEmpty() && MobileUseLogic.isHardDeniedPackage(rootPkg)) {
+            if (rootPkg.isNotEmpty() && MobileUseLogic.isHardDeniedPackage(rootPkg, userBlockedPackages, bypassBuiltinGuards = bypassBuiltinGuards)) {
                 throw SecurityException("禁止向凭据或锁屏窗口输入文字 · $rootPkg")
             }
             val target = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
@@ -467,10 +489,19 @@ class GaliaisAccessibilityService : AccessibilityService() {
                 ?: return@withContext false
             fun checkTarget() {
                 beforeAction()
-                MobileUseSecurityPolicy.assertNotHardDenied(target.packageName?.toString(), context = "文本输入")
-                if (displayId != null) verifySecondaryTarget(displayId, targetPackage, target)
+                MobileUseSecurityPolicy.assertNotHardDenied(
+                    target.packageName?.toString(),
+                    context = "文本输入",
+                    userBlockedPackages = userBlockedPackages,
+                    bypassBuiltinGuards = bypassBuiltinGuards,
+                )
+                if (displayId != null) verifySecondaryTarget(
+                    displayId, targetPackage, target,
+                    bypassBuiltinGuards = bypassBuiltinGuards,
+                    userBlockedPackages = userBlockedPackages,
+                )
             }
-            setMobileText(target, text, clearFirst, submit, ::checkTarget)
+            setMobileText(target, text, clearFirst, submit, allowPasswordInput = bypassBuiltinGuards, checkTarget = ::checkTarget)
         }
 
     private fun findFirstEditable(node: AccessibilityNodeInfo?, depth: Int): AccessibilityNodeInfo? {
@@ -521,11 +552,12 @@ internal fun setMobileText(
     text: String,
     clearFirst: Boolean,
     submit: Boolean,
+    allowPasswordInput: Boolean = false,
     checkTarget: () -> Unit,
 ): Boolean {
     fun verifyEditor() {
         checkTarget()
-        if (target.isPassword) throw SecurityException("禁止向密码输入框自动输入")
+        if (!allowPasswordInput && target.isPassword) throw SecurityException("禁止向密码输入框自动输入")
         check(target.isEditable && target.isEnabled) { "目标输入框不可编辑" }
     }
 

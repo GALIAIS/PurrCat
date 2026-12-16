@@ -302,12 +302,15 @@ private class ChatSessionUiState {
     var inspectRetry by mutableIntStateOf(0)
 }
 
-/** 聚合按会话 `key.route` 生命周期重置的草稿附件与发送状态（9 个字段收敛为单一 @Stable 引用）。 */
+/** 聚合按会话 `key.route` 生命周期重置的草稿附件与发送状态（收敛为单一 @Stable 引用）。 */
 @Stable
 private class ChatDraftUiState(initialCachedDraft: DraftAttachmentSnapshot?) {
-    var pendingImagePreview by mutableStateOf<MessageImage?>(null)
+    var pendingImagePreviewState by mutableStateOf<Pair<List<MessageImage>, Int>?>(null)
     var annotatingAttachment by mutableStateOf<ImageAttachment?>(null)
     var comparingAttachments by mutableStateOf<Pair<ImageAttachment, ImageAttachment>?>(null)
+    var importingImageCount by mutableIntStateOf(0)
+    var lastRemovedAttachment by mutableStateOf<RemovedAttachmentUndo?>(null)
+    var previewingPastedText by mutableStateOf<PastedTextAttachment?>(null)
     var draftAttachmentsLoaded by mutableStateOf(initialCachedDraft != null)
     var sendingMessage by mutableStateOf(false)
     var sendingDoc by mutableStateOf(false)
@@ -339,6 +342,7 @@ private class ChatTimelineUiState(
     var prevTurnCount by mutableIntStateOf(0)
     var syncedAuthoritativeLoad by mutableStateOf(initialSyncedLoad)
     var dockMeasured by mutableStateOf(initialDockMeasured)
+    var livePreviewHeightPx by mutableIntStateOf(0)
     var showPositionRetry by mutableStateOf(false)
     var lastModelAccountVersion by mutableLongStateOf(initialAccountVersion)
     val pullOffsetState = mutableFloatStateOf(0f)
@@ -601,24 +605,49 @@ fun ChatScreen(
         val toLoad = uris.take(initialRemaining)
         val overflowCount = (uris.size - toLoad.size).coerceAtLeast(0)
         scope.launch {
+            var remainingPending = toLoad.size
+            draftUi.importingImageCount += remainingPending
             var failedCount = 0
             var sizeSkippedCount = 0
             var addedCount = 0
-            for (uri in toLoad) {
-                if (attachments.size >= maxImages) break
-                val loaded = try { loadScaledImageAttachment(context, uri) } catch (_: Exception) { null }
-                if (loaded == null) {
-                    failedCount++
-                    continue
+            try {
+                for (uri in toLoad) {
+                    if (attachments.size >= maxImages) break
+                    val currentBase64Chars = attachments.sumOf { it.base64.length.toLong() }
+                    val targetBytes = computeAdaptiveImageTargetBytes(currentBase64Chars)
+                    if (targetBytes < MIN_ADAPTIVE_IMAGE_TARGET_BYTES) {
+                        sizeSkippedCount++
+                        remainingPending--
+                        draftUi.importingImageCount = (draftUi.importingImageCount - 1).coerceAtLeast(0)
+                        continue
+                    }
+                    val loaded = try {
+                        loadScaledImageAttachment(context, uri, targetBytes)
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (_: Exception) {
+                        null
+                    } finally {
+                        remainingPending--
+                        draftUi.importingImageCount = (draftUi.importingImageCount - 1).coerceAtLeast(0)
+                    }
+                    if (loaded == null) {
+                        failedCount++
+                        continue
+                    }
+                    val latestBase64Chars = attachments.sumOf { it.base64.length.toLong() }
+                    if (latestBase64Chars + loaded.base64.length.toLong() >= MAX_COMPOSER_TOTAL_BASE64_CHARS) {
+                        sizeSkippedCount++
+                        continue
+                    }
+                    if (attachments.size < maxImages) {
+                        attachments.add(loaded)
+                        addedCount++
+                    }
                 }
-                val currentBase64Chars = attachments.sumOf { it.base64.length.toLong() }
-                if (currentBase64Chars + loaded.base64.length.toLong() >= 6_800_000L) {
-                    sizeSkippedCount++
-                    continue
-                }
-                if (attachments.size < maxImages) {
-                    attachments.add(loaded)
-                    addedCount++
+            } finally {
+                if (remainingPending > 0) {
+                    draftUi.importingImageCount = (draftUi.importingImageCount - remainingPending).coerceAtLeast(0)
                 }
             }
             val notice = formatMultiImageImportNotice(
@@ -646,7 +675,11 @@ fun ChatScreen(
         if (uri != null) importSelectedImageUris(listOf(uri))
     }
 
-    fun launchImagePicker() {
+    fun launchImagePicker(visionUnsupported: Boolean = false) {
+        if (visionUnsupported) {
+            app.conversations.notify("当前模型不支持图片输入，请先切换支持视觉的模型")
+            return
+        }
         val remaining = (DraftAttachmentStore.MAX_IMAGES - attachments.size).coerceAtLeast(0)
         when {
             remaining <= 0 -> app.conversations.notify("单条消息最多附带 ${DraftAttachmentStore.MAX_IMAGES} 张图片")
@@ -793,6 +826,13 @@ fun ChatScreen(
     val canSteerMode = isRunning &&
         AgentCatalog.capabilitiesOf(key.engine).steer &&
         (!key.engine.isCodexFamily || state.activeTurnId != null)
+    val effectiveModels = when {
+        models.isNotEmpty() -> models
+        state?.providerId != null -> activeProvider?.takeIf { it.enabled }?.configuredModels().orEmpty()
+        key.engine.isClaudeFamily -> claudeFallbackModels
+        else -> emptyList()
+    }
+    val currentModelOption = effectiveModels.selectedModel(state?.model)
     val composerState = computeComposerState(
         pluginDriverMissing = pluginDriverMissing,
         runtimeReady = runtime.ready,
@@ -809,6 +849,9 @@ fun ChatScreen(
         hasImages = attachments.isNotEmpty(),
         hasDocument = composer.document != null,
         submitting = sessionUi.editSubmitting || draftUi.sendingDoc || draftUi.sendingMessage,
+        hasPastedText = composer.pastedTexts.isNotEmpty(),
+        preparingImages = draftUi.importingImageCount > 0,
+        visionUnsupported = isModelVisionUnsupported(currentModelOption),
     )
 
     LaunchedEffect(key.route, draft, settings.keepUnsentDrafts, editingId) {
@@ -874,14 +917,6 @@ fun ChatScreen(
             app.conversations.claudeFor(key.engine).refreshContextUsage(key)
         }
     }
-
-    val effectiveModels = when {
-        models.isNotEmpty() -> models
-        state?.providerId != null -> activeProvider?.takeIf { it.enabled }?.configuredModels().orEmpty()
-        key.engine.isClaudeFamily -> claudeFallbackModels
-        else -> emptyList()
-    }
-    val currentModelOption = effectiveModels.selectedModel(state?.model)
 
     val items = state?.items.orEmpty()
     val firstVisible = remember(items, timelineUi.visibleTurnLimit, sessionUi.showMessageSearch) {
@@ -1770,6 +1805,7 @@ fun ChatScreen(
             composer.stash = composer.value
             composer.stashedImages = attachments.toList()
             composer.stashedDocument = composer.document
+            composer.stashedPastedTexts = composer.pastedTexts.toList()
         }
         composer.editingMessageId = target.id
         sessionUi.pendingEditConfirm = null
@@ -1777,6 +1813,7 @@ fun ChatScreen(
         composer.missingImages = 0
         attachments.clear()
         composer.document = null
+        composer.pastedTexts.clear()
         replaceDraft(target.text)
         composerFocus.requestFocus()
         keyboard?.show()
@@ -1796,6 +1833,7 @@ fun ChatScreen(
 
     fun cancelEditMode() {
         val restorePics = composer.stashedImages
+        val restorePasted = composer.stashedPastedTexts
         composer.document = composer.stashedDocument
         composer.stashedDocument = null
         composer.exitEdit()
@@ -1803,8 +1841,11 @@ fun ChatScreen(
         sessionUi.editRewindClaudeFiles = false
         composer.missingImages = 0
         composer.stashedImages = emptyList()
+        composer.stashedPastedTexts = emptyList()
         attachments.clear()
         attachments.addAll(restorePics)
+        composer.pastedTexts.clear()
+        composer.pastedTexts.addAll(restorePasted)
     }
 
     LaunchedEffect(key, editingId, editingTarget?.id, state?.loaded) {
@@ -1844,6 +1885,7 @@ fun ChatScreen(
     fun executeEditAndResend(req: PendingEditResend, rewindFiles: Boolean) {
         val retainedDraft = if (composer.editingMessageId != null) composer.stash ?: TextFieldValue() else composer.value
         val retainedAttachments = editableAttachments()
+        val retainedPasted = if (composer.editingMessageId != null) composer.stashedPastedTexts else composer.pastedTexts.toList()
         composer.document = retainedAttachments.document
         composer.stashedDocument = null
         composer.editingMessageId = null
@@ -1852,6 +1894,7 @@ fun ChatScreen(
         composer.missingImages = 0
         composer.stash = null
         composer.stashedImages = emptyList()
+        composer.stashedPastedTexts = emptyList()
         if (!req.isRegenerate && settings.anchorTopStreaming && timelineUi.initialPositioned) {
             clearAnchor()
             timelineUi.anchorRequests.arm(latestTurnBlocks.mapNotNull { it.userMessage?.id }.toSet())
@@ -1864,6 +1907,8 @@ fun ChatScreen(
         app.settings.setConversationDraft(key.route, retainedDraft.text)
         attachments.clear()
         attachments.addAll(retainedAttachments.images)
+        composer.pastedTexts.clear()
+        composer.pastedTexts.addAll(retainedPasted)
         val resendAnchor = timelineUi.anchorRequests.pending
         sessionUi.editSubmitting = true
         app.conversations.editAndResend(
@@ -1881,7 +1926,9 @@ fun ChatScreen(
                     composer.stash = composer.value
                     composer.stashedImages = attachments.toList()
                     composer.stashedDocument = composer.document
+                    composer.stashedPastedTexts = composer.pastedTexts.toList()
                     composer.document = null
+                    composer.pastedTexts.clear()
                     composer.editingMessageId = req.target.id
                     composer.missingImages = req.missingImageCount
                     replaceDraft(req.newText)
@@ -1945,7 +1992,8 @@ fun ChatScreen(
 
     fun sendComposerDraft(doc: PendingClaudeDocument? = null, steerTurnId: String? = null) {
         val originalDraft = composer.value
-        val text = originalDraft.text.trim()
+        val pastedSnapshot = if (doc == null) composer.pastedTexts.toList() else emptyList()
+        val text = mergePromptWithPastedTexts(originalDraft.text.trim(), pastedSnapshot)
         val pics = if (doc == null) attachments.toList() else emptyList()
         val operationId = UUID.randomUUID().toString()
         draftUi.sendingDoc = doc != null
@@ -1967,6 +2015,10 @@ fun ChatScreen(
         val baseline = editableAttachments()
         val operation = app.conversations.sendComposer(key, operationId, text, pics, doc, steerTurnId) { saved ->
             applyAttachmentSnapshot(saved, baseline)
+            if (draftUi.attachmentScreenActive && pastedSnapshot.isNotEmpty()) {
+                val sentIds = pastedSnapshot.mapTo(HashSet()) { it.id }
+                composer.pastedTexts.removeAll { it.id in sentIds }
+            }
             if (draftUi.attachmentScreenActive && composer.value == originalDraft) replaceDraft("")
             if (app.settings.conversationDraft(key.route) == originalDraft.text.take(com.galiais.agent.engine.CHAT_DRAFT_MAX_CHARS)) app.settings.setConversationDraft(key.route, "")
         }
@@ -1991,7 +2043,7 @@ fun ChatScreen(
     fun openGoalCommand(): Boolean {
         if (editingId != null) return false
         val argument = codexGoalArgument(key.engine, composer.value.text) ?: return false
-        if (attachments.isNotEmpty() || composer.document != null) {
+        if (attachments.isNotEmpty() || composer.document != null || composer.pastedTexts.isNotEmpty()) {
             app.conversations.notify("持续模式只接受文字目标，请单独发送附件")
             return true
         }
@@ -2009,8 +2061,9 @@ fun ChatScreen(
     }
 
     fun submitQueue() {
-        val queuedText = composer.value.text.trim()
         val queuedDoc = composer.document
+        val queuedPasted = if (queuedDoc != null) emptyList() else composer.pastedTexts.toList()
+        val queuedText = mergePromptWithPastedTexts(composer.value.text.trim(), queuedPasted)
         val queuedPics = if (queuedDoc != null) emptyList() else attachments.toList()
         if ((queuedText.isEmpty() && queuedPics.isEmpty() && queuedDoc == null) || !composerState.canQueue) return
         haptics.confirm()
@@ -2019,8 +2072,9 @@ fun ChatScreen(
         app.settings.setConversationDraft(key.route, "")
         if (queuedDoc != null) {
             composer.document = null
-        } else if (queuedPics.isNotEmpty()) {
-            attachments.clear()
+        } else {
+            if (queuedPics.isNotEmpty()) attachments.clear()
+            if (queuedPasted.isNotEmpty()) composer.pastedTexts.clear()
         }
         app.conversations.enqueue(key, queuedText, queuedPics, queuedDoc)
     }
@@ -2183,9 +2237,10 @@ fun ChatScreen(
         }
         if (activeEdit != null) {
             val (_, laterTurnCount, hasFileEdits) = computeEditImpact(activeEdit)
+            val editText = mergePromptWithPastedTexts(text, composer.pastedTexts.toList())
             val req = PendingEditResend(
                 target = activeEdit,
-                newText = text,
+                newText = editText,
                 attachments = pics,
                 laterTurnCount = laterTurnCount,
                 hasFileEdits = hasFileEdits,
@@ -2202,7 +2257,7 @@ fun ChatScreen(
         }
         if (openGoalCommand()) return
         val normalizedSlashText = if (text.startsWith('／')) "/" + text.substring(1) else text
-        if (pics.isEmpty() && composer.document == null && normalizedSlashText.startsWith("/") && !normalizedSlashText.contains('\n')) {
+        if (pics.isEmpty() && composer.document == null && composer.pastedTexts.isEmpty() && normalizedSlashText.startsWith("/") && !normalizedSlashText.contains('\n')) {
             val parts = normalizedSlashText.removePrefix("/").trim().split(Regex("\\s+"), limit = 2)
             val cmdName = parts.firstOrNull().orEmpty().lowercase()
             val cmdArg = parts.getOrNull(1)?.trim().orEmpty()
@@ -2485,9 +2540,9 @@ fun ChatScreen(
             }
             var dockHeightPx by remember(key) { mutableIntStateOf(initialDockGuess) }
             var suggestionHeightPx by remember(key) { mutableIntStateOf(0) }
-            val composerBottomPadDp = with(density) { dockHeightPx.toDp() }
-            // Clip above the whole dock, but keep temporary suggestions out of the list's scroll range.
-            val timelineBottomPadDp = with(density) { (dockHeightPx - suggestionHeightPx).coerceAtLeast(0).toDp() }
+            val composerBottomPadDp = with(density) { (dockHeightPx + timelineUi.livePreviewHeightPx).toDp() }
+            // Clip above the whole dock (including live preview), but keep temporary suggestions out of the list's scroll range.
+            val timelineBottomPadDp = with(density) { (dockHeightPx + timelineUi.livePreviewHeightPx - suggestionHeightPx).coerceAtLeast(0).toDp() }
             val reducedMotion = LocalReducedMotion.current
             val revealAlpha by animateFloatAsState(
                 targetValue = if (timelineUi.initialPositioned) 1f else 0f,
@@ -2815,9 +2870,41 @@ fun ChatScreen(
                         timelineUi.showPositionRetry = false
                     }
                 }
-                if (!showDeliveryBar) {
+                // 非纯文本模式下：检测到公式/图表/代码块/Markdown 结构时自动展示实时渲染预览条
+                val fallbackLimit = settings.editorPlainFallbackThreshold
+                val overPlainLimit = fallbackLimit > 0 && draft.length > fallbackLimit
+                val showAutoPreviewStrip = requests.isEmpty() && !settings.plainTextEditor &&
+                    settings.editorAutoPreview &&
+                    !overPlainLimit &&
+                    inlineSlashMatches.isEmpty() &&
+                    ui.inlineFileMatches.isEmpty() &&
+                    remember(draft, settings.renderMathFormulas) { hasRichRenderableContent(draft, settings.renderMathFormulas) }
+                LaunchedEffect(showAutoPreviewStrip) {
+                    if (!showAutoPreviewStrip) timelineUi.livePreviewHeightPx = 0
+                }
+                val queuedSubmissions = state?.queuedSubmissions.orEmpty()
+                val activeClaudeBgCount = if (key.engine.isClaudeFamily) {
+                    state?.backgroundTasks?.count { it.status == "running" || it.status == "in_progress" } ?: 0
+                } else 0
+                val showClaudeBg = key.engine.isClaudeFamily &&
+                    hasBackgroundableClaudeForegroundTask(
+                        items = items,
+                        running = state?.running == true,
+                        backgroundedToolIds = state?.claudeBackgroundedToolIds.orEmpty(),
+                    )
+                val prediction = if (draft.isBlank() && state?.running != true) state?.nextPromptPrediction else null
+                val hasContentAboveDeliveryBar = requests.isNotEmpty() ||
+                    (state != null && showLivePlan) ||
+                    showAutoPreviewStrip ||
+                    state?.guardianDenied != null ||
+                    !state?.safetyBufferingMessage.isNullOrBlank() ||
+                    (isRunning && sessionUi.stopHoldProgress >= 0.08f) ||
+                    (state?.paused == true && !isRunning) ||
+                    (state?.codexGoal?.goal != null || activeClaudeBgCount > 0 || showClaudeBg || !prediction.isNullOrBlank())
+                val embedScrollInDelivery = shouldEmbedScrollControlInDeliveryBar(showDeliveryBar, hasContentAboveDeliveryBar)
+                if (!embedScrollInDelivery) {
                     androidx.compose.animation.AnimatedVisibility(
-                        visible = showLatest && (!showInlinePopup || maxHeight >= composerBottomPadDp + FLOATING_SCROLL_SPACE_DP.dp),
+                        visible = showLatest && hasFloatingScrollControlRoom(maxHeight.value, composerBottomPadDp.value),
                         enter = GaliaisMotion.fabEnter,
                         exit = GaliaisMotion.fabExit,
                         modifier = Modifier.align(Alignment.BottomCenter)
@@ -2827,26 +2914,20 @@ fun ChatScreen(
                     }
                 }
 
-                // 实时预览不参与底栏测量。命令和文件候选紧邻编辑器。
+                // 实时预览与底栏共同构成底部停靠区，均计入 composerBottomPadDp 防止时间线或悬浮按钮重叠。
                 Column(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .padding(horizontal = (readingSidePad - 14.dp).coerceAtLeast(0.dp)),
                 ) {
-                    // 非纯文本模式下：检测到公式/图表/代码块/Markdown 结构时自动展示实时渲染预览条
-                    val fallbackLimit = settings.editorPlainFallbackThreshold
-                    val overPlainLimit = fallbackLimit > 0 && draft.length > fallbackLimit
-                    val showAutoPreviewStrip = requests.isEmpty() && !settings.plainTextEditor &&
-                        settings.editorAutoPreview &&
-                        !overPlainLimit &&
-                        inlineSlashMatches.isEmpty() &&
-                        ui.inlineFileMatches.isEmpty() &&
-                        remember(draft, settings.renderMathFormulas) { hasRichRenderableContent(draft, settings.renderMathFormulas) }
                     AnimatedVisibility(
                         visible = showAutoPreviewStrip,
                         enter = GaliaisMotion.popoverEnter,
                         exit = GaliaisMotion.popoverExit,
+                        modifier = Modifier.onSizeChanged {
+                            timelineUi.livePreviewHeightPx = if (showAutoPreviewStrip) it.height else 0
+                        },
                     ) {
                         ComposerLivePreviewStrip(
                             draft = draft,
@@ -2871,7 +2952,10 @@ fun ChatScreen(
                                     if (kotlin.math.abs(it.height - dockHeightPx) > 1) dockHeightPx = it.height
                                     if (it.height > 0) {
                                         timelineUi.dockMeasured = true
-                                        if (requests.isEmpty() && suggestionHeightPx == 0) {
+                                        if (requests.isEmpty() && suggestionHeightPx == 0 && !showDeliveryBar &&
+                                            queuedSubmissions.isEmpty() && state?.guardianDenied == null &&
+                                            state?.safetyBufferingMessage.isNullOrBlank() && state?.paused != true
+                                        ) {
                                             if (showLivePlan) lastKnownChatLivePlanDockHeightPx = it.height
                                             else lastKnownChatDockHeightPx = it.height
                                         }
@@ -2930,7 +3014,7 @@ fun ChatScreen(
                                 // Codex Guardian 自动审校拦截一键单次放行横幅
                                 state?.guardianDenied?.let { denied ->
                                     Surface(
-                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 3.dp),
                                         shape = D.shape(10.dp),
                                         color = G.warningTint,
                                         border = BorderStroke(0.75.dp, G.warning.copy(alpha = 0.45f)),
@@ -2968,7 +3052,7 @@ fun ChatScreen(
                                 }
                                 state?.safetyBufferingMessage?.takeIf { it.isNotBlank() }?.let { safeMsg ->
                                     Surface(
-                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 3.dp),
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 3.dp),
                                         shape = D.shape(10.dp),
                                         color = G.surfaceSubtle,
                                         border = BorderStroke(0.75.dp, G.border),
@@ -2987,7 +3071,7 @@ fun ChatScreen(
                                 if (isRunning && sessionUi.stopHoldProgress >= 0.08f) {
                                     val remainSec = kotlin.math.ceil((1f - sessionUi.stopHoldProgress) * (COMPOSER_STOP_HOLD_DURATION_MS / 1000f)).toInt().coerceIn(1, 3)
                                     Surface(
-                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 3.dp),
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 3.dp),
                                         shape = D.shape(10.dp),
                                         color = G.dangerTint,
                                         border = BorderStroke(0.75.dp, G.danger.copy(alpha = 0.45f)),
@@ -3013,7 +3097,7 @@ fun ChatScreen(
                                 // 全 Agent 通用暂停续跑条：支持一键继续或附带草稿补充说明续跑
                                 if (state?.paused == true && !isRunning) {
                                     Surface(
-                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 3.dp),
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 3.dp),
                                         shape = D.shape(10.dp),
                                         color = G.warningTint,
                                         border = BorderStroke(0.75.dp, G.warning.copy(alpha = 0.45f)),
@@ -3050,17 +3134,6 @@ fun ChatScreen(
                                     }
                                 }
                                 // 活跃目标 / Claude 后台任务与 Ctrl+B / 下一条提示词预测快捷栏
-                                val queuedSubmissions = state?.queuedSubmissions.orEmpty()
-                                val activeClaudeBgCount = if (key.engine.isClaudeFamily) {
-                                    state?.backgroundTasks?.count { it.status == "running" || it.status == "in_progress" } ?: 0
-                                } else 0
-                                val showClaudeBg = key.engine.isClaudeFamily &&
-                                    hasBackgroundableClaudeForegroundTask(
-                                        items = items,
-                                        running = state?.running == true,
-                                        backgroundedToolIds = state?.claudeBackgroundedToolIds.orEmpty(),
-                                    )
-                                val prediction = if (draft.isBlank() && state?.running != true) state?.nextPromptPrediction else null
                                 ChatComposerShortcutStrip(
                                     goalState = state?.codexGoal,
                                     activeClaudeBgCount = activeClaudeBgCount,
@@ -3091,12 +3164,13 @@ fun ChatScreen(
                                     canQueue = composerState.canQueue,
                                     onQueue = ::submitQueue,
                                     onSteer = ::submitSteer,
-                                    onScrollToLatest = scrollToLatest.takeIf { showLatest },
+                                    onScrollToLatest = scrollToLatest.takeIf { showLatest && embedScrollInDelivery },
                                     onRecallQueued = { item ->
                                         val canRestoreLocally = item.editable &&
                                             draft.isBlank() &&
                                             attachments.isEmpty() &&
                                             composer.document == null &&
+                                            composer.pastedTexts.isEmpty() &&
                                             (item.imageCount == 0 || item.attachments.isNotEmpty())
                                         if (canRestoreLocally) {
                                             scope.launch {
@@ -3146,7 +3220,7 @@ fun ChatScreen(
                                     .padding(start = 10.dp, end = 10.dp, top = 2.dp, bottom = 6.dp),
                             ) {
                     val fieldEnabled = composerState.canEditDraft
-                    val hasPayload = draft.isNotBlank() || attachments.isNotEmpty() || composer.document != null
+                    val hasPayload = draft.isNotBlank() || attachments.isNotEmpty() || composer.document != null || composer.pastedTexts.isNotEmpty()
                     val canSend = composerState.canSendPrimary && composerState.primaryAction != ComposerPrimaryAction.STEER
                     val isEditingMode = editingId != null
                     val composerBorderColor by animateColorAsState(
@@ -3180,7 +3254,7 @@ fun ChatScreen(
                             commands = inlineSlashMatches,
                             files = ui.inlineFileMatches,
                             cwd = cwd,
-                            floatingScrollControl = showLatest && !showDeliveryBar,
+                            floatingScrollControl = showLatest && !embedScrollInDelivery,
                             onCommand = ::runSlashCommand,
                             onFile = { rel, isDir ->
                                 val suffix = if (isDir) "" else " "
@@ -3281,56 +3355,94 @@ fun ChatScreen(
                                     color = G.warningTint,
                                 ) {
                                     Text(
-                                        "插件驱动「${key.engine.label}」已卸载、停用或处于安全模式，当前为只读模式；可继续浏览、导出或删除此会话。",
+                                        "插件驱动「${key.engine.label}」不可用，当前仅只读，可浏览、导出或删除。",
                                         style = SolTheme.typography.bodySmall,
                                         color = G.warning,
                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
                                     )
                                 }
                             }
-                            if (attachments.isNotEmpty() || composer.document != null) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(bottom = 8.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    attachments.forEach { att ->
-                                        androidx.compose.runtime.key(att.id) {
-                                            PendingImageChip(
-                                                attachment = att,
-                                                onPreview = { draftUi.pendingImagePreview = MessageImage(att.dataUrl, att.mimeType, att.name) },
-                                                onAnnotate = { draftUi.annotatingAttachment = att },
-                                                onRemove = { attachments.remove(att) },
-                                            )
+                            ComposerAttachmentStrip(
+                                images = attachments,
+                                importingImageCount = draftUi.importingImageCount,
+                                document = composer.document,
+                                pastedTexts = composer.pastedTexts,
+                                visionUnsupported = isModelVisionUnsupported(currentModelOption),
+                                onPreviewImageAt = { idx ->
+                                    draftUi.pendingImagePreviewState = attachments.map { MessageImage(it.dataUrl, it.mimeType, it.name) } to idx
+                                },
+                                onAnnotateImage = { att -> draftUi.annotatingAttachment = att },
+                                onRemoveImage = { att ->
+                                    val idx = attachments.indexOf(att)
+                                    if (idx >= 0) {
+                                        attachments.removeAt(idx)
+                                        draftUi.lastRemovedAttachment = RemovedAttachmentUndo.Image(att, idx)
+                                    }
+                                },
+                                onCompareImages = {
+                                    if (attachments.size >= 2) draftUi.comparingAttachments = attachments[0] to attachments[1]
+                                },
+                                onRemoveDocument = {
+                                    composer.document?.let { removed ->
+                                        composer.document = null
+                                        draftUi.lastRemovedAttachment = RemovedAttachmentUndo.Document(removed)
+                                    }
+                                },
+                                onPreviewPastedText = { pasted -> draftUi.previewingPastedText = pasted },
+                                onRemovePastedText = { pasted ->
+                                    val idx = composer.pastedTexts.indexOf(pasted)
+                                    if (idx >= 0) {
+                                        composer.pastedTexts.removeAt(idx)
+                                        draftUi.lastRemovedAttachment = RemovedAttachmentUndo.PastedText(pasted, idx)
+                                    }
+                                },
+                            )
+                            AttachmentUndoBar(
+                                undo = draftUi.lastRemovedAttachment,
+                                onUndo = {
+                                    when (val item = draftUi.lastRemovedAttachment) {
+                                        is RemovedAttachmentUndo.Image -> {
+                                            if (attachments.size < DraftAttachmentStore.MAX_IMAGES && attachments.none { it.id == item.attachment.id }) {
+                                                attachments.add(item.index.coerceIn(0, attachments.size), item.attachment)
+                                            }
                                         }
+                                        is RemovedAttachmentUndo.Document -> {
+                                            composer.document = item.document
+                                        }
+                                        is RemovedAttachmentUndo.PastedText -> {
+                                            if (composer.pastedTexts.none { it.id == item.attachment.id }) {
+                                                composer.pastedTexts.add(item.index.coerceIn(0, composer.pastedTexts.size), item.attachment)
+                                            }
+                                        }
+                                        null -> Unit
                                     }
-                                    if (attachments.size >= 2) {
-                                        TagPill(
-                                            text = "前后对比",
-                                            fg = G.accent,
-                                            bg = G.accentContainer,
-                                            onClick = { draftUi.comparingAttachments = attachments[0] to attachments[1] },
-                                        )
-                                    }
-                                    composer.document?.let { doc ->
-                                        PendingDocumentChip(doc, onRemove = { composer.document = null })
-                                    }
-                                }
-                                if (composer.document != null && attachments.isNotEmpty()) {
-                                    Text("本次发送文档，图片保留供下一条消息发送", style = SolTheme.typography.labelSmall,
-                                        color = G.inkMuted, modifier = Modifier.padding(bottom = 6.dp))
-                                }
-                            }
+                                    draftUi.lastRemovedAttachment = null
+                                },
+                                onDismiss = { draftUi.lastRemovedAttachment = null },
+                            )
                             if (shouldShowInlineBlockBanner(pluginDriverMissing, hasPayload, composerState)) composerState.blockBannerText?.let { banner ->
                                 Row(
                                     modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
-                                    Text(banner, style = SolTheme.typography.labelSmall, color = G.inkMuted, modifier = Modifier.weight(1f))
+                                    Text(
+                                        text = banner,
+                                        style = SolTheme.typography.labelSmall,
+                                        color = if (composerState.blockReason == SendBlockReason.VISION_UNSUPPORTED) G.warning else G.inkMuted,
+                                        modifier = Modifier.weight(1f),
+                                    )
                                     when (composerState.blockReason) {
                                         SendBlockReason.PROVIDER_DELETED, SendBlockReason.PROVIDER_DISABLED ->
                                             CompactActionButton(text = "切换服务商", tonal = true, onClick = { ui.showModelSheet = true })
+                                        SendBlockReason.VISION_UNSUPPORTED -> {
+                                            CompactActionButton(text = "切换模型", tonal = true, onClick = { ui.showModelSheet = true })
+                                            CompactActionButton(text = "移除图片", onClick = {
+                                                val single = attachments.singleOrNull()
+                                                attachments.clear()
+                                                if (single != null) draftUi.lastRemovedAttachment = RemovedAttachmentUndo.Image(single, 0)
+                                            })
+                                        }
                                         SendBlockReason.NEEDS_TRUST ->
                                             CompactActionButton(text = "信任项目", tonal = true, onClick = { cwd?.let { app.settings.trust(it) } })
                                         SendBlockReason.RUNTIME_NOT_READY -> if (!runtime.busy && runtime.bound)
@@ -3400,9 +3512,21 @@ fun ChatScreen(
                                 BasicTextField(
                                     value = composer.value,
                                     onValueChange = { next ->
-                                        composer.value = if (!settings.plainTextEditor && settings.editorAutoPair) {
+                                        val adjusted = if (!settings.plainTextEditor && settings.editorAutoPair) {
                                             applyAutoPairEdit(composer.value, next)
                                         } else next
+                                        val largePaste = detectLargePasteInsertion(
+                                            previous = composer.value,
+                                            next = adjusted,
+                                            existingCount = composer.pastedTexts.size,
+                                        )
+                                        if (largePaste != null) {
+                                            composer.pastedTexts.add(largePaste.attachment)
+                                            composer.value = largePaste.restoredValue
+                                            app.conversations.notify("已折叠 ${largePaste.attachment.charCount} 字文本为附件，点击可预览或展开")
+                                        } else {
+                                            composer.value = adjusted
+                                        }
                                     },
                                     enabled = fieldEnabled,
                                     visualTransformation = composerVisualTransformation,
@@ -3466,9 +3590,16 @@ fun ChatScreen(
                                             ) {
                                                 GaliaisMenuRow(
                                                     title = "添加图片",
-                                                    subtitle = if (attachments.isEmpty()) "支持相册多选，最多 ${DraftAttachmentStore.MAX_IMAGES} 张" else "已选 ${attachments.size}/${DraftAttachmentStore.MAX_IMAGES} 张",
+                                                    subtitle = when {
+                                                        isModelVisionUnsupported(currentModelOption) -> "当前模型不支持图片输入"
+                                                        attachments.isEmpty() -> "支持相册多选，最多 ${DraftAttachmentStore.MAX_IMAGES} 张"
+                                                        else -> "已选 ${attachments.size}/${DraftAttachmentStore.MAX_IMAGES} 张"
+                                                    },
                                                     icon = GaliaisIcons.Image,
-                                                    onClick = { ui.attachMenu = false; launchImagePicker() },
+                                                    onClick = {
+                                                        ui.attachMenu = false
+                                                        launchImagePicker(isModelVisionUnsupported(currentModelOption))
+                                                    },
                                                 )
                                                 if (cwd != null && idle) {
                                                     GaliaisMenuRow(
@@ -3706,7 +3837,7 @@ fun ChatScreen(
                                                         Triple("on-request" to "user", "按需审批", "默认，高风险前询问"),
                                                         Triple("untrusted" to "user", "严格审批", "除只读命令外均询问"),
                                                         Triple("on-request" to "auto_review", "AI 自动审校", "自动分类判定风险"),
-                                                        Triple("on-request" to "guardian_subagent", "Guardian 子代理", "独立风险评估子代理审校"),
+                                                        Triple("on-request" to "guardian_subagent", "Guardian 子代理", "Codex 独立安全子代理审校（不影响电脑操控护栏）"),
                                                         if (restricted) Triple("never" to "user", "仅自动放行", "仅执行沙箱内已授权的操作")
                                                         else Triple("never" to "user", "完全访问", "跳过询问直接执行"),
                                                     ).forEach { (pair, label, desc) ->
@@ -4018,6 +4149,10 @@ fun ChatScreen(
                                                     onSelectModel = { m ->
                                                         app.conversations.setModel(key, m)
                                                         ui.showModelPopover = false
+                                                        val picked = effectiveModels.selectedModel(m)
+                                                        if (attachments.isNotEmpty() && isModelVisionUnsupported(picked)) {
+                                                            app.conversations.notify("已切换至「${picked?.label ?: m}」，该模型不支持图片输入，请先移除图片或切换视觉模型")
+                                                        }
                                                     },
                                                     onOpenFullSheet = {
                                                         ui.showModelPopover = false
@@ -4253,7 +4388,13 @@ fun ChatScreen(
                     onFinished = { sessionUi.switchingProvider = false },
                 )
             },
-            onSelectModel = { m -> app.conversations.setModel(key, m) },
+            onSelectModel = { m ->
+                app.conversations.setModel(key, m)
+                val picked = effectiveModels.selectedModel(m)
+                if (attachments.isNotEmpty() && isModelVisionUnsupported(picked)) {
+                    app.conversations.notify("已切换至「${picked?.label ?: m}」，该模型不支持图片输入，请先移除图片或切换视觉模型")
+                }
+            },
             onManualModel = { ui.customModelDialog = true },
             onSelectPermissionMode = { m -> app.conversations.setPermissionMode(key, m) },
             onSelectBypassPermissions = { enabled -> app.conversations.setBypassPermissions(key, enabled) },
@@ -4303,7 +4444,7 @@ fun ChatScreen(
             "本地工作区文件不会被修改。"
         }
         val imageHint = if (req.isRegenerate && req.missingImageCount > 0) {
-            "\n原消息有 ${req.missingImageCount} 张图片未在本地缓存，直接重发将不包含缺失图片，如需补传请先编辑重选。"
+            "\n${req.missingImageCount} 张原图无本地缓存，直接重发将略过，补传请编辑重选。"
         } else ""
         GaliaisAlertDialog(
             onDismissRequest = { sessionUi.pendingEditConfirm = null },
@@ -4819,8 +4960,32 @@ private fun ChatScreenSecondarySheets(
             onDismiss = { ui.showArtifactsDrawer = false },
         )
     }
-    draftUi.pendingImagePreview?.let { image ->
-        MessageImagePreview(image, onDismiss = { draftUi.pendingImagePreview = null })
+    draftUi.pendingImagePreviewState?.let { (imgs, idx) ->
+        MessageImagePreview(images = imgs, initialIndex = idx, onDismiss = { draftUi.pendingImagePreviewState = null })
+    }
+    draftUi.previewingPastedText?.let { pasted ->
+        PastedTextPreviewDialog(
+            attachment = pasted,
+            onKeepInComposer = {
+                composer.pastedTexts.remove(pasted)
+                val cur = composer.value
+                val start = cur.selection.min.coerceIn(0, cur.text.length)
+                val end = cur.selection.max.coerceIn(start, cur.text.length)
+                val merged = cur.text.substring(0, start) + pasted.text + cur.text.substring(end)
+                val nextCursor = (start + pasted.text.length).coerceIn(0, merged.length)
+                composer.value = TextFieldValue(merged, TextRange(nextCursor))
+                draftUi.previewingPastedText = null
+            },
+            onRemove = {
+                val idx = composer.pastedTexts.indexOf(pasted)
+                if (idx >= 0) {
+                    composer.pastedTexts.removeAt(idx)
+                    draftUi.lastRemovedAttachment = RemovedAttachmentUndo.PastedText(pasted, idx)
+                }
+                draftUi.previewingPastedText = null
+            },
+            onDismiss = { draftUi.previewingPastedText = null },
+        )
     }
     draftUi.annotatingAttachment?.let { target ->
         ImageAnnotatorDialog(
@@ -4843,6 +5008,7 @@ private fun ChatScreenSecondarySheets(
     if (composer.expanded && requests.isEmpty()) {
         val attachmentSummary = listOfNotNull(
             attachments.takeIf { it.isNotEmpty() }?.let { "已附带 ${it.size} 张图片" },
+            composer.pastedTexts.takeIf { it.isNotEmpty() }?.let { "已附带 ${it.size} 段粘贴文本" },
             composer.document?.let { "已附带 ${if (it.isPdf) "PDF" else "文档"}：${it.name}" },
             "本次发送文档，图片保留供下一条消息发送".takeIf { composer.document != null && attachments.isNotEmpty() },
         ).takeIf { it.isNotEmpty() }?.joinToString(" · ")
@@ -5030,100 +5196,7 @@ private fun ChatScreenSecondarySheets(
     }
 }
 
-private val ImageAttachment.dataUrl: String get() = "data:$mimeType;base64,$base64"
-
-private fun attachmentSizeLabel(bytes: Int): String = when {
-    bytes >= 1024 * 1024 -> "%.1f MB".format(java.util.Locale.ROOT, bytes / (1024.0 * 1024.0))
-    bytes >= 1024 -> "%.1f KB".format(java.util.Locale.ROOT, bytes / 1024.0)
-    else -> "$bytes B"
-}
-
-@Composable
-private fun PendingImageChip(
-    attachment: ImageAttachment,
-    onPreview: () -> Unit,
-    onAnnotate: (() -> Unit)? = null,
-    onRemove: () -> Unit,
-) {
-    val dataUrl = remember(attachment.base64, attachment.mimeType) { attachment.dataUrl }
-    var thumbnail by remember(dataUrl) { mutableStateOf<ImageBitmap?>(null) }
-    LaunchedEffect(dataUrl) {
-        thumbnail = withContext(Dispatchers.IO) {
-            runCatching { decodePreviewBitmap(Base64.getMimeDecoder().decode(dataUrl.substringAfter(',')), 160)?.asImageBitmap() }.getOrNull()
-        }
-    }
-    Surface(shape = D.shape(10.dp), color = G.surfaceSubtle, border = BorderStroke(D.borderWidth, G.border)) {
-        Row(Modifier.padding(start = 4.dp, end = 3.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            Row(
-                modifier = Modifier.clip(D.shape(7.dp)).clickable(role = Role.Button, onClick = onPreview)
-                    .semantics { contentDescription = "查看图片：${attachment.name}" },
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(7.dp),
-            ) {
-                Box(Modifier.size(32.dp).clip(D.shape(7.dp)).background(G.accentContainer), contentAlignment = Alignment.Center) {
-                    val bitmap = thumbnail
-                    if (bitmap != null) Image(bitmap, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-                    else SolIcon(GaliaisIcons.Image, contentDescription = null, tint = G.accent, modifier = Modifier.size(16.dp))
-                }
-                Column(Modifier.widthIn(max = 128.dp)) {
-                    Text(attachment.name, style = SolTextRole.Caption.style(), color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(attachmentSizeLabel(attachment.bytes), style = SolTextRole.Metadata.style(), color = G.inkMuted, maxLines = 1)
-                }
-            }
-            if (onAnnotate != null) {
-                Box(
-                    modifier = Modifier.size(26.dp).clip(CircleShape)
-                        .semantics { contentDescription = "标注图片" }
-                        .clickable(role = Role.Button, onClick = onAnnotate),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    SolIcon(GaliaisIcons.Edit, contentDescription = null, tint = G.accent, modifier = Modifier.size(12.dp))
-                }
-            }
-            Box(
-                modifier = Modifier.size(26.dp).clip(CircleShape)
-                    .semantics { contentDescription = "移除图片" }
-                    .clickable(role = Role.Button, onClick = onRemove),
-                contentAlignment = Alignment.Center,
-            ) {
-                SolIcon(GaliaisIcons.Close, contentDescription = null, tint = G.inkMuted, modifier = Modifier.size(12.dp))
-            }
-        }
-    }
-}
-
-@Composable
-private fun PendingDocumentChip(document: PendingClaudeDocument, onRemove: () -> Unit) {
-    val bytes = remember(document) {
-        if (document.isPdf) (document.data.length * 3 / 4 - document.data.takeLast(2).count { it == '=' }).coerceAtLeast(0)
-        else document.data.toByteArray(Charsets.UTF_8).size
-    }
-    val badgeColor = if (document.isPdf) G.danger else G.accent
-    Surface(shape = D.shape(10.dp), color = G.surfaceSubtle, border = BorderStroke(D.borderWidth, G.border)) {
-        Row(Modifier.padding(start = 4.dp, end = 3.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Column(
-                modifier = Modifier.size(32.dp).clip(D.shape(7.dp)).background(if (document.isPdf) G.dangerTint else G.accentContainer),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
-            ) {
-                SolIcon(GaliaisIcons.FileLines, contentDescription = null, tint = badgeColor, modifier = Modifier.size(13.dp))
-                Text(if (document.isPdf) "PDF" else "DOC", style = SolTextRole.Metadata.style(), fontWeight = FontWeight.Bold, color = badgeColor)
-            }
-            Column(Modifier.widthIn(max = 148.dp)) {
-                Text(document.name, style = SolTextRole.Caption.style(), color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(attachmentSizeLabel(bytes), style = SolTextRole.Metadata.style(), color = G.inkMuted, maxLines = 1)
-            }
-            Box(
-                modifier = Modifier.size(26.dp).clip(CircleShape)
-                    .semantics { contentDescription = "移除文档" }
-                    .clickable(role = Role.Button, onClick = onRemove),
-                contentAlignment = Alignment.Center,
-            ) {
-                SolIcon(GaliaisIcons.Close, contentDescription = null, tint = G.inkMuted, modifier = Modifier.size(12.dp))
-            }
-        }
-    }
-}
+internal val ImageAttachment.dataUrl: String get() = "data:$mimeType;base64,$base64"
 
 /** Codex 风格悬浮上下文用量卡：直接展示窗口进度、输入/缓存命中/输出/推理 Token 与快速压缩入口。 */
 @Composable
@@ -5694,7 +5767,7 @@ private fun ChatComposerShortcutStrip(
         modifier = Modifier
             .fillMaxWidth()
             .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 12.dp, vertical = 4.dp),
+            .padding(horizontal = 10.dp, vertical = 3.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -5762,7 +5835,7 @@ private fun LivePlanDockSlot(
                             .verticalScroll(rememberScrollState())
                     } else Modifier,
                 )
-                .padding(horizontal = 10.dp, vertical = 4.dp),
+                .padding(horizontal = 10.dp, vertical = 3.dp),
         )
     }
 }

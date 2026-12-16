@@ -200,8 +200,7 @@ internal fun FilesProOverlayHost(
                 scope.launch {
                     try {
                         val res = withContext(Dispatchers.IO) {
-                            val target = File(dirs.first(), "received_${System.currentTimeMillis()}.bin")
-                            app.mobileServers.webServer.receiveQuickTransferFromUrl(url.trim(), target)
+                            app.mobileServers.webServer.receiveQuickTransferToDirectory(url.trim(), dirs.first())
                         }
                         app.conversations.notify("已接收 ${res.file.name} · ${formatFileSize(res.size)}")
                         onReload()
@@ -231,7 +230,7 @@ internal suspend fun triggerQuickShareFile(
         }
     }
     if (servers.webServer.port == 0) {
-        app.conversations.notify("局域网快传服务启动超时，请在 设置 → 移动服务器 中检查")
+        app.conversations.notify("局域网快传启动超时，请在「设置 → Web 与 MCP 服务」中检查")
         return
     }
     runCatching {

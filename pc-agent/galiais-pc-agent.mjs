@@ -70,6 +70,7 @@ function parseCliArgs(argv) {
     else if (a === "--ephemeral") opts.ephemeralConfig = true;
     else if (a === "--dedicated-desktop") opts.dedicatedDesktop = true;
     else if (a === "--no-usb-watch") opts.noUsbWatch = true;
+    else if (a === "--no-usb-autopair") opts.noUsbAutoPair = true;
   }
   return opts;
 }
@@ -77,6 +78,30 @@ function parseCliArgs(argv) {
 function isLoopbackAddr(addr) {
   const ip = String(addr || "").replace(/^::ffff:/i, "").trim();
   return ip === "127.0.0.1" || ip === "::1" || ip === "localhost";
+}
+
+function isLoopbackHostHeader(hostHeader) {
+  const raw = String(hostHeader || "").trim();
+  if (!raw) return true;
+  let host = raw;
+  if (host.startsWith("[")) {
+    const end = host.indexOf("]");
+    host = end >= 0 ? host.slice(1, end) : host;
+  } else {
+    const idx = host.lastIndexOf(":");
+    if (idx > 0 && host.indexOf(":") === idx) host = host.slice(0, idx);
+  }
+  return isLoopbackAddr(host);
+}
+
+function hasBlockedUsbPairHeaders(headers = {}) {
+  for (const k of [
+    "origin", "referer", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest",
+    "x-forwarded-for", "forwarded", "x-real-ip", "via",
+  ]) {
+    if (String(headers[k] || "").trim()) return true;
+  }
+  return false;
 }
 
 function selectPlatformBackend() {
@@ -154,6 +179,7 @@ export function createPcAgentApp(options = {}) {
     tls: Boolean(options.tls ?? saved.tls),
     certFile: options.certFile || saved.certFile || "",
     keyFile: options.keyFile || saved.keyFile || "",
+    disableUsbAutoPair: Boolean(options.noUsbAutoPair ?? saved.disableUsbAutoPair),
   };
   if (options.rotateSecrets) {
     config.token = randomBytes(32).toString("hex");
@@ -242,7 +268,8 @@ export function createPcAgentApp(options = {}) {
     if (fs.existsSync(stopFile) && method !== "agent/ping") {
       throw Object.assign(new Error(`电脑端已急停。删除 ${stopFile} 后可恢复操控`), {status: 403});
     }
-    checkDesktopAppTier(method, params);
+    const bypassSensitiveGuard = params?.bypassSensitiveAppGuard === true;
+    if (!bypassSensitiveGuard) checkDesktopAppTier(method, params);
     if (method.startsWith("workspace/")) {
       if (!options.dedicatedDesktop) throw Object.assign(new Error("请在专用电脑或虚拟机内以 --dedicated-desktop 启动 PC Agent"), {status: 403});
       const action = method.slice("workspace/".length);
@@ -261,7 +288,7 @@ export function createPcAgentApp(options = {}) {
       throw Object.assign(new Error(`电脑端拒绝未确认的高危操作：${method}`), {status: 403});
     }
 
-    if (["pc/screenshot", "pc/ui_tree", "pc/window", "pc/mouse", "pc/keyboard", "pc/clipboard"].includes(method)) {
+    if (!bypassSensitiveGuard && ["pc/screenshot", "pc/ui_tree", "pc/window", "pc/mouse", "pc/keyboard", "pc/clipboard"].includes(method)) {
       let observed;
       try { observed = await backend.desktopSecurity(); }
       catch (cause) { throw Object.assign(new Error("无法核实桌面安全状态，请检查辅助功能权限", {cause}), {status: 403}); }
@@ -388,10 +415,90 @@ export function createPcAgentApp(options = {}) {
         pairId: config.pairId,
         permissionLevel: config.permissionLevel,
         emergencyStopActive: fs.existsSync(stopFile),
+        usbAutoPair: !config.disableUsbAutoPair,
         engine: "node",
         version: "1.1.0",
         usbDevices: usbWatcher ? usbWatcher.snapshot() : [],
       }));
+      return;
+    }
+    if (url.pathname === "/usb-pair-token") {
+      if (req.method !== "POST") {
+        res.writeHead(405, {"content-type": "application/json", "cache-control": "no-store"});
+        res.end(JSON.stringify({ok: false, error: "method not allowed"}));
+        return;
+      }
+      if (config.disableUsbAutoPair) {
+        res.writeHead(403, {"content-type": "application/json", "cache-control": "no-store"});
+        res.end(JSON.stringify({ok: false, error: "usb auto-pair disabled"}));
+        return;
+      }
+      if (!isLoopbackAddr(req.socket?.remoteAddress) || !isLoopbackHostHeader(req.headers?.host) || hasBlockedUsbPairHeaders(req.headers)) {
+        res.writeHead(403, {"content-type": "application/json", "cache-control": "no-store"});
+        res.end(JSON.stringify({ok: false, error: "usb loopback only"}));
+        return;
+      }
+      if (String(req.headers?.["x-galiais-usb-pair"] || "").trim() !== "1") {
+        res.writeHead(403, {"content-type": "application/json", "cache-control": "no-store"});
+        res.end(JSON.stringify({ok: false, error: "missing usb pair header"}));
+        return;
+      }
+      if (fs.existsSync(stopFile)) {
+        res.writeHead(403, {"content-type": "application/json", "cache-control": "no-store"});
+        res.end(JSON.stringify({ok: false, error: "急停文件生效中"}));
+        return;
+      }
+      const chunks = [];
+      let total = 0;
+      req.on("data", c => {
+        total += c.length;
+        if (total > 4096) { req.destroy(); return; }
+        chunks.push(c);
+      });
+      req.on("end", async () => {
+        const raw = Buffer.concat(chunks).toString("utf8").trim();
+        if (raw) {
+          let body;
+          try { body = JSON.parse(raw); } catch {
+            res.writeHead(400, {"content-type": "application/json", "cache-control": "no-store"});
+            res.end(JSON.stringify({ok: false, error: "invalid json"}));
+            return;
+          }
+          const reqPair = String(body?.pairId || "").trim();
+          if (reqPair && config.pairId) {
+            const a = Buffer.from(reqPair, "utf8");
+            const b = Buffer.from(config.pairId, "utf8");
+            if (a.length !== b.length || !timingSafeEqual(a, b)) {
+              res.writeHead(403, {"content-type": "application/json", "cache-control": "no-store"});
+              res.end(JSON.stringify({ok: false, error: "pairId mismatch"}));
+              return;
+            }
+          }
+        }
+        const sys = collectSystemInfo();
+        const host = os.hostname();
+        await logAudit({method: "usb/pair_token", ok: true});
+        res.writeHead(200, {"content-type": "application/json; charset=utf-8", "cache-control": "no-store"});
+        res.end(JSON.stringify({
+          ok: true,
+          magic: "GALIAIS_USB_PAIR_V1",
+          id: host.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || "desktop",
+          name: host,
+          hostname: host,
+          os: process.platform === "win32" ? "windows" : process.platform,
+          arch: process.arch === "x64" ? "amd64" : process.arch,
+          port: config.port,
+          lanAddress: sys.networks[0]?.address || "",
+          mac: sys.networks[0]?.mac || "",
+          tls: tlsEnabled,
+          tlsFingerprint,
+          pairId: config.pairId,
+          permissionLevel: config.permissionLevel,
+          engine: "node",
+          version: "1.1.0",
+          token: config.token,
+        }));
+      });
       return;
     }
     if (req.method !== "POST" || url.pathname !== "/rpc") {

@@ -68,7 +68,7 @@ fun SuperAgentSettingsScreen(
     }
     val activeCount = remember(tickets) { tickets.count { it.active } }
 
-    SubPageScaffold(title = "Super-Agent 编排", onBack = onBack, snackbar = snackbar) {
+    SubPageScaffold(title = "Super Agent 编排", onBack = onBack, snackbar = snackbar) {
         CrispCard(padding = PaddingValues(14.dp)) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {

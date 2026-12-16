@@ -8,6 +8,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -311,9 +312,35 @@ data class RemoteConnectionsState(
     val probes: Map<String, DesktopProbe> = emptyMap(),
 ) {
     fun activeEndpointFor(engine: String): RemoteEndpointConfig? {
-        val activeId = activeByEngine[engine] ?: return null
-        return endpoints.firstOrNull { it.id == activeId && it.engine == engine }
+        if (!verified || tampered || loadError.isNotBlank()) return null
+        val activeId = activeByEngine[engine]?.takeIf { it.isNotBlank() } ?: return null
+        return endpoints.firstOrNull { it.id == activeId && it.engine == engine && it.kind.engine == engine && it.kind.executable }
     }
+
+    val sessionTargets: List<RemoteEndpointConfig>
+        get() = listOf("codex", "claude", "antigravity").mapNotNull(::activeEndpointFor)
+}
+
+/** 仅保留目标标识和展示信息。连接凭据由运行时单独保管。 */
+@Immutable
+data class DesktopTarget(val id: String, val updatedAt: Long, val name: String, val cwd: String) {
+    fun matches(endpoint: RemoteEndpointConfig?) = endpoint?.id == id && endpoint.updatedAt == updatedAt
+
+    fun toJson() = jsonOf("id" to id, "updatedAt" to updatedAt, "name" to name, "cwd" to cwd)
+
+    companion object {
+        fun fromJson(data: JSONObject) = DesktopTarget(data.getString("id"), data.getLong("updatedAt"),
+            data.getString("name"), data.getString("cwd")).also { require(it.id.isNotBlank()) }
+    }
+}
+
+internal fun RemoteEndpointConfig.sessionTarget(directory: String = remoteCwd): DesktopTarget {
+    require(id.isNotBlank() && kind.engine == engine && kind.executable) { "请选择可用的桌面连接" }
+    val path = if (kind == RemoteEndpointKind.CLAUDE_CCR) "" else directory.trim()
+    require(path.none { it.isISOControl() } && (path.isEmpty() || path.startsWith('/') ||
+        (engine == "codex" && Regex("""[a-zA-Z]:[/\\].*""").matches(path)))) { "请填写电脑上的绝对路径" }
+    require(kind != RemoteEndpointKind.ANTIGRAVITY_SSH || path.isNotBlank()) { "请填写电脑上的项目目录" }
+    return DesktopTarget(id, updatedAt, name.ifBlank { kind.label }, path)
 }
 
 class DesktopSavedException(message: String, cause: Throwable) : IllegalStateException(message, cause)
@@ -357,6 +384,8 @@ internal suspend fun switchDesktopRoute(
  */
 class RemoteConnectionRepository(
     private val runtime: RuntimeClient,
+    private val beforeCodexSwitch: suspend () -> Unit,
+    private val onRestarted: (String) -> Unit,
     private val onNotify: (String) -> Unit,
 ) {
     private val stateFlow = MutableStateFlow(RemoteConnectionsState())
@@ -438,6 +467,35 @@ class RemoteConnectionRepository(
         }
     }
 
+    private suspend fun restart(engine: String, stopOnly: Boolean = false): JSONObject {
+        val result = runtime.reloadSingleEngine(engine, stopOnly)
+        val info = result.optJSONObject("info") ?: return result
+        onRestarted(engine)
+        val generation = info.str("galiaisGeneration")
+        if (!generation.isNullOrBlank()) {
+            check(withTimeoutOrNull(3_000) {
+                runtime.snapshot.first { it.engineInfo?.optJSONObject(engine)?.str("galiaisGeneration") == generation }
+            } != null) { "未确认桌面连接，请刷新后重试" }
+        }
+        return result
+    }
+
+    internal suspend fun <T> withDesktop(engine: String, target: DesktopTarget, block: suspend () -> T): T = routes.withLock {
+        check(runtime.snapshot.value.ready) { "请先启动运行环境" }
+        refresh()
+        check(target.matches(stateFlow.value.activeEndpointFor(engine))) { "桌面连接已变更，请重新选择" }
+        if (engine == "codex" || engine == "claude") {
+            val info = runtime.snapshot.value.engineInfo?.optJSONObject(engine)
+            val desktop = info?.optJSONObject("galiaisDesktop")
+            val stale = engine == "codex" && (desktop?.str("id") != target.id || desktop.optLong("updatedAt") != target.updatedAt)
+            if (info == null || info.has("error") || stale) {
+                val result = restart(engine)
+                check(result.has("info")) { "引擎正在处理任务，请稍后重试" }
+            }
+        }
+        block()
+    }
+
     private suspend fun <T> changeRoute(block: suspend () -> T): T = routes.withLock {
         check(runtime.snapshot.value.ready) { "请先启动运行环境" }
         check(!stateFlow.value.tampered && stateFlow.value.loadError.isBlank()) { "请刷新并确认桌面配置" }
@@ -480,11 +538,18 @@ class RemoteConnectionRepository(
 
     private suspend fun switch(engine: String, endpoint: RemoteEndpointConfig?) {
         val previous = stateFlow.value.activeEndpointFor(engine)
+        if (engine == "codex" && previous?.id != endpoint?.id) beforeCodexSwitch()
         switchDesktopRoute(engine, previous?.id.orEmpty(), endpoint?.id.orEmpty(), write = { target, expected ->
             val params = jsonOf("engine" to engine, "endpointId" to target, "expectedActiveId" to expected)
             listOfNotNull(endpoint, previous).find { it.id == target }?.let { params.put("expectedUpdatedAt", it.updatedAt) }
             runtime.hubRequest("remote/setActive", params, timeoutMs = 10_000)
-        }, reload = { runtime.reloadSingleEngine("codex") })
+        }, reload = {
+            // 回滚也读取实际写入结果，手机未安装 CLI 时允许断开最后一个桌面连接。
+            val active = runtime.hubRequest("remote/list", JSONObject()).optJSONObject("activeByEngine")?.optString("codex")
+            val stopOnly = active.isNullOrBlank() && runtime.hubRequest("cli/status", JSONObject())
+                .arr("updates").objects().any { it.str("id") == "codex" && it.str("installedVersion").isNullOrBlank() }
+            restart("codex", stopOnly)
+        })
     }
 
     /** 一键连接同账号发现的桌面会话或端点。 */
@@ -495,9 +560,17 @@ class RemoteConnectionRepository(
             "codex" -> it.environmentId == item.id
             else -> false
         } }
-        if (saved != null && stateFlow.value.activeByEngine[item.engine] == saved.id) {
-            testEndpoint(saved.id)
-            return saved
+        if (saved != null) {
+            val sameAddress = item.engine == "claude" || (item.wsUrl.isNotBlank() &&
+                RemoteQrParser.splitCodexAddress(item.wsUrl).let { (url, token) -> url == saved.url && token.isEmpty() })
+            if (stateFlow.value.activeByEngine[item.engine] == saved.id) {
+                testEndpoint(saved.id)
+                return saved
+            }
+            if (sameAddress) {
+                setActive(item.engine, saved.id)
+                return saved
+            }
         }
         val cfg = when {
             item.engine == "claude" && item.kind == "claude_ccr" -> RemoteEndpointConfig(

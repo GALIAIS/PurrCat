@@ -279,8 +279,8 @@ export async function discoverCodexDesktopEnvironments({
     email: cred.email,
     plan: cred.plan,
     expired: cred.expired,
-    setupCommand: "codex remote-control start",
-    setupHint: "在 ChatGPT 桌面端打开设置中的连接，添加手机并扫码。CLI 运行下方命令后，可用 codex remote-control pair --json 生成配对信息。",
+    setupCommand: "codex app-server --listen ws://0.0.0.0:4500 --ws-auth capability-token --ws-token-sha256 <SHA256>",
+    setupHint: "在电脑启动 app-server 后填写 ws:// 地址即可在本应用内直接对话（点「配置直连」可自动生成令牌与命令），或改用 SSH。ChatGPT 官方配对二维码仅限官方 ChatGPT 手机应用。",
   };
   if (!cred.loggedIn) {
     return {...account, ok: true, items: [], error: ""};
@@ -345,10 +345,21 @@ export async function discoverCodexDesktopEnvironments({
   return partial("此账号暂未提供电脑列表，请在 ChatGPT 查看");
 }
 
+function normalizeAntigravityInstanceStatus(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (!s || s === "unknown" || s === "instance_status_unspecified") return "unknown";
+  if (s === "online" || s === "connected" || s === "instance_status_connected") return "online";
+  if (s === "idle" || s === "instance_status_idle") return "idle";
+  if (s === "busy" || s === "running" || s === "instance_status_busy" || s === "instance_status_running") return "busy";
+  if (s === "offline" || s === "disconnected" || s === "instance_status_disconnected") return "offline";
+  return s;
+}
+
 /** 复用已登录 Google 账号自动发现同账号下注册的 Antigravity 桌面远控实例（Boq ApiService/ListInstances）。 */
 export async function discoverAntigravityDesktopInstances({
   home = DEFAULT_HOME,
   baseUrls = [
+    "https://antigravity.google.com",
     "https://daily-cloudcode-pa.googleapis.com",
     "https://cloudcode-pa.googleapis.com",
   ],
@@ -373,14 +384,22 @@ export async function discoverAntigravityDesktopInstances({
     "Content-Type": "application/json",
     "Accept": "application/json",
   };
+  const allowedOrigins = [
+    "https://antigravity.google.com",
+    "https://daily-cloudcode-pa.googleapis.com",
+    "https://cloudcode-pa.googleapis.com",
+  ];
   let lastErr = "";
   let sawNotFoundOnly = false;
   for (const rawBase of (Array.isArray(baseUrls) ? baseUrls : [baseUrls])) {
     if (!rawBase) continue;
     try {
-      const cleanBase = accountServiceBase(rawBase, ["https://daily-cloudcode-pa.googleapis.com", "https://cloudcode-pa.googleapis.com"]);
+      const cleanBase = accountServiceBase(rawBase, allowedOrigins);
+      const endpointUrl = cleanBase === "https://antigravity.google.com"
+        ? `${cleanBase}/$rpc/devtools_jetski_boq_api_proto.ApiService/ListInstances`
+        : `${cleanBase}/v1internal:listInstances`;
       const res = await fetchJsonWithTimeout(
-        `${cleanBase}/v1internal:listInstances`,
+        endpointUrl,
         {method: "POST", headers, body: "{}"},
         {timeoutMs, fetchImpl},
       );
@@ -389,21 +408,22 @@ export async function discoverAntigravityDesktopInstances({
           ? res.json.instances
           : (Array.isArray(res.json.instanceDetails) ? res.json.instanceDetails : []);
         const items = rawList.map((inst, idx) => {
-          const uuid = String(inst?.uuid || inst?.instanceId || inst?.id || `agy-inst-${idx}`).trim();
+          const rawUuid = String(inst?.uuid || inst?.instanceId || inst?.id || "").trim();
+          const uuid = rawUuid || `agy-inst-${idx}`;
           const meta = inst?.metadata || {};
-          const title = String(meta.instanceName || meta.hostname || meta.displayName || inst?.name || uuid).trim();
-          const status = String(inst?.status || "unknown").trim();
+          const title = String(meta.name || meta.instanceName || meta.hostname || meta.displayName || inst?.name || uuid).trim();
+          const status = normalizeAntigravityInstanceStatus(inst?.status);
           const updatedAtMs = Date.parse(String(inst?.statusLastUpdatedAt || inst?.updatedAt || "")) || 0;
           return {
             id: uuid,
             engine: "antigravity",
             kind: "antigravity_remote_control",
             title,
-            machineName: String(meta.hostname || meta.instanceName || "").trim(),
+            machineName: String(meta.hostname || meta.instanceName || meta.name || "").trim(),
             status,
             isRemoteControl: true,
             connectable: false,
-            webUrl: "https://antigravity.google.com",
+            webUrl: rawUuid ? `https://antigravity.google.com/r/${encodeURIComponent(rawUuid)}` : "https://antigravity.google.com",
             updatedAtMs,
           };
         });
@@ -478,7 +498,14 @@ export function officialWebService(raw) {
   if (!/^(?:\/[A-Za-z0-9._~-]*)*$/.test(pathname) || pathname.split("/").some(p => p === "." || p === "..")) return null;
   if (url.hostname === "claude.ai" && /^\/code(?:\/|$)/.test(pathname)) return "claude";
   if (["chatgpt.com", "www.chatgpt.com"].includes(url.hostname) && /^\/codex(?:\/|$)/.test(pathname)) return "codex";
-  return url.hostname === "antigravity.google.com" && ["", "/", "/pair", "/pair/"].includes(pathname) ? "antigravity" : null;
+  if (url.hostname === "antigravity.google.com") {
+    return ["", "/", "/pair", "/pair/", "/remote", "/remote/"].includes(pathname)
+      || pathname.startsWith("/remote/")
+      || pathname.startsWith("/r/")
+      ? "antigravity"
+      : null;
+  }
+  return null;
 }
 
 function codexPairingAction(code) {
@@ -486,7 +513,7 @@ function codexPairingAction(code) {
   return {
     ok: true, action: "open_web", engine: "codex", label: "配对 ChatGPT 设备",
     webUrl: "https://chatgpt.com/codex/pair?pairing_code=" + encodeURIComponent(code),
-    detail: "请在 ChatGPT 中核对电脑、账号和工作区，再完成设备验证。",
+    detail: "此二维码仅限官方 ChatGPT 手机应用配对，网页登录无法回传到本应用。如需在本应用内直接对话，请使用 WebSocket 或 SSH 直连电脑。",
   };
 }
 

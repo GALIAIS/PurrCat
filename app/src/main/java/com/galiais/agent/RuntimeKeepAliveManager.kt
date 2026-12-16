@@ -616,6 +616,9 @@ class RuntimeBootReceiver : BroadcastReceiver() {
         val action = intent?.action ?: return
         if (action != Intent.ACTION_BOOT_COMPLETED && action != Intent.ACTION_MY_PACKAGE_REPLACED) return
         if (action == Intent.ACTION_MY_PACKAGE_REPLACED) refreshPinnedYarnShortcut(context)
+        runCatching {
+            com.galiais.agent.engine.mobile.GaliaisNotificationListenerService.requestRebindIfEnabled(context, force = true)
+        }
         val app = context.applicationContext as? GaliaisApplication ?: return
         val settings = app.settings.state.value
         val mode = settings.runtimeMode ?: return

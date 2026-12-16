@@ -151,7 +151,7 @@ fun EnvironmentHubScreen(
     val secretCount = envConfig.vars.count { it.secret }
 
     SubPageScaffold(
-        title = "环境中心",
+        title = "环境变量与 Git",
         onBack = onBack,
         snackbar = snackbar,
         loading = syncing || dotEnvLoading,
@@ -200,7 +200,7 @@ fun EnvironmentHubScreen(
             }
         } else {
             Text(
-                "已启用 $enabledCount 条，已加密 $secretCount 条 · PATH 新增 ${envConfig.extraPaths.size} 项 · 别名 ${envConfig.aliases.size} 个。仅对新启动的 Agent 和终端生效",
+                "已启用 $enabledCount 条（加密 $secretCount）· PATH +${envConfig.extraPaths.size} · 别名 ${envConfig.aliases.size} · 新进程生效",
                 style = SolTheme.typography.labelSmall,
                 color = G.inkMuted,
                 maxLines = 2,

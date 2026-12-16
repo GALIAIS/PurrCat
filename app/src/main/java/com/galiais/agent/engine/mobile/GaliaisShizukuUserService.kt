@@ -173,14 +173,29 @@ class GaliaisShizukuUserService : IGaliaisShizukuService.Stub() {
         var pgid = 0
         if (useSetsid) {
             val tag = "__SHZ_PID_${UUID.randomUUID().toString().take(8)}__"
-            w.write("printf '%s:%s\\n' '$tag' \"\$\$\"\n")
-            w.flush()
-            while (true) {
-                val line = r.readLine() ?: break
-                if (line.startsWith("$tag:")) {
-                    pgid = line.substringAfter(':').trim().toIntOrNull() ?: 0
-                    break
+            val initTimedOut = AtomicBoolean(false)
+            val initTimer = watchdog.schedule({
+                initTimedOut.set(true)
+                runCatching { proc.destroyForcibly() }
+                runCatching { r.close() }
+                runCatching { w.close() }
+            }, 8L, TimeUnit.SECONDS)
+            try {
+                w.write("printf '%s:%s\\n' '$tag' \"\$\$\"\n")
+                w.flush()
+                while (true) {
+                    val line = r.readLine() ?: break
+                    if (line.startsWith("$tag:")) {
+                        pgid = line.substringAfter(':').trim().toIntOrNull() ?: 0
+                        break
+                    }
                 }
+            } finally {
+                initTimer.cancel(false)
+            }
+            if (initTimedOut.get()) {
+                runCatching { proc.destroyForcibly() }
+                throw IllegalStateException("Shizuku 常驻 Shell 初始化超时")
             }
         }
         shellProcess = proc

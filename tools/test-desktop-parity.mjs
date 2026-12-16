@@ -101,9 +101,154 @@ function startEchoWebSocketServer(resultFor = msg => ({echoMethod: msg.method}),
   });
 }
 
+// Exercise the actual RPC handlers with no installed phone CLI or real account.
+async function desktopSessionRoundTrip(tmp) {
+  const home = await fsp.mkdtemp(path.join(tmp, "phone-"));
+  const bin = path.join(home, "bin");
+  await fsp.mkdir(bin);
+  await fsp.mkdir(path.join(home, "workspace"));
+  const env = {HOME: home, USERPROFILE: home, PATH: bin + path.delimiter + process.env.PATH,
+    GALIAIS_PLUGIN_CTL_SOCKET: path.join(home, "ctl.sock"), GALIAIS_MUX_DIR: path.join(home, "mux")};
+  const children = [];
+  const runtime = file => fileURLToPath(new URL("../runtime/" + file + ".mjs", import.meta.url));
+  function launch(file, ...args) {
+    const proc = spawn(process.execPath, [runtime(file), ...args], {env, stdio: ["pipe", "pipe", "pipe"]});
+    const closed = new Promise(resolve => proc.once("close", resolve));
+    children.push(async () => { if (proc.exitCode === null) proc.kill("SIGTERM"); await closed; });
+    let stderr = "";
+    proc.stderr.on("data", bytes => { stderr = (stderr + bytes).slice(-1000); });
+    return rpc(file, proc.stdout, proc.stdin, () => stderr);
+  }
+  function rpc(file, input, output, diagnostics = () => "") {
+    let seq = 0;
+    const pending = new Map(), events = [];
+    createInterface({input}).on("line", line => {
+      const frame = JSON.parse(line);
+      if (frame.method) events.push(frame);
+      pending.get(frame.id)?.(frame);
+    });
+    const call = (method, params = {}) => new Promise((resolve, reject) => {
+      const id = ++seq;
+      const timer = setTimeout(() => reject(new Error(file + " " + method + " timeout " + diagnostics())), 8000);
+      pending.set(id, frame => {
+        clearTimeout(timer);
+        pending.delete(id);
+        if (frame.error) reject(new Error(frame.error.message));
+        else resolve(frame.result);
+      });
+      output.write(JSON.stringify({id, method, params}) + "\n");
+    });
+    return {call, events};
+  }
+  const requests = [];
+  const codex = await startEchoWebSocketServer(msg => {
+    requests.push(msg);
+    if (msg.method === "thread/start") return {thread: {id: "thread-fixture", cwd: msg.params.cwd}};
+    if (msg.method === "turn/start") return {turn: {id: "turn-fixture"}};
+    return {userAgent: "codex/fixture"};
+  });
+  const cwd = "/only-on-desktop/project";
+  assert.equal(fs.existsSync(cwd), false);
+  const fixture = function () {
+    const command = process.argv.at(-1);
+    if (!command.includes("/only-on-desktop/project")) process.exit(2);
+    const emit = data => console.log(JSON.stringify(data));
+    require("node:readline").createInterface({input: process.stdin}).on("line", line => {
+      const req = JSON.parse(line);
+      if (command.includes("claude")) {
+        if (req.message?.content === "hello") emit({type: "result", subtype: "success", result: "remote-ok"});
+        return;
+      }
+      const result = {};
+      if (req.method === "initialize") {
+        if (req.params.clientCapabilities.fs || req.params.clientCapabilities.terminal) process.exit(3);
+        result.protocolVersion = 1;
+        result.agentCapabilities = {loadSession: true};
+      }
+      if (req.method === "session/new") {
+        if (req.params.cwd !== "/only-on-desktop/project" || req.params.mcpServers.length) process.exit(4);
+        result.sessionId = "remote-agy";
+        result.models = {currentModelId: "desktop-model", availableModels: [{modelId: "desktop-model", name: "Desktop"}]};
+      }
+      if (req.method === "session/prompt") {
+        if (req.params.sessionId !== "remote-agy") process.exit(5);
+        emit({jsonrpc: "2.0", method: "session/update", params: {sessionId: "remote-agy",
+          update: {sessionUpdate: "agent_message_chunk", content: {type: "text", text: "remote-ok"}}}});
+        result.stopReason = "end_turn";
+      }
+      if (req.id != null) emit({jsonrpc: "2.0", id: req.id, result});
+    });
+  };
+  await fsp.writeFile(path.join(bin, "ssh"), "#!" + process.execPath + "\n(" + fixture + ")();\n", {mode: 0o700});
+  try {
+    const {call: hub, events} = launch("agent-hub");
+    await hub("initialize");
+    await hub("hub/configure", {manifests: [{id: "antigravity", name: "Antigravity", protocol: "acp", launch: {args: ["acp"]}}]});
+    async function select(kind, extra) {
+      const {endpoint} = await hub("remote/upsert", {kind, name: "fixture", ...extra});
+      await hub("remote/setActive", {engine: endpoint.engine, endpointId: endpoint.id});
+      return {remoteEndpointId: endpoint.id, remoteUpdatedAt: endpoint.updatedAt};
+    }
+    const route = await select("codex_ws", {url: "ws://127.0.0.1:" + codex.port});
+    launch("guest-mux", "--daemon", "codex");
+    const socketPath = path.join(env.GALIAIS_MUX_DIR, "codex.sock");
+    for (let i = 0; i < 200 && !fs.existsSync(socketPath); i++) await new Promise(resolve => setTimeout(resolve, 20));
+    const socket = net.connect(socketPath);
+    await new Promise((resolve, reject) => socket.once("connect", resolve).once("error", reject));
+    children.push(() => socket.destroy());
+    const {call: codexRpc} = rpc("codex", socket, socket);
+    const init = await codexRpc("initialize", {clientInfo: {name: "test", version: "1"}});
+    const galiaisDesktop = {id: route.remoteEndpointId, updatedAt: route.remoteUpdatedAt};
+    assert.deepEqual(init.galiaisDesktop, galiaisDesktop);
+    await assert.rejects(codexRpc("thread/start", {cwd, galiaisDesktop: null}), /改变/);
+    await assert.rejects(codexRpc("thread/start", {cwd, galiaisDesktop: {...galiaisDesktop, updatedAt: 0}}), /改变/);
+    const {thread} = await codexRpc("thread/start", {cwd, galiaisDesktop});
+    assert.deepEqual(requests.filter(msg => msg.method === "thread/start").map(msg => msg.params), [{cwd}]);
+    assert.equal(thread.cwd, cwd);
+    assert.equal((await codexRpc("turn/start", {galiaisDesktop, threadId: thread.id, input: [{type: "text", text: "hello"}]})).turn.id, "turn-fixture");
+    assert.ok(requests.some(msg => msg.params?.threadId === thread.id));
+
+    const ssh = await select("claude_ssh", {sshHost: "127.0.0.1", sshPort: 1});
+    const claude = launch("claude-host");
+    await claude.call("initialize");
+    const opened = await claude.call("session/open", {...ssh, cwd, trustProject: true});
+    assert.equal(opened.endpointId, ssh.remoteEndpointId);
+    assert.equal(opened.remote, true);
+    await claude.call("turn/start", {sessionId: opened.sessionId, content: "hello"});
+    for (let i = 0; i < 100 && !claude.events.some(e => e.params?.message?.result === "remote-ok"); i++) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.ok(claude.events.some(e => e.params?.message?.result === "remote-ok"));
+    await hub("remote/setActive", {engine: "claude", endpointId: ""});
+    await assert.rejects(claude.call("turn/start", {sessionId: opened.sessionId, content: "wrong-host"}), /变更/);
+    await claude.call("session/close", {sessionId: opened.sessionId});
+    await hub("remote/setActive", {engine: "claude", endpointId: ssh.remoteEndpointId});
+    await assert.rejects(claude.call("session/open", {...ssh, remoteUpdatedAt: 0, cwd, trustProject: true}), /变更/);
+
+    const target = await select("antigravity_ssh", {sshHost: "127.0.0.1", sshPort: 1});
+    const req = {agentId: "antigravity", ...target, cwd, transport: "acp"};
+    await assert.rejects(hub("sessions/create", {...req, transport: "stream-json"}), /SSH/);
+    const {session} = await hub("sessions/create", req);
+    assert.equal(session.launchOpts.remoteEndpointId, target.remoteEndpointId);
+    assert.equal(session.remoteSessionId, "remote-agy");
+    assert.equal(session.accountKey, undefined);
+    assert.equal((await hub("sessions/load", {agentId: req.agentId, sessionId: session.id})).session.launchOpts.remoteEndpointId, target.remoteEndpointId);
+    const turn = {agentId: "antigravity", sessionId: session.id, text: "hello"};
+    await hub("sessions/prompt", turn);
+    assert.ok(JSON.stringify(events).includes("remote-ok"));
+    await hub("remote/setActive", {engine: "antigravity", endpointId: ""});
+    await assert.rejects(hub("sessions/prompt", turn), /变更/);
+    await assert.rejects(hub("sessions/create", req), /变更/);
+  } finally {
+    for (const close of children.reverse()) await close();
+    codex.server.close();
+  }
+}
+
 export async function testDesktopParity() {
   const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "galiais-desktop-parity-"));
   try {
+    if (process.platform === "linux") await desktopSessionRoundTrip(tmp);
     // 1. Security Policy: appTiers + HMAC tamper detection + localOnly + socket validation
     assert.equal(evaluateAppTier({appName: "1Password", platform: "desktop"}).tier, "hard_deny");
     assert.equal(evaluateAppTier({isPassword: true, platform: "desktop"}).allowed, false);
@@ -268,6 +413,16 @@ export async function testDesktopParity() {
       wsServer.close();
     }
 
+    // Rejected WS upgrade (HTTP 401) must fail cleanly without recursive ws.close() stack overflow.
+    const rejectServer = http.createServer((_req, res) => { res.writeHead(401); res.end("unauthorized"); });
+    await new Promise(r => rejectServer.listen(0, "127.0.0.1", r));
+    try {
+      const rejectPort = rejectServer.address().port;
+      await assert.rejects(testRemoteEndpoint({kind: "codex_ws", url: `ws://127.0.0.1:${rejectPort}`, bearerToken: "bad"}), /WebSocket/);
+    } finally {
+      rejectServer.close();
+    }
+
     const handshakes = [];
     const codex = await startEchoWebSocketServer(msg => {
       handshakes.push(msg);
@@ -310,6 +465,20 @@ export async function testDesktopParity() {
       await fsp.writeFile(path.join(bin, "ssh"), '#!/bin/sh\nfor last do :; done\nexec sh -c "$last"\n', {mode: 0o700});
       try {
         process.env.PATH = bin + path.delimiter + oldPath;
+        // A phone wrapper must use the same UUID when resuming on the SSH host.
+        await fsp.writeFile(path.join(bin, "claude"), '#!/bin/sh\nprintf \'{"args":"%s"}\\n\' "$*"\n', {mode: 0o700});
+        const wrapper = crypto.randomUUID();
+        for (const [flag, options] of [["--session-id", {sessionId: wrapper}], ["--resume", {resumeSessionId: wrapper}]]) {
+          let args = "";
+          let closed;
+          const finished = new Promise(resolve => { closed = resolve; });
+          const ssh = new ClaudeRemoteTransport({kind: "claude_ssh", sshHost: "fixture", remoteCwd: tmp}, {
+            onMessage: message => { args = message.args; }, onClose: closed,
+          });
+          await ssh.connect(options);
+          await finished;
+          assert.ok(args.includes(flag + " " + wrapper), "Claude SSH must preserve the remote session ID");
+        }
         for (const [kind, binary] of [["claude_ssh", "claude"], ["antigravity_ssh", "agy"]]) {
           const target = {kind, sshHost: "fixture", remoteCwd: tmp};
           await fsp.writeFile(path.join(bin, binary), "#!/bin/sh\necho fixture-1.0\n", {mode: 0o700});
@@ -441,8 +610,11 @@ export async function testDesktopParity() {
       if (String(url).includes("/wham/remote/control/environments")) {
         return {ok: true, status: 200, text: async () => JSON.stringify({environments: [{environment_id: "env-1", server_name: "Studio-Mac", status: "online", websocket_url: "wss://relay.local:4500"}]})};
       }
-      if (String(url).includes(":listInstances")) {
-        return {ok: true, status: 200, text: async () => JSON.stringify({instances: [{uuid: "inst-1", status: "ONLINE", metadata: {instanceName: "Workstation"}}]})};
+      if (String(url).includes("ApiService/ListInstances")) {
+        return {ok: true, status: 200, text: async () => JSON.stringify({instances: [
+          {uuid: "inst-1", status: "INSTANCE_STATUS_CONNECTED", metadata: {name: "Workstation"}},
+          {uuid: "inst-2", status: "INSTANCE_STATUS_DISCONNECTED", metadata: {name: "Laptop"}},
+        ]})};
       }
       return {ok: false, status: 404, text: async () => ""};
     };
@@ -453,6 +625,18 @@ export async function testDesktopParity() {
     assert.equal(disc.engines.codex.items[0]?.connectable, true);
     assert.equal(disc.engines.codex.items[0]?.wsUrl, "wss://relay.local:4500");
     assert.equal(disc.engines.antigravity.items[0]?.title, "Workstation");
+    assert.equal(disc.engines.antigravity.items[0]?.status, "online");
+    assert.equal(disc.engines.antigravity.items[0]?.webUrl, "https://antigravity.google.com/r/inst-1");
+    assert.equal(disc.engines.antigravity.items[1]?.status, "offline");
+
+    // Antigravity official /r/ and /remote/ QR URLs must be recognized; traversal must be rejected.
+    const agyR = parseRemoteQrPayload("https://antigravity.google.com/r/inst-1");
+    assert.equal(agyR.action, "open_web");
+    assert.equal(agyR.engine, "antigravity");
+    const agyRemote = parseRemoteQrPayload("https://antigravity.google.com/remote/agents/abc");
+    assert.equal(agyRemote.action, "open_web");
+    assert.equal(agyRemote.engine, "antigravity");
+    assert.throws(() => parseRemoteQrPayload("https://antigravity.google.com/r/../secret"));
 
     // Antigravity public cloudcode-pa returning 404 must degrade silently (no raw HTTP 404 error shown)
     const discAgy404 = await discoverDesktopTargets({

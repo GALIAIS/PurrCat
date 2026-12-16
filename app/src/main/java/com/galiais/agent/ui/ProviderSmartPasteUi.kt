@@ -79,7 +79,7 @@ internal fun SmartPasteInputDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    "可粘贴地址和 API Key、cURL 命令、export、.env、Claude settings.json、opencode.json 或 galiais:// 链接。导入时会忽略示例密钥。",
+                    "支持地址+Key、cURL、.env、export、Claude/OpenCode 配置或 galiais:// 链接，自动忽略示例密钥",
                     style = SolTheme.typography.bodySmall,
                     color = G.inkMuted,
                 )

@@ -143,7 +143,7 @@ fun AgentsScreen(
                     }
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text("连接电脑桌面端", style = SolTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = G.ink)
+                            Text("连接桌面 Agent", style = SolTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = G.ink)
                             if (activeCnt > 0) {
                                 TagPill("已选 $activeCnt 项", fg = G.success, bg = G.successTint)
                             }

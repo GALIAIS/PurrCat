@@ -1,6 +1,10 @@
 package com.galiais.agent
 
 import com.galiais.agent.engine.ConversationKey
+import com.galiais.agent.engine.ConversationOptions
+import com.galiais.agent.engine.ConversationState
+import com.galiais.agent.engine.ConversationSummary
+import com.galiais.agent.engine.sessionTarget
 import com.galiais.agent.engine.DesktopDiscoverySnapshot
 import com.galiais.agent.engine.EngineDiscoveryState
 import com.galiais.agent.engine.EngineKind
@@ -38,6 +42,42 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DesktopParityAndRemoteTest {
+    @Test
+    fun desktopSessionEntryRequiresVerifiedRunnableTarget() {
+        for (kind in RemoteEndpointKind.entries) {
+            val ep = RemoteEndpointConfig("desk", kind.engine, kind, "Work")
+            val state = com.galiais.agent.engine.RemoteConnectionsState(listOf(ep), mapOf(kind.engine to ep.id))
+            assertEquals(ep.takeIf { kind.executable }, state.activeEndpointFor(kind.engine))
+            assertNull(state.copy(verified = false).activeEndpointFor(kind.engine))
+            assertNull(state.copy(tampered = true).activeEndpointFor(kind.engine))
+            assertNull(state.copy(loadError = "offline").activeEndpointFor(kind.engine))
+            assertNull(state.copy(activeByEngine = emptyMap()).activeEndpointFor(kind.engine))
+        }
+    }
+
+    @Test
+    fun desktopSessionsRestoreOnlyTheirOwnDeviceAndDirectory() {
+        val ep = RemoteEndpointConfig("desk", "codex", RemoteEndpointKind.CODEX_WS, "Work",
+            url = "ws://localhost", bearerToken = "never-store", updatedAt = 91)
+        val key = ConversationKey(EngineKind.CODEX, "thread")
+        val local = ConversationState(ConversationSummary(key, "test", "", "/phone", 1))
+        val target = ep.sessionTarget("""C:\Dev\Test""")
+        assertTrue(target.matches(ep))
+        assertFalse(target.matches(ep.copy(updatedAt = 92)))
+        assertFalse(target.matches(ep.copy(id = "other")))
+        val stored = ConversationOptions.from(local.copy(desktop = target)).toJson()
+        assertFalse(stored.toString().contains("never-store"))
+        assertEquals(target, ConversationOptions.fromJson(stored).applyTo(local).desktop)
+        stored.remove("desktop")
+        assertNull(ConversationOptions.fromJson(stored).applyTo(local).desktop)
+        assertEquals("", ep.sessionTarget().cwd)
+        val ssh = RemoteEndpointConfig("agy", "antigravity", RemoteEndpointKind.ANTIGRAVITY_SSH, "PC")
+        for (dir in listOf("", "project", "/tmp\nanything")) assertTrue(runCatching { ssh.sessionTarget(dir) }.isFailure)
+        assertEquals("/srv/only-on-pc", ssh.sessionTarget(" /srv/only-on-pc ").cwd)
+        val cloud = RemoteEndpointConfig("cc", "claude", RemoteEndpointKind.CLAUDE_CCR, "Claude")
+        assertEquals("", cloud.sessionTarget("/phone").cwd)
+    }
+
     @Test
     fun codexPairingRecognizesOfficialQrAndRejectsInvalidOrExpiredCodes() {
         val url = "https://chatgpt.com/codex/pair?pairing_code=cli.abc_123"
@@ -341,5 +381,51 @@ class DesktopParityAndRemoteTest {
         assertTrue("Codex 远程连接须保留 ChatGPT App 默认行为并提供浏览器兜底入口以绕过 Root 设备 Play Integrity login_failed",
             remoteSrc.contains("fun officialDesktopIntent(url: String, forceBrowser: Boolean = false)") &&
                 remoteSrc.contains("""CompactActionButton("浏览器打开""""))
+    }
+
+    @Test
+    fun antigravityRemoteUrlsCodexDirectCommandsAndWebReturnNoticesWork() {
+        val agyR = RemoteQrParser.parse("https://antigravity.google.com/r/inst-123") as ParsedRemoteQr.OpenWeb
+        assertEquals("antigravity", agyR.engine)
+        assertEquals("https://antigravity.google.com/r/inst-123", agyR.webUrl)
+
+        val agyRemote = RemoteQrParser.parse("https://antigravity.google.com/remote/agents/demo") as ParsedRemoteQr.OpenWeb
+        assertEquals("antigravity", agyRemote.engine)
+        assertTrue(runCatching { RemoteQrParser.parse("https://antigravity.google.com/r/../secret") }.isFailure)
+        assertTrue(runCatching { RemoteQrParser.parse("https://antigravity.google.com.evil.test/r/inst-1") }.isFailure)
+
+        val auth = RemoteQrParser.generateCodexDirectAuth()
+        assertEquals(48, auth.token.length)
+        assertEquals(64, auth.sha256.length)
+        assertEquals(auth.sha256, RemoteQrParser.sha256Hex(auth.token))
+        assertEquals(4500, RemoteQrParser.extractWsPort(""))
+        assertEquals(4678, RemoteQrParser.extractWsPort("ws://192.168.1.9:4678"))
+        val lanCmd = RemoteQrParser.codexLanCommand(4678, auth.sha256)
+        assertTrue(lanCmd.contains("ws://0.0.0.0:4678") && lanCmd.contains("--ws-token-sha256 ${auth.sha256}"))
+        assertFalse(lanCmd.contains(auth.token))
+        assertTrue(RemoteQrParser.codexUsbCommand(4500).contains("adb reverse tcp:4500 tcp:4500"))
+
+        val codexOnline = DesktopDiscoverySnapshot(
+            codex = EngineDiscoveryState(
+                engine = "codex",
+                loggedIn = true,
+                items = listOf(com.galiais.agent.engine.DiscoveredDesktopItem("env_1", "codex", "codex_remote_control", "GALIAIS", status = "online")),
+            ),
+        )
+        val codexNotice = com.galiais.agent.ui.buildDesktopWebReturnNotice("codex", wasCodexPair = true, discovery = codexOnline)
+        assertTrue(codexNotice.contains("GALIAIS") && codexNotice.contains("配置直连"))
+
+        val claudeUnauthed = com.galiais.agent.ui.buildDesktopWebReturnNotice("claude", wasCodexPair = false, discovery = DesktopDiscoverySnapshot())
+        assertTrue(claudeUnauthed.contains("去登录"))
+
+        val agyFound = DesktopDiscoverySnapshot(
+            antigravity = EngineDiscoveryState(
+                engine = "antigravity",
+                loggedIn = true,
+                items = listOf(com.galiais.agent.engine.DiscoveredDesktopItem("inst-1", "antigravity", "antigravity_remote_control", "Workstation", status = "offline")),
+            ),
+        )
+        val agyNotice = com.galiais.agent.ui.buildDesktopWebReturnNotice("antigravity", wasCodexPair = false, discovery = agyFound)
+        assertTrue(agyNotice.contains("1 台"))
     }
 }

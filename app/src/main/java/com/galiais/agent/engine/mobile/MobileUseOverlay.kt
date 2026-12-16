@@ -19,6 +19,7 @@ import com.galiais.agent.MainActivity
 import com.galiais.agent.statusIcon
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicLong
 
 /** The accessibility service also releases its own window on unbind. */
 internal class MobileStopOverlay {
@@ -61,6 +62,7 @@ internal class MobileUseGuardUi(
     private val appOverlay = MobileStopOverlay()
     private var activeOverlay: MobileStopOverlay? = null
     private var channelReady = false
+    private val uiGeneration = AtomicLong(0L)
 
     private fun ensureChannel() {
         if (channelReady) return
@@ -81,7 +83,9 @@ internal class MobileUseGuardUi(
     }
 
     fun showActive(actionLabel: String, showPill: Boolean, mode: MobileStopMode = MobileStopMode.CURRENT) {
+        val gen = uiGeneration.incrementAndGet()
         mainHandler.post {
+            if (uiGeneration.get() != gen) return@post
             val service = GaliaisAccessibilityService.instance
             val overlay = when {
                 !showPill -> null
@@ -105,7 +109,9 @@ internal class MobileUseGuardUi(
     }
 
     fun hideButton() {
+        val gen = uiGeneration.incrementAndGet()
         mainHandler.post {
+            if (uiGeneration.get() != gen) return@post
             activeOverlay?.hide()
             activeOverlay = null
         }
@@ -117,7 +123,19 @@ internal class MobileUseGuardUi(
     }
 
     fun hideAll(finishTouch: Boolean = false) {
-        if (finishTouch) mainHandler.post { activeOverlay?.finish() } else hideButton()
+        val gen = uiGeneration.incrementAndGet()
+        if (finishTouch) {
+            mainHandler.post {
+                if (uiGeneration.get() != gen) return@post
+                activeOverlay?.finish()
+            }
+        } else {
+            mainHandler.post {
+                if (uiGeneration.get() != gen) return@post
+                activeOverlay?.hide()
+                activeOverlay = null
+            }
+        }
         runCatching { app.getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID) }
     }
 

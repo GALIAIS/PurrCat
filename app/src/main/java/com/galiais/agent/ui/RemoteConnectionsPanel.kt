@@ -41,6 +41,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.galiais.agent.GaliaisApplication
+import com.galiais.agent.engine.ConversationKey
+import com.galiais.agent.engine.DesktopDiscoverySnapshot
 import com.galiais.agent.engine.DiscoveredDesktopItem
 import com.galiais.agent.engine.EngineDiscoveryState
 import com.galiais.agent.engine.EngineKind
@@ -78,21 +80,53 @@ internal fun officialDesktopIntent(url: String, forceBrowser: Boolean = false): 
     }
 }
 
-/** 独立「连接电脑桌面端」页面（从 设置 / Agent 管理 直达）。 */
+internal fun buildDesktopWebReturnNotice(
+    engine: String,
+    wasCodexPair: Boolean,
+    discovery: DesktopDiscoverySnapshot,
+): String = when {
+    engine == "codex" && wasCodexPair -> {
+        val online = discovery.codex.items
+            .filter { it.status.lowercase() !in setOf("offline", "disconnected", "instance_status_disconnected") }
+            .mapNotNull { it.title.takeIf { title -> title.isNotBlank() } }
+        if (online.isNotEmpty()) {
+            "已发现在线电脑：${online.take(2).joinToString("、")}。ChatGPT 网页无法回传配对，请点「立即配置直连」。"
+        } else {
+            "ChatGPT 网页无法回传配对；应用内直连请点「立即配置直连」或使用 SSH。"
+        }
+    }
+    engine == "claude" -> when {
+        !discovery.claude.loggedIn -> "网页登录不与本机同步，请先在「去登录」登录同一账号后刷新。"
+        discovery.claude.items.any { it.connectable } -> "发现 ${discovery.claude.items.count { it.connectable }} 个可直连 Claude 会话，点击下方「连接」。"
+        else -> "未发现活跃 Claude 远程会话，请在电脑运行 claude remote-control 后刷新。"
+    }
+    engine == "antigravity" -> {
+        val count = discovery.antigravity.items.size
+        if (count > 0) "已发现 $count 台 Antigravity 电脑，可点「打开远控页」或「配置直连」。"
+        else "未发现已登记电脑，请在电脑运行 agy remote-control start 后刷新，或通过 SSH 直连。"
+    }
+    else -> {
+        if (discovery.codex.items.isNotEmpty()) "已刷新 Codex 电脑列表，应用内对话请点「配置直连」。"
+        else "已刷新 Codex 列表，应用内对话请通过 WebSocket 或 SSH 直连。"
+    }
+}
+
+/** 从设置和 Agent 管理进入桌面连接。 */
 @Composable
 fun DesktopConnectScreen(
     app: GaliaisApplication,
     snackbar: SnackbarHostState,
     onBack: () -> Unit,
     onNavigateAgent: (String) -> Unit,
-    onOpenComputerUse: () -> Unit = {},
+    onOpenComputerUse: (() -> Unit)? = null,
+    onOpenConversation: ((ConversationKey) -> Unit)? = null,
 ) {
     val runtime by app.runtime.snapshot.collectAsState()
     val settings by app.settings.state.collectAsState()
     val state by app.remoteConnections.state.collectAsState()
     val scope = rememberCoroutineScope()
     SubPageScaffold(
-        title = "连接电脑桌面端",
+        title = "连接桌面 Agent",
         onBack = onBack,
         snackbar = snackbar,
         loading = state.loading || state.discovery.loading,
@@ -127,6 +161,7 @@ fun DesktopConnectScreen(
             defaultCwd = settings.defaultCwd,
             runtimeReady = runtime.ready,
             onNavigateAgent = onNavigateAgent,
+            onOpenConversation = onOpenConversation,
             onOpenComputerUse = onOpenComputerUse,
         )
         Spacer(Modifier.height(16.dp))
@@ -140,14 +175,24 @@ fun RemoteConnectionsPanel(
     runtimeReady: Boolean,
     onNavigateAgent: ((String) -> Unit)? = null,
     onOpenComputerUse: (() -> Unit)? = null,
+    onOpenConversation: ((ConversationKey) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val state by app.remoteConnections.state.collectAsState()
     val sshHosts by app.envSsh.sshHosts.collectAsState()
+    val pcHosts by app.computerUse.hosts.collectAsState()
     val scope = rememberCoroutineScope()
 
+    var desktop by remember { mutableStateOf<RemoteEndpointConfig?>(null) }
+    desktop?.let { endpoint ->
+        if (onOpenConversation != null) DesktopSessionSheet(
+            app, endpoint, onDismiss = { desktop = null },
+            onOpen = { key -> desktop = null; onOpenConversation(key) },
+        )
+    }
     var showPaste by remember { mutableStateOf(false) }
     var pendingDelete by remember { mutableStateOf<RemoteEndpointConfig?>(null) }
+    var savedPc by remember { mutableStateOf(false) }
     var pcDraft by remember { mutableStateOf<PcHostDraft?>(null) }
     var pendingAction by remember { mutableStateOf("") }
     var actionError by remember { mutableStateOf("") }
@@ -159,13 +204,24 @@ fun RemoteConnectionsPanel(
     var busyId by remember { mutableStateOf<String?>(null) }
     var showReverseDaemons by remember { mutableStateOf(false) }
 
-    var awaitingReturn by remember { mutableStateOf(false) }
+    var awaitingReturn by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+    var returnNotice by remember { mutableStateOf<Pair<String, String>?>(null) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(lifecycle, runtimeReady) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME && awaitingReturn) {
-                awaitingReturn = false
-                if (runtimeReady) scope.launch { app.remoteConnections.discoverDesktops() }
+            val pending = awaitingReturn
+            if (event == Lifecycle.Event.ON_RESUME && pending != null) {
+                awaitingReturn = null
+                val (eng, wasCodexPair) = pending
+                if (runtimeReady) {
+                    scope.launch {
+                        app.remoteConnections.discoverDesktops()
+                        val latest = app.remoteConnections.state.value.discovery
+                        returnNotice = eng to buildDesktopWebReturnNotice(eng, wasCodexPair, latest)
+                    }
+                } else if (wasCodexPair) {
+                    returnNotice = "codex" to "ChatGPT 网页无法回传配对；请先启动运行环境，再通过 WebSocket 或 SSH 直连。"
+                }
             }
         }
         lifecycle.addObserver(observer)
@@ -175,6 +231,7 @@ fun RemoteConnectionsPanel(
     LaunchedEffect(runtimeReady) {
         if (runtimeReady) {
             launch { app.remoteConnections.refresh() }
+            if (pcHosts.isEmpty()) app.computerUse.refreshHostsAsync()
             if (System.currentTimeMillis() - state.discovery.refreshedAt > 60_000 || state.discovery.error.isNotBlank()) {
                 launch { app.remoteConnections.discoverDesktops() }
             }
@@ -220,16 +277,37 @@ fun RemoteConnectionsPanel(
         }
     }
 
+    fun openCodexDirectDraft(preferredName: String = "", machineName: String = "", environmentId: String = "") {
+        val onlineHost = state.discovery.codex.items.firstOrNull {
+            it.status.lowercase() !in setOf("offline", "disconnected")
+        }
+        val lanIp = pcHosts.firstOrNull { it.transport == "lan" && it.address.isNotBlank() && it.address != "127.0.0.1" }?.address.orEmpty()
+        val auth = RemoteQrParser.generateCodexDirectAuth()
+        draftEndpoint = RemoteEndpointConfig(
+            engine = "codex",
+            kind = RemoteEndpointKind.CODEX_WS,
+            name = preferredName.ifBlank { onlineHost?.title.orEmpty() }.ifBlank { "Codex 桌面" },
+            url = if (lanIp.isNotBlank()) "ws://$lanIp:4500" else "",
+            bearerToken = auth.token,
+            machineName = machineName.ifBlank { onlineHost?.machineName.orEmpty() },
+            environmentId = environmentId.ifBlank { onlineHost?.id.orEmpty() },
+            localOnlyGuard = true,
+        )
+        showAddDialog = true
+    }
+
     fun openExternalUrl(url: String, forceBrowser: Boolean = false) {
         val codexHome = url == "https://chatgpt.com/codex"
         val pairing = url.startsWith("https://chatgpt.com/codex/pair?")
+        val engine = RemoteQrParser.officialWebService(url) ?: "codex"
         runCatching {
             val intent = if (codexHome && !forceBrowser) {
                 context.packageManager.getLaunchIntentForPackage("com.openai.chatgpt")
                     ?: officialDesktopIntent(url, forceBrowser = true)
             } else officialDesktopIntent(url, forceBrowser = forceBrowser)
             context.startActivity(intent)
-            awaitingReturn = true
+            awaitingReturn = engine to pairing
+            returnNotice = null
         }.onFailure {
             // Platform exception messages may include the full QR payload.
             app.conversations.notify(if ((pairing || codexHome) && !forceBrowser) "未检测到可用 ChatGPT 应用，可改用浏览器打开" else "无法打开官方页面，请检查浏览器")
@@ -242,8 +320,8 @@ fun RemoteConnectionsPanel(
         app.conversations.notify("已复制命令")
     }
 
+    val ready = runtimeReady && !state.tampered && state.loadError.isBlank()
     Column(verticalArrangement = Arrangement.spacedBy(D.space(12.dp))) {
-        val ready = runtimeReady && !state.tampered && state.loadError.isBlank()
         val idle = ready && busyId == null
         val activeCount = state.activeByEngine.size
         CrispCard(background = G.surface, padding = PaddingValues(14.dp)) {
@@ -257,10 +335,10 @@ fun RemoteConnectionsPanel(
                             !runtimeReady -> "等待运行环境"
                             state.tampered || state.loadError.isNotBlank() -> "连接配置不可用"
                             state.loading && state.endpoints.isEmpty() -> "正在读取连接"
-                            activeCount > 0 -> "$activeCount 个引擎使用桌面配置"
+                            activeCount > 0 -> "已选用 $activeCount 个桌面连接"
                             else -> "当前使用本机"
                         }, style = SolTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = G.ink)
-                        Text("各引擎独立切换。已打开的会话可能仍在原设备运行。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+                        Text("连接后可从会话首页继续使用。切换设备不会迁移已有会话。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
                     }
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -277,8 +355,13 @@ fun RemoteConnectionsPanel(
                     if (sshHosts.isNotEmpty()) {
                         CompactActionButton("SSH 快连", icon = GaliaisIcons.Terminal, enabled = idle, onClick = { showSshQuickDialog = true })
                     }
+                    if (savedPc) Text("已添加到电脑操控", style = SolTheme.typography.bodySmall, color = G.success)
                     onOpenComputerUse?.let { open ->
-                        CompactActionButton("电脑操控", icon = GaliaisIcons.Monitor, enabled = busyId == null, onClick = open)
+                        CompactActionButton(
+                            if (savedPc) "查看电脑" else "电脑操控",
+                            icon = GaliaisIcons.Monitor, enabled = busyId == null,
+                            onClick = { savedPc = false; open() },
+                        )
                     }
                 }
                 val issue = when {
@@ -291,6 +374,24 @@ fun RemoteConnectionsPanel(
                     if (runtimeReady && state.loadError.isNotBlank()) CompactActionButton("重试", onClick = { scope.launch { app.remoteConnections.refresh() } })
                 }
             }
+        }
+
+        returnNotice?.let { (eng, message) ->
+            WebReturnNoticeCard(
+                engine = eng,
+                message = message,
+                canDirectConnect = idle && eng == "codex",
+                canLoginClaude = eng == "claude" && !state.discovery.claude.loggedIn && onNavigateAgent != null,
+                onDirectConnect = {
+                    returnNotice = null
+                    openCodexDirectDraft()
+                },
+                onLoginClaude = {
+                    returnNotice = null
+                    onNavigateAgent?.invoke("claude")
+                },
+                onDismiss = { returnNotice = null },
+            )
         }
 
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -319,22 +420,32 @@ fun RemoteConnectionsPanel(
                     engineKind = engineKind,
                     discovery = disc,
                     activeEndpoint = activeEp,
-                    runtimeReady = ready && !state.discovery.loading && state.discovery.error.isBlank(),
+                    runtimeReady = ready,
                     canDisconnect = ready,
                     busyId = busyId,
                     checking = state.discovery.refreshedAt == 0L,
                     onLogin = onNavigateAgent?.let { nav -> { nav(engId) } },
                     onCopySetup = ::copyCommand,
+                    onOpenSessions = if (activeEp != null && onOpenConversation != null) ({ desktop = activeEp }) else null,
+                    onConfigureDesktop = { item ->
+                        if (engId == "codex") {
+                            openCodexDirectDraft(preferredName = item.title, machineName = item.machineName, environmentId = item.id)
+                        } else {
+                            val method = if (engId == "claude") RemoteEndpointKind.CLAUDE_SSH else RemoteEndpointKind.ANTIGRAVITY_SSH
+                            draftEndpoint = RemoteEndpointConfig(engine = engId, kind = method, name = item.title, machineName = item.machineName)
+                            showAddDialog = true
+                        }
+                    },
                     onConnectItem = { item ->
                         perform(item.id, "连接") {
                             val saved = app.remoteConnections.connectDiscovered(item)
-                            if (saved != null) app.conversations.notify(if (engId == "claude") "已选用远程会话，请用 Claude 官方账号打开新会话" else "已选用 ${saved.name}")
+                            if (saved != null) desktop = saved
                         }
                     },
                     onOpenWeb = { openExternalUrl(it, forceBrowser = false) },
                     onOpenWebInBrowser = { openExternalUrl(it, forceBrowser = true) },
                     onDisconnectActive = {
-                        activeEp?.let { perform(it.id, "切换") { app.remoteConnections.setActive(engId, null) } }
+                        activeEp?.let { perform(it.id, "切换") { app.remoteConnections.setActive(engId, null); app.conversations.refresh() } }
                     },
                 )
                 if (idx < engineSpecs.lastIndex) {
@@ -377,8 +488,12 @@ fun RemoteConnectionsPanel(
                     SavedEndpointCard(
                         ep = ep, isActive = isActive, runtimeReady = ready,
                         busyId = busyId, action = pendingAction, probe = state.probes[ep.id],
+                        onOpenSessions = if (state.activeEndpointFor(ep.engine) == ep && onOpenConversation != null) ({ desktop = ep }) else null,
                         onToggleActive = {
-                            perform(ep.id, "切换") { app.remoteConnections.setActive(ep.engine, if (isActive) null else ep.id) }
+                            perform(ep.id, "切换") {
+                                app.remoteConnections.setActive(ep.engine, if (isActive) null else ep.id)
+                                if (isActive) app.conversations.refresh() else desktop = ep
+                            }
                         },
                         onTest = { perform(ep.id, "测试") { app.remoteConnections.testEndpoint(ep.id) } },
                         onOpenWeb = ep.webUrl.takeIf { RemoteQrParser.officialWebService(it) == ep.engine }?.let { u -> { openExternalUrl(u) } },
@@ -438,7 +553,7 @@ fun RemoteConnectionsPanel(
             onDismiss = { pcDraft = null },
             onSave = { host, _ ->
                 app.computerUse.saveHost(host, isUpdate = false)
-                onOpenComputerUse?.invoke()
+                savedPc = true
             },
         )
     }
@@ -446,12 +561,14 @@ fun RemoteConnectionsPanel(
     if (showAddDialog) {
         AddRemoteEndpointDialog(
             initial = draftEndpoint,
+            pcHosts = pcHosts,
+            onCopyCommand = ::copyCommand,
             onDismiss = { showAddDialog = false; draftEndpoint = null },
             onSave = { cfg, active, clear ->
                 actionError = ""
                 try {
-                    app.remoteConnections.upsert(cfg, setActive = active, clearToken = clear)
-                    app.conversations.notify(if (active) "已切换至${cfg.name}" else "已保存桌面连接")
+                    val saved = app.remoteConnections.upsert(cfg, setActive = active, clearToken = clear)
+                    if (active) desktop = saved else app.conversations.notify("已保存桌面连接")
                 } catch (e: DesktopSavedException) {
                     actionError = e.message.orEmpty()
                 }
@@ -483,7 +600,37 @@ fun RemoteConnectionsPanel(
                 pendingWebAction = null
                 openExternalUrl(url, forceBrowser = true)
             },
+            onDirectConnect = if (webAction.engine == "codex" && ready) ({
+                pendingWebAction = null
+                openCodexDirectDraft()
+            }) else null,
         )
+    }
+}
+
+@Composable
+private fun WebReturnNoticeCard(
+    engine: String,
+    message: String,
+    canDirectConnect: Boolean,
+    canLoginClaude: Boolean,
+    onDirectConnect: () -> Unit,
+    onLoginClaude: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    CrispCard(background = G.accentContainer.copy(alpha = 0.24f), borderColor = G.accent.copy(alpha = 0.45f), padding = PaddingValues(12.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(message, style = SolTheme.typography.bodySmall, color = G.ink)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (canDirectConnect) {
+                    CompactActionButton("立即配置直连", primary = true, onClick = onDirectConnect)
+                }
+                if (canLoginClaude) {
+                    CompactActionButton("去登录 Claude", primary = true, onClick = onLoginClaude)
+                }
+                CompactActionButton("知道了", onClick = onDismiss)
+            }
+        }
     }
 }
 
@@ -504,6 +651,8 @@ internal fun EngineDiscoveryRow(
     onDisconnectActive: () -> Unit,
     canDisconnect: Boolean = runtimeReady,
     onOpenWebInBrowser: (String) -> Unit = onOpenWeb,
+    onConfigureDesktop: ((DiscoveredDesktopItem) -> Unit)? = null,
+    onOpenSessions: (() -> Unit)? = null,
 ) {
     var showGuide by remember { mutableStateOf(false) }
     var limit by remember(discovery.items) { mutableStateOf(6) }
@@ -589,13 +738,16 @@ internal fun EngineDiscoveryRow(
             else -> "打开 Claude" to "https://claude.ai/code"
         }
         val hint = when (engId) {
-            "codex" -> "扫码后在 ChatGPT 完成验证；若 App 登录受限（login_failed），可改用浏览器打开或用 WebSocket / SSH 直连。"
-            "antigravity" -> "在官方控制台用同一 Google 账号登录并选择电脑。"
+            "codex" -> "扫码配对后在 ChatGPT 使用。应用内会话请连接 WebSocket 或 SSH。"
+            "antigravity" -> "官方远控请在控制台选择电脑。应用内会话请连接 SSH。"
             else -> "可在应用内连接远程会话，也可打开官方页面。"
         }
         Column(Modifier.padding(start = 48.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(hint, style = SolTheme.typography.labelSmall, color = G.inkMuted)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (activeEndpoint != null && onOpenSessions != null) {
+                    CompactActionButton("打开会话", primary = true, enabled = canDisconnect && busyId == null, onClick = onOpenSessions)
+                }
                 CompactActionButton(official.first, icon = GaliaisIcons.Link, tonal = true,
                     onClick = { onOpenWeb(official.second) })
                 if (engId == "codex") {
@@ -642,12 +794,12 @@ internal fun EngineDiscoveryRow(
                             )
                             val meta = listOfNotNull(
                                 when (item.status.lowercase()) {
-                                    "online", "connected" -> "在线"
-                                    "offline", "disconnected" -> "离线"
-                                    "idle" -> "空闲"
-                                    "busy", "running" -> "运行中"
+                                    "online", "connected", "instance_status_connected" -> "在线"
+                                    "offline", "disconnected", "instance_status_disconnected" -> "离线"
+                                    "idle", "instance_status_idle" -> "空闲"
+                                    "busy", "running", "instance_status_busy", "instance_status_running" -> "运行中"
                                     "enrolled" -> "已登记"
-                                    "unknown" -> "状态未知"
+                                    "unknown", "instance_status_unspecified" -> "状态未知"
                                     else -> item.status.takeIf { it.isNotBlank() }
                                 },
                                 item.machineName.takeIf { it.isNotBlank() && it != item.title },
@@ -657,6 +809,7 @@ internal fun EngineDiscoveryRow(
                                 Text(meta, style = SolTextRole.CodeCaption.style(), color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
+                        val hasSpecificWebUrl = item.webUrl != official.second && RemoteQrParser.officialWebService(item.webUrl) == item.engine
                         if (item.connectable && !discovery.expired) {
                             CompactActionButton(
                                 text = if (busyId == item.id) "连接中…" else "连接",
@@ -664,7 +817,17 @@ internal fun EngineDiscoveryRow(
                                 enabled = runtimeReady && busyId == null,
                                 onClick = { onConnectItem(item) },
                             )
-                        } else if (item.webUrl != official.second && RemoteQrParser.officialWebService(item.webUrl) == item.engine) {
+                        } else if (!item.connectable && engId != "claude" && onConfigureDesktop != null) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                if (hasSpecificWebUrl) {
+                                    CompactActionButton("远控页", onClick = { onOpenWeb(item.webUrl) })
+                                }
+                                CompactActionButton(
+                                    text = "配置直连", tonal = true, enabled = runtimeReady && busyId == null,
+                                    onClick = { onConfigureDesktop(item) },
+                                )
+                            }
+                        } else if (hasSpecificWebUrl) {
                             CompactActionButton(
                                 text = "打开远控页",
                                 tonal = true,
@@ -708,7 +871,7 @@ internal fun EngineDiscoveryRow(
                     CompactActionButton("复制", onClick = { onCopySetup(discovery.setupCommand) })
                 }
                 if (engId == "codex") {
-                    CompactActionButton("复制配对命令", onClick = { onCopySetup("codex remote-control pair --json") })
+                    CompactActionButton("复制 USB 直连命令", onClick = { onCopySetup(RemoteQrParser.codexUsbCommand()) })
                 }
             }
         }
@@ -728,6 +891,7 @@ internal fun SavedEndpointCard(
     onTest: () -> Unit,
     onOpenWeb: (() -> Unit)?,
     onDelete: () -> Unit,
+    onOpenSessions: (() -> Unit)? = null,
 ) {
     CrispCard(background = G.surface, padding = PaddingValues(13.dp)) {
         Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
@@ -755,19 +919,22 @@ internal fun SavedEndpointCard(
                     ep.sshHost.takeIf { it.isNotBlank() }?.let { host ->
                         ep.sshUser.takeIf { it.isNotBlank() }?.let { "$it@" }.orEmpty() + host + if (ep.sshPort == 22) "" else ":${ep.sshPort}"
                     },
-                    ep.remoteCwd.takeIf { it.isNotBlank() }?.let { "cwd=$it" },
+                    ep.remoteCwd.takeIf { it.isNotBlank() },
                 ).joinToString(" · ")
             }
             if (targetDesc.isNotBlank()) {
                 Text(targetDesc, style = SolTextRole.CodeCaption.style(), color = G.inkMuted)
             }
             if (probe != null) {
-                Text("${UiTimeFormat.formatMonthDayTimeSec(probe.checkedAt)} · ${probe.detail.take(220)}",
+                Text("${if (probe.ok) "检测可达" else "检测失败"} · ${UiTimeFormat.formatMonthDayTimeSec(probe.checkedAt)} · ${probe.detail.take(220)}",
                     style = SolTheme.typography.bodySmall, color = if (probe.ok) G.success else G.danger)
             }
             val idle = runtimeReady && busyId == null
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (ep.kind.executable) {
+                    if (isActive && onOpenSessions != null) {
+                        CompactActionButton("打开会话", primary = true, enabled = idle, onClick = onOpenSessions)
+                    }
                     CompactActionButton(
                         text = when {
                             busyId == ep.id && action == "切换" -> "切换中"

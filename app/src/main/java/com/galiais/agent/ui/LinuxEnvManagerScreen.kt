@@ -41,7 +41,7 @@ fun LinuxEnvManagerScreen(
     onBack: () -> Unit,
     onOpenDetail: (String) -> Unit,
     onOpenEnvTerminal: (String) -> Unit,
-    onOpenAgentClones: () -> Unit,
+    onOpenAgentClones: (() -> Unit)? = null,
 ) {
     val settings by app.settings.state.collectAsStateWithLifecycle()
     val envStates by app.linuxEnvs.states.collectAsStateWithLifecycle()
@@ -89,11 +89,13 @@ fun LinuxEnvManagerScreen(
                         onClick = { showCreate = true },
                         modifier = Modifier.weight(1f),
                     )
-                    SecondaryPillButton(
-                        text = "Agent 克隆",
-                        icon = GaliaisIcons.Copy,
-                        onClick = onOpenAgentClones,
-                    )
+                    if (onOpenAgentClones != null) {
+                        SecondaryPillButton(
+                            text = "Agent 克隆",
+                            icon = GaliaisIcons.Copy,
+                            onClick = onOpenAgentClones,
+                        )
+                    }
                 }
             }
 

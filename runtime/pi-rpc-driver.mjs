@@ -467,12 +467,16 @@ export class PiRpcDriver {
     }
 
     if (type === "message_end") {
-      if (active && evt.message?.role === "assistant") {
-        const sr = String(evt.message.stopReason || "").toLowerCase();
-        if (sr === "aborted" || sr === "cancelled" || sr === "canceled") {
-          active.aborted = true;
-        } else if (sr === "error" && evt.message.errorMessage && !active.lastError) {
-          active.lastError = String(evt.message.errorMessage);
+      if (evt.message?.role === "assistant") {
+        this.onEvent?.({kind: "acp-update", update: {sessionUpdate: "agent_thought_complete"}});
+        this.onEvent?.({kind: "acp-update", update: {sessionUpdate: "agent_message_complete"}});
+        if (active) {
+          const sr = String(evt.message.stopReason || "").toLowerCase();
+          if (sr === "aborted" || sr === "cancelled" || sr === "canceled") {
+            active.aborted = true;
+          } else if (sr === "error" && evt.message.errorMessage && !active.lastError) {
+            active.lastError = String(evt.message.errorMessage);
+          }
         }
       }
       return;

@@ -22,6 +22,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -45,12 +46,12 @@ fun AgentCloneStudioScreen(
     snackbar: SnackbarHostState,
     onBack: () -> Unit,
     onOpenConversation: (ConversationKey) -> Unit,
-    onOpenLinuxEnvs: () -> Unit,
+    onOpenLinuxEnvs: (() -> Unit)? = null,
 ) {
     val settings by app.settings.state.collectAsState()
     val scope = rememberCoroutineScope()
-    var createBaseId by remember { mutableStateOf<String?>(null) }
-    var createSuiteMode by remember { mutableStateOf(false) }
+    var createBaseId by rememberSaveable { mutableStateOf<String?>(null) }
+    var createSuiteMode by rememberSaveable { mutableStateOf(false) }
     var editingProfile by remember { mutableStateOf<AgentProfile?>(null) }
     var deletingProfile by remember { mutableStateOf<AgentProfile?>(null) }
 
@@ -59,14 +60,14 @@ fun AgentCloneStudioScreen(
     }
 
     SubPageScaffold(
-        title = "Agent 克隆分身",
+        title = "Agent 分身",
         onBack = onBack,
         snackbar = snackbar,
         scrollable = false,
         contentPadding = PaddingValues(0.dp),
         actions = {
             IconButton(onClick = { createSuiteMode = false; createBaseId = "claude" }) {
-                SolIcon(GaliaisIcons.Add, contentDescription = "新建克隆", tint = G.ink, modifier = Modifier.size(20.dp))
+                SolIcon(GaliaisIcons.Add, contentDescription = "新建 Agent 分身", tint = G.ink, modifier = Modifier.size(20.dp))
             }
         },
     ) {
@@ -123,11 +124,13 @@ fun AgentCloneStudioScreen(
                         onClick = { createSuiteMode = true; createBaseId = "claude" },
                         modifier = Modifier.weight(1f),
                     )
-                    SecondaryPillButton(
-                        text = LINUX_MANAGEMENT_TITLE,
-                        icon = GaliaisIcons.Server,
-                        onClick = onOpenLinuxEnvs,
-                    )
+                    if (onOpenLinuxEnvs != null) {
+                        SecondaryPillButton(
+                            text = LINUX_MANAGEMENT_TITLE,
+                            icon = GaliaisIcons.Server,
+                            onClick = onOpenLinuxEnvs,
+                        )
+                    }
                 }
             }
 
@@ -135,7 +138,7 @@ fun AgentCloneStudioScreen(
                 item(key = "empty-clones") {
                     EmptyStateView(
                         icon = GaliaisIcons.Bot,
-                        title = "暂无克隆分身",
+                        title = "暂无 Agent 分身",
                         description = "每个分身单独保存配置、扩展、凭据和会话。",
                         actionLabel = "创建首个分身",
                         onAction = { createSuiteMode = false; createBaseId = "claude" },
@@ -239,6 +242,7 @@ fun AgentCloneStudioScreen(
             suiteModeInitial = createSuiteMode,
             onDismiss = { createBaseId = null },
             onCreated = { createBaseId = null },
+            onOpenLinuxEnvs = onOpenLinuxEnvs,
         )
     }
 

@@ -626,13 +626,16 @@ internal fun ToolCallDetails(item: TimelineItem.ToolCall, meta: ToolCallMeta) {
     } else emptyList()
     var showRaw by rememberSaveable(item.id) { mutableStateOf(false) }
     if (!images.isNullOrEmpty()) {
-        MessageImages(images, images.size, reserveSpace = true)
+        ViewedImagesGalleryStrip(images = images, live = item.status == ItemStatus.RUNNING)
         CompactActionButton(if (showRaw) "收起详情" else "查看参数与结果", onClick = { showRaw = !showRaw })
         if (!showRaw) return
     } else if (images == null) {
         if (kind == ToolCallKind.IMAGE) {
-            Box(Modifier.fillMaxWidth().height(200.dp), contentAlignment = Alignment.Center) {
-                Text("正在加载图片…", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+            Box(Modifier.fillMaxWidth().height(80.dp), contentAlignment = Alignment.CenterStart) {
+                com.galiais.agent.ui.ds.SolSkeleton(
+                    modifier = Modifier.size(width = 112.dp, height = 80.dp),
+                    shape = D.shape(10.dp),
+                )
             }
         }
         return

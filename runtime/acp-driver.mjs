@@ -664,7 +664,7 @@ export class AcpDriver {
 
     const init = await this.request("initialize", {
       protocolVersion: 1,
-      clientCapabilities: {
+      clientCapabilities: this.manifest._isRemote ? {elicitation: {form: {}, url: {}}} : {
         fs: {readTextFile: true, writeTextFile: true},
         terminal: true,
         elicitation: {form: {}, url: {}},
@@ -838,6 +838,10 @@ export class AcpDriver {
         this.activeClientRequests = Math.max(0, this.activeClientRequests - 1);
         this.touchPromptWatchers(params.sessionId || "");
       }
+      return;
+    }
+    if (this.manifest._isRemote && (method.startsWith("fs/") || method.startsWith("terminal/"))) {
+      this.respondError(id, -32601, "桌面会话不能访问手机文件或终端");
       return;
     }
     if (method === "fs/read_text_file") {
@@ -1355,7 +1359,10 @@ export function deduplicateTimelineThoughts(entries) {
       stepThoughts.push({outIdx: out.length, norm});
       out.push(entry);
     } else {
-      if (entry.type === "tool" || entry.type === "plan" || entry.type === "receipt") {
+      if (entry.type === "user") {
+        seen.clear();
+        stepThoughts.length = 0;
+      } else if (entry.type === "tool" || entry.type === "plan" || entry.type === "receipt") {
         stepThoughts.length = 0;
       }
       out.push(entry);

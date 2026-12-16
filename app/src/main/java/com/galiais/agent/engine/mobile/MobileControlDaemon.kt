@@ -159,6 +159,16 @@ internal class MobileControlDaemon : Closeable {
 
     private var connectionEpoch = 0L
 
+    /** 半双工串行协议在空闲态不应出现对端可读/挂起/异常事件；用于发帧前剔除已死守护进程，避免误报 MobileOutcomeUnknown。 */
+    private fun isSocketHealthyLocked(s: LocalSocket): Boolean = runCatching {
+        val fd = s.fileDescriptor ?: return@runCatching false
+        val pfd = StructPollfd().apply {
+            this.fd = fd
+            events = (OsConstants.POLLIN or OsConstants.POLLHUP or OsConstants.POLLERR).toShort()
+        }
+        Os.poll(arrayOf(pfd), 0) == 0
+    }.getOrDefault(false)
+
     @Synchronized override fun close() {
         connectionEpoch++
         val s = socket
@@ -182,11 +192,18 @@ internal class MobileControlDaemon : Closeable {
         launch: suspend (String) -> Unit,
     ): Boolean = ioLock.withLock {
         if (backend != MobileBackendKind.ROOT && backend != MobileBackendKind.SHIZUKU) return@withLock false
-        if (socket != null && activeBackend == backend) return@withLock true
-        if (socket != null && activeBackend != backend) close()
+        val existing = socket
+        if (existing != null && activeBackend == backend) {
+            if (isSocketHealthyLocked(existing)) return@withLock true
+            close()
+            lastConnectFailedAtMs = 0L
+        } else if (existing != null) {
+            close()
+            lastConnectFailedAtMs = 0L
+        }
         // 防止短时间启动失败时高频反复拉起 app_process
         val now = System.currentTimeMillis()
-        if (now - lastConnectFailedAtMs < 5_000L) return@withLock false
+        if (now - lastConnectFailedAtMs < 2_500L) return@withLock false
 
         val epoch = synchronized(this) { connectionEpoch }
         val sockName = "galiais-ctl-${UUID.randomUUID()}"
@@ -253,6 +270,12 @@ internal class MobileControlDaemon : Closeable {
         val s = socket ?: return@withLock null
         val dis = input ?: return@withLock null
         val dos = output ?: return@withLock null
+        // 写帧前先检查对端是否已在空闲期退出，已死连接直接优雅降级，不误抛 MobileOutcomeUnknown
+        if (!isSocketHealthyLocked(s)) {
+            close()
+            lastConnectFailedAtMs = 0L
+            return@withLock null
+        }
         return@withLock try {
             s.soTimeout = timeoutMs
             MobileControlProtocol.exchange(dis, dos, request)
@@ -336,14 +359,21 @@ internal class MobileControlDaemon : Closeable {
         return resp?.meta?.optBoolean("ok", false) == true
     }
 
-    suspend fun typeUnicode(displayId: Int, text: String, clearFirst: Boolean, submit: Boolean): Boolean {
+    suspend fun typeUnicode(
+        displayId: Int,
+        text: String,
+        clearFirst: Boolean,
+        submit: Boolean,
+        allowPasswordInput: Boolean = false,
+    ): Boolean {
         val resp = transact(
             JSONObject()
                 .put("cmd", "type_unicode")
                 .put("displayId", displayId)
                 .put("text", text)
                 .put("clearFirst", clearFirst)
-                .put("submit", submit),
+                .put("submit", submit)
+                .put("allowPasswordInput", allowPasswordInput),
             timeoutMs = 8_000,
         )
         return resp?.meta?.optBoolean("ok", false) == true

@@ -96,7 +96,7 @@ PurrCat 的 Android 包名仍为 `com.galiais.agent`。使用与原安装包签�
 
 运行 `galiais mobile status`，查看 `hostShell.ready` 和 `hostShell.reason`。Linux 环境与 Android 宿主权限独立。手机能点击或截屏，也可能没有系统命令权限。
 
-用户需在「设置 → 手机操控」选择「控制当前屏幕」并开启「允许执行系统命令」。Root 驱动可直接运行 Android Root 命令。Shizuku 使用授权身份，通常为 UID 2000。只有 UID 0 代表 Root。
+用户需在「设置 → 手机操控」将作用屏幕设为主屏，并在「能力与策略」中开启「执行系统命令」。Root 驱动可直接运行 Android Root 命令。Shizuku 使用授权身份，通常为 UID 2000。只有 UID 0 代表 Root。
 
 获得授权后，可用以下命令查看 Android 身份，按提示确认。
 

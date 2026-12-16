@@ -307,7 +307,7 @@ fun DelegationsSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item(key = "header", contentType = "header") {
                 Text("子代理", style = SolTheme.typography.titleLarge, color = G.ink)
-                Text("当前会话自动委派的子代理，可进入查看进度或处理审批；如需用户主导拆解并隔离并行，请使用 Super-Agent 编排。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+                Text("当前会话委派的子代理，可查看进度与审批；并行拆解请用 Super-Agent。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
             }
             if (parent?.summary?.parent == null) item(key = "route-config", contentType = "route-card") {
                 CrispCard(verticalSpacing = SolSpacing.Xs) {
@@ -321,7 +321,7 @@ fun DelegationsSheet(
                     }
                 }
             }
-            if (!settings.delegationEnabled) item(key = "disabled-warn", contentType = "notice") { Text("委派已关闭，可在「工作区与会话」设置中启用。", color = G.warning, style = SolTheme.typography.bodySmall) }
+            if (!settings.delegationEnabled) item(key = "disabled-warn", contentType = "notice") { Text("委派已关闭，可在「设置 → 工作区与文件」中启用。", color = G.warning, style = SolTheme.typography.bodySmall) }
             if (runs.isNotEmpty()) item(key = "sec-runs", contentType = "section") { SectionLabel("运行中 · ${runs.size}") }
             items(runs, key = { "run-${it.itemId}" }, contentType = { "run-card" }) { run ->
                 CrispCard(verticalSpacing = SolSpacing.Xs) {

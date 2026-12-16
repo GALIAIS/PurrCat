@@ -317,9 +317,15 @@ android {
 tasks.matching { it.name == "compileReleaseKotlin" }.configureEach {
     mustRunAfter("compileDebugKotlin", "compileDebugUnitTestKotlin")
 }
+// 避免 Release R8 与单元测试争抢 CPU/Swap 导致计时测试抖动，测试失败也能在 R8 前快速中止。
+tasks.matching { it.name == "minifyReleaseWithR8" }.configureEach {
+    mustRunAfter("testReleaseUnitTest")
+}
 
 // Contract tests also read files that do not appear on the test classpath.
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    // 多核本机并行执行单元测试类（上限 2 个 worker，避免挤压 ARM64 内存与 Swap）。
+    maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 2)
     inputs.files(
         rootProject.file("app/build.gradle.kts"),
         rootProject.file("runtime/components.json"),

@@ -5,7 +5,9 @@ import android.app.RemoteInput
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
@@ -32,6 +34,8 @@ class GaliaisNotificationListenerService : NotificationListenerService() {
         super.onListenerDisconnected()
         if (instance === this) instance = null
         connectedFlow.value = false
+        // 系统升级或后台策略解绑后主动请求重连，避免停留在已启用但未绑定的僵尸态
+        runCatching { requestRebindIfEnabled(applicationContext, force = false) }
     }
 
     override fun onDestroy() {
@@ -176,6 +180,30 @@ class GaliaisNotificationListenerService : NotificationListenerService() {
 
         private val connectedFlow = MutableStateFlow(false)
         val connected: StateFlow<Boolean> = connectedFlow.asStateFlow()
+
+        @Volatile private var lastRebindAttemptMs: Long = 0L
+
+        /**
+         * 若用户已在系统设置中授予通知使用权，但服务在 APK 覆盖安装或后台解绑后未处于存活连接态，
+         * 主动调用 `NotificationListenerService.requestRebind()` 促使系统立即重新绑定。
+         */
+        fun requestRebindIfEnabled(context: Context, force: Boolean = false): Boolean {
+            if (instance != null) return true
+            if (!isEnabledInSystemSettings(context)) return false
+            val now = SystemClock.elapsedRealtime()
+            if (!force && lastRebindAttemptMs > 0L && now - lastRebindAttemptMs < 5_000L) return false
+            lastRebindAttemptMs = now
+            return runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    NotificationListenerService.requestRebind(
+                        ComponentName(context, GaliaisNotificationListenerService::class.java),
+                    )
+                    true
+                } else {
+                    false
+                }
+            }.getOrDefault(false)
+        }
 
         fun isEnabledInSystemSettings(context: Context): Boolean {
             val expected = ComponentName(context, GaliaisNotificationListenerService::class.java).flattenToString()

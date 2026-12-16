@@ -692,7 +692,7 @@ fun QueueAndTasksSheet(
                     }
                     if (!key.engine.isCodexFamily) {
                         Text(
-                            "本轮任务正常结束后会自动按顺序发送下一条；运行中也可以直接点「立即引导」实时插入。",
+                            "本轮结束后按序发送；运行中可点「立即引导」实时插入。",
                             style = SolTheme.typography.bodySmall,
                             color = G.inkMuted,
                         )

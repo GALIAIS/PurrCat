@@ -343,8 +343,13 @@ class UiTransitionAndTabStabilityTest {
         val debugSys = uiFile("DebugToolboxSystemPanels.kt")
         assertTrue(debugSys.contains("KeepAliveTabHost(") && debugSys.contains("GaliaisScrollableTabBar("))
 
-        val mobileServer = uiFile("MobileServerConsoleScreen.kt")
-        assertTrue(mobileServer.contains("SegmentedPillBar(") && mobileServer.contains("AnimatedTabContent("))
+        val settingsTabs = uiFile("SettingsTabs.kt")
+        assertTrue(settingsTabs.contains("SegmentedPillBar(") && settingsTabs.contains("AnimatedTabContent("))
+        assertTrue(settingsTabs.contains("SaveableStateProvider(tab)") && settingsTabs.contains("rememberScrollState()"))
+        for (name in listOf("MobileServerConsoleScreen", "SettingsRuntimeScreen", "SettingsMobileUseScreen",
+            "SettingsDynamicIslandScreen", "SettingsSelfBuildScreen")) {
+            assertTrue(name, uiFile("$name.kt").contains("SettingsTabs("))
+        }
 
         val linuxEnvDetail = uiFile("LinuxEnvDetailScreen.kt")
         assertTrue(linuxEnvDetail.contains("GaliaisScrollableTabBar(") && linuxEnvDetail.contains("KeepAliveTabHost("))

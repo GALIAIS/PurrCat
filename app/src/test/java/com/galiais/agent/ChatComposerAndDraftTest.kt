@@ -23,7 +23,9 @@ import com.galiais.agent.ui.computeComposerState
 import com.galiais.agent.ui.filterInlineSlashCommands
 import com.galiais.agent.ui.findTurnSearchMatches
 import com.galiais.agent.ui.formatMultiImageImportNotice
+import com.galiais.agent.ui.hasFloatingScrollControlRoom
 import com.galiais.agent.ui.inlineSuggestionHeightDp
+import com.galiais.agent.ui.shouldEmbedScrollControlInDeliveryBar
 import com.galiais.agent.ui.mergeDraftAttachmentImages
 import com.galiais.agent.ui.parseInlineSlashQuery
 import com.galiais.agent.ui.resolveRunningDeliveryHint
@@ -663,5 +665,31 @@ class ChatComposerAndDraftTest {
         assertTrue("Use the themed send icon for the delivery hint", deliveryBar.contains("GaliaisIcons.Send"))
         assertTrue("ChatQueueAndSteerDock must use theme-adaptive SolButton", deliveryBar.contains("SolButton("))
         assertFalse("ChatQueueAndSteerDock must not hardcode engine brand colors", dockImpl.contains("agentAccent(") || dockImpl.contains("agentTint("))
+    }
+
+    @Test fun scrollToLatestNeverGetsTrappedBetweenPlanOrBannersAndDeliveryBar() {
+        // 仅当运行中投递条本身处于底栏最顶层时才内嵌回到底部按钮；上方存在执行步骤/审批/预览/横幅时必须浮于整块底栏之上
+        assertTrue(shouldEmbedScrollControlInDeliveryBar(showDeliveryBar = true, hasContentAboveDeliveryBar = false))
+        assertFalse(shouldEmbedScrollControlInDeliveryBar(showDeliveryBar = true, hasContentAboveDeliveryBar = true))
+        assertFalse(shouldEmbedScrollControlInDeliveryBar(showDeliveryBar = false, hasContentAboveDeliveryBar = false))
+        assertFalse(shouldEmbedScrollControlInDeliveryBar(showDeliveryBar = false, hasContentAboveDeliveryBar = true))
+
+        assertTrue(hasFloatingScrollControlRoom(maxHeightDp = 420f, dockBottomPadDp = 220f))
+        assertFalse(hasFloatingScrollControlRoom(maxHeightDp = 250f, dockBottomPadDp = 220f))
+        assertFalse(hasFloatingScrollControlRoom(maxHeightDp = Float.NaN, dockBottomPadDp = 100f))
+
+        val repoRoot = listOf(File("."), File("..")).first { File(it, "app/src/main/java").isDirectory }
+        val chatSrc = File(repoRoot, "app/src/main/java/com/galiais/agent/ui/ChatScreen.kt").readText()
+        val barSrc = File(repoRoot, "app/src/main/java/com/galiais/agent/ui/ChatComposerBar.kt").readText()
+        val reqSrc = File(repoRoot, "app/src/main/java/com/galiais/agent/ui/RequestCard.kt").readText()
+
+        assertTrue("ChatScreen must gate embedded scroll button via shouldEmbedScrollControlInDeliveryBar",
+            chatSrc.contains("shouldEmbedScrollControlInDeliveryBar(showDeliveryBar, hasContentAboveDeliveryBar)"))
+        assertTrue("ChatScreen must include livePreviewHeightPx in composerBottomPadDp",
+            chatSrc.contains("(dockHeightPx + timelineUi.livePreviewHeightPx).toDp()"))
+        assertTrue("ChatQueueAndSteerDock must align flush at 10.dp with LivePlanDockSlot and Composer",
+            barSrc.substringAfter("internal fun ChatQueueAndSteerDock(").contains("horizontal = 10.dp"))
+        assertTrue("DockedApprovalPanel must align flush at 10.dp with stacked dock cards",
+            reqSrc.substringAfter("fun DockedApprovalPanel(").contains("horizontal = 10.dp"))
     }
 }

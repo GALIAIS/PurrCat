@@ -158,7 +158,7 @@ fun LinuxEnvDetailScreen(
                 options = tabOptions,
                 selected = tab,
                 onSelect = { tab = it },
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 6.dp),
             )
             Hairline()
             KeepAliveTabHost(activeTab = tab, modifier = Modifier.fillMaxSize()) { active ->

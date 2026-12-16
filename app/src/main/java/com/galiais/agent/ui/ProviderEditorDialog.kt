@@ -1154,7 +1154,7 @@ fun ProviderEditorDialog(
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text("模型能力", style = SolTheme.typography.labelLarge, fontWeight = FontWeight.Medium, color = G.ink)
                         Text(
-                            "上下文窗口、输出上限、输入类型和推理强度会写入 OpenCode / Pi / OMP 的原生配置；留空则按模型名自动识别。",
+                            "写入 OpenCode / Pi / OMP 原生配置，留空按模型名自动识别",
                             style = SolTheme.typography.bodySmall,
                             color = G.inkMuted,
                         )

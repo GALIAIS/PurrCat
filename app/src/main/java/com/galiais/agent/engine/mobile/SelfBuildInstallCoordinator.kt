@@ -282,12 +282,29 @@ internal fun extractLastJsonObject(raw: String): JSONObject? {
 
 internal fun computeFileSha256Hex(file: File): String {
     val md = MessageDigest.getInstance("SHA-256")
-    val buf = ByteArray(64 * 1024)
+    val buf = ByteArray(128 * 1024)
     file.inputStream().use { input ->
         while (true) {
             val n = input.read(buf)
             if (n <= 0) break
             md.update(buf, 0, n)
+        }
+    }
+    return md.digest().joinToString("") { "%02x".format(it) }
+}
+
+/** 单遍流式复制候选 APK 并同步计算 SHA-256，避免对 130~170 MB 安装包重复整盘读取。 */
+internal fun copyFileWithSha256Hex(source: File, dest: File): String {
+    val md = MessageDigest.getInstance("SHA-256")
+    val buf = ByteArray(128 * 1024)
+    source.inputStream().use { input ->
+        dest.outputStream().use { output ->
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                output.write(buf, 0, n)
+                md.update(buf, 0, n)
+            }
         }
     }
     return md.digest().joinToString("") { "%02x".format(it) }

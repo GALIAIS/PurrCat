@@ -125,6 +125,7 @@ data class CreateOptions(
     val sandboxMode: String? = null,
     val botBinding: String? = null,
     val botSession: Boolean = false,
+    val desktop: DesktopTarget? = null,
 )
 
 internal data class OptimisticResendPayload(
@@ -187,6 +188,27 @@ interface EngineAdapter {
  * 只在主线程修改，避免锁。
  */
 class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettings) {
+
+    suspend fun createDesktop(endpoint: RemoteEndpointConfig, directory: String): ConversationKey {
+        val target = endpoint.sessionTarget(directory)
+        return desktops.withDesktop(endpoint.engine, target) {
+            val kind = EngineKind.of(endpoint.engine)
+            if (endpoint.kind == RemoteEndpointKind.CLAUDE_CCR) {
+                val existing = settings.desktopClaudeSessions().firstOrNull { it.second.matches(endpoint) }
+                if (existing != null) {
+                    val key = existing.first
+                    if (state(key) == null) update(key) { it.copy(summary = it.summary.copy(title = target.name)) }
+                    return@withDesktop key
+                }
+            }
+            create(kind, target.cwd, CreateOptions(
+                desktop = target, providerId = "", inheritConfiguration = true, allowDelegation = false,
+                permissionMode = if (kind == EngineKind.CODEX) "on-request" else if (kind == EngineKind.CLAUDE) "default" else null,
+                sandboxMode = "workspace-write",
+            ))
+        }
+    }
+
     internal val messageImages = MessageImageStore(java.io.File(runtime.app.filesDir, "conversation-images"))
     private val executionPlans = ExecutionPlanStore(java.io.File(runtime.app.filesDir, "execution-plans"))
     private val executionPlanWrites = kotlinx.coroutines.sync.Mutex()
@@ -430,6 +452,17 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
 
     val codex = CodexEngine(this)
     val claude = ClaudeEngine(this)
+    internal val desktops = RemoteConnectionRepository(runtime,
+        beforeCodexSwitch = {
+            check(!agentBusy("codex")) { "Codex 正在处理任务，请稍后再切换" }
+            codex.persistEmptyThreads()
+        },
+        onRestarted = { engine ->
+            if (engine == "codex") codex.resetConnection(restarting = true)
+            if (engine == "claude") claude.resetConnection(restarting = true)
+        },
+        onNotify = ::notify,
+    )
     private val clonedNativeAdapters = mutableMapOf<String, EngineAdapter>()
     val hub = AgentHubController(this)
     internal val agentStore = SuperAgentStore(runtime.app)
@@ -749,6 +782,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     }
 
     internal suspend fun refreshNativeList(engine: EngineAdapter) {
+        val target = if (engine.kind == EngineKind.CODEX) desktops.state.value.activeEndpointFor("codex") else null
         val previous = conversationsFlow.value
         val listed = try {
             engine.list()
@@ -760,14 +794,22 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             notify("${engine.kind.label} 会话列表读取失败：${error.message}")
             return
         }
+        if (engine.kind == EngineKind.CODEX && target != desktops.state.value.activeEndpointFor("codex")) return
         val current = conversationsFlow.value
         val listedKeys = listed.mapTo(HashSet()) { it.key }
-        val merged = current.filterKeys { it.engine != engine.kind || it !in previous || it in listedKeys }.toMutableMap()
+        val merged = current.filter { (key, state) ->
+            key.engine != engine.kind || key !in previous || key in listedKeys ||
+                (target != null && state.desktop?.matches(target) == true && state.loaded && state.items.isEmpty())
+        }.toMutableMap()
         for (summary in listed) {
             if (summary.key in deletingConversations) continue
             if (summary.key in previous && summary.key !in current) continue
             val existing = merged[summary.key]
-            merged[summary.key] = mergeListedSummary(summary, previous[summary.key], existing)
+            val item = mergeListedSummary(summary, previous[summary.key], existing)
+            merged[summary.key] = if (target != null && item.desktop == null) item.copy(
+                desktop = target.sessionTarget().copy(cwd = summary.cwd.orEmpty()),
+                approvalPolicy = "on-request", codexSandboxMode = "workspace-write", providerId = null,
+            ) else item
         }
         publishConversations(merged)
     }
@@ -779,13 +821,15 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             if (!runtime.snapshot.value.ready || !runtime.isServiceReady) return@launch
             loadingFlow.value = true
             try {
+                if (runtime.hubAvailable) desktops.refresh()
                 val cloneEngines = settings.state.value.agentProfiles
                     .filter { it.baseEngineId in setOf("codex", "claude") }
                     .map { adapter(EngineKind.of(it.id)) }
                 val nativeEngines = listOf<EngineAdapter>(codex, claude) + cloneEngines
                 val nativeEngineIds = nativeEngines.mapTo(HashSet()) { it.kind.id }
                 for (engine in nativeEngines) {
-                    if (!hub.isInstalled(engine.kind.id)) continue
+                    if (!hub.isInstalled(engine.kind.id) && desktops.state.value.activeEndpointFor(engine.kind.id) == null &&
+                        !(engine.kind == EngineKind.CLAUDE && settings.desktopClaudeSessions().isNotEmpty())) continue
                     if (!runtime.snapshot.value.ready || !runtime.isServiceReady) return@launch
                     refreshNativeList(engine)
                 }
@@ -869,6 +913,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         val kind: StreamDeltaKind,
         val summaryIndex: Int = 0,
         val buffer: StringBuilder = StringBuilder(),
+        val beforeItemId: String? = null,
         val create: () -> TimelineItem?,
     )
     private val pendingDeltas = linkedMapOf<ConversationKey, LinkedHashMap<String, StreamDeltaBucket>>()
@@ -880,6 +925,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
      * - 新消息首包或静默超过 64ms 后的首个增量立即提交，消除首字等待感；
      * - 稳态每 24ms 合并高频 SSE 碎片，减少 Conversation Map / Timeline List 复制，并配合展示层 VSync 流速缓动实现 120Hz 顺滑输出；
      * - 任意结构化事件（tool_call / completed / update / upsert）到来前会自动同步 flush，保证 100% 顺序一致。
+     * - 指定 [beforeItemId] 时，首次创建该条目会严格插入在目标边界（例如已乐观插入的引导用户消息）之前，杜绝旧轮次迟到分片越界落到新轮次下方。
      */
     fun appendStreamingDelta(
         key: ConversationKey,
@@ -887,6 +933,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         delta: String,
         kind: String,
         summaryIndex: Int = 0,
+        beforeItemId: String? = null,
         create: () -> TimelineItem?,
     ) {
         if (delta.isEmpty()) return
@@ -902,7 +949,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         val byItem = pendingDeltas.getOrPut(key) { linkedMapOf() }
         val bucketKey = if (mappedKind == StreamDeltaKind.REASONING_PART) "$itemId#$summaryIndex" else "$itemId:${mappedKind.ordinal}"
         val isNewBucket = !byItem.containsKey(bucketKey)
-        val bucket = byItem.getOrPut(bucketKey) { StreamDeltaBucket(itemId, mappedKind, summaryIndex, StringBuilder(), create) }
+        val bucket = byItem.getOrPut(bucketKey) { StreamDeltaBucket(itemId, mappedKind, summaryIndex, StringBuilder(), beforeItemId, create) }
         bucket.buffer.append(delta)
         val now = System.currentTimeMillis()
         val lastFlush = lastFlushAtMs[key] ?: 0L
@@ -949,7 +996,12 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                 StreamDeltaKind.COMMAND_OUTPUT -> if (base is TimelineItem.CommandRun) base.copy(output = (base.output + chunk).takeLast(200_000)) else base
             }
             val settled = if (existing.running) next else next.finishStreaming(System.currentTimeMillis())
-            if (idx >= 0) items[idx] = settled else items.add(settled)
+            if (idx >= 0) {
+                items[idx] = settled
+            } else {
+                val boundaryIdx = b.beforeItemId?.let { target -> items.indexOfLast { it.id == target } } ?: -1
+                if (boundaryIdx >= 0) items.add(boundaryIdx, settled) else items.add(settled)
+            }
             changed = true
         }
         if (changed) {
@@ -1082,11 +1134,10 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         }
     }
 
-    /** 新增或替换时间线条目（按 id，优先从尾部匹配降低长会话查找开销）。 */
-    fun upsertItem(key: ConversationKey, item: TimelineItem) {
+    /** 新增或替换时间线条目（按 id，优先从尾部匹配降低长会话查找开销；若提供 [beforeItemId]，新增条目严格插在该边界之前）。 */
+    fun upsertItem(key: ConversationKey, item: TimelineItem, beforeItemId: String? = null) {
         update(key) { state ->
-            val index = state.items.indexOfLast { it.id == item.id }
-            val items = if (index >= 0) state.items.toMutableList().also { it[index] = item.preserveUserImages(state.items[index]) } else state.items + item
+            val items = upsertTimelineItemInBoundary(state.items, item, beforeItemId)
             state.copy(items = items, summary = state.summary.copy(updatedAt = System.currentTimeMillis()))
         }
         if (item is TimelineItem.UserMessage && item.images.any { it.source.startsWith("data:") }) scope.launch {
@@ -1099,6 +1150,23 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                 }) }
             } catch (cancel: CancellationException) { throw cancel }
             catch (error: Exception) { Log.w("GALIAIS", "Unable to retain message images", error) }
+        }
+    }
+
+    /**
+     * 将尚未收到服务端注入回显的乐观引导用户消息重定位到服务端真实消费位置：
+     * 保留已有图片/文档/元数据，使服务端消费前产出的旧轮次条目留在引导消息上方，
+     * 同时把其它仍待回显的后续引导消息按提交顺序保持在末尾。
+     */
+    fun relocatePendingUserMessageToTail(
+        key: ConversationKey,
+        matchIds: Set<String>,
+        confirmed: TimelineItem.UserMessage,
+        otherPendingIds: Set<String> = emptySet(),
+    ) {
+        update(key) { state ->
+            val reordered = relocatePendingSteerUserMessage(state.items, matchIds, confirmed, otherPendingIds)
+            state.copy(items = reordered, summary = state.summary.copy(updatedAt = System.currentTimeMillis()))
         }
     }
 
@@ -2961,6 +3029,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             val nextKey = withEngineOperation(key.engine.id) {
                 check(state(key) != null) { "会话不存在" }
                 check(state(key)?.running != true && requests.value.none { it.conversation == key }) { "请先结束当前任务或处理待审批请求" }
+                check(state(key)?.desktop == null) { "桌面会话使用电脑上的服务商，请在电脑上设置" }
                 adapter(key.engine).setProvider(key, providerId, model)
             }
             persistOptions(nextKey)
@@ -3158,4 +3227,66 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         }
         return sb.toString().trim()
     }
+}
+
+/** 按 ID 原位更新或将新增条目插入到 [beforeItemId] 之前，保证旧轮次迟到事件不会越界落入新轮次。 */
+internal fun upsertTimelineItemInBoundary(
+    items: List<TimelineItem>,
+    item: TimelineItem,
+    beforeItemId: String? = null,
+): List<TimelineItem> {
+    val index = items.indexOfLast { it.id == item.id }
+    return when {
+        index >= 0 -> items.toMutableList().also { it[index] = item.preserveUserImages(items[index]) }
+        beforeItemId != null -> {
+            val boundaryIdx = items.indexOfLast { it.id == beforeItemId }
+            if (boundaryIdx >= 0) items.toMutableList().also { it.add(boundaryIdx, item) } else items + item
+        }
+        else -> items + item
+    }
+}
+
+/**
+ * 将乐观插入的待确认引导用户消息重定位到服务端真实消费边界：
+ * - 服务端消费前产出的旧轮次条目留在引导消息上方；
+ * - 保留已有图片、文档与元数据；
+ * - 其它尚未收到回显的后续引导消息按提交顺序保持在末尾。
+ */
+internal fun relocatePendingSteerUserMessage(
+    items: List<TimelineItem>,
+    matchIds: Set<String>,
+    confirmed: TimelineItem.UserMessage,
+    otherPendingIds: Set<String> = emptySet(),
+): List<TimelineItem> {
+    val currentIdx = items.indexOfLast { it is TimelineItem.UserMessage && it.id in matchIds }
+    if (currentIdx < 0) {
+        val existingIdx = items.indexOfLast { it.id == confirmed.id }
+        return if (existingIdx >= 0) {
+            items.toMutableList().also { it[existingIdx] = confirmed.preserveUserImages(items[existingIdx]) }
+        } else items + confirmed
+    }
+    val prior = items[currentIdx] as TimelineItem.UserMessage
+    val merged = (confirmed.preserveUserImages(prior) as TimelineItem.UserMessage).let { base ->
+        base.copy(
+            documents = base.documents.ifEmpty { prior.documents },
+            turnId = base.turnId ?: prior.turnId,
+            durationMs = base.durationMs ?: prior.durationMs,
+            executionPlan = base.executionPlan ?: prior.executionPlan,
+        )
+    }
+    val remainingPending = ArrayList<TimelineItem.UserMessage>()
+    val reordered = ArrayList<TimelineItem>(items.size)
+    for (i in items.indices) {
+        val item = items[i]
+        if (i == currentIdx) continue
+        if (item is TimelineItem.UserMessage && item.id == merged.id) continue
+        if (i > currentIdx && item is TimelineItem.UserMessage && item.id in otherPendingIds) {
+            remainingPending += item
+            continue
+        }
+        reordered += item
+    }
+    reordered += merged
+    reordered.addAll(remainingPending)
+    return reordered
 }

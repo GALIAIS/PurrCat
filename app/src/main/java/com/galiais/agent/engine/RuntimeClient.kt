@@ -228,8 +228,11 @@ class RuntimeClient(val app: Application) {
     private var probeJob: Job? = null
     private val rootCheckMutex = Mutex()
     private val hubControlConsumerClaimed = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val primaryHubControlReady = MutableStateFlow(false)
     /** 保证同一 RuntimeClient 上仅有一个主控制器消费反向 RPC（agent/delegate、审批、手机操控等），防止重复执行。 */
     internal fun claimPrimaryHubControlConsumer(): Boolean = hubControlConsumerClaimed.compareAndSet(false, true)
+    /** 标记主反向 RPC 订阅者已在 hubEvents 上就绪，防止冷启动首帧反向请求在订阅前丢失。 */
+    internal fun markPrimaryHubControlSubscribed() { primaryHubControlReady.value = true }
     @Volatile private var service: VmRuntimeService? = null
     private var observer: AutoCloseable? = null
     @Volatile private var autoStartRequested = false
@@ -271,7 +274,12 @@ class RuntimeClient(val app: Application) {
         }
         scope.launch {
             for (packet in hubEventQueue) {
-                if (packet is com.galiais.agent.DeliveredEvent) hubEventFlow.subscriptionCount.first { it > 0 }
+                val isReverseRequest = packet.has("id") && packet.has("method")
+                if (isReverseRequest) {
+                    primaryHubControlReady.first { it }
+                } else if (packet is com.galiais.agent.DeliveredEvent) {
+                    hubEventFlow.subscriptionCount.first { it > 0 }
+                }
                 hubEventFlow.emit(packet)
             }
         }
@@ -353,10 +361,40 @@ class RuntimeClient(val app: Application) {
         if (probeJob?.isActive == true || requestingRootFlow.value) return
         probeJob = scope.launch {
             rootCheckMutex.withLock {
-                rootAvailableFlow.value = null
-                rootAccessFlow.value = null
+                if (!force && rootAvailableFlow.value != null) return@withLock
+                if (force) {
+                    rootAvailableFlow.value = null
+                    rootAccessFlow.value = null
+                }
                 checkRoot(8)
             }
+        }
+    }
+
+    /** 挂起等待设备 Root 权限探测完成；若已有进行中的探测或授权则直接复用，避免冷启动竞态误报。 */
+    suspend fun awaitRootProbe(force: Boolean = false): Boolean = withContext(Dispatchers.IO) {
+        if (!force && rootAvailableFlow.value == true) return@withContext true
+        if (!force) {
+            probeJob?.takeIf { it.isActive }?.join()
+            rootAvailableFlow.value?.let { return@withContext it }
+        }
+        rootCheckMutex.withLock {
+            if (!force) {
+                rootAvailableFlow.value?.let { return@withLock it }
+            }
+            if (force) {
+                rootAvailableFlow.value = null
+                rootAccessFlow.value = null
+            }
+            checkRoot(8)
+        }
+    }
+
+    /** 常驻 Root 通道实测拿到 uid=0 时回填状态，避免冷启动瞬时探针抖动导致 UI 与接口状态不一致。 */
+    internal fun markRootConfirmedFromDaemon() {
+        if (rootAvailableFlow.value != true) {
+            rootAccessFlow.value = RootAccessResult(RootAccessStatus.AVAILABLE)
+            rootAvailableFlow.value = true
         }
     }
 
@@ -586,8 +624,8 @@ class RuntimeClient(val app: Application) {
     }
 
     /** 使用实例 ID 重启单个原生 Agent 或分身。 */
-    suspend fun reloadSingleEngine(channel: String): JSONObject = try {
-        connected().reloadSingleEngine(channel).await()
+    suspend fun reloadSingleEngine(channel: String, stopOnly: Boolean = false): JSONObject = try {
+        connected().reloadSingleEngine(channel, stopOnly).await()
     } catch (error: CliRpcException) {
         throw EngineException(error.code, error.message ?: "单引擎热重载失败")
     } catch (error: java.util.concurrent.CompletionException) {

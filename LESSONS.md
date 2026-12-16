@@ -4,6 +4,13 @@
 
 每节的 JVM 和设备行列出相对 `com.galiais.agent` 和 `com.galiais.agent.acceptance` 的测试方法。Node 行列出脚本路径，Python 行列出维护工具测试类和方法。设备行只代表必须验收的入口。
 
+## 设置搜索漏项与标签切换丢失现场
+
+2026-12-16 用 Debug 产物复现。「副屏」无结果，「保活」和「投递箱」只打开默认标签。旧测试只核对部分页面路径，无法发现控件位置和标签变化。首页与搜索共用目录，校验页面、标签和控件三者一致。搜索只导航，不能修改屏幕选择或启动服务。标签分别保存滚动位置，分享草稿和提取码只在当前页面内存中保留。停止和重启入口统一检查运行中的任务。
+
+- JVM `SettingsAndProviderUiTest.settingsSearchUnderstandsControlNamesAndScreenChoices` `SettingsAndProviderUiTest.settingsResultsOpenTheRightTabAndControl` `SettingsAndProviderUiTest.catalogIncludesEveryNavigableDestinationExactlyOnce` `SettingsAndProviderUiTest.inboxNavigationOnlyPreparesAnIsolatedPageDraft` `SettingsAndProviderUiTest.runtimeStopAndRestartUseLiveTaskStateAndOnlyExecuteOnceAfterConfirmation` `SettingsAndProviderUiTest.summariesDistinguishUnavailableDisplaysAndDesktopSelectionFromConnectivity`
+- 设备 `SectionSpacingTest.settingsFocusScrollsOnceAndEachTabKeepsItsPosition` `SectionSpacingTest.inboxDeepLinkSelectsDropModeWithoutStartingServers`
+
 ## 主分支混入临时补丁和合并记录
 
 2026-12-16 在临时仓库复现。末笔提交标题正常时，先前的临时补丁也能进入主分支。推送检查应读取 Git 传入的远端旧提交和实际目标提交，逐笔核对标题与父提交数量。工作分支可暂存草稿。
@@ -160,6 +167,16 @@ Claude SDK 远程会话也持有查询对象。只有远端会话时，未指定
 - JVM `DesktopParityAndRemoteTest.codexPairingRecognizesOfficialQrAndRejectsInvalidOrExpiredCodes`
 - Node `tools/test-desktop-parity.mjs` `tools/test-claude-turn-lifecycle.mjs`
 - 设备 `DesktopConnectTest.officialPairingOnlyHandsCodeToChatGptAfterConfirmation` `DesktopConnectTest.accountControllersAreAvailableWithoutLocalRuntime`
+
+## 桌面已连接却无法打开会话
+
+2026-12-16 新建面板只按手机安装状态筛选，已连接的电脑没有会话入口。失效配置仍会出现在当前目标中。旧版 Claude SSH 首次启动没有传入手机保存的会话编号，重新连接时无法恢复原对话。Antigravity 在手机上检查电脑目录，首次发消息还可能改用本机驱动。
+
+连接页、会话首页和新建面板共用通过校验的目标。连接编号和配置版本随会话保存，切换前后都核对执行端。Codex 恢复时核对常驻进程，Claude SSH 首次启动与恢复共用编号，Antigravity 通过 SSH 执行 ACP，电脑目录由远端校验。账号配对和仅公钥配置保留各自的官方入口。
+
+- JVM `DesktopParityAndRemoteTest.desktopSessionEntryRequiresVerifiedRunnableTarget` `DesktopParityAndRemoteTest.desktopSessionsRestoreOnlyTheirOwnDeviceAndDirectory`
+- Node `tools/test-desktop-parity.mjs`
+- 设备 `DesktopConnectTest.desktopSessionsEnterFromHomeAndActiveConnectionWithoutLocalAgents`
 
 ## 电脑连接误报成功与配对覆盖
 

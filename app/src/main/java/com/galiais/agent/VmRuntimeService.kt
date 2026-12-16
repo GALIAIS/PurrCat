@@ -1266,7 +1266,7 @@ class VmRuntimeService : Service() {
     }
 
     /** 按完整实例 ID 重启，保留其他守护进程和终端。 */
-    fun reloadSingleEngine(channel: String): CompletableFuture<JSONObject> {
+    fun reloadSingleEngine(channel: String, stopOnly: Boolean = false): CompletableFuture<JSONObject> {
         val future = CompletableFuture<JSONObject>()
         val mux = registeredProfileChannel(channel) ?: channel.takeIf { it == "codex" || it == "claude" }
         if (mux == null || state != "ready" || stopping.get() || maintaining || destroyed.get()) {
@@ -1311,6 +1311,13 @@ class VmRuntimeService : Service() {
                     return JSONObject().put("busy", true)
                 }
                 checkRuntime()
+                if (stopOnly) {
+                    recoveringChannels.remove(channel)
+                    if (channel == "codex") codexVersion = null
+                    engineInfo = JSONObject(engineInfo ?: "{}").apply { remove(channel) }.toString()
+                    emit(snapshot())
+                    return JSONObject().put("channel", channel).put("info", JSONObject().put("stopped", true))
+                }
                 val info = if (mux != channel) {
                     synchronized(profileLock) { startProfileConnection(channel, mode).second }
                 } else {
@@ -1489,10 +1496,15 @@ class VmRuntimeService : Service() {
             val restoredSnapshot = WorkspaceArchive.restoreAfterVmResetIfNeeded(this, hub, mode)
             val info = JSONObject().put("gateway", gatewayInfo).put("agentHub", hubInfo)
             val statuses = (hub.request("cli/status", JSONObject(), 15_000).get(16, TimeUnit.SECONDS) as JSONObject).getJSONArray("updates")
+            val desktopAgents = runCatching {
+                val snapshot = hub.request("remote/list", JSONObject(), 5_000).get(6, TimeUnit.SECONDS) as JSONObject
+                snapshot.optJSONObject("activeByEngine")?.takeIf { snapshot.optBoolean("verified") && !snapshot.optBoolean("tampered") }
+            }.getOrNull()
             for (index in 0 until statuses.length()) {
                 val status = statuses.getJSONObject(index)
                 val id = status.getString("id")
-                if (id !in setOf("codex", "claude") || status.optString("installedVersion").isBlank()) continue
+                if (id !in setOf("codex", "claude") || (status.optString("installedVersion").isBlank() &&
+                        desktopAgents?.optString(id).isNullOrBlank())) continue
                 if (stopping.get()) return
                 val label = if (id == "codex") "Codex" else "Claude Code"
                 val script = if (id == "codex") "launch-engine" else "launch-claude"
@@ -1500,7 +1512,7 @@ class VmRuntimeService : Service() {
                 val connection = newOptionalConnection(id, script + if (proot) "-proot.sh" else ".sh", mode)
                 try {
                     info.put(id, connection.start())
-                    if (id == "codex") codexVersion = status.getString("installedVersion")
+                    if (id == "codex") codexVersion = status.optString("installedVersion").takeIf { it.isNotBlank() }
                 } catch (error: Exception) {
                     runCatching { connection.close() }
                     if (id == "codex") engine = null else claude = null

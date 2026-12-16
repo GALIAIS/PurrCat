@@ -394,8 +394,9 @@ public final class MobileControlHost {
                 String text = req.getString("text");
                 boolean clearFirst = req.optBoolean("clearFirst", false);
                 boolean submit = req.optBoolean("submit", false);
+                boolean allowPasswordInput = req.optBoolean("allowPasswordInput", false);
                 int displayId = req.optInt("displayId", Display.DEFAULT_DISPLAY);
-                boolean ok = typeUnicodeViaUiAutomation(text, clearFirst, submit, displayId);
+                boolean ok = typeUnicodeViaUiAutomation(text, clearFirst, submit, displayId, allowPasswordInput);
                 writeResponse(out, new JSONObject().put("ok", ok).put("notExecuted", !mutationAttempted).put("length", text.length()), null);
                 break;
             }
@@ -966,7 +967,7 @@ public final class MobileControlHost {
         }
     }
 
-    private boolean typeUnicodeViaUiAutomation(String text, boolean clearFirst, boolean submit, int displayId) throws Exception {
+    private boolean typeUnicodeViaUiAutomation(String text, boolean clearFirst, boolean submit, int displayId, boolean allowPasswordInput) throws Exception {
         UiAutomation ua = ensureUiAutomation();
         AccessibilityNodeInfo root = null;
         if (displayId > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -988,7 +989,7 @@ public final class MobileControlHost {
         if (target == null || !target.isEditable()) {
             target = findFirstEditable(root, 0);
         }
-        if (target == null || !target.isEnabled() || target.isPassword()) return false;
+        if (target == null || !target.isEnabled() || (!allowPasswordInput && target.isPassword())) return false;
         CharSequence existing = target.getText();
         String finalText = (clearFirst || target.isShowingHintText() || existing == null) ? text : existing.toString() + text;
         Bundle args = new Bundle();

@@ -1531,9 +1531,10 @@ fun SettingsNavRow(
     iconTint: Color = G.accent,
     iconBg: Color = G.accentContainer,
     badge: String? = null,
+    modifier: Modifier = Modifier,
 ) {
     SolSettingsLink(
-        title, subtitle, icon, onClick, iconTint = iconTint, iconBackground = iconBg,
+        title, subtitle, icon, onClick, modifier = modifier, iconTint = iconTint, iconBackground = iconBg,
         badge = badge?.let { value -> { TagPill(value, fg = iconTint, bg = iconBg) } },
     )
 }
@@ -1547,8 +1548,9 @@ fun SettingsToggleRow(
     onCheckedChange: (Boolean) -> Unit,
     enabled: Boolean = true,
     icon: ImageVector? = null,
+    modifier: Modifier = Modifier,
 ) {
-    SolSettingsToggle(title, subtitle, checked, onCheckedChange, enabled = enabled, icon = icon)
+    SolSettingsToggle(title, subtitle, checked, onCheckedChange, modifier = modifier, enabled = enabled, icon = icon)
 }
 
 /** 使用主题描边的搜索栏。 */

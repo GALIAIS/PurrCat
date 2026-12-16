@@ -93,6 +93,8 @@ class CodexEngine(
     private val lastTurnIds = java.util.concurrent.ConcurrentHashMap<String, String>()
     /** 追踪已收到 item/started 或流式增量、但尚未收到 item/completed 落盘确认的推理/回复/计划条目 ID（对齐 Codex 原生流缓冲语义）。 */
     private val inFlightStreamItemIds = mutableMapOf<String, MutableSet<String>>()
+    /** 追踪已乐观插入时间线、等待 Codex 服务端 `item/started(userMessage)` 实际注入回显的引导消息 ID（按提交顺序）。 */
+    private val pendingSteerUserIds = mutableMapOf<String, LinkedHashSet<String>>()
     private data class CachedCodexModelCatalog(
         val fetchedAtMs: Long,
         val accountVersion: Int,
@@ -107,8 +109,22 @@ class CodexEngine(
     val loginFlow: StateFlow<CodexLoginFlowState?> = loginFlowMutable.asStateFlow()
 
     private fun key(threadId: String) = ConversationKey(kind, threadId)
-    private suspend fun call(method: String, params: JSONObject? = null): JSONObject {
-        if (method == "thread/start" || method == "thread/resume" || method == "thread/fork") {
+    private suspend fun call(method: String, params: JSONObject? = null, target: DesktopTarget? = null): JSONObject {
+        val threadId = params?.str("threadId")
+        val desktop = target ?: threadId?.let { repo.state(key(it))?.desktop }
+        if (kind == EngineKind.CODEX && params != null && (threadId != null || method == "thread/start" || method == "thread/list")) {
+            val actual = runtime.snapshot.value.engineInfo?.optJSONObject("codex")?.optJSONObject("galiaisDesktop")
+            val selected = repo.desktops.state.value.activeEndpointFor("codex")
+            if (desktop != null) {
+                check(desktop.matches(selected) && desktop.id == actual?.str("id") && desktop.updatedAt == actual.optLong("updatedAt")) {
+                    "请在桌面连接中重新连接 ${desktop.name}"
+                }
+            } else {
+                check(selected == null && actual == null) { "Codex 已连接电脑，请打开桌面会话或切回本机" }
+            }
+            params.put("galiaisDesktop", desktop?.let { jsonOf("id" to it.id, "updatedAt" to it.updatedAt) } ?: JSONObject.NULL)
+        }
+        if (desktop == null && (method == "thread/start" || method == "thread/resume" || method == "thread/fork")) {
             settings.codexSearchRoute?.let { params?.put("useSearchMcp", it == "mcp") }
         }
         return runtime.requestObject(kind, method, params)
@@ -279,12 +295,13 @@ class CodexEngine(
     override suspend fun list(): List<ConversationSummary> = listThreads(archived = false)
 
     private suspend fun listThreads(archived: Boolean): List<ConversationSummary> {
+        val target = repo.desktops.state.value.activeEndpointFor(kind.id)?.sessionTarget()
         val result = linkedMapOf<ConversationKey, ConversationSummary>()
         val cursors = mutableSetOf<String>()
         var cursor: String? = null
         do {
             val page = call("thread/list", jsonOf("limit" to 100, "sortKey" to "updated_at", "archived" to archived,
-                "modelProviders" to JSONArray(), "cursor" to cursor))
+                "modelProviders" to JSONArray(), "cursor" to cursor), target)
             page.arr("data").objects().forEach { thread ->
                 val item = summary(thread).copy(archived = archived)
                 result[item.key] = item
@@ -484,7 +501,7 @@ class CodexEngine(
         }
         submission?.checkPreparing()
         val cwd = thread.str("cwd") ?: current?.summary?.cwd
-        val environment = repo.envSsh.effectiveEnvironment(cwd)
+        val environment = if (current?.desktop == null) repo.envSsh.effectiveEnvironment(cwd) else JSONObject()
         submission?.checkPreparing()
         val resumeSandbox = current?.codexSandboxMode ?: saved?.codexSandboxMode ?: "danger-full-access"
         val isCustom = binding != null
@@ -770,7 +787,8 @@ class CodexEngine(
             )
         }
     override suspend fun create(cwd: String, options: CreateOptions): ConversationKey {
-        val normCwd = normalizeDir(cwd)
+        val desktop = options.desktop
+        val normCwd = desktop?.cwd ?: normalizeDir(cwd)
         val selectedProviderId = when (options.providerId) {
             null -> settings.codexProviderId
             "" -> null
@@ -811,7 +829,7 @@ class CodexEngine(
         val webSearch = if (options.inheritConfiguration) options.webSearch else options.webSearch ?: settings.codexWebSearch
         val sandboxMode = options.sandboxMode ?: "danger-full-access"
         require(sandboxMode in CODEX_SANDBOX_MODES) { "无法识别 Codex 沙箱范围" }
-        val environment = repo.envSsh.effectiveEnvironment(normCwd)
+        val environment = if (desktop == null) repo.envSsh.effectiveEnvironment(normCwd) else JSONObject()
         val params = jsonOf(
             "cwd" to normCwd,
             "approvalPolicy" to approvalPolicy,
@@ -832,8 +850,12 @@ class CodexEngine(
                     }
                 },
         ).put("serviceTier", nativeRpcServiceTier(tier, binding != null) ?: JSONObject.NULL)
-        params.put("dynamicTools", buildDynamicTools(options.allowDelegation))
-        val started = call("thread/start", params)
+        if (desktop == null) params.put("dynamicTools", buildDynamicTools(options.allowDelegation))
+        else {
+            if (normCwd.isBlank()) params.remove("cwd")
+            params.remove("modelProvider")
+        }
+        val started = call("thread/start", params, desktop)
         val thread = started.getJSONObject("thread")
         val key = key(thread.getString("id"))
         if (binding != null) bindNewThread(key, binding, empty = true)
@@ -842,7 +864,7 @@ class CodexEngine(
         if (provider != null) threadProviderIds[key.id] = provider.id else threadProviderIds.remove(key.id)
         repo.update(key) { state ->
             state.copy(summary = summary(thread, options.parent ?: state.summary.parent, options.parentKind ?: state.summary.parentKind).copy(title = state.summary.title.takeUnless { it == "新会话" } ?: "新会话"),
-                loaded = true, providerId = provider?.id, model = binding?.model ?: started.str("model") ?: resolvedModel,
+                loaded = true, desktop = desktop, providerId = provider?.id, model = binding?.model ?: started.str("model") ?: resolvedModel,
                 effort = effort,
                 codexSandboxMode = sandboxMode,
                 approvalPolicy = approvalPolicy,
@@ -1183,6 +1205,7 @@ class CodexEngine(
             ?: error("当前轮次尚未就绪，请重试")
         attach(key)
         check(repo.state(key)?.activeTurnId == turnId) { "原轮次已结束" }
+        pendingSteerUserIds.getOrPut(key.id) { LinkedHashSet() }.add(clientId)
         repo.upsertItem(key, repo.retainSentImages(key, clientId, text, attachments).copy(turnId = turnId))
         try {
             call("turn/steer", jsonOf(
@@ -1195,6 +1218,7 @@ class CodexEngine(
             repo.reconcileSubmission(key, clientId)
             throw unknown
         } catch (error: Exception) {
+            pendingSteerUserIds[key.id]?.remove(clientId)
             repo.update(key) { st -> st.copy(items = st.items.filterNot { it.id == clientId }) }
             throw error
         }
@@ -1393,7 +1417,7 @@ class CodexEngine(
             )
         }
         if (binding != null) ensureWire(gatewayWire)
-        val environment = repo.envSsh.effectiveEnvironment(metadata?.str("cwd") ?: current.summary.cwd)
+        val environment = if (current.desktop == null) repo.envSsh.effectiveEnvironment(metadata?.str("cwd") ?: current.summary.cwd) else JSONObject()
         val params = jsonOf(
             "threadId" to key.id,
             "excludeTurns" to true,
@@ -1428,7 +1452,7 @@ class CodexEngine(
         attached += newKey.id
         val newTitle = defaultForkTitle(current.summary.title, 100)
         if (newTitle != null && newTitle != thread.str("name")) {
-            try { call("thread/name/set", jsonOf("threadId" to newKey.id, "name" to newTitle)) }
+            try { call("thread/name/set", jsonOf("threadId" to newKey.id, "name" to newTitle), current.desktop) }
             catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
             catch (error: Exception) { repo.notify("新会话已创建，标题保存失败") }
         }
@@ -1439,6 +1463,7 @@ class CodexEngine(
                 summary = if (newTitle != null) baseSummary.copy(title = newTitle) else baseSummary,
                 loaded = false,
                 providerId = providerId,
+                desktop = current.desktop,
                 model = binding?.model ?: forked.str("model") ?: current.model,
                 effort = effort,
                 codexSandboxMode = sandbox,
@@ -2781,6 +2806,7 @@ class CodexEngine(
                 attached -= key.id
                 newEmptyThreads -= key.id
                 inFlightStreamItemIds.remove(key.id)
+                pendingSteerUserIds.remove(key.id)
                 updateGoal(key) { it.copy(detached = true) }
                 closingForTerminal[key.id]?.complete(Unit)
             }
@@ -2790,6 +2816,7 @@ class CodexEngine(
                 attached -= key.id
                 newEmptyThreads -= key.id
                 inFlightStreamItemIds.remove(key.id)
+                pendingSteerUserIds.remove(key.id)
                 repo.settings.removeConversationOptions(key)
                 submittedModes.remove(key.id)
                 billedTotalUsage.remove(key.id)
@@ -2955,6 +2982,7 @@ class CodexEngine(
                 val turnId = turn.str("id") ?: params.str("turnId")
                 val activeId = repo.state(key)?.activeTurnId
                 if (!activeId.isNullOrBlank() && !turnId.isNullOrBlank() && activeId != turnId) return@let
+                pendingSteerUserIds.remove(key.id)
                 finishTextItems(key)
                 recentlyEndedTurns[key.id] = System.currentTimeMillis()
                 if (!turnId.isNullOrBlank()) lastTurnIds[key.id] = turnId
@@ -3251,7 +3279,36 @@ class CodexEngine(
                 } else {
                     inFlightStreamItemIds[key.id]?.remove(merged.id)
                 }
-                repo.upsertItem(key, merged)
+                if (merged is TimelineItem.UserMessage) {
+                    val pending = pendingSteerUserIds[key.id]
+                    val matchedPendingId = if (!pending.isNullOrEmpty()) {
+                        when {
+                            merged.id in pending -> merged.id
+                            else -> repo.state(key)?.items
+                                ?.filterIsInstance<TimelineItem.UserMessage>()
+                                ?.firstOrNull { candidate ->
+                                    candidate.id in pending &&
+                                        candidate.text.trim() == merged.text.trim() &&
+                                        candidate.imageCount == merged.imageCount
+                                }?.id
+                        }
+                    } else null
+                    if (matchedPendingId != null && pending != null) {
+                        pending.remove(matchedPendingId)
+                        val remaining = pending.toSet()
+                        if (pending.isEmpty()) pendingSteerUserIds.remove(key.id)
+                        repo.relocatePendingUserMessageToTail(
+                            key = key,
+                            matchIds = setOf(matchedPendingId, merged.id),
+                            confirmed = merged,
+                            otherPendingIds = remaining,
+                        )
+                    } else {
+                        repo.upsertItem(key, merged)
+                    }
+                } else {
+                    repo.upsertItem(key, merged)
+                }
                 if (event.method == "item/completed" && (merged is TimelineItem.Reasoning || merged is TimelineItem.AgentMessage)) {
                     repo.update(key) { st ->
                         val deduped = deduplicateTurnReasoningAndReplies(st.items)
@@ -3662,6 +3719,7 @@ class CodexEngine(
         userInterruptedThreads.clear()
         lastTurnIds.clear()
         inFlightStreamItemIds.clear()
+        pendingSteerUserIds.clear()
         if (!restarting) {
             emptyThreadNames.clear()
             newEmptyThreads.clear()

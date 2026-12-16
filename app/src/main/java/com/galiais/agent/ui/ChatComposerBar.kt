@@ -653,7 +653,7 @@ internal fun ChatQueueAndSteerDock(
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 3.dp),
+                    .padding(horizontal = 10.dp, vertical = 3.dp),
                 shape = dockShape,
                 color = dockBg,
                 border = dockBorder,

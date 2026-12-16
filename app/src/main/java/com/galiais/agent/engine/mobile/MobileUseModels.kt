@@ -59,6 +59,8 @@ data class MobileUseConfig(
     val allowAutoGrantPermissions: Boolean = false,
     /** 对外发与不可逆高危操作（发短信、直拨电话、卸载/清数据、删文件、写系统设置与宿主写命令）强制二次确认。 */
     val requireConfirmHighRisk: Boolean = true,
+    /** 解除内置硬限制：跳过内置密码管理器/密码框、宿主危险命令、ContentProvider 敏感关键词及外发频控（用户自定义黑名单与急停仍生效）。 */
+    val bypassBuiltinGuards: Boolean = false,
     /** 可选发短信/直拨电话号码白名单；非空时硬拦截白名单之外的收件人。 */
     val allowedSmsRecipients: List<String> = emptyList(),
     /** 用户自定义完全禁止访问的应用包名黑名单（与内置密码管理器/锁屏硬拒绝合并，任何模式均不可绕过）。 */
@@ -114,6 +116,7 @@ data class MobileUseConfig(
         .put("allowLocation", allowLocation)
         .put("allowAutoGrantPermissions", allowAutoGrantPermissions)
         .put("requireConfirmHighRisk", requireConfirmHighRisk)
+        .put("bypassBuiltinGuards", bypassBuiltinGuards)
         .put("allowedSmsRecipients", JSONArray(allowedSmsRecipients))
         .put("blockedPackages", JSONArray(blockedPackages))
 
@@ -154,6 +157,7 @@ data class MobileUseConfig(
                     allowLocation = obj.optBoolean("allowLocation", false),
                     allowAutoGrantPermissions = obj.optBoolean("allowAutoGrantPermissions", false),
                     requireConfirmHighRisk = obj.optBoolean("requireConfirmHighRisk", true),
+                    bypassBuiltinGuards = obj.optBoolean("bypassBuiltinGuards", false),
                     allowedSmsRecipients = if (obj.has("allowedSmsRecipients")) {
                         val numbers = obj.getJSONArray("allowedSmsRecipients")
                         List(numbers.length()) { numbers.getString(it).trim() }
@@ -314,6 +318,7 @@ data class MobileUseStatus(
     val allowLocation: Boolean = false,
     val allowAutoGrantPermissions: Boolean = false,
     val requireConfirmHighRisk: Boolean = true,
+    val bypassBuiltinGuards: Boolean = false,
     val smsReadGranted: Boolean = false,
     val smsSendGranted: Boolean = false,
     val contactsGranted: Boolean = false,
@@ -345,7 +350,6 @@ data class MobileUseStatus(
         val reason = when {
             emergencyStopped -> "手机操控已紧急停止"
             !enabled -> "手机操控已关闭"
-            !foreground -> "系统命令仅限「控制当前屏幕」模式"
             !allowHostShell -> "请在「设置 → 手机操控」开启「执行系统命令」"
             activeBackend == MobileBackendKind.ACCESSIBILITY -> "无障碍服务无法执行系统命令，请检查 Root 或 Shizuku 授权"
             activeBackend == MobileBackendKind.SHIZUKU && (!shizukuAlive || !shizukuGranted) -> "Shizuku 未连接或未授权"
@@ -407,7 +411,7 @@ data class MobileUseStatus(
             .put("virtualDisplay", cap(active && displaySupported, if (displaySupported) activeBackend.id else "unsupported", !foreground, if (displaySupported) null else "需要 Android 14+ 且授权 Root 或 Shizuku"))
             .put("autoLaunch", cap(autoLaunchReady, autoLaunchMode, allowAutoLaunch, when {
                 !allowAutoLaunch -> "请在「设置 → 手机操控」开启「自动启动应用与浏览器」"
-                !foreground && !displaySupported -> "非副屏设备需开启「控制当前屏幕」"
+                !foreground && !displaySupported -> "独立副屏不可用，可在「作用屏幕」中选择主屏"
                 else -> null
             }))
             .put("smsRead", cap(smsReadReady, smsReadMode, allowSmsRead, when {
@@ -450,8 +454,9 @@ data class MobileUseStatus(
                 !locationGranted && !priv -> "缺少定位权限，请在「设置 → 手机操控」授予"
                 else -> null
             }))
-            .put("notifications", cap(notifReady, if (notifReady) "notification_listener" else "disabled", allowNotifications, when {
+            .put("notifications", cap(notifReady, if (notifReady) "notification_listener" else if (notificationListenerEnabled) "rebinding" else "disabled", allowNotifications, when {
                 !allowNotifications -> "请在「设置 → 手机操控」开启「读取与回复通知」"
+                !notificationListenerConnected && notificationListenerEnabled -> "已授权通知使用权，等待系统重新绑定服务"
                 !notificationListenerConnected -> "尚未开启系统通知使用权"
                 else -> null
             }))
@@ -496,6 +501,7 @@ data class MobileUseStatus(
         .put("allowLocation", allowLocation)
         .put("allowAutoGrantPermissions", allowAutoGrantPermissions)
         .put("requireConfirmHighRisk", requireConfirmHighRisk)
+        .put("bypassBuiltinGuards", bypassBuiltinGuards)
         .put("permissions", JSONObject()
             .put("readSms", smsReadGranted)
             .put("sendSms", smsSendGranted)
@@ -555,10 +561,14 @@ object MobileUseLogic {
         "com.android.settings.biometrics",
     )
 
-    fun isHardDeniedPackage(pkg: String, userBlockedPackages: List<String> = emptyList()): Boolean {
+    fun isHardDeniedPackage(
+        pkg: String,
+        userBlockedPackages: List<String> = emptyList(),
+        bypassBuiltinGuards: Boolean = false,
+    ): Boolean {
         val clean = pkg.trim().lowercase()
         if (clean.isEmpty()) return false
-        if (HARD_DENY_PACKAGES.any { clean == it || clean.startsWith("$it.") }) return true
+        if (!bypassBuiltinGuards && HARD_DENY_PACKAGES.any { clean == it || clean.startsWith("$it.") }) return true
         return userBlockedPackages.any { blocked ->
             val b = blocked.trim().lowercase()
             b.isNotEmpty() && (clean == b || clean.startsWith("$b."))
@@ -973,17 +983,18 @@ object MobileUseLogic {
         Regex("""\breboot\s+(?:bootloader|recovery|edl)\b""") to "禁止自动重启至刷机/恢复模式",
     )
 
-    fun hostCommand(params: JSONObject): String {
+    fun hostCommand(params: JSONObject, bypassBuiltinGuards: Boolean = false): String {
         val command = (params.opt("command") as? String)?.trim().orEmpty()
         require(command.isNotEmpty()) { "mobileHost 需要 params.command，例如 {\"operation\":\"shell\",\"command\":\"id\"}" }
-        checkDangerousHostCommand(command)?.let { error(it) }
+        checkDangerousHostCommand(command, bypassBuiltinGuards = bypassBuiltinGuards)?.let { error(it) }
         return command
     }
 
-    /** 拦截可能导致变砖或不可逆清盘的极端破坏性宿主命令。 */
-    fun checkDangerousHostCommand(cmd: String): String? {
+    /** 拦截可能导致变砖或不可逆清盘的极端破坏性宿主命令（用户开启解除内置硬限制后跳过）。 */
+    fun checkDangerousHostCommand(cmd: String, bypassBuiltinGuards: Boolean = false): String? {
         val s = cmd.trim()
         if (s.isEmpty()) return "宿主命令不能为空"
+        if (bypassBuiltinGuards) return null
         for ((re, reason) in HOST_BLOCK_PATTERNS) {
             if (re.containsMatchIn(s)) return "安全护栏拦截：$reason"
         }

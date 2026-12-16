@@ -405,7 +405,7 @@ private class Camera2QrController(
  */
 @Composable
 fun QrScannerDialog(
-    title: String = "扫码连接电脑桌面端",
+    title: String = "扫码连接桌面 Agent",
     subtitle: String = "支持扫描 Claude 远控码、Codex WebSocket 码、SSH 链接或配对 JSON",
     onDismiss: () -> Unit,
     onScanned: (String) -> Unit,

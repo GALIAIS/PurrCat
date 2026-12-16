@@ -7,6 +7,7 @@ import org.json.JSONObject
 import java.net.URI
 import java.net.URLDecoder
 import java.security.MessageDigest
+import java.security.SecureRandom
 
 /**
  * 桌面端扫码 / 链接解析结果（手机 -> 电脑桌面端）。
@@ -79,7 +80,11 @@ object RemoteQrParser {
         return when {
             host == "claude.ai" && (path == "/code" || path.startsWith("/code/")) -> "claude"
             host in setOf("chatgpt.com", "www.chatgpt.com") && (path == "/codex" || path.startsWith("/codex/")) -> "codex"
-            host == "antigravity.google.com" && path in setOf("", "/", "/pair", "/pair/") -> "antigravity"
+            host == "antigravity.google.com" && (
+                path in setOf("", "/", "/pair", "/pair/", "/remote", "/remote/") ||
+                    path.startsWith("/remote/") ||
+                    path.startsWith("/r/")
+                ) -> "antigravity"
             else -> null
         }
     }
@@ -90,9 +95,33 @@ object RemoteQrParser {
         return ParsedRemoteQr.OpenWeb(
             engine = "codex", label = "配对 ChatGPT 设备",
             webUrl = "https://chatgpt.com/codex/pair?pairing_code=$encoded",
-            detail = "请在 ChatGPT 中核对电脑、账号和工作区，再完成设备验证。",
+            detail = "此码仅限官方 ChatGPT 应用配对，网页登录无法回传。应用内对话请用 WebSocket 或 SSH 直连。",
         )
     }
+
+    data class CodexDirectAuth(val token: String, val sha256: String)
+
+    fun sha256Hex(text: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    fun generateCodexDirectAuth(): CodexDirectAuth {
+        val bytes = ByteArray(24).also { SecureRandom().nextBytes(it) }
+        val token = bytes.joinToString("") { "%02x".format(it) }
+        return CodexDirectAuth(token = token, sha256 = sha256Hex(token))
+    }
+
+    fun extractWsPort(rawUrl: String, defaultPort: Int = 4500): Int {
+        val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return defaultPort
+        return uri.port.takeIf { it in 1..65535 } ?: defaultPort
+    }
+
+    fun codexLanCommand(port: Int, tokenSha256: String): String =
+        "codex app-server --listen ws://0.0.0.0:$port --ws-auth capability-token --ws-token-sha256 $tokenSha256"
+
+    fun codexUsbCommand(port: Int = 4500): String =
+        "adb reverse tcp:$port tcp:$port && codex app-server --listen ws://127.0.0.1:$port"
 
     fun parse(rawInput: String): ParsedRemoteQr {
         val raw = rawInput.trim()

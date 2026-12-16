@@ -113,7 +113,7 @@
         </service>
         <service
             android:name=".engine.mobile.GaliaisAccessibilityService"
-            android:exported="false"
+            android:exported="true"
             android:label="@string/mobile_control_label"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
@@ -125,7 +125,7 @@
         </service>
         <service
             android:name=".engine.mobile.GaliaisNotificationListenerService"
-            android:exported="false"
+            android:exported="true"
             android:label="@string/notification_listener_label"
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
             <intent-filter>

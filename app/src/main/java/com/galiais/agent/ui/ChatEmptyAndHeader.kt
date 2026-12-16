@@ -27,6 +27,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import kotlinx.coroutines.flow.map
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -227,14 +228,17 @@ internal fun ChatTopBarStatusRowWithDesktop(
     turnStartedAt: Long?,
 ) {
     val remoteState by app.remoteConnections.state.collectAsState()
-    val desktopName = remoteState.activeEndpointFor(key.engine.id)?.name
+    val desktop by remember(app, key) { app.conversations.conversations.map { it[key]?.desktop } }
+        .collectAsState(initial = app.conversations.state(key)?.desktop)
+    val desktopConnected = desktop?.matches(remoteState.activeEndpointFor(key.engine.id)) == true
     ChatTopBarStatusRow(
         key = key,
         cwd = cwd,
         status = status,
         running = running,
         turnStartedAt = turnStartedAt,
-        remoteDesktopName = desktopName,
+        remoteDesktopName = desktop?.name,
+        desktopConnected = desktopConnected,
     )
 }
 
@@ -246,6 +250,7 @@ internal fun ChatTopBarStatusRow(
     running: Boolean?,
     turnStartedAt: Long?,
     remoteDesktopName: String? = null,
+    desktopConnected: Boolean = true,
 ) {
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val agentMaxWidth = maxWidth * 0.48f
@@ -260,6 +265,7 @@ internal fun ChatTopBarStatusRow(
             val project = cwd?.let { projectDisplayName(it) }
             val location = when {
                 remote == null -> project
+                !desktopConnected -> "未连接 · $remote"
                 compact || project == null -> "桌面 · $remote"
                 else -> "桌面 · $remote · $project"
             }
@@ -267,7 +273,7 @@ internal fun ChatTopBarStatusRow(
                 Text(
                     location,
                     style = SolTextRole.CodeCaption.style(),
-                    color = if (remote != null) G.success else G.inkMuted,
+                    color = when { remote == null -> G.inkMuted; desktopConnected -> G.success; else -> G.warning },
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),

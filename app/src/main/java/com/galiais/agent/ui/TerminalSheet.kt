@@ -1350,8 +1350,8 @@ fun TerminalSheet(
                             Text("当前无活跃终端会话", style = SolTheme.typography.titleMedium, color = scheme.fgColor)
                             Spacer(Modifier.height(6.dp))
                             Text(
-                                if (runtime.ready) "可新建本地 Linux 终端，或原生直连任意 SSH 主机。"
-                                else "本地 Linux 运行环境未启动，你仍可直接原生连接 SSH 主机，或先启动本地环境。",
+                                if (runtime.ready) "可新建本地终端或直连 SSH 主机"
+                                else "本地环境未启动，可直接连接 SSH 或先启动环境",
                                 style = SolTheme.typography.bodySmall,
                                 color = chromePalette.mutedFg,
                             )
@@ -1555,7 +1555,7 @@ fun TerminalSheet(
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
-                            "输入手机或 Linux 文件路径，或 MP4、WebM、HLS 视频地址。终端可通过 OSC 1338;play=<路径> 打开播放器。",
+                            "输入本地路径或 MP4/WebM/HLS 地址；终端支持 OSC 1338;play=<路径>",
                             style = SolTheme.typography.bodySmall,
                             color = G.inkMuted,
                         )

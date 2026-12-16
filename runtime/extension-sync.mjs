@@ -1425,7 +1425,7 @@ description: PurrCat 原生控制命令。支持 Android Root 与 Shizuku 命令
 
 - 先运行 \`galiais mobile status\` 或调用 \`galiais_ctl\` 的 \`mobileStatus\`。检查 \`hostShell.ready\`、\`backend\`、\`uid\`、\`root\`、\`approvalRequired\` 和 \`reason\`。顶层 \`ready\` 只反映手机操控状态，\`hostHealth\` 只检查服务。
 - 当前 Linux 环境与 Android 宿主权限独立。\`linuxRuntime.hubUid\` 是 Linux 控制服务的 UID。终端的 \`id\` 和 Linux 运行模式都不能证明 Android 已授权。
-- 用户需在「设置 → 手机操控」选择「控制当前屏幕」并开启「执行系统命令」。Root 驱动可直接执行 Android Root 命令。Shizuku 以授权 UID 执行，通常为 Shell 用户 2000。只有 UID 0 才是 Root。无障碍服务和独立副屏不支持系统命令。
+- 用户需在「设置 → 手机操控 → 能力与策略」中开启「执行系统命令」（主屏与独立副屏均可使用）。Root 驱动可直接执行 Android Root 命令。Shizuku 以授权 UID 执行，通常为 Shell 用户 2000。只有 UID 0 才是 Root。无障碍服务不支持系统命令。
 - 已获授权时，用 \`galiais mobile host --json '{"operation":"shell","command":"id"}'\` 查看 Android 身份。等价工具调用为 \`galiais_ctl\`，参数为 \`{"action":"mobileHost","params":{"operation":"shell","command":"id"}}\`。检查返回的 \`scope\`、\`exitCode\` 和 \`output\`。
 - \`operation\` 支持 \`shell\`、\`logcat\`、\`settings_get\`、\`settings_put\`、\`getprop\`、\`setprop\`、\`dumpsys\` 和 \`ps\`。命令超时 \`timeoutSec\` 默认为 20 秒，可设为 1 至 90 秒。
 - 遵守用户授权、审批和急停。遇到拒绝或权限变化时停止操作，按 \`reason\` 提示用户。不要切换通道规避限制。电脑命令用 \`pcShell\`。运行 \`galiais actions\` 查看动作名。

@@ -13,7 +13,13 @@ import {createHash, createHmac, randomBytes, randomUUID, timingSafeEqual} from "
 import {resolveSafeHomePath} from "./safe-file-io.mjs";
 import {AxBaselineStore} from "./ui-tree-diff.mjs";
 import {evaluateAppTier} from "./security-policy.mjs";
-import {reviewToolAction} from "./ai-reviewer.mjs";
+import {
+  defaultGuardPolicy,
+  getBuiltinGuardianRuleCatalog,
+  normalizeGuardPolicy,
+  reviewToolAction,
+  validateCustomGuardRule,
+} from "./ai-reviewer.mjs";
 import {
   buildNativeAgent,
   deployNativeOverSsh,
@@ -28,6 +34,7 @@ const SAFE_SSH_TARGET_RE = /^[A-Za-z0-9][A-Za-z0-9._@:-]{0,127}$/;
 const MCP_FORBIDDEN_HOST_ACTIONS = new Set([
   "add", "update", "remove", "set_default", "set_permission",
   "install_toolchain", "build_native", "deploy_ssh",
+  "set_guard_policy", "upsert_guard_rule", "remove_guard_rule", "reset_guard_policy",
 ]);
 const HIGH_RISK_SHELL_RE = /\b(rm\s+-rf|rmdir\s+\/s|del\s+\/[fq]|format\s+[a-z]:|diskpart|shutdown|reboot|poweroff|halt|mkfs|dd\s+if=|reg\s+delete|bcdedit|Remove-Item\s+.*-Recurse\s+.*-Force|Stop-Computer|Restart-Computer|Clear-Disk)\b/i;
 
@@ -427,6 +434,58 @@ function probeLoopbackGet(scheme, port, pathname, timeoutMs = 1200) {
   });
 }
 
+function probeLoopbackPost(scheme, port, pathname, payload = {}, extraHeaders = {}, timeoutMs = 1500) {
+  return new Promise(resolve => {
+    const isHttps = scheme === "https";
+    const mod = isHttps ? https : http;
+    const bodyStr = JSON.stringify(payload || {});
+    let settled = false;
+    const done = val => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+    const req = mod.request({
+      protocol: `${scheme}:`,
+      hostname: "127.0.0.1",
+      port,
+      path: pathname,
+      method: "POST",
+      agent: isHttps ? PC_HTTPS_AGENT_INSECURE : PC_HTTP_AGENT,
+      headers: {
+        connection: "keep-alive",
+        "content-type": "application/json; charset=utf-8",
+        "content-length": Buffer.byteLength(bodyStr, "utf8"),
+        ...extraHeaders,
+      },
+      timeout: timeoutMs,
+      ...(isHttps ? {rejectUnauthorized: false} : {}),
+    }, res => {
+      const cert = isHttps ? res.socket?.getPeerCertificate?.() : null;
+      const peerFp = String(cert?.fingerprint256 || "").replace(/:/g, "").toUpperCase();
+      const chunks = [];
+      let total = 0;
+      res.on("data", c => {
+        total += c.length;
+        if (total > 262_144) { req.destroy(); done(null); return; }
+        chunks.push(c);
+      });
+      res.on("end", () => {
+        const raw = Buffer.concat(chunks).toString("utf8");
+        let json = null;
+        try { json = raw ? JSON.parse(raw) : null; } catch {}
+        done({status: res.statusCode || 0, json, peerFp});
+      });
+      res.on("error", () => done(null));
+    });
+    req.once("socket", socket => { socket.setNoDelay?.(true); });
+    req.on("timeout", () => { req.destroy(); done(null); });
+    req.on("error", () => done(null));
+    req.write(bodyStr, "utf8");
+    req.end();
+  });
+}
+
 async function probeUsbLocalPort(port, timeoutMs = 1200) {
   const attempts = [
     ["http", "/usb-hello"],
@@ -460,6 +519,7 @@ async function probeUsbLocalPort(port, timeoutMs = 1200) {
       engine: String(j.engine || "native-go"),
       version: String(j.version || ""),
       emergencyStopActive: Boolean(j.emergencyStopActive),
+      usbAutoPair: j.usbAutoPair === true,
       usbDevices: Array.isArray(j.usbDevices) ? j.usbDevices : [],
     };
   }
@@ -516,20 +576,34 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
 
   async function loadState() {
     if (stateCache) return stateCache;
-    const raw = await readJsonSafe(hostsFile, {hosts: [], defaultHostId: "", emergencyStop: false});
+    const raw = await readJsonSafe(hostsFile, {hosts: [], defaultHostId: "", emergencyStop: false, guardPolicy: defaultGuardPolicy()});
     if (stateCache) return stateCache;
     stateCache = {
       hosts: Array.isArray(raw.hosts) ? raw.hosts : [],
       defaultHostId: typeof raw.defaultHostId === "string" ? raw.defaultHostId : "",
       emergencyStop: Boolean(raw.emergencyStop),
+      guardPolicy: normalizeGuardPolicy(raw.guardPolicy),
     };
     return stateCache;
   }
 
+  function serializeGuardPolicy(policy) {
+    const clean = normalizeGuardPolicy(policy);
+    return {
+      ...clean,
+      builtinCatalog: getBuiltinGuardianRuleCatalog(),
+    };
+  }
+
   async function saveState(st) {
+    st.guardPolicy = normalizeGuardPolicy(st.guardPolicy);
     stateCache = st;
     // 按操作顺序落盘，避免较早的主机设置覆盖较新的急停状态。
-    const snapshot = {...st, hosts: st.hosts.map(h => ({...h}))};
+    const snapshot = {
+      ...st,
+      hosts: st.hosts.map(h => ({...h})),
+      guardPolicy: normalizeGuardPolicy(st.guardPolicy),
+    };
     const write = () => writeJsonAtomic(hostsFile, snapshot, 0o600);
     stateWrite = stateWrite.then(write, write);
     await stateWrite;
@@ -786,7 +860,7 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
     return await callPcRpcDirect(host, ep, method, params, timeoutMs, beforeSend, undefined, operation);
   }
 
-  async function resolveSafeTransferPath(rawLocalPath, {allowMissing}) {
+  async function resolveSafeTransferPath(rawLocalPath, {allowMissing, allowSensitiveConfigDirs = false}) {
     const resolved = await resolveSafeHomePath(String(rawLocalPath || ""), {
       cwd: home,
       allowedRoot: home,
@@ -798,7 +872,7 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
       throw new Error(`安全限制：手机端传输路径必须指向 ${home} 内的具体文件`);
     }
     const firstSeg = rel.split(path.sep)[0];
-    if (firstSeg === ".galiais" || firstSeg === ".ssh") {
+    if (!allowSensitiveConfigDirs && (firstSeg === ".galiais" || firstSeg === ".ssh")) {
       throw new Error(`电脑操控通道禁止读写敏感配置目录 ~/${firstSeg}`);
     }
     return resolved;
@@ -828,11 +902,125 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
       return {
         defaultHostId: st.defaultHostId,
         emergencyStop: st.emergencyStop,
+        guardPolicy: serializeGuardPolicy(st.guardPolicy),
         hosts: st.hosts.map(h => ({
           ...redactHost(h),
           isDefault: h.id === st.defaultHostId,
           sshTunnelActive: sshTunnels.has(h.id),
         })),
+      };
+    }
+
+    if (act === "get_guard_policy") {
+      return {ok: true, guardPolicy: serializeGuardPolicy(st.guardPolicy)};
+    }
+
+    if (act === "set_guard_policy") {
+      const current = normalizeGuardPolicy(st.guardPolicy);
+      const nextBuiltin = {...current.builtinActions};
+      if (params.allCriticalConfirm === true) {
+        for (const meta of getBuiltinGuardianRuleCatalog()) {
+          if (meta.defaultAction === "deny") nextBuiltin[meta.id] = "confirm";
+        }
+      }
+      if (params.builtinActions && typeof params.builtinActions === "object") {
+        for (const [id, v] of Object.entries(params.builtinActions)) {
+          const norm = String(v || "").trim().toLowerCase();
+          if (id in nextBuiltin && ["deny", "confirm", "allow"].includes(norm)) {
+            nextBuiltin[id] = norm;
+          }
+        }
+      }
+      st.guardPolicy = normalizeGuardPolicy({
+        enabled: typeof params.enabled === "boolean" ? params.enabled : current.enabled,
+        sensitiveAppGuard: typeof params.sensitiveAppGuard === "boolean" ? params.sensitiveAppGuard : current.sensitiveAppGuard,
+        builtinActions: nextBuiltin,
+        customRules: current.customRules,
+      });
+      await saveState(st);
+      await appendAudit({
+        action: "guard_policy_update",
+        origin,
+        enabled: st.guardPolicy.enabled,
+        sensitiveAppGuard: st.guardPolicy.sensitiveAppGuard,
+        ok: true,
+      });
+      onNotify("computerUse/changed", {reason: "guard_policy"});
+      return {ok: true, guardPolicy: serializeGuardPolicy(st.guardPolicy)};
+    }
+
+    if (act === "upsert_guard_rule") {
+      const current = normalizeGuardPolicy(st.guardPolicy);
+      const rawRule = params.rule && typeof params.rule === "object" ? params.rule : params;
+      const cleanRule = validateCustomGuardRule(rawRule);
+      const nextRules = [...current.customRules];
+      const idx = nextRules.findIndex(r => r.id === cleanRule.id);
+      if (idx >= 0) {
+        nextRules[idx] = {...cleanRule, createdAt: nextRules[idx].createdAt || cleanRule.createdAt};
+      } else {
+        if (nextRules.length >= 64) throw new Error("自定义命令规则最多保留 64 条，请先清理无用规则");
+        nextRules.unshift(cleanRule);
+      }
+      st.guardPolicy = normalizeGuardPolicy({...current, customRules: nextRules});
+      await saveState(st);
+      await appendAudit({action: "guard_rule_upsert", origin, ruleId: cleanRule.id, ruleAction: cleanRule.action, ok: true});
+      onNotify("computerUse/changed", {reason: "guard_policy"});
+      return {ok: true, rule: cleanRule, guardPolicy: serializeGuardPolicy(st.guardPolicy)};
+    }
+
+    if (act === "remove_guard_rule") {
+      const ruleId = String(params.id || params.ruleId || "").trim();
+      if (!ruleId) throw new Error("请提供要删除的规则 ID");
+      const current = normalizeGuardPolicy(st.guardPolicy);
+      const nextRules = current.customRules.filter(r => r.id !== ruleId);
+      st.guardPolicy = normalizeGuardPolicy({...current, customRules: nextRules});
+      await saveState(st);
+      await appendAudit({action: "guard_rule_remove", origin, ruleId, ok: true});
+      onNotify("computerUse/changed", {reason: "guard_policy"});
+      return {ok: true, guardPolicy: serializeGuardPolicy(st.guardPolicy)};
+    }
+
+    if (act === "reset_guard_policy") {
+      const keepCustom = params.keepCustomRules === true;
+      const current = normalizeGuardPolicy(st.guardPolicy);
+      const base = defaultGuardPolicy();
+      st.guardPolicy = normalizeGuardPolicy({
+        ...base,
+        customRules: keepCustom ? current.customRules : [],
+      });
+      await saveState(st);
+      await appendAudit({action: "guard_policy_reset", origin, keepCustomRules: keepCustom, ok: true});
+      onNotify("computerUse/changed", {reason: "guard_policy"});
+      return {ok: true, guardPolicy: serializeGuardPolicy(st.guardPolicy)};
+    }
+
+    if (act === "test_guard_command") {
+      const command = String(params.command || "").trim();
+      const elevated = params.elevated === true;
+      const guardPolicy = normalizeGuardPolicy(st.guardPolicy);
+      const shellPolicy = classifyPcActionPolicy("shell", {command, elevated});
+      const guardian = await reviewToolAction("pc/shell", {command, elevated}, {policy: guardPolicy});
+      const explicitlyAllowed = !guardPolicy.enabled || guardian.explicitlyAllowedByPolicy === true;
+      const requiresConfirm = guardian.verdict !== "denied" && !explicitlyAllowed && (shellPolicy.highRisk || guardian.verdict === "require_confirm");
+      const effectiveVerdict = guardian.verdict === "denied"
+        ? "denied"
+        : requiresConfirm
+          ? "require_confirm"
+          : "allow";
+      return {
+        ok: true,
+        command,
+        verdict: effectiveVerdict,
+        riskLevel: guardian.riskLevel,
+        rationale: guardian.verdict === "denied" || guardian.findings?.length || explicitlyAllowed
+          ? guardian.rationale
+          : (shellPolicy.reason || guardian.rationale),
+        matchedRuleId: guardian.matchedRuleId || "",
+        matchedRuleTitle: guardian.matchedRuleTitle || "",
+        explicitlyAllowed,
+        bypassedByPolicy: guardian.bypassedByPolicy === true,
+        requiresConfirm,
+        requiredTier: shellPolicy.tier,
       };
     }
 
@@ -1058,6 +1246,140 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
       return {ok: true, hosts: results, matchedHostIds: [...activeMatchedIds]};
     }
 
+    if (act === "usb_fetch_token" || act === "usb_auto_pair") {
+      if (st.emergencyStop) throw new Error("已开启急停，请先解除急停后再配对");
+      const port = Number(params.port ?? 29840);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("USB 端口无效");
+      const timeoutMs = Math.max(600, Math.min(5000, Number(params.timeoutMs) || 1800));
+      const detected = await probeUsbLocalPort(port, timeoutMs);
+      if (!detected) {
+        throw new Error(`未在 USB 通道 127.0.0.1:${port} 检测到电脑代理，请确认数据线已连接、已开启 USB 调试且电脑代理正在运行`);
+      }
+      if (detected.emergencyStopActive) throw new Error("电脑端已开启急停保护，请先解除急停");
+      const scheme = detected.tls ? "https" : "http";
+      const reqPairId = String(params.pairId || detected.pairId || "").trim();
+      const claim = await probeLoopbackPost(
+        scheme,
+        port,
+        "/usb-pair-token",
+        reqPairId ? {pairId: reqPairId} : {},
+        {"x-galiais-usb-pair": "1"},
+        timeoutMs,
+      );
+      if (!claim || claim.status !== 200 || !claim.json || claim.json.ok !== true || !String(claim.json.token || "").trim()) {
+        const reason = claim?.json?.error || (claim?.status === 404
+          ? "当前电脑代理版本暂不支持 USB 自动获取配对令牌，请更新电脑代理或手动粘贴配对 JSON"
+          : claim?.status === 403
+            ? "电脑代理拒绝了 USB 自动配对（可能启用了 --no-usb-autopair 或急停）"
+            : "通过 USB 获取配对令牌失败");
+        throw new Error(reason);
+      }
+      const cj = claim.json;
+      const token = String(cj.token).trim();
+      const tls = detected.tls || Boolean(cj.tls);
+      const tlsFingerprint = normFp(cj.tlsFingerprint || claim.peerFp || detected.tlsFingerprint);
+      const tempHost = {
+        id: safeId(params.id || cj.id || detected.id || cj.hostname || detected.hostname) || `usb-${port}`,
+        name: String(params.name || cj.name || detected.name || cj.hostname || "USB 电脑").trim(),
+        os: String(params.os || cj.os || detected.os || "auto").trim().toLowerCase(),
+        transport: "usb",
+        address: "127.0.0.1",
+        port,
+        url: "",
+        relayUrl: "",
+        relaySecret: "",
+        pairId: String(cj.pairId || detected.pairId || "").trim(),
+        engine: String(cj.engine || detected.engine || "").trim(),
+        sshAlias: "",
+        sshHost: "",
+        sshPort: 22,
+        sshKeyPath: "",
+        tls,
+        tlsFingerprint,
+        tlsInsecure: false,
+        mac: String(cj.mac || detected.mac || "").trim(),
+        broadcast: "255.255.255.255",
+        permissionLevel: VALID_PERMISSIONS.has(String(params.permissionLevel || cj.permissionLevel || detected.permissionLevel).toLowerCase())
+          ? String(params.permissionLevel || cj.permissionLevel || detected.permissionLevel).toLowerCase()
+          : "operate",
+        allowForeground: params.allowForeground === true,
+        token,
+        updatedAt: Date.now(),
+      };
+      const started = Date.now();
+      const usbEp = {
+        rpcUrl: `${scheme}://127.0.0.1:${port}/rpc`,
+        healthUrl: `${scheme}://127.0.0.1:${port}/health`,
+        via: "usb(auto)",
+      };
+      const ping = await callPcRpcDirect(tempHost, usbEp, "agent/ping", {}, Math.max(timeoutMs, 2500), () => {}, tls ? tlsFingerprint : "");
+      const latencyMs = Date.now() - started;
+
+      if (act === "usb_fetch_token") {
+        await appendAudit({action: "usb_fetch_token", hostId: tempHost.id, via: "usb(auto)", ok: true, ms: latencyMs});
+        return {
+          ok: true,
+          verified: true,
+          latencyMs,
+          host: {
+            id: tempHost.id,
+            name: tempHost.name,
+            os: ping.data?.platform || tempHost.os,
+            transport: "usb",
+            address: "127.0.0.1",
+            port: tempHost.port,
+            pairId: tempHost.pairId,
+            tls: tempHost.tls,
+            tlsFingerprint: tempHost.tlsFingerprint,
+            mac: tempHost.mac,
+            permissionLevel: ping.data?.permissionLevel || tempHost.permissionLevel,
+            engine: ping.data?.engine || tempHost.engine,
+            token,
+          },
+        };
+      }
+
+      // usb_auto_pair: upsert matching host or create new USB host immediately
+      const matched = matchSavedHostForUsb({...detected, pairId: tempHost.pairId, tlsFingerprint: tempHost.tlsFingerprint, mac: tempHost.mac}, st.hosts);
+      let savedHost;
+      if (matched) {
+        matched.token = token;
+        if (tempHost.pairId) matched.pairId = tempHost.pairId;
+        if (tempHost.tls) {
+          matched.tls = true;
+          if (tempHost.tlsFingerprint) matched.tlsFingerprint = tempHost.tlsFingerprint;
+        }
+        if (tempHost.mac && !matched.mac) matched.mac = tempHost.mac;
+        if (ping.data?.platform && matched.os === "auto") matched.os = ping.data.platform;
+        if (ping.data?.engine) matched.engine = ping.data.engine;
+        matched.updatedAt = Date.now();
+        savedHost = matched;
+      } else {
+        let finalId = tempHost.id;
+        let suffix = 2;
+        while (st.hosts.some(h => h.id === finalId)) {
+          finalId = `${tempHost.id}-${suffix++}`;
+        }
+        tempHost.id = finalId;
+        if (ping.data?.platform && tempHost.os === "auto") tempHost.os = ping.data.platform;
+        if (ping.data?.engine) tempHost.engine = ping.data.engine;
+        st.hosts.push(tempHost);
+        savedHost = tempHost;
+      }
+      if (!st.defaultHostId || params.setDefault !== false) st.defaultHostId = savedHost.id;
+      usbFastPath.set(savedHost.id, {
+        port,
+        tls: tempHost.tls,
+        tlsFingerprint: tempHost.tls ? tempHost.tlsFingerprint : "",
+        opIdInstance: ping.data?.opIdInstance,
+        verifiedAt: Date.now(),
+      });
+      await saveState(st);
+      await appendAudit({action: "usb_auto_pair", hostId: savedHost.id, via: "usb(auto)", ok: true, ms: latencyMs});
+      onNotify("computerUse/changed", {reason: "usb_auto_pair", hostId: savedHost.id});
+      return {ok: true, verified: true, latencyMs, host: redactHost(savedHost), defaultHostId: st.defaultHostId};
+    }
+
     if (act === "build_status") {
       return await getBuildStatus(home);
     }
@@ -1130,30 +1452,45 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
     const host = await resolveHost(params.hostId);
     const background = origin === "mcp" && host.allowForeground !== true;
     const dedicated = background && ["screenshot", "ui_tree", "window", "mouse", "keyboard"].includes(toolAction);
-    if (background && !dedicated && !["browser", "files"].includes(toolAction) &&
-        !(toolAction === "system" && ["info", "monitors", "battery"].includes(String(params.action || "info"))) &&
-        !(toolAction === "process" && ["list", "top"].includes(String(params.action || "list")))) {
-      throw new Error("此主机仅允许后台操作。请使用后台浏览器，或在主机设置中开启「允许 Agent 控制当前桌面」。");
+    if (background && !dedicated && !["browser", "files", "shell", "system", "process", "clipboard"].includes(toolAction)) {
+      throw new Error("此主机仅允许后台操作。请使用后台浏览器、命令或文件通道，或在主机设置中开启「允许 Agent 控制当前桌面」。");
     }
     const policy = classifyPcActionPolicy(toolAction, params);
-    const tierCheck = evaluateAppTier({
-      appName: params?.appName || params?.app || "",
-      windowTitle: params?.windowTitle || params?.title || "",
-      isPassword: params?.isPassword === true,
-      secureInput: params?.secureInput === true,
-      platform: "desktop",
-    });
+    const guardPolicy = normalizeGuardPolicy(st.guardPolicy);
+    const tierCheck = (guardPolicy.enabled && guardPolicy.sensitiveAppGuard)
+      ? evaluateAppTier({
+        appName: params?.appName || params?.app || "",
+        windowTitle: params?.windowTitle || params?.title || "",
+        isPassword: params?.isPassword === true,
+        secureInput: params?.secureInput === true,
+        platform: "desktop",
+      })
+      : {tier: "allow", allowed: true, requiresConfirm: false, dwellMs: 0, reason: ""};
     if (!tierCheck.allowed) {
       await appendAudit({action: toolAction, hostId: host.id, origin, blocked: "app_tier_hard_deny", reason: tierCheck.reason, params: redactParamsForAudit(params)});
-      throw new Error(tierCheck.reason);
+      throw new Error(`${tierCheck.reason}。如需调整，请在「电脑操控 → 安全审计」中修改敏感窗口防护开关。`);
     }
-    const guardian = await reviewToolAction(`pc/${toolAction}`, params || {}).catch(() => null);
+    const guardian = await reviewToolAction(`pc/${toolAction}`, params || {}, {policy: guardPolicy}).catch(() => null);
     if (guardian?.verdict === "denied") {
-      await appendAudit({action: toolAction, hostId: host.id, origin, blocked: "guardian_denied", reason: guardian.rationale, params: redactParamsForAudit(params)});
-      throw new Error(`AI Guardian 已拦截操作 · ${guardian.riskLevel} · ${guardian.rationale}`);
+      await appendAudit({
+        action: toolAction,
+        hostId: host.id,
+        origin,
+        blocked: "guardian_denied",
+        ruleId: guardian.matchedRuleId || "",
+        reason: guardian.rationale,
+        params: redactParamsForAudit(params),
+      });
+      const ruleTag = guardian.matchedRuleTitle ? `（${guardian.matchedRuleTitle}）` : "";
+      throw new Error(`电脑操控安全护栏已拦截${ruleTag}：${guardian.rationale}。如需改为弹窗确认或放行，请在「电脑操控 → 安全审计」中调整命令护栏规则或关闭对应开关。`);
     }
-    const effectiveHighRisk = policy.highRisk || tierCheck.requiresConfirm || guardian?.verdict === "require_confirm";
-    const effectiveReason = policy.reason || tierCheck.reason || guardian?.rationale || "高危电脑操作";
+    const explicitlyAllowed = !guardPolicy.enabled || guardian?.explicitlyAllowedByPolicy === true;
+    const effectiveHighRisk = explicitlyAllowed
+      ? false
+      : (policy.highRisk || tierCheck.requiresConfirm || guardian?.verdict === "require_confirm");
+    const effectiveReason = guardian?.rationale && guardian?.findings?.length
+      ? guardian.rationale
+      : (policy.reason || tierCheck.reason || guardian?.rationale || "高危电脑操作");
     const assertControlActive = () => {
       if (stateCache?.emergencyStop || generation !== stopGeneration) throw new Error("电脑操控已停止，请重新发起操作");
       const currentHost = stateCache?.hosts.find(item => item.id === host.id);
@@ -1168,6 +1505,14 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
     let effectiveParams = params && typeof params === "object" ? {...params} : {};
     if (origin === "mcp") {
       delete effectiveParams.confirmHighRisk;
+      delete effectiveParams.bypassSensitiveAppGuard;
+    }
+    if (!guardPolicy.enabled || !guardPolicy.sensitiveAppGuard) {
+      effectiveParams = {...effectiveParams, bypassSensitiveAppGuard: true};
+    }
+    if (explicitlyAllowed && policy.highRisk) {
+      // 用户已在应用内安全护栏显式放行或关闭护栏，同步向电脑代理声明已确认，避免电脑端二次 403 拦截
+      effectiveParams = {...effectiveParams, confirmHighRisk: true};
     }
     if (effectiveHighRisk && effectiveParams.confirmHighRisk !== true) {
       if (typeof onApproveHighRisk === "function") {
@@ -1185,6 +1530,7 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
           subAction: String(effectiveParams.action || ""),
           reason: effectiveReason,
           summary,
+          ruleTitle: guardian?.matchedRuleTitle || "",
           riskLevel: guardian?.riskLevel || (policy.highRisk ? "high" : "medium"),
           requiresDwellMs: Math.max(tierCheck.dwellMs || 0, guardian?.requiresDwellMs || 0, policy.highRisk ? 500 : 0),
         }).catch(err => ({approved: false, error: err?.message || "审批已取消"}));
@@ -1204,7 +1550,10 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
     const started = Date.now();
     // 手机工作区 <-> 电脑文件双向流式分片同步（优先 512KB 低内存分片流，最高支持 256MB；老版本代理自动回退单次 base64）
     if (toolAction === "files" && String(effectiveParams.action || "").toLowerCase() === "pull") {
-      const localPath = await resolveSafeTransferPath(effectiveParams.localPath, {allowMissing: true});
+      const localPath = await resolveSafeTransferPath(effectiveParams.localPath, {
+        allowMissing: true,
+        allowSensitiveConfigDirs: !guardPolicy.enabled,
+      });
       await fs.mkdir(path.dirname(localPath), {recursive: true});
       const tmpLocal = `${localPath}.part-${randomBytes(4).toString("hex")}`;
       let totalBytes = 0;
@@ -1257,7 +1606,10 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
       return {ok: true, hostId: host.id, via, remotePath, localPath, bytes: totalBytes, chunked: usedChunked};
     }
     if (toolAction === "files" && String(effectiveParams.action || "").toLowerCase() === "push") {
-      const localPath = await resolveSafeTransferPath(effectiveParams.localPath, {allowMissing: false});
+      const localPath = await resolveSafeTransferPath(effectiveParams.localPath, {
+        allowMissing: false,
+        allowSensitiveConfigDirs: !guardPolicy.enabled,
+      });
       const stat = await fs.stat(localPath);
       if (!stat.isFile()) throw new Error("仅支持推送普通文件，不支持直接推送目录或特殊文件");
       if (stat.size > MAX_STREAM_TRANSFER_BYTES) throw new Error("单次流式推送文件上限 256MB");
@@ -1336,6 +1688,7 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
   return {
     hosts: hostsAction,
     execute,
+    getGuardPolicy: async () => serializeGuardPolicy((await loadState()).guardPolicy),
     wake: params => execute("wake", params),
     dispose: () => {
       for (const hid of [...sshTunnels.keys()]) stopSshTunnel(hid);

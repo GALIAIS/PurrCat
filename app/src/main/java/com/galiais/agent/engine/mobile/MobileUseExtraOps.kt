@@ -67,18 +67,83 @@ internal object MobileUseExtraOps {
             return JSONObject().put("ok", true).put("operation", "post").put("notificationId", id).put("title", title)
         }
         if (op == "auto_grant") {
-            if (!hasPriv) throw IllegalStateException("免 Root 无障碍模式无法自动授权通知监听，请通过设置页手动开启「$APP_NAME 通知读取与回复」")
-            val res = privilegedExec("cmd notification allow_listener ${shQuote(listenerComp)}", 10)
+            if (!hasPriv) {
+                if (GaliaisNotificationListenerService.isEnabledInSystemSettings(app)) {
+                    GaliaisNotificationListenerService.requestRebindIfEnabled(app, force = true)
+                    val deadline = System.currentTimeMillis() + 1_500L
+                    while (GaliaisNotificationListenerService.instance == null && System.currentTimeMillis() < deadline) {
+                        delay(100)
+                    }
+                    return JSONObject()
+                        .put("ok", true)
+                        .put("granted", true)
+                        .put("rebindRequested", true)
+                        .put("connected", GaliaisNotificationListenerService.instance != null)
+                }
+                throw IllegalStateException("免 Root 无障碍模式无法自动授权通知监听，请通过设置页手动开启「$APP_NAME 通知读取与回复」")
+            }
+            val pkg = shQuote(app.packageName)
+            val comp = shQuote(listenerComp)
+            val cmd = "cmd appops set $pkg ACCESS_RESTRICTED_SETTINGS allow 2>/dev/null || true; " +
+                "cmd notification allow_listener $comp"
+            val res = privilegedExec(cmd, 10)
             if (res == null || res.exitCode != 0) throw IllegalStateException("自动授权通知监听失败：${res?.stdout}")
-            delay(800)
+            GaliaisNotificationListenerService.requestRebindIfEnabled(app, force = true)
+            val deadline = System.currentTimeMillis() + 1_800L
+            while (GaliaisNotificationListenerService.instance == null && System.currentTimeMillis() < deadline) {
+                delay(120)
+            }
+            // 若首次仍未绑定，通过禁用再启用一次强制 NotificationManagerService 重拉进程绑定
+            if (GaliaisNotificationListenerService.instance == null) {
+                privilegedExec(
+                    "cmd notification disallow_listener $comp 2>/dev/null || true; " +
+                        "sleep 0.2; cmd notification allow_listener $comp",
+                    10,
+                )
+                GaliaisNotificationListenerService.requestRebindIfEnabled(app, force = true)
+                val retryDeadline = System.currentTimeMillis() + 1_500L
+                while (GaliaisNotificationListenerService.instance == null && System.currentTimeMillis() < retryDeadline) {
+                    delay(120)
+                }
+            }
             return JSONObject()
                 .put("ok", true)
                 .put("granted", true)
                 .put("connected", GaliaisNotificationListenerService.instance != null)
         }
 
-        val activeSvc = GaliaisNotificationListenerService.instance
-            ?: throw IllegalStateException("请在「设置 → 手机操控」中启用「$APP_NAME 通知读取与回复」")
+        var activeSvc = GaliaisNotificationListenerService.instance
+        if (activeSvc == null) {
+            if (GaliaisNotificationListenerService.isEnabledInSystemSettings(app)) {
+                GaliaisNotificationListenerService.requestRebindIfEnabled(app, force = true)
+                val deadline = System.currentTimeMillis() + 1_500L
+                while (GaliaisNotificationListenerService.instance == null && System.currentTimeMillis() < deadline) {
+                    delay(100)
+                }
+                activeSvc = GaliaisNotificationListenerService.instance
+            } else if (hasPriv && cfg.allowAutoGrantPermissions) {
+                val pkg = shQuote(app.packageName)
+                val comp = shQuote(listenerComp)
+                privilegedExec(
+                    "cmd appops set $pkg ACCESS_RESTRICTED_SETTINGS allow 2>/dev/null || true; " +
+                        "cmd notification allow_listener $comp",
+                    10,
+                )
+                GaliaisNotificationListenerService.requestRebindIfEnabled(app, force = true)
+                val deadline = System.currentTimeMillis() + 1_500L
+                while (GaliaisNotificationListenerService.instance == null && System.currentTimeMillis() < deadline) {
+                    delay(100)
+                }
+                activeSvc = GaliaisNotificationListenerService.instance
+            }
+        }
+        if (activeSvc == null) {
+            val enabledInSettings = GaliaisNotificationListenerService.isEnabledInSystemSettings(app)
+            throw IllegalStateException(
+                if (enabledInSettings) "通知使用权已开启但系统尚未重新绑定服务，请在「设置 → 手机操控」点击重连或重新开关通知使用权"
+                else "请在「设置 → 手机操控」中启用「$APP_NAME 通知读取与回复」",
+            )
+        }
 
         return when (op) {
             "list" -> {
@@ -472,6 +537,7 @@ internal object MobileUseExtraOps {
     internal suspend fun executeHost(
         access: HostShellAccess,
         params: JSONObject,
+        bypassBuiltinGuards: Boolean = false,
         privilegedExec: suspend (String, Int) -> RootFsDaemon.ExecOutput?,
     ): JSONObject {
         access.requireReady()
@@ -480,7 +546,7 @@ internal object MobileUseExtraOps {
         val maxOutputChars = 48_000
 
         val cmd = when (op) {
-            "shell" -> MobileUseLogic.hostCommand(params)
+            "shell" -> MobileUseLogic.hostCommand(params, bypassBuiltinGuards = bypassBuiltinGuards)
             "logcat" -> {
                 val lines = params.optInt("lines", 120).coerceIn(10, 600)
                 val tag = params.optString("tag").trim()
@@ -547,14 +613,26 @@ internal object MobileUseExtraOps {
         val res = privilegedExec(cmd, timeoutSec)
             ?: throw IllegalStateException("特权宿主执行器未就绪")
         val truncated = res.stdout.length > maxOutputChars
+        val outText = if (truncated) res.stdout.take(maxOutputChars) else res.stdout
+        val ok = res.exitCode == 0
         return JSONObject()
-            .put("ok", res.exitCode == 0)
+            .put("ok", ok)
             .put("scope", "android")
             .put("backend", access.backend.id)
             .put("uid", access.uid ?: JSONObject.NULL)
             .put("operation", op)
             .put("exitCode", res.exitCode)
             .put("truncated", truncated)
-            .put("output", if (truncated) res.stdout.take(maxOutputChars) else res.stdout)
+            .put("output", outText)
+            .apply {
+                if (!ok) {
+                    val errSummary = when {
+                        outText.isNotBlank() -> outText.lineSequence().firstOrNull { it.isNotBlank() }?.trim()?.take(200)
+                        res.exitCode == 124 -> "命令执行超时（退出码 124）"
+                        else -> "命令执行失败（退出码 ${res.exitCode}）"
+                    }
+                    put("error", errSummary ?: "命令执行失败（退出码 ${res.exitCode}）")
+                }
+            }
     }
 }

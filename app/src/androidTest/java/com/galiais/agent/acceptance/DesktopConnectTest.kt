@@ -180,6 +180,33 @@ class DesktopConnectTest {
         }
     }
 
+    @Test fun desktopSessionsEnterFromHomeAndActiveConnectionWithoutLocalAgents() {
+        val targets = listOf(RemoteEndpointKind.CODEX_WS, RemoteEndpointKind.CLAUDE_CCR, RemoteEndpointKind.ANTIGRAVITY_SSH)
+            .map { RemoteEndpointConfig(it.id, it.engine, it, "PC-${it.engine}") }
+        var selected = ""
+        IsolatedTestDisplay(densityDpi = 520).use { display ->
+            inst.runOnMainSync {
+                display.activity.setContent {
+                    GaliaisTheme(dark = true) {
+                        Column(Modifier.fillMaxSize().background(G.canvas).verticalScroll(rememberScrollState())) {
+                            DesktopSessionTargets(targets) { selected = it.id }
+                            SavedEndpointCard(targets.first(), true, true, null, "", null, {}, {}, {}, null, {},
+                                onOpenSessions = { selected = "active" })
+                            SavedEndpointCard(targets.last(), false, true, null, "", null, {}, {}, {}, null, {},
+                                onOpenSessions = { error("inactive") })
+                        }
+                    }
+                }
+            }
+            for (target in targets) {
+                compose.onAllNodesWithText(target.name)[0].performScrollTo().performClick()
+                compose.runOnIdle { check(selected == target.id) }
+            }
+            compose.onNodeWithText("打开会话").performScrollTo().performClick()
+            compose.runOnIdle { check(selected == "active") }
+        }
+    }
+
     @Test fun discoveryReachesSeventhDesktopAndIdentifiesSavedAction() {
         val items = (1..7).map { n ->
             DiscoveredDesktopItem("pc-$n", "codex", "codex_ws", "工作站 $n", status = "online", connectable = true)

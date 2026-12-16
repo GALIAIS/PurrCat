@@ -1060,6 +1060,42 @@ async function testOversizedRpcGuardAndStopDetached() {
     try { daemon.kill("SIGKILL"); } catch {}
     fs.rmSync(home, {force: true, recursive: true});
   }
+
+  // 5. 冷启动首帧尚未 initialize 前发出的反向 RPC 请求（如插件首轮 mobileUse/execute），须在首次 initialize 完成后立即重放
+  const coldHome = fs.mkdtempSync(path.join(os.tmpdir(), "galiais-cold-reverse-rpc-"));
+  const coldSock = path.join(coldHome, "test.sock");
+  const coldBackend = path.join(coldHome, "backend.mjs");
+  fs.writeFileSync(coldBackend, `
+    import readline from "node:readline";
+    const send = o => process.stdout.write(JSON.stringify(o) + "\\n");
+    // 在任何客户端连接之前即发出反向请求，模拟插件首轮 mobileHost 轮询
+    send({id: "hub-cold-1", method: "mobileUse/execute", params: {action: "host", params: {command: "id"}}});
+    readline.createInterface({input: process.stdin}).on("line", line => {
+      const m = JSON.parse(line);
+      if (m.method === "initialize") send({id: m.id, result: {ok: true}});
+      if (m.id === "hub-cold-1" && m.result?.uid === 0) {
+        send({method: "galiais/coldReverseVerified", params: {uid: 0}});
+      }
+    });
+  `);
+  const coldEnv = {HOME: coldHome, PATH: process.env.PATH, GALIAIS_MUX_DIR: coldHome, GALIAIS_MUX_TEST_SCRIPT: coldBackend};
+  const coldDaemon = spawn(process.execPath, [mux, "--daemon", "test"], {env: coldEnv, stdio: "ignore"});
+  try {
+    await waitFor(() => fs.existsSync(coldSock));
+    await sleep(120);
+    const c = await connectMux(coldSock);
+    c.send({id: 1, method: "initialize", params: {galiaisReplay: 1, galiaisKeepAlive: true}});
+    await c.waitForMsg(m => m.id === 1 && m.result?.ok === true, "cold init");
+    const rev = await c.waitForMsg(m => m.id === "hub-cold-1" && m.method === "mobileUse/execute", "cold reverse rpc replay");
+    assert.equal(rev.params.action, "host");
+    c.send({id: rev.id, result: {ok: true, uid: 0}});
+    const ack = await c.waitForMsg(m => m.method === "galiais/coldReverseVerified", "cold reverse response roundtrip");
+    assert.equal(ack.params.uid, 0);
+    c.close();
+  } finally {
+    try { coldDaemon.kill("SIGKILL"); } catch {}
+    fs.rmSync(coldHome, {force: true, recursive: true});
+  }
 }
 
 async function main() {
