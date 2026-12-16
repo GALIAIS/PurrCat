@@ -1414,7 +1414,7 @@ description: PurrCat Host 插件开发与升级指南。适用于创建、修改
 
 const BUILTIN_NATIVE_CTL_SKILL = `---
 name: galiais-native-ctl
-description: PurrCat 原生控制命令。支持 Android Root 与 Shizuku 命令、手机与电脑操控、跨 Agent 委派、构建 APK、管理插件与工具链。
+description: PurrCat 原生控制命令。支持 Android Root 与 Shizuku 命令、手机与电脑操控、跨 Agent 委派、构建 APK、管理插件与工具链，以及多会话浏览器操作。
 ---
 
 # PurrCat 宿主控制命令
@@ -1476,6 +1476,16 @@ description: PurrCat 原生控制命令。支持 Android Root 与 Shizuku 命令
 - 工具链/编译：\`galiais toolchain list\` / \`galiais deps scan --cwd .\` / \`galiais compile --json '{"cwd":"."}'\`
 - 安全文件工具：\`galiais file read <path>\` / \`galiais file search --json '...'\`
 - 通用动作直调：\`galiais call <action> --json '{...}'\`
+
+## 5. 浏览器使用（Browser Use · 多会话）
+- 状态与打开：\`galiais browser status\` / \`galiais browser open --json '{"url":"https://example.com"}'\`
+- 感知与操作：\`galiais browser snapshot\` / \`galiais browser read --json '{"maxChars":8000}'\` / \`galiais browser click --json '{"ref":"e1"}'\` / \`galiais browser type --json '{"ref":"e2","text":"关键词","submit":true}'\`
+- 等待与导航：\`galiais browser wait --json '{"text":"结果","timeoutMs":10000}'\` / \`galiais browser back\` / \`galiais browser forward\` / \`galiais browser reload\`
+- 标签页、对话框与截图：\`galiais browser tabs --json '{"action":"new","url":"..."}'\` / \`galiais browser dialog --json '{"accept":true}'\` / \`galiais browser screenshot\`（自动落盘 \`imagePath\`，用 \`read_file\` 查看，不塞大 Base64）
+- 日志与人工接管：\`galiais browser logs\` / \`galiais browser ask-user --json '{"reason":"需要登录或验证码"}'\`（最多等待约 5 分钟，超时后 Agent 可继续其他工作）
+- 清理：\`galiais browser close\` / \`galiais browser clear-data\`
+- 会话规则：默认**不要传 \`sessionId\`**，客户端自动透传环境变量 \`GALIAIS_SESSION_ID\`，与用户在该会话页看到的浏览器面板是同一个会话，用户可随时接管、收起后重新打开。
+- 仅当用户明确要求并行独立浏览时才传语义化 \`sessionId\`（如 \`research\`）；禁止使用 \`main\`/\`default\`/\`test\` 这类通用名，否则会额外开出一套用户点不到的会话。页面正文仅通过 snapshot/read 返回，禁止写入日志。
 `;
 
 async function ensureBuiltinPluginSdkSkill() {

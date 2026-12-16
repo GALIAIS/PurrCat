@@ -94,6 +94,14 @@
         "ToolImagePreviewTest"
       ]
     },
+    "浏览器使用": {
+      "paths": [
+        "engine/browser/*", "ui/BrowserSheet.kt", "ui/SettingsBrowserScreen.kt",
+        "tools/test-browser-ctl.mjs"
+      ],
+      "jvm": ["BrowserUsePolicyTest", "BrowserScreenshotFrameTest"],
+      "device": ["ChatAcceptanceTest"]
+    },
     "内容渲染": {
       "paths": [
         "ui/*Markdown*", "ui/*Native*", "ui/*Image*", "ui/*Artifact*", "ui/*Diff*", "ui/*Inline*", "ui/*Code*",

@@ -94,6 +94,9 @@ private val settingsSearchCatalog = listOf(
     SettingsSearchEntry("settings/mobileuse", "手机操控", "协作与环境", listOf(
         "mobile", "phone", "Android", "Root", "Shizuku", "无障碍", "accessibility", "手机操控", "权限", "自动化", "急停",
     )),
+    SettingsSearchEntry("settings/browser", "浏览器使用", "协作与环境", listOf(
+        "浏览器", "browser", "WebView", "网页", "截图", "自动打开", "后台",
+    )),
     SettingsSearchEntry("settings/computeruse", "电脑操控", "协作与环境", listOf(
         "computer", "desktop", "PC", "USB", "局域网", "SSH", "公网", "中继", "配对", "远程控制", "权限", "急停",
     )),
@@ -248,6 +251,26 @@ fun SettingsScreen(app: GaliaisApplication, modifier: Modifier, onNavigate: (Str
         }
     }
 
+    val bu = settings.browserUse
+    val browserSummary = remember(bu) {
+        if (!bu.enabled) {
+            "已关闭 · WebView 网页浏览与截图"
+        } else {
+            buildString {
+                append(if (bu.openMode == "background") "后台静默" else "自动打开面板")
+                append(" · 截图")
+                append(
+                    when (bu.screenshotMode) {
+                        "background" -> "后台"
+                        "off" -> "关闭"
+                        else -> "可见"
+                    },
+                )
+                append(" · ${bu.maxSessions} 会话 × ${bu.maxTabsPerSession} 标签")
+            }
+        }
+    }
+
     val defaultPc = remember(pcHosts) { pcHosts.firstOrNull { it.isDefault } ?: pcHosts.firstOrNull() }
     val pcSummary = remember(pcEmergencyStop, pcHosts, defaultPc) {
         when {
@@ -389,6 +412,7 @@ fun SettingsScreen(app: GaliaisApplication, modifier: Modifier, onNavigate: (Str
                                 "tab/ssh" -> sshSummary
                                 "settings/workspace" -> workspaceSummary
                                 "settings/mobileuse" -> mobileSummary
+                                "settings/browser" -> browserSummary
                                 "settings/computeruse" -> pcSummary
                                 "settings/selfbuild" -> selfBuildSummary
                                 "settings/mobile-server" -> mobileServerSummary
@@ -412,6 +436,7 @@ fun SettingsScreen(app: GaliaisApplication, modifier: Modifier, onNavigate: (Str
                                 "tab/ssh" -> GaliaisIcons.Terminal
                                 "settings/workspace" -> GaliaisIcons.Layers
                                 "settings/mobileuse" -> GaliaisIcons.Smartphone
+                                "settings/browser" -> GaliaisIcons.Globe
                                 "settings/computeruse" -> GaliaisIcons.Monitor
                                 "settings/mobile-server" -> GaliaisIcons.Globe
                                 "settings/debug" -> GaliaisIcons.Wrench
@@ -426,6 +451,7 @@ fun SettingsScreen(app: GaliaisApplication, modifier: Modifier, onNavigate: (Str
                                 "settings/providers", "tab/ssh" -> G.codex to G.codexTint
                                 "settings/usage" -> G.success to G.successTint
                                 "settings/mobileuse" -> if (mobileStatus.emergencyStopped) G.danger to G.dangerTint else if (mu.enabled) G.accent to G.accentContainer else G.inkMuted to G.surfaceSubtle
+                                "settings/browser" -> if (bu.enabled) G.accent to G.accentContainer else G.inkMuted to G.surfaceSubtle
                                 "settings/computeruse" -> if (pcEmergencyStop) G.danger to G.dangerTint else if (pcHosts.isNotEmpty()) G.accent to G.accentContainer else G.inkMuted to G.surfaceSubtle
                                 "settings/selfbuild" -> if (sb.enabled) G.accent to G.accentContainer else G.inkMuted to G.surfaceSubtle
                                 "settings/mobile-server" -> if (mobileServerSnap.mcpRunning || mobileServerSnap.webRunning) G.success to G.successTint else G.accent to G.accentContainer
@@ -673,6 +699,16 @@ fun SettingsScreen(app: GaliaisApplication, modifier: Modifier, onNavigate: (Str
                         iconTint = if (mobileStatus.emergencyStopped) G.danger else if (mu.enabled) G.accent else G.inkMuted,
                         iconBg = if (mobileStatus.emergencyStopped) G.dangerTint else if (mu.enabled) G.accentContainer else G.surfaceSubtle,
                         onClick = { onNavigate("settings/mobileuse") },
+                    )
+                    Hairline(Modifier.padding(start = 66.dp))
+                    SettingsNavRow(
+                        icon = GaliaisIcons.Globe,
+                        title = "浏览器使用",
+                        subtitle = browserSummary,
+                        badge = if (bu.enabled) "已开" else null,
+                        iconTint = if (bu.enabled) G.accent else G.inkMuted,
+                        iconBg = if (bu.enabled) G.accentContainer else G.surfaceSubtle,
+                        onClick = { onNavigate("settings/browser") },
                     )
                     Hairline(Modifier.padding(start = 66.dp))
                     SettingsNavRow(

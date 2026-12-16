@@ -50,6 +50,7 @@ NODE = {
     "tools/test-provider-model-catalog.mjs": "PROVIDER_MODEL_CATALOG_TESTS_PASSED",
     "tools/test-unified-gateway-models.mjs": "UNIFIED_GATEWAY_MODELS_TESTS_PASSED",
     "tools/test-resource-projection.mjs": "resource-projection: ok",
+    "tools/test-browser-ctl.mjs": "BROWSER_RUNTIME_TESTS_PASSED",
 }
 SELF_TESTS = {"tools/test-agent-config.mjs", "tools/test-super-agent-maintenance.mjs", "tools/test-super-agent-worktrees.mjs",
               "tools/test-claude-turn-lifecycle.mjs", "tools/test-provider-parameters.mjs",

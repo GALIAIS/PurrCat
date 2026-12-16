@@ -1070,16 +1070,16 @@ export const PLUGIN_MCP_TOOLS = [
   },
   {
     name: "galiais_host_health",
-    description: "检查 PurrCat 统一宿主控制总线状态、当前活跃插件数量、正在执行的委派任务数与当前工具通道模式。",
+    description: "检查 PurrCat 统一宿主控制总线状态、当前活跃插件数量、正在执行的委派任务数与当前工具通道模式；浏览器动作（browserStatus/browserScreenshot 等）通过 galiais_ctl 调用。",
     inputSchema: {type: "object", properties: {}, additionalProperties: false},
   },
   {
     name: "galiais_ctl",
-    description: "调用 PurrCat 宿主操作，如 list、sessionList、sessionRead、selfBuild、mobileScreenshot、pcHosts、toolchains、compile 或 delegateStart。用 mobileStatus 查看 hostShell，再用 mobileHost 执行 Android 系统命令。Root 与 Shizuku 权限独立于 Linux。",
+    description: "调用 PurrCat 宿主操作，如 list、sessionList、sessionRead、selfBuild、mobileScreenshot、pcHosts、browserStatus、browserOpen、browserSnapshot、browserClick、browserScreenshot、toolchains、compile 或 delegateStart。浏览器动作支持多会话，params 可传 sessionId。用 mobileStatus 查看 hostShell，再用 mobileHost 执行 Android 系统命令。Root 与 Shizuku 权限独立于 Linux。",
     inputSchema: {
       type: "object",
       properties: {
-        action: {type: "string", description: "宿主控制总线动作名，例如 list、sessionList、sessionRead、selfBuild、mobileStatus、mobileHost、pcHosts、toolchains、compile、hostHealth"},
+        action: {type: "string", description: "宿主控制总线动作名，例如 list、sessionList、sessionRead、selfBuild、mobileStatus、mobileHost、pcHosts、browserStatus、browserOpen、browserSnapshot、browserClick、browserScreenshot、toolchains、compile、hostHealth"},
         params: {type: "object", description: "操作参数对象"},
         inlineImage: {type: "boolean", description: "默认内嵌 Base64 截图。传 false 仅返回文件路径 imagePath"},
       },

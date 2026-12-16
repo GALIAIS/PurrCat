@@ -33,6 +33,7 @@ const USAGE = `PurrCat 宿主控制命令
       ${MOBILE_HOST_USAGE}
       Root 驱动可直接运行 Android Root 命令。Shizuku 使用授权 UID，Linux 权限独立。
   galiais pc <hosts|screenshot|ui-tree|window|mouse|keyboard|shell|process|system|files|clipboard|browser|wake> [--json '{...}']
+  galiais browser <status|open|snapshot|read|click|type|scroll|wait|back|forward|reload|tabs|dialog|screenshot|logs|ask-user|close|clear-data> [--json '{...}']
   galiais toolchain|deps|compile [--json '{...}']
   galiais file <read|edit|create|search|revert> [--json '{...}']
   galiais job <start|wait|status|list> [<action>] [--job <jobId>] [--json '{...}'] [--timeout <秒，0=无上限>]
@@ -159,6 +160,27 @@ const FILE_SUB_MAP = Object.freeze({
   create: "fileCreate",
   search: "fileSearch",
   revert: "fileRevert",
+});
+
+const BROWSER_SUB_MAP = Object.freeze({
+  status: "browserStatus",
+  open: "browserOpen",
+  snapshot: "browserSnapshot",
+  read: "browserRead",
+  click: "browserClick",
+  type: "browserType",
+  scroll: "browserScroll",
+  wait: "browserWait",
+  back: "browserBack",
+  forward: "browserForward",
+  reload: "browserReload",
+  tabs: "browserTabs",
+  dialog: "browserDialog",
+  screenshot: "browserScreenshot",
+  logs: "browserLogs",
+  "ask-user": "browserAskUser",
+  close: "browserClose",
+  "clear-data": "browserClearData",
 });
 
 function emitOutput(reply, rawMode, action) {
@@ -412,6 +434,15 @@ export async function runGaliaisCli(argv = process.argv.slice(2), env = process.
     const sub = String(positional[1] || "hosts").trim().toLowerCase();
     const action = Object.hasOwn(PC_SUB_MAP, sub) ? PC_SUB_MAP[sub] : null;
     if (!action) throw new Error(`未知 pc 子命令：${sub}`);
+    const payload = await parseJsonPayload(flags);
+    const reply = await callHostControl(action, payload, callOpts);
+    return emitOutput(reply, rawMode, action);
+  }
+
+  if (group === "browser") {
+    const sub = String(positional[1] || "status").trim().toLowerCase();
+    const action = Object.hasOwn(BROWSER_SUB_MAP, sub) ? BROWSER_SUB_MAP[sub] : null;
+    if (!action) throw new Error(`未知 browser 子命令：${sub}（支持 status | open | snapshot | read | click | type | scroll | wait | back | forward | reload | tabs | dialog | screenshot | logs | ask-user | close | clear-data）`);
     const payload = await parseJsonPayload(flags);
     const reply = await callHostControl(action, payload, callOpts);
     return emitOutput(reply, rawMode, action);
