@@ -593,9 +593,81 @@ export class AcpDriver {
     this.authMethods = [];
     this.terminals = new Map();
     this.termSeq = 0;
+    this.advertisedModelsBySession = new Map();
+    this.advertisedConfigOptionsBySession = new Map();
     this.closed = false;
     this.stderrTail = "";
     this.lastActivity = Date.now();
+  }
+
+  _normalizeAdvertisedValues(list, keys) {
+    if (!Array.isArray(list)) return null;
+    const set = new Set();
+    const visit = items => {
+      for (const item of items) {
+        if (typeof item === "string") {
+          const clean = item.trim();
+          if (clean) set.add(clean);
+        } else if (item && typeof item === "object") {
+          if (Array.isArray(item.options)) {
+            visit(item.options);
+            continue;
+          }
+          for (const k of keys) {
+            if (typeof item[k] === "string" && item[k].trim()) {
+              set.add(item[k].trim());
+              break;
+            }
+          }
+        }
+      }
+    };
+    visit(list);
+    return set;
+  }
+
+  setAdvertisedOptions(sessionId, {models = undefined, configOptions = undefined} = {}) {
+    const sid = String(sessionId || "");
+    if (!sid) return;
+    if (models !== undefined) {
+      const normalized = this._normalizeAdvertisedValues(
+        Array.isArray(models) ? models : models?.availableModels,
+        ["modelId", "id", "value"],
+      );
+      if (normalized) this.advertisedModelsBySession.set(sid, normalized);
+    }
+    if (configOptions !== undefined) {
+      let byId = this.advertisedConfigOptionsBySession.get(sid);
+      if (!byId) {
+        byId = new Map();
+        this.advertisedConfigOptionsBySession.set(sid, byId);
+      }
+      if (Array.isArray(configOptions)) {
+        for (const opt of configOptions) {
+          if (!opt || typeof opt !== "object") continue;
+          const cid = String(opt.id || opt.configId || "").trim();
+          if (!cid || !Array.isArray(opt.options)) continue;
+          const vals = this._normalizeAdvertisedValues(opt.options, ["value", "id"]);
+          if (vals) byId.set(cid, vals);
+        }
+      } else if (configOptions && typeof configOptions === "object") {
+        for (const [cid, list] of Object.entries(configOptions)) {
+          const vals = this._normalizeAdvertisedValues(Array.isArray(list) ? list : list?.options, ["value", "id"]);
+          if (vals) byId.set(String(cid), vals);
+        }
+      }
+    }
+  }
+
+  recordSessionAdvertised(sessionId, payload) {
+    if (!payload || typeof payload !== "object") return;
+    const sid = String(sessionId || payload.sessionId || "");
+    if (!sid) return;
+    const models = payload.models?.availableModels ?? payload.availableModels;
+    const configOptions = payload.configOptions;
+    if (models !== undefined || configOptions !== undefined) {
+      this.setAdvertisedOptions(sid, {models, configOptions});
+    }
   }
 
   expandHome(raw) {
@@ -1031,6 +1103,7 @@ export class AcpDriver {
     if (method === "session/update") {
       const sessionId = params.sessionId || "";
       const update = params.update || params;
+      this.recordSessionAdvertised(sessionId, update);
       this.touchPromptWatchers(sessionId, update);
       this.onEvent({agentId: this.agentId, sessionId, kind: "acp-update", update});
     } else if (method === "opencode/session/child_update") {
@@ -1072,13 +1145,6 @@ export class AcpDriver {
     return {sessions: []};
   }
 
-  async closeSession(sessionId) {
-    if (!this.child || this.closed || !sessionId) return;
-    if (this.agentCapabilities?.sessionCapabilities?.close) {
-      try { await this.request("session/close", {sessionId}, 10_000); } catch {}
-    }
-  }
-
   async newSession(cwd, mcpServers = [], additionalDirectories = [], meta = null) {
     await this.start();
     const extraDirs = Array.isArray(additionalDirectories) ? additionalDirectories.filter(Boolean) : [];
@@ -1088,7 +1154,9 @@ export class AcpDriver {
       ...(extraDirs.length && this.agentCapabilities?.sessionCapabilities?.additionalDirectories ? {additionalDirectories: extraDirs} : {}),
       ...(meta && typeof meta === "object" ? {_meta: meta} : {}),
     };
-    return await this.request("session/new", params, 60_000);
+    const res = await this.request("session/new", params, 60_000);
+    this.recordSessionAdvertised(res?.sessionId, res);
+    return res;
   }
 
   async resumeSession(sessionId, cwd, mcpServers = [], additionalDirectories = []) {
@@ -1102,7 +1170,9 @@ export class AcpDriver {
     };
     if (this.agentCapabilities?.sessionCapabilities?.resume) {
       try {
-        return await this.request("session/resume", params, 60_000);
+        const res = await this.request("session/resume", params, 60_000);
+        this.recordSessionAdvertised(res?.sessionId || sessionId, res);
+        return res;
       } catch (resumeErr) {
         // 仅当 Agent 声明支持 session/load 时才回退，避免静默吞错留下未挂载的无效会话
         if (!this.agentCapabilities?.loadSession) throw resumeErr;
@@ -1121,7 +1191,9 @@ export class AcpDriver {
         mcpServers,
         ...(extraDirs.length && this.agentCapabilities?.sessionCapabilities?.additionalDirectories ? {additionalDirectories: extraDirs} : {}),
       };
-      return await this.request("session/load", params, 60_000);
+      const res = await this.request("session/load", params, 60_000);
+      this.recordSessionAdvertised(res?.sessionId || sessionId, res);
+      return res;
     }
     return null;
   }
@@ -1136,7 +1208,9 @@ export class AcpDriver {
       mcpServers,
       ...(extraDirs.length && this.agentCapabilities?.sessionCapabilities?.additionalDirectories ? {additionalDirectories: extraDirs} : {}),
     };
-    return await this.request("session/fork", params, 60_000);
+    const res = await this.request("session/fork", params, 60_000);
+    this.recordSessionAdvertised(res?.sessionId || sessionId, res);
+    return res;
   }
 
   async prompt(sessionId, promptBlocks, options = {}) {
@@ -1242,12 +1316,56 @@ export class AcpDriver {
     return await this.request("session/set_mode", {sessionId, modeId}, 30_000);
   }
 
-  async setModel(sessionId, modelId) {
+  async setModel(sessionId, modelId, options = {}) {
+    if (options?.validateAdvertised) {
+      const explicit = options.advertisedModels !== undefined
+        ? this._normalizeAdvertisedValues(
+          Array.isArray(options.advertisedModels) ? options.advertisedModels : options.advertisedModels?.availableModels,
+          ["modelId", "id", "value"],
+        )
+        : this.advertisedModelsBySession.get(String(sessionId || ""));
+      if (explicit && !explicit.has(String(modelId ?? ""))) {
+        const preview = [...explicit].slice(0, 12).join(", ") || "none";
+        const err = new Error(`Model "${modelId}" is not in advertised models for ${this.agentId} (allowed: ${preview})`);
+        err.code = "MODEL_NOT_ADVERTISED";
+        throw err;
+      }
+    }
     await this.start();
     return await this.request("session/set_model", {sessionId, modelId}, 30_000);
   }
 
-  async setConfigOption(sessionId, configId, value) {
+  async setConfigOption(sessionId, configId, value, options = {}) {
+    if (options?.validateAdvertised) {
+      const cid = String(configId || "");
+      let allowed = null;
+      if (options.advertisedOptions !== undefined) {
+        if (Array.isArray(options.advertisedOptions)) {
+          const matchedEntry = options.advertisedOptions.find(
+            item => item && typeof item === "object" && (item.id === cid || item.configId === cid) && Array.isArray(item.options),
+          );
+          allowed = this._normalizeAdvertisedValues(matchedEntry ? matchedEntry.options : options.advertisedOptions, ["value", "id"]);
+        } else if (options.advertisedOptions && typeof options.advertisedOptions === "object") {
+          const entry = Object.hasOwn(options.advertisedOptions, cid) ? options.advertisedOptions[cid] : options.advertisedOptions.options;
+          if (entry !== undefined) {
+            allowed = this._normalizeAdvertisedValues(Array.isArray(entry) ? entry : entry?.options, ["value", "id"]);
+          }
+        }
+      } else {
+        allowed = this.advertisedConfigOptionsBySession.get(String(sessionId || ""))?.get(cid) || null;
+      }
+      if (allowed && !allowed.has(String(value ?? ""))) {
+        const preview = [...allowed].slice(0, 12).join(", ") || "none";
+        const isModelOpt = cid === "model";
+        const err = new Error(
+          isModelOpt
+            ? `Model "${value}" is not in advertised models for config "${cid}" on ${this.agentId} (allowed: ${preview})`
+            : `Config option "${cid}" value "${value}" is not in advertised options for ${this.agentId} (allowed: ${preview})`,
+        );
+        err.code = isModelOpt ? "MODEL_NOT_ADVERTISED" : "CONFIG_OPTION_NOT_ADVERTISED";
+        throw err;
+      }
+    }
     await this.start();
     return await this.request("session/set_config_option", {sessionId, configId, value}, 30_000);
   }
@@ -1259,26 +1377,53 @@ export class AcpDriver {
     return await this.request("_session/steering", params, 30_000);
   }
 
+  /** Fire-and-forget mid-turn steering notification (`_session/steer`, e.g. Kiro/KAS/Goose). */
+  sendSteerNotification(sessionId, promptBlocks) {
+    const prompt = typeof promptBlocks === "string"
+      ? [{type: "text", text: promptBlocks}]
+      : promptBlocks;
+    this.notify("_session/steer", {sessionId, prompt});
+  }
+
+  /** Retract a previously queued mid-turn steering notification (`_session/steer/clear`). */
+  retractSteer(sessionId) {
+    if (!this.child || this.closed) return false;
+    this.notify("_session/steer/clear", {sessionId});
+    return true;
+  }
+
   /** OMP v19.4+ follow-up queue via `_session/steering`. */
   async followUpSession(sessionId, promptBlocks) {
     return await this.steerSession(sessionId, promptBlocks, {steering: {queue: "followUp"}});
   }
 
-  /** Native session close supported by OpenCode v2.5+ and OMP v19.4+ (`session/close`). */
+  /** Native session close supported by OpenCode v2.5+ and OMP v19.4+ (`session/close`). Never spawns a closed/idle driver. */
   async closeSession(sessionId) {
-    await this.start();
+    const sid = String(sessionId || "");
+    if (sid) {
+      this.advertisedModelsBySession.delete(sid);
+      this.advertisedConfigOptionsBySession.delete(sid);
+    }
+    if (!this.child || this.closed || !sid) return {ok: false, closed: true};
     if (!this.agentCapabilities?.sessionCapabilities?.close) return {ok: false, unsupported: true};
-    return await this.request("session/close", {sessionId}, 15_000);
+    return await this.request("session/close", {sessionId: sid}, 15_000);
   }
 
   /** Native session deletion supported by OpenCode v2.5+ (`session/delete`). */
   async deleteSession(sessionId) {
     await this.start();
+    const sid = String(sessionId || "");
+    if (sid) {
+      this.advertisedModelsBySession.delete(sid);
+      this.advertisedConfigOptionsBySession.delete(sid);
+    }
     return await this.request("session/delete", {sessionId}, 30_000);
   }
 
   close() {
     this.closed = true;
+    this.advertisedModelsBySession.clear();
+    this.advertisedConfigOptionsBySession.clear();
     for (const term of this.terminals.values()) {
       this.terminateTerminal(term);
     }

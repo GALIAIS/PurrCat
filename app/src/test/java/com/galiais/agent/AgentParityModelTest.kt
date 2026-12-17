@@ -174,4 +174,42 @@ class AgentParityModelTest {
         assertEquals(1, st.backgroundTasks.size)
         assertEquals("rev-1", st.guardianDenied?.reviewId)
     }
+
+    @Test
+    fun capabilitiesExposeSteerProtocolCompactsInlineAndEffortFromAdvertised() {
+        assertEquals("steering-request", BuiltInAgents.CODEX.capabilities.steerProtocol)
+        assertTrue(BuiltInAgents.CODEX.capabilities.compactsInline)
+        assertFalse(BuiltInAgents.CODEX.capabilities.effortFromAdvertised)
+
+        assertEquals("steering-request", BuiltInAgents.CLAUDE.capabilities.steerProtocol)
+        assertTrue(BuiltInAgents.CLAUDE.capabilities.compactsInline)
+        assertFalse(BuiltInAgents.CLAUDE.capabilities.effortFromAdvertised)
+
+        assertEquals("pi-rpc", BuiltInAgents.PI.capabilities.steerProtocol)
+        assertTrue(BuiltInAgents.PI.capabilities.compactsInline)
+        assertTrue(BuiltInAgents.PI.capabilities.effortFromAdvertised)
+
+        assertEquals("steering-request", BuiltInAgents.ANTIGRAVITY.capabilities.steerProtocol)
+        assertFalse(BuiltInAgents.ANTIGRAVITY.capabilities.compactsInline)
+        assertTrue(BuiltInAgents.ANTIGRAVITY.capabilities.effortFromAdvertised)
+
+        assertEquals("concurrent-prompt", BuiltInAgents.OPENCODE2.capabilities.steerProtocol)
+        assertFalse(BuiltInAgents.OPENCODE2.capabilities.compactsInline)
+        assertTrue(BuiltInAgents.OPENCODE2.capabilities.effortFromAdvertised)
+
+        assertEquals("steering-request", BuiltInAgents.OMP.capabilities.steerProtocol)
+        assertFalse(BuiltInAgents.OMP.capabilities.compactsInline)
+        assertTrue(BuiltInAgents.OMP.capabilities.effortFromAdvertised)
+
+        // Default / unknown fail-closed semantics & JSON round-trip
+        val defaults = AgentCapabilities()
+        assertEquals("interrupt-continue", defaults.steerProtocol)
+        assertFalse(defaults.compactsInline)
+        assertFalse(defaults.effortFromAdvertised)
+
+        val roundTrip = AgentCapabilities.fromJson(BuiltInAgents.PI.capabilities.toJson())
+        assertEquals("pi-rpc", roundTrip.steerProtocol)
+        assertTrue(roundTrip.compactsInline)
+        assertTrue(roundTrip.effortFromAdvertised)
+    }
 }

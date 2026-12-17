@@ -170,6 +170,10 @@ const CHANNELS = {
     cmd: "/opt/galiais-codex/usr/lib/chatgpt/resources/node",
     args: ["/opt/galiais-codex/android/agent-hub.mjs"],
   },
+  "mcp-pool": {
+    cmd: "/opt/galiais-codex/usr/lib/chatgpt/resources/node",
+    args: ["/opt/galiais-codex/android/mcp-pool-gateway.mjs"],
+  },
   ...(process.env.GALIAIS_MUX_TEST_SCRIPT ? {
     "test": {cmd: process.execPath, args: [process.env.GALIAIS_MUX_TEST_SCRIPT]},
   } : {}),

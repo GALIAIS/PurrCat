@@ -43,6 +43,9 @@ data class AgentCapabilities(
     val skills: Boolean = false,
     val delegation: Boolean = false,
     val customProvider: Boolean = false,
+    val steerProtocol: String = "interrupt-continue",
+    val compactsInline: Boolean = false,
+    val effortFromAdvertised: Boolean = false,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("streaming", streaming)
@@ -63,6 +66,9 @@ data class AgentCapabilities(
         .put("skills", skills)
         .put("delegation", delegation)
         .put("customProvider", customProvider)
+        .put("steerProtocol", steerProtocol)
+        .put("compactsInline", compactsInline)
+        .put("effortFromAdvertised", effortFromAdvertised)
 
     companion object {
         val CODEX = AgentCapabilities(
@@ -70,18 +76,21 @@ data class AgentCapabilities(
             images = true, modes = true, models = true, effort = true, steer = true,
             revert = true, fork = true, archive = true, slashCommands = true, mcp = true,
             skills = true, delegation = true, customProvider = true,
+            steerProtocol = "steering-request", compactsInline = true, effortFromAdvertised = false,
         )
         val CLAUDE = AgentCapabilities(
             streaming = true, approval = true, reasoning = true, plan = true, diff = true,
             images = true, modes = true, models = true, effort = true, steer = true,
             revert = true, fork = true, archive = true, slashCommands = true, mcp = true,
             skills = true, delegation = true, customProvider = true,
+            steerProtocol = "steering-request", compactsInline = true, effortFromAdvertised = false,
         )
         val PI = AgentCapabilities(
             streaming = true, approval = true, reasoning = true, plan = true, diff = true,
             images = true, modes = true, models = true, effort = true, steer = true,
             revert = true, fork = true, archive = true, slashCommands = true, mcp = true,
             skills = true, delegation = true, customProvider = true,
+            steerProtocol = "pi-rpc", compactsInline = true, effortFromAdvertised = true,
         )
         val ACP_DEFAULT = AgentCapabilities(
             streaming = true, approval = true, reasoning = true, plan = true, diff = true,
@@ -114,6 +123,9 @@ data class AgentCapabilities(
                 skills = obj.optBoolean("skills", fallback.skills),
                 delegation = obj.optBoolean("delegation", fallback.delegation),
                 customProvider = obj.optBoolean("customProvider", fallback.customProvider),
+                steerProtocol = obj.str("steerProtocol") ?: fallback.steerProtocol,
+                compactsInline = obj.optBoolean("compactsInline", fallback.compactsInline),
+                effortFromAdvertised = obj.optBoolean("effortFromAdvertised", fallback.effortFromAdvertised),
             )
         }
     }
@@ -465,6 +477,7 @@ object BuiltInAgents {
             images = true, modes = true, models = true, effort = true, steer = true,
             revert = true, fork = true, archive = true, slashCommands = true,
             mcp = true, skills = true, delegation = true, customProvider = true,
+            steerProtocol = "steering-request", compactsInline = false, effortFromAdvertised = true,
         ),
     )
 
@@ -523,6 +536,7 @@ object BuiltInAgents {
             images = true, modes = true, models = true, effort = true, steer = true,
             revert = true, fork = true, archive = true, slashCommands = true,
             mcp = true, skills = true, delegation = true, customProvider = true,
+            steerProtocol = "concurrent-prompt", compactsInline = false, effortFromAdvertised = true,
         ),
     )
 
@@ -554,6 +568,7 @@ object BuiltInAgents {
             images = true, modes = true, models = true, effort = true, steer = true,
             revert = true, fork = true, archive = true, slashCommands = true,
             mcp = true, skills = true, delegation = true, customProvider = true,
+            steerProtocol = "steering-request", compactsInline = false, effortFromAdvertised = true,
         ),
     )
 

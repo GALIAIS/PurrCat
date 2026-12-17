@@ -1,8 +1,16 @@
 package com.galiais.agent.engine
 
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
+
+internal data class ExecutionRegistrySnapshot(
+    val activeCount: Int,
+    val owners: List<String>,
+    val effectiveCap: Int?,
+    val reason: String?,
+)
 
 /** One admission point for delegation, planning, work, reviews and scheduled checks. */
 internal class ExecutionRegistry {
@@ -11,8 +19,30 @@ internal class ExecutionRegistry {
     val busy = occupied.asStateFlow()
     private val releasedFlow = MutableStateFlow(0L)
     val released = releasedFlow.asStateFlow()
+    private val effectiveCapFlow = MutableStateFlow<Int?>(null)
+    val effectiveCap: StateFlow<Int?> = effectiveCapFlow.asStateFlow()
+    @Volatile private var effectiveCapReason: String? = null
 
-    @Synchronized fun available(max: Int) = (max.coerceIn(1, 3) - owners.size).coerceAtLeast(0)
+    @Synchronized fun setEffectiveCap(cap: Int?, reason: String? = null) {
+        val normalized = cap?.coerceIn(1, 3)
+        effectiveCapFlow.value = normalized
+        effectiveCapReason = if (normalized == null) null else reason?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    @Synchronized fun available(max: Int): Int {
+        val userMax = max.coerceIn(1, 3)
+        val limit = minOf(userMax, effectiveCapFlow.value ?: userMax)
+        return (limit - owners.size).coerceAtLeast(0)
+    }
+
+    @Synchronized fun activeCount(): Int = owners.size
+
+    @Synchronized fun snapshot(): ExecutionRegistrySnapshot = ExecutionRegistrySnapshot(
+        activeCount = owners.size,
+        owners = owners.keys.toList(),
+        effectiveCap = effectiveCapFlow.value,
+        reason = effectiveCapReason,
+    )
 
     @Synchronized fun acquire(owner: String, max: Int, write: String? = null): Boolean {
         if (owner in owners || available(max) == 0) return false
