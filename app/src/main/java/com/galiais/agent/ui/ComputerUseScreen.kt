@@ -62,6 +62,7 @@ import com.galiais.agent.engine.PcHostDraft
 import com.galiais.agent.engine.PcHostInfo
 import com.galiais.agent.engine.PcUsbDetectedHost
 import com.galiais.agent.engine.PcWindowItem
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -146,7 +147,7 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                         try {
                             app.computerUse.captureScreenshot(activeHost.id, maxWidth = mw, quality = q, monitor = selectedMonitor)
                             remoteError = null
-                        } catch (cancel: kotlinx.coroutines.CancellationException) {
+                        } catch (cancel: CancellationException) {
                             throw cancel
                         } catch (e: Exception) {
                             remoteError = e.message
@@ -167,6 +168,8 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
             remoteError = null
             try {
                 app.computerUse.captureScreenshot(hostId, maxWidth = 1080, quality = 72, monitor = mon)
+            } catch (c: CancellationException) {
+                throw c
             } catch (e: Exception) {
                 remoteError = e.message ?: "截屏失败"
             } finally {
@@ -180,6 +183,7 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
         lanScanning = true
         scope.launch {
             try { app.computerUse.discoverLanHosts() }
+            catch (c: CancellationException) { throw c }
             catch (e: Exception) { app.conversations.notify("局域网扫描失败：${e.message}") }
             finally { lanScanning = false }
         }
@@ -201,6 +205,8 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                         app.conversations.notify("发现 USB 电脑：${first.displayName}，可点击卡片配对")
                     }
                 }
+            } catch (c: CancellationException) {
+                throw c
             } catch (e: Exception) {
                 app.conversations.notify("USB 探测失败：${e.message}")
             } finally {
@@ -329,6 +335,8 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                                     try {
                                         val res = app.computerUse.quickPairUsbHost(port = u.port, pairId = u.pairId, name = u.name)
                                         selectedHostId = res.hostId
+                                    } catch (c: CancellationException) {
+                                        throw c
                                     } catch (e: Exception) {
                                         app.conversations.notify("USB 自动配对失败：${e.message}")
                                     } finally {
@@ -579,6 +587,8 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                                                             app.computerUse.mouseDragNormalized(activeHost.id, start.first, start.second, nx, ny)
                                                             delay(350L)
                                                             refreshFrameOnce(activeHost.id)
+                                                        } catch (c: CancellationException) {
+                                                            throw c
                                                         } catch (e: Exception) {
                                                             remoteError = e.message
                                                         }
@@ -592,6 +602,8 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                                                     app.computerUse.mouseNormalized(activeHost.id, tapMode, nx, ny)
                                                     delay(350L)
                                                     refreshFrameOnce(activeHost.id)
+                                                } catch (c: CancellationException) {
+                                                    throw c
                                                 } catch (e: Exception) {
                                                     remoteError = e.message
                                                 }
@@ -731,6 +743,7 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                                     windowsLoading = true
                                     scope.launch {
                                         try { remoteWindows = app.computerUse.listWindows(activeHost.id) }
+                                        catch (c: CancellationException) { throw c }
                                         catch (e: Exception) { app.conversations.notify("获取窗口失败：${e.message}") }
                                         finally { windowsLoading = false }
                                     }
@@ -841,9 +854,14 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                                 val res = app.computerUse.verifyAudit()
                                 app.conversations.notify(when {
                                     res == null -> "未获取到审计校验结果"
-                                    res.verified -> "审计链完整（${res.valid}/${res.total}）"
-                                    else -> "检测到 ${res.tampered} 处异常"
+                                    res.verified -> "审计链完整 · ${res.valid}/${res.total}"
+                                    res.tampered + res.chainBreaks + res.hmacMismatches == 0 ->
+                                        if (res.firstErrorReason.isNotBlank()) "审计异常：${res.firstErrorReason}"
+                                        else "检测到 ${res.errorCount.coerceAtLeast(1)} 处异常"
+                                    else -> "检测到 ${res.tampered.coerceAtLeast(1)} 处异常"
                                 })
+                            } catch (c: CancellationException) {
+                                throw c
                             } catch (e: Exception) {
                                 app.conversations.notify("校验失败：${e.message}")
                             } finally {
@@ -996,6 +1014,7 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                 windowsLoading = true
                 scope.launch {
                     try { remoteWindows = app.computerUse.listWindows(activeHost.id) }
+                    catch (c: CancellationException) { throw c }
                     catch (e: Exception) { app.conversations.notify("刷新窗口失败：${e.message}") }
                     finally { windowsLoading = false }
                 }

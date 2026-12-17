@@ -11,12 +11,14 @@ import com.galiais.agent.ui.BackReveal
 import com.galiais.agent.ui.TabChange
 import com.galiais.agent.ui.backDirection
 import com.galiais.agent.ui.ds.computeSlidingIndicatorBoundsPx
+import com.galiais.agent.ui.ds.planScrollableTabWidths
 import com.galiais.agent.ui.ds.slideTabIndicator
 import com.galiais.agent.ui.ds.tabRevealOffset
 import com.galiais.agent.ui.ds.tabSlotLeft
 import com.galiais.agent.ui.tabDirection
 import com.galiais.agent.ui.tabPosition
 import java.io.File
+import kotlin.math.roundToInt
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -368,5 +370,258 @@ class UiTransitionAndTabStabilityTest {
 
         val filesScreen = uiFile("FilesScreen.kt")
         assertTrue(filesScreen.contains("PageLayers(") && filesScreen.contains("rememberBackPreview("))
+    }
+
+    @Test
+    fun scrollableTabWidthPlannerEliminatesNearFitOverhangAndTrailingDeadZones() {
+        // 1. Exact ExtensionsScreen 7-tab near-fit scenario on 360dp phone (viewport=322dp):
+        // previously 12dp padding overflowed by ~33dp leaving a trailing gap + 2px sliver of "钩".
+        val extMinWidths = intArrayOf(38, 38, 40, 38, 38, 50, 38) // text + 2*7dp min side padding
+        val extPlanned = planScrollableTabWidths(
+            minWidthsPx = extMinWidths,
+            viewportWidthPx = 322,
+            gapPx = 3,
+            minSidePadPx = 7,
+            extraPreferredPerTabPx = 10,
+            minPeekTextPx = 18,
+            fillViewport = true,
+            maxFlushExpandPerTabPx = 12,
+        )
+        assertEquals(322, extPlanned.sum() + 3 * (extMinWidths.size - 1))
+        for (i in extMinWidths.indices) {
+            assertTrue("tab $i shrunk below min width", extPlanned[i] >= extMinWidths[i])
+        }
+
+        // 2. Wrap mode (fillViewport=false) keeps natural preferred width when comfortably fitting,
+        // and tightens cleanly on near-fit without spilling a lone tab.
+        val shortTabs = intArrayOf(40, 40, 40)
+        val wrapped = planScrollableTabWidths(
+            minWidthsPx = shortTabs,
+            viewportWidthPx = 320,
+            gapPx = 3,
+            minSidePadPx = 6,
+            extraPreferredPerTabPx = 8,
+            minPeekTextPx = 18,
+            fillViewport = false,
+            maxFlushExpandPerTabPx = 12,
+        )
+        assertEquals(listOf(48, 48, 48), wrapped.toList())
+        val nearFitWrapped = planScrollableTabWidths(
+            minWidthsPx = extMinWidths,
+            viewportWidthPx = 322,
+            gapPx = 3,
+            minSidePadPx = 7,
+            extraPreferredPerTabPx = 10,
+            minPeekTextPx = 18,
+            fillViewport = false,
+            maxFlushExpandPerTabPx = 12,
+        )
+        assertEquals(322, nearFitWrapped.sum() + 3 * (extMinWidths.size - 1))
+
+        // 3. Genuine overflow across 200 viewport widths (240..439dp), multiple densities (1x..3.5x),
+        // and both fillViewport = true / false across real tab strips:
+        // zero dead-zone stubs and uniform per-tab extra width so equal labels keep identical width.
+        val strips = listOf(
+            extMinWidths,
+            intArrayOf(50, 62, 62, 62, 74), // AgentControlCenterSheet
+            intArrayOf(74, 74, 74, 74, 74), // LinuxEnvDetailScreen
+            intArrayOf(62, 62, 62, 62, 62, 69, 62), // DebugToolboxScreen
+            intArrayOf(38, 62, 62, 62, 62, 62, 74, 62), // ThemeSettingsScreen
+        )
+        for (density in floatArrayOf(1.0f, 2.625f, 3.0f, 3.5f)) {
+            val gap = (3 * density).roundToInt()
+            val minSide = (7 * density).roundToInt()
+            val prefExtra = (10 * density).roundToInt()
+            val minPeek = (18 * density).roundToInt()
+            val maxFlush = (12 * density).roundToInt()
+            for (fillViewport in booleanArrayOf(true, false)) {
+                for (minsDp in strips) {
+                    val mins = IntArray(minsDp.size) { (minsDp[it] * density).roundToInt() }
+                    val totalGap = gap * (mins.size - 1)
+                    val prefSum = mins.sum() + mins.size * prefExtra + totalGap
+                    for (vpDp in 240 until 440) {
+                        val vp = (vpDp * density).roundToInt()
+                        val planned = planScrollableTabWidths(
+                            minWidthsPx = mins,
+                            viewportWidthPx = vp,
+                            gapPx = gap,
+                            minSidePadPx = minSide,
+                            extraPreferredPerTabPx = prefExtra,
+                            minPeekTextPx = minPeek,
+                            fillViewport = fillViewport,
+                            maxFlushExpandPerTabPx = maxFlush,
+                        )
+                        val total = planned.sum() + totalGap
+                        if (total <= vp) {
+                            val expectedTotal = if (fillViewport || prefSum > vp) vp else prefSum
+                            assertEquals(
+                                "All-fit strip mismatch at d=$density fill=$fillViewport vp=$vp",
+                                expectedTotal,
+                                total,
+                            )
+                        } else {
+                            val extra0 = planned[0] - mins[0]
+                            for (i in mins.indices) {
+                                assertEquals("Scrollable tabs must keep uniform extra padding", extra0, planned[i] - mins[i])
+                            }
+                            var x = 0
+                            for (i in mins.indices) {
+                                val end = x + planned[i]
+                                if (end > vp) {
+                                    if (i > 0) {
+                                        val trailing = vp - (x - gap)
+                                        val textW = (mins[i] - 2 * minSide).coerceAtLeast(0)
+                                        val sidePad = (planned[i] - textW) / 2
+                                        val visText = vp - (x + sidePad)
+                                        val reqPeek = minOf(minPeek, (textW * 0.7f).roundToInt().coerceAtLeast(1))
+                                        assertTrue(
+                                            "Dead-zone trailing stub at d=$density fill=$fillViewport vp=$vp idx=$i trailing=$trailing gap=$gap visText=$visText req=$reqPeek",
+                                            trailing <= gap || visText >= reqPeek,
+                                        )
+                                    }
+                                    break
+                                }
+                                x = end + gap
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Edge cases: empty, zero viewport, count == 1, fillTargetWidthPx, floorWidthPx, strict rem <= safeGap,
+        // single oversized tab, ultra-wide 2-tab flush expand, and wide 3-tab near-flush at 1x/3x density.
+        assertEquals(0, planScrollableTabWidths(IntArray(0), 320, 3, 7, 10, 18).size)
+        assertEquals(listOf(50, 60), planScrollableTabWidths(intArrayOf(40, 50), 0, 3, 7, 10, 18).toList())
+        assertEquals(listOf(320), planScrollableTabWidths(intArrayOf(40), 320, 3, 7, 10, 18, fillViewport = true).toList())
+        assertEquals(listOf(50), planScrollableTabWidths(intArrayOf(40), 320, 3, 7, 10, 18, fillViewport = false).toList())
+        assertEquals(
+            listOf(200),
+            planScrollableTabWidths(intArrayOf(40), 354, 3, 6, 8, 18, fillViewport = false, maxFlushExpandPerTabPx = 12, fillTargetWidthPx = 200).toList(),
+        )
+        assertEquals(listOf(410), planScrollableTabWidths(intArrayOf(400), 320, 3, 7, 10, 18, fillViewport = true).toList())
+        assertEquals(listOf(410, 110), planScrollableTabWidths(intArrayOf(400, 100), 300, 3, 7, 10, 18).toList())
+        val twoWide = planScrollableTabWidths(intArrayOf(200, 200), 220, 3, 7, 10, 18, true, 12)
+        assertEquals(220, twoWide[0])
+        val threeWide1x = planScrollableTabWidths(intArrayOf(124, 124, 124), 272, 3, 7, 10, 18, true, 12)
+        assertEquals(listOf(134, 134, 134), threeWide1x.toList())
+        val threeWide3xZeroAdd = planScrollableTabWidths(intArrayOf(372, 372, 372), 814, 9, 21, 30, 54, true, 36)
+        assertEquals(listOf(402, 402, 402), threeWide3xZeroAdd.toList())
+        val threeWide3xFlush = planScrollableTabWidths(intArrayOf(372, 372, 372), 816, 9, 21, 30, 54, true, 36)
+        assertEquals(listOf(403, 403, 403), threeWide3xFlush.toList())
+
+        // fillTargetWidthPx: widthIn(min = 200dp) inside 354dp viewport fills 200dp (not 354dp),
+        // preserves natural width in 200..354dp, and still tightens near-fit against viewportWidthPx.
+        assertEquals(
+            listOf(65, 65, 64),
+            planScrollableTabWidths(intArrayOf(40, 40, 40), 354, 3, 6, 8, 18, fillViewport = false, maxFlushExpandPerTabPx = 12, fillTargetWidthPx = 200).toList(),
+        )
+        assertEquals(
+            listOf(78, 78, 78),
+            planScrollableTabWidths(intArrayOf(70, 70, 70), 354, 3, 6, 8, 18, fillViewport = false, maxFlushExpandPerTabPx = 12, fillTargetWidthPx = 200).toList(),
+        )
+        val fillTargetNearFit = planScrollableTabWidths(
+            extMinWidths, 322, 3, 7, 10, 18, fillViewport = false, maxFlushExpandPerTabPx = 12, fillTargetWidthPx = 200,
+        )
+        assertEquals(322, fillTargetNearFit.sum() + 3 * (extMinWidths.size - 1))
+        assertEquals(
+            listOf(116, 116, 116),
+            planScrollableTabWidths(intArrayOf(40, 40, 40), 354, 3, 6, 8, 18, fillViewport = false, maxFlushExpandPerTabPx = 12, fillTargetWidthPx = 354).toList(),
+        )
+
+        // floorWidthPx = 44: SolTabs short tabs stay at 44dp (never inflate to 52dp), near-fit preserves floor,
+        // and overflow inspect() computes true centered sidePad = (w - textW) / 2 instead of overestimating visText.
+        assertEquals(
+            listOf(44, 44, 44),
+            planScrollableTabWidths(intArrayOf(26, 26, 26), 320, 4, 6, 8, 18, fillViewport = false, maxFlushExpandPerTabPx = 12, floorWidthPx = 44).toList(),
+        )
+        assertEquals(
+            listOf(44, 68),
+            planScrollableTabWidths(intArrayOf(26, 60), 320, 4, 6, 8, 18, fillViewport = false, maxFlushExpandPerTabPx = 12, floorWidthPx = 44).toList(),
+        )
+        assertEquals(
+            listOf(44, 65),
+            planScrollableTabWidths(intArrayOf(26, 60), 112, 3, 6, 8, 18, fillViewport = false, maxFlushExpandPerTabPx = 12, floorWidthPx = 44).toList(),
+        )
+        assertEquals(
+            listOf(67, 67, 67, 67, 44, 67),
+            planScrollableTabWidths(intArrayOf(60, 60, 60, 60, 26, 60), 309, 4, 6, 8, 18, fillViewport = false, maxFlushExpandPerTabPx = 12, floorWidthPx = 44).toList(),
+        )
+
+        // Strict rem <= safeGap flush guard: needed=9 across 5 items leaves rem=4 > safeGap=1,
+        // so flush-expand is rejected in favor of bestExtra=0 (maximizing visible text instead of dead zone).
+        assertEquals(
+            listOf(60, 60, 60, 60, 60, 60),
+            planScrollableTabWidths(intArrayOf(60, 60, 60, 60, 60, 60), 323, 1, 10, 2, 30, fillViewport = true, maxFlushExpandPerTabPx = 12).toList(),
+        )
+
+        // 5. All scrollable / variable tab bars share concentric clipping, edge fade, width planning,
+        // accessibility grouping, and explicit pure-intrinsic MeasurePolicy.
+        val components = uiFile("Components.kt")
+        val segStart = components.indexOf("fun <T> SegmentedPillBar(")
+        val segKDoc = components.substring((segStart - 400).coerceAtLeast(0), segStart)
+        assertFalse("SegmentedPillBar KDoc must not mention stale solAnimatedSurface", segKDoc.contains("solAnimatedSurface"))
+        val segWrap = components.substringAfter("fun <T> SegmentedPillBar(").substringBefore("fun <T> GaliaisScrollableTabBar(")
+        assertTrue(segWrap.contains("constraints.minWidth > naturalSum"))
+        assertTrue(segWrap.contains("naturalSum > constraints.maxWidth"))
+        assertTrue(segWrap.contains(".clip(inner)"))
+        assertTrue("SegmentedPillBar must apply selectableGroup to both branches", segWrap.split(".selectableGroup()").size >= 3)
+        assertTrue(
+            "SegmentedPillBar wrap branch must use explicit MeasurePolicy with pure intrinsics",
+            segWrap.contains("object : MeasurePolicy") &&
+                segWrap.contains("minIntrinsicWidth(") &&
+                segWrap.contains("maxIntrinsicWidth(") &&
+                segWrap.contains("minIntrinsicHeight(") &&
+                segWrap.contains("maxIntrinsicHeight("),
+        )
+        val scrTab = components.substringAfter("fun <T> GaliaisScrollableTabBar(").substringBefore("fun GaliaisSwitch(")
+        assertTrue(scrTab.contains(".clip(inner)") && scrTab.contains(".solScrollableTabEdgeFade("))
+        assertTrue(scrTab.contains("planScrollableTabWidths("))
+        assertTrue(scrTab.contains(".selectableGroup()"))
+        assertTrue(
+            "GaliaisScrollableTabBar must use explicit MeasurePolicy with pure intrinsics",
+            scrTab.contains("object : MeasurePolicy") &&
+                scrTab.contains("minIntrinsicWidth(") &&
+                scrTab.contains("maxIntrinsicWidth(") &&
+                scrTab.contains("minIntrinsicHeight(") &&
+                scrTab.contains("maxIntrinsicHeight("),
+        )
+
+        val solControls = uiFile("ds/SolControlsAndNavigation.kt")
+        val solSegStart = solControls.indexOf("fun <T> SolSegmentedControl(")
+        val solSegKDoc = solControls.substring((solSegStart - 250).coerceAtLeast(0), solSegStart)
+        assertFalse(solSegKDoc.contains("solAnimatedSurface") || solSegKDoc.contains("表面渐变"))
+        val solSegScroll = solControls.substringAfter("fun <T> SolSegmentedControl(").substringBefore("fun <T> SolTabs(")
+        assertTrue(solSegScroll.contains(".clip(innerShape)") && solSegScroll.contains(".solScrollableTabEdgeFade("))
+        assertTrue(solSegScroll.contains("planScrollableTabWidths("))
+        assertTrue(solSegScroll.contains("fillTargetWidthPx = constraints.minWidth"))
+        assertTrue("SolSegmentedControl must apply selectableGroup to both branches", solSegScroll.split(".selectableGroup()").size >= 3)
+        assertFalse("SolSegmentedControl must not mutate viewport inside Modifier.layout", solSegScroll.contains(".layout {"))
+        assertFalse("SolSegmentedControl must not duplicate selected semantics alongside selectable", solSegScroll.contains(".semantics { this.selected"))
+        assertTrue(
+            "SolSegmentedControl scrollable must use explicit MeasurePolicy for viewport + strip",
+            solSegScroll.split("object : MeasurePolicy").size >= 3 &&
+                solSegScroll.contains("minIntrinsicWidth(") &&
+                solSegScroll.contains("maxIntrinsicWidth("),
+        )
+        val solTabs = solControls.substringAfter("fun <T> SolTabs(").substringBefore("data class SolStepItem")
+        assertTrue(solTabs.contains("minTabWidth: Dp = Dp.Unspecified"))
+        assertTrue(solTabs.contains("planScrollableTabWidths(") && solTabs.contains("floorWidthPx ="))
+        assertTrue(solTabs.contains(".selectableGroup()") && solTabs.contains("SolAnimatedSingleLineText("))
+        assertFalse("SolTabs must not duplicate selected semantics alongside selectable", solTabs.contains(".semantics { this.selected"))
+        assertFalse("SolTabs must not recompose label via by animateColorAsState", solTabs.contains("by animateColorAsState("))
+        assertTrue(
+            "SolTabs must use explicit MeasurePolicy with pure intrinsics",
+            solTabs.contains("object : MeasurePolicy") &&
+                solTabs.contains("minIntrinsicWidth(") &&
+                solTabs.contains("maxIntrinsicWidth(") &&
+                solTabs.contains("minIntrinsicHeight(") &&
+                solTabs.contains("maxIntrinsicHeight("),
+        )
+
+        val solTabMotion = uiFile("ds/SolTabMotion.kt")
+        assertTrue(solTabMotion.contains("if (trackBg.alpha <= 0f)"))
+        assertTrue(solTabMotion.contains("trackBg.alpha * 0.72f"))
+        assertTrue(solTabMotion.contains("val half = strokeW / 2f"))
     }
 }

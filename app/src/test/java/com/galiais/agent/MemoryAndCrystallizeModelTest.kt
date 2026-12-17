@@ -1,8 +1,11 @@
 package com.galiais.agent
 
+import com.galiais.agent.engine.ExtensionRepository
 import com.galiais.agent.engine.LessonItem
 import com.galiais.agent.engine.MemoryDecayBand
 import com.galiais.agent.engine.MemoryDreamProposal
+import com.galiais.agent.engine.MemoryDreamRunResult
+import com.galiais.agent.engine.PcAuditIntegrity
 import com.galiais.agent.engine.PendingSkillCandidate
 import com.galiais.agent.engine.SkillVersionSnapshot
 import org.json.JSONArray
@@ -10,6 +13,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -166,5 +170,139 @@ class MemoryAndCrystallizeModelTest {
         )
         assertEquals(1, list.size)
         assertEquals("drm_near_duplicate_abc123", list[0].id)
+    }
+
+    @Test
+    fun `PendingSkillCandidate supports both JSONArray and JSONObject map for scripts`() {
+        val mapPayload = JSONObject()
+            .put("slug", "db-migrate")
+            .put("name", "DB Migrate")
+            .put("scripts", JSONObject().put("verify.mjs", "console.log('ok')").put("apply.mjs", "console.log('run')"))
+        val fromMap = PendingSkillCandidate.fromJson(mapPayload)
+        assertTrue(fromMap.hasScripts)
+        assertEquals(listOf("apply.mjs", "verify.mjs"), fromMap.scripts)
+
+        val arrPayload = JSONObject()
+            .put("slug", "db-migrate")
+            .put("scripts", JSONArray(listOf("apply.mjs", "verify.mjs")))
+        val fromArr = PendingSkillCandidate.fromJson(arrPayload)
+        assertTrue(fromArr.hasScripts)
+        assertEquals(listOf("apply.mjs", "verify.mjs"), fromArr.scripts)
+
+        val emptyMap = PendingSkillCandidate.fromJson(JSONObject().put("slug", "plain").put("scripts", JSONObject()))
+        assertFalse(emptyMap.hasScripts)
+        assertTrue(emptyMap.scripts.isEmpty())
+    }
+
+    @Test
+    fun `SkillVersionSnapshot fromRpcResponse handles canonical unwrapped and legacy double-wrapped shapes`() {
+        val v1 = JSONObject().put("version", 1).put("filename", "v1-SKILL.md").put("sizeBytes", 120L)
+        val v2 = JSONObject().put("version", 2).put("filename", "v2-SKILL.md").put("sizeBytes", 240L)
+
+        val unwrapped = JSONObject()
+            .put("slug", "demo")
+            .put("currentVersion", 3)
+            .put("versions", JSONArray().put(v2).put(v1))
+        val parsedUnwrapped = SkillVersionSnapshot.fromRpcResponse(unwrapped)
+        assertEquals(listOf(2, 1), parsedUnwrapped.map { it.version })
+
+        val legacyWrapped = JSONObject().put(
+            "versions",
+            JSONObject()
+                .put("slug", "demo")
+                .put("currentVersion", 3)
+                .put("versions", JSONArray().put(v2).put(v1)),
+        )
+        val parsedWrapped = SkillVersionSnapshot.fromRpcResponse(legacyWrapped)
+        assertEquals(listOf(2, 1), parsedWrapped.map { it.version })
+    }
+
+    @Test
+    fun `PcAuditIntegrity parses errors array and preserves failure reasons when counters are zero`() {
+        val symlinkRefused = PcAuditIntegrity.fromJson(
+            JSONObject()
+                .put("verified", false)
+                .put("total", 0)
+                .put("valid", 0)
+                .put("tampered", 0)
+                .put("chainBreaks", 0)
+                .put("hmacMismatches", 0)
+                .put("errors", JSONArray().put(JSONObject().put("line", 0).put("reason", "symlink_refused"))),
+        )
+        assertFalse(symlinkRefused.verified)
+        assertEquals(0, symlinkRefused.tampered)
+        assertEquals(1, symlinkRefused.errorCount)
+        assertEquals("symlink_refused", symlinkRefused.firstErrorReason)
+
+        val stringErr = PcAuditIntegrity.fromJson(
+            JSONObject()
+                .put("verified", false)
+                .put("errors", JSONArray().put("corrupt_header").put("bad_tail")),
+        )
+        assertFalse(stringErr.verified)
+        assertEquals(2, stringErr.errorCount)
+        assertEquals("corrupt_header", stringErr.firstErrorReason)
+    }
+
+    @Test
+    fun `MemoryDreamRunResult distinguishes skipped runs from completed runs`() {
+        val skipped = MemoryDreamRunResult.fromJson(
+            JSONObject()
+                .put("ok", false)
+                .put("skipped", true)
+                .put("reason", "person_turn_running")
+                .put("proposals", JSONArray()),
+        )
+        assertFalse(skipped.ok)
+        assertTrue(skipped.skipped)
+        assertEquals("person_turn_running", skipped.reason)
+        assertTrue(skipped.proposals.isEmpty())
+
+        val ok = MemoryDreamRunResult.fromJson(
+            JSONObject()
+                .put("ok", true)
+                .put("skipped", false)
+                .put("proposalsAdded", 1)
+                .put("proposals", JSONArray().put(JSONObject().put("id", "drm_1").put("kind", "exact_copy"))),
+        )
+        assertTrue(ok.ok)
+        assertFalse(ok.skipped)
+        assertEquals(1, ok.proposalsAdded)
+        assertEquals(1, ok.proposals.size)
+    }
+
+    @Test
+    fun `ExtensionRepository requireRpcOk rejects false ok and supports legacy nested dismiss ok`() {
+        ExtensionRepository.requireRpcOk(JSONObject().put("ok", true), "fail")
+        ExtensionRepository.requireRpcOk(
+            JSONObject().put("ok", JSONObject().put("ok", true).put("dismissed", true)),
+            "fail",
+            allowNestedOkObject = true,
+        )
+
+        val err1 = assertThrows(IllegalStateException::class.java) {
+            ExtensionRepository.requireRpcOk(
+                JSONObject().put("ok", false).put("error", "version_conflict"),
+                "fallback",
+            )
+        }
+        assertEquals("version_conflict", err1.message)
+
+        val err2 = assertThrows(IllegalStateException::class.java) {
+            ExtensionRepository.requireRpcOk(
+                JSONObject().put("ok", JSONObject().put("ok", false).put("error", "symlink_not_allowed")),
+                "fallback",
+                allowNestedOkObject = true,
+            )
+        }
+        assertEquals("symlink_not_allowed", err2.message)
+
+        val err3 = assertThrows(IllegalStateException::class.java) {
+            ExtensionRepository.requireRpcOk(
+                JSONObject().put("ok", false).put("rejected", "prompt_injection"),
+                "fallback",
+            )
+        }
+        assertEquals("prompt_injection", err3.message)
     }
 }

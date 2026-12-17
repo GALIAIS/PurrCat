@@ -78,10 +78,14 @@ import com.galiais.agent.engine.arr
 import com.galiais.agent.engine.objects
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import org.json.JSONObject
 
 internal val SAFE_RPC_METHOD_RE = Regex("^[a-zA-Z0-9._-]{1,64}$")
@@ -218,6 +222,13 @@ internal fun rememberPluginSurfaceKey(
     }
 }
 
+internal fun sduiNodeKey(node: JSONObject, index: Int): String {
+    val explicit = node.optString("id").trim()
+    if (explicit.isNotEmpty()) return explicit
+    val type = node.optString("type").trim().lowercase()
+    return "$type:$index"
+}
+
 internal class PluginSurfaceState(val owner: PluginSurfaceKey) {
     val form = mutableStateMapOf<String, Any>()
     var payload by mutableStateOf<HostPluginSduiPayload?>(null)
@@ -232,17 +243,31 @@ internal fun rememberPluginSurface(
 ): PluginSurfaceState {
     val owner = rememberPluginSurfaceKey(app, pluginId, surfaceId, cwd, slotId)
     val state = remember(owner) { PluginSurfaceState(owner) }
+    val pageVisible = LocalPageAnimationsActive.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    suspend fun fetchSurface(silent: Boolean): HostPluginSduiPayload? {
+        val params = if (silent) JSONObject().put("silent", true) else JSONObject()
+        return owner.request(app) {
+            when {
+                surfaceId.isNotBlank() -> app.extensions.renderHostPluginSurface(pluginId, surfaceId, cwd, params)
+                owner.slot?.hasRender == true -> app.extensions.renderHostPluginSlot(pluginId, owner.slot.id, cwd, params)
+                else -> null
+            }
+        }
+    }
+
     LaunchedEffect(owner, state.reload) {
         if (owner.unavailable != null) return@LaunchedEffect
-        state.loading = true
+        val isInitialOrManual = state.payload == null || state.reload > 0
+        if (isInitialOrManual) state.loading = true
         state.error = null
         try {
-            state.payload = owner.request(app) {
-                when {
-                    surfaceId.isNotBlank() -> app.extensions.renderHostPluginSurface(pluginId, surfaceId, cwd)
-                    owner.slot?.hasRender == true -> app.extensions.renderHostPluginSlot(pluginId, owner.slot.id, cwd)
-                    else -> null
-                }
+            val next = fetchSurface(silent = false)
+            if (next != null && !next.hasSameContentAs(state.payload)) {
+                state.payload = next
+            } else if (next == null) {
+                state.payload = null
             }
         } catch (cancel: CancellationException) {
             throw cancel
@@ -250,6 +275,32 @@ internal fun rememberPluginSurface(
             state.error = e.message ?: "插件页面加载失败"
         } finally {
             state.loading = false
+        }
+    }
+
+    // 静默增量实时数据轮询：仅当页面处于前台可见且插件声明 refreshIntervalMs >= 1000ms 时触发，
+    // 全程不切 loading、不闪顶部进度条、不重置滚动与 Tab 状态，数据未变时零重组。
+    val refreshIntervalMs = state.payload?.refreshIntervalMs ?: 0
+    LaunchedEffect(owner, refreshIntervalMs, pageVisible) {
+        if (owner.unavailable != null || refreshIntervalMs < 1_000 || !pageVisible) return@LaunchedEffect
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                delay(refreshIntervalMs.toLong())
+                if (state.loading) continue
+                try {
+                    val next = fetchSurface(silent = true)
+                    if (next != null) {
+                        state.error = null
+                        if (!next.hasSameContentAs(state.payload)) {
+                            state.payload = next
+                        }
+                    }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    // 后台静默轮询偶发超时/抖动时保留当前已渲染数据，避免整页闪红报错
+                }
+            }
         }
     }
     return state
@@ -440,9 +491,14 @@ fun PluginSduiSheet(
             }
             when {
                 loading && payload == null -> Text("正在渲染原生插件页面…", style = SolTheme.typography.bodySmall, color = G.inkSubtle)
-                error != null -> Text(error, style = SolTheme.typography.bodySmall, color = G.danger)
-                else -> payload?.nodes?.forEach { node ->
-                    PluginSduiNode(node = node, formState = state.form, onAction = dispatch)
+                error != null && payload == null -> Text(error, style = SolTheme.typography.bodySmall, color = G.danger)
+                else -> {
+                    if (error != null) Text(error, style = SolTheme.typography.bodySmall, color = G.danger)
+                    payload?.nodes?.forEachIndexed { idx, node ->
+                        key(sduiNodeKey(node, idx)) {
+                            PluginSduiNode(node = node, formState = state.form, onAction = dispatch)
+                        }
+                    }
                 }
             }
         }
@@ -477,8 +533,10 @@ fun PluginSduiBannerCard(
                     TagPill("插件", fg = G.accent, bg = G.accentContainer)
                 }
             }
-            payload.nodes.forEach { node ->
-                PluginSduiNode(node = node, formState = form, onAction = dispatch)
+            payload.nodes.forEachIndexed { idx, node ->
+                key(sduiNodeKey(node, idx)) {
+                    PluginSduiNode(node = node, formState = form, onAction = dispatch)
+                }
             }
         }
     }
@@ -672,11 +730,20 @@ fun PluginFullTabScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             when {
-                error != null -> Surface(Modifier.fillMaxWidth(), shape = D.shape(10.dp), color = G.dangerTint) {
+                error != null && payload == null -> Surface(Modifier.fillMaxWidth(), shape = D.shape(10.dp), color = G.dangerTint) {
                     Text(error, style = SolTheme.typography.bodySmall, color = G.danger, modifier = Modifier.padding(12.dp))
                 }
-                payload != null && payload.nodes.isNotEmpty() -> payload.nodes.forEach { node ->
-                    PluginSduiNode(node = node, formState = state.form, onAction = dispatch)
+                payload != null && payload.nodes.isNotEmpty() -> {
+                    if (error != null) {
+                        Surface(Modifier.fillMaxWidth(), shape = D.shape(10.dp), color = G.dangerTint) {
+                            Text(error, style = SolTheme.typography.bodySmall, color = G.danger, modifier = Modifier.padding(10.dp))
+                        }
+                    }
+                    payload.nodes.forEachIndexed { idx, node ->
+                        key(sduiNodeKey(node, idx)) {
+                            PluginSduiNode(node = node, formState = state.form, onAction = dispatch)
+                        }
+                    }
                 }
                 !slot.panelId.isNullOrBlank() -> CrispCard {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -741,17 +808,23 @@ private fun RenderSduiNode(node: JSONObject, formState: MutableMap<String, Any>,
             contentPadding = PaddingValues(12.dp),
             verticalSpacing = SolSpacing.Sm,
         ) {
-            node.arr("children").objects().forEach { PluginSduiNode(it, formState, onAction) }
+            node.arr("children").objects().forEachIndexed { idx, child ->
+                key(sduiNodeKey(child, idx)) { PluginSduiNode(child, formState, onAction) }
+            }
         }
         "field", "form_item" -> SolField(
             label = node.optString("label", node.optString("title")), required = node.optBoolean("required"),
             helperText = node.optString("helperText"), errorText = node.optString("errorText"), modifier = modifier,
         ) {
-            node.arr("children").objects().forEach { PluginSduiNode(it, formState, onAction) }
+            node.arr("children").objects().forEachIndexed { idx, child ->
+                key(sduiNodeKey(child, idx)) { PluginSduiNode(child, formState, onAction) }
+            }
         }
         "column", "section" -> Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             node.optString("title").takeIf { it.isNotBlank() }?.let { SectionLabel(it) }
-            node.arr("children").objects().forEach { child -> PluginSduiNode(child, formState, onAction) }
+            node.arr("children").objects().forEachIndexed { idx, child ->
+                key(sduiNodeKey(child, idx)) { PluginSduiNode(child, formState, onAction) }
+            }
         }
         "row", "actions" -> {
             val kids = node.arr("children").objects()
@@ -760,25 +833,33 @@ private fun RenderSduiNode(node: JSONObject, formState: MutableMap<String, Any>,
             val hasButtonsOrBadges = type == "actions" || kids.any { it.optString("type") in setOf("button", "action", "badge", "tag") }
             if (hasButtonsOrBadges || (!autoWeight && !equalWeight)) {
                 FlowRow(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    kids.forEach { child -> PluginSduiNode(child, formState, onAction) }
+                    kids.forEachIndexed { idx, child ->
+                        key(sduiNodeKey(child, idx)) { PluginSduiNode(child, formState, onAction) }
+                    }
                 }
             } else {
                 Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    kids.forEach { child ->
-                        PluginSduiNode(child, formState, onAction, modifier = if (equalWeight || autoWeight) Modifier.weight(1f) else Modifier)
+                    kids.forEachIndexed { idx, child ->
+                        key(sduiNodeKey(child, idx)) {
+                            PluginSduiNode(child, formState, onAction, modifier = if (equalWeight || autoWeight) Modifier.weight(1f) else Modifier)
+                        }
                     }
                 }
             }
         }
         "flow" -> FlowRow(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            node.arr("children").objects().forEach { child -> PluginSduiNode(child, formState, onAction) }
+            node.arr("children").objects().forEachIndexed { idx, child ->
+                key(sduiNodeKey(child, idx)) { PluginSduiNode(child, formState, onAction) }
+            }
         }
         "card" -> SolCard(modifier = modifier.fillMaxWidth(), contentPadding = PaddingValues(12.dp)) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 node.optString("title").takeIf { it.isNotBlank() }?.let {
                     Text(it, style = SolTheme.typography.titleSmall, color = G.ink, fontWeight = FontWeight.SemiBold)
                 }
-                node.arr("children").objects().forEach { child -> PluginSduiNode(child, formState, onAction) }
+                node.arr("children").objects().forEachIndexed { idx, child ->
+                    key(sduiNodeKey(child, idx)) { PluginSduiNode(child, formState, onAction) }
+                }
             }
         }
         "divider" -> Hairline()

@@ -28,6 +28,7 @@ import com.galiais.agent.engine.MemoryDreamProposal
 import com.galiais.agent.engine.PcAuditIntegrity
 import com.galiais.agent.engine.PendingSkillCandidate
 import com.galiais.agent.engine.SkillVersionSnapshot
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 /** 待审结晶技能队列卡片：无候选时隐藏，有候选时支持一键批准（CAS 校验）或忽略。 */
@@ -36,24 +37,29 @@ import kotlinx.coroutines.launch
 internal fun PendingSkillsQueueSection(
     app: GaliaisApplication,
     runtimeReady: Boolean,
+    refreshNonce: Int = 0,
     onApproved: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     var candidates by remember { mutableStateOf<List<PendingSkillCandidate>>(emptyList()) }
     var busySlug by remember { mutableStateOf<String?>(null) }
 
-    fun reload() {
+    suspend fun reloadNow() {
         if (!runtimeReady) return
-        scope.launch {
-            candidates = runCatching { app.extensions.listPendingSkills() }.getOrDefault(emptyList())
+        try {
+            candidates = app.extensions.listPendingSkills()
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Exception) {
+            // 保留上次成功加载的列表，避免瞬时错误闪空
         }
     }
 
-    LaunchedEffect(runtimeReady) { reload() }
+    LaunchedEffect(runtimeReady, refreshNonce) { reloadNow() }
     if (candidates.isEmpty()) return
 
     SectionHeader("待审技能 · ${candidates.size}") {
-        CompactActionButton("刷新", enabled = runtimeReady, onClick = { reload() })
+        CompactActionButton("刷新", enabled = runtimeReady, onClick = { scope.launch { reloadNow() } })
     }
     CrispCard(padding = PaddingValues(0.dp)) {
         candidates.forEachIndexed { idx, c ->
@@ -97,8 +103,10 @@ internal fun PendingSkillsQueueSection(
                                 try {
                                     app.extensions.approvePendingSkill(c.slug, c.contentSha256.ifBlank { null })
                                     app.conversations.notify("已批准技能：${c.slug}")
-                                    reload()
+                                    reloadNow()
                                     onApproved()
+                                } catch (c: CancellationException) {
+                                    throw c
                                 } catch (e: Exception) {
                                     app.conversations.notify("批准失败：${e.message}")
                                 } finally {
@@ -115,7 +123,9 @@ internal fun PendingSkillsQueueSection(
                             scope.launch {
                                 try {
                                     app.extensions.dismissPendingSkill(c.slug)
-                                    reload()
+                                    reloadNow()
+                                } catch (c: CancellationException) {
+                                    throw c
                                 } catch (e: Exception) {
                                     app.conversations.notify("忽略失败：${e.message}")
                                 } finally {
@@ -137,6 +147,7 @@ internal fun SkillVersionsDialog(
     slug: String,
     versions: List<SkillVersionSnapshot>,
     loading: Boolean,
+    rollingBack: Boolean = false,
     onDismiss: () -> Unit,
     onRollback: (Int) -> Unit,
 ) {
@@ -147,7 +158,7 @@ internal fun SkillVersionsDialog(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("版本历史 · $slug", style = SolTheme.typography.titleMedium, color = G.ink, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                CompactActionButton("关闭", onClick = onDismiss)
+                CompactActionButton("关闭", enabled = !rollingBack, onClick = onDismiss)
             }
             if (loading) {
                 Text("正在读取历史版本…", style = SolTheme.typography.bodySmall, color = G.inkMuted)
@@ -166,7 +177,12 @@ internal fun SkillVersionsDialog(
                                 Text(UiTimeFormat.formatMonthDayTimeSec(snap.mtimeMs), style = SolTheme.typography.labelSmall, color = G.inkSubtle)
                             }
                         }
-                        CompactActionButton("回滚", tonal = true, onClick = { onRollback(snap.version) })
+                        CompactActionButton(
+                            text = if (rollingBack) "回滚中…" else "回滚",
+                            tonal = true,
+                            enabled = !loading && !rollingBack,
+                            onClick = { onRollback(snap.version) },
+                        )
                     }
                 }
             }
@@ -181,6 +197,7 @@ internal fun MemoryAndLessonsTab(
     app: GaliaisApplication,
     runtimeReady: Boolean,
     searchQuery: String,
+    refreshNonce: Int = 0,
 ) {
     val scope = rememberCoroutineScope()
     var lessons by remember { mutableStateOf<List<LessonItem>>(emptyList()) }
@@ -191,15 +208,25 @@ internal fun MemoryAndLessonsTab(
     var newNegative by remember { mutableStateOf("") }
     var newApplies by remember { mutableStateOf("on_topic") }
 
-    fun reloadAll() {
+    suspend fun reloadAllNow() {
         if (!runtimeReady) return
-        scope.launch {
-            lessons = runCatching { app.extensions.listLessons() }.getOrDefault(emptyList())
-            proposals = runCatching { app.extensions.listDreamProposals("pending") }.getOrDefault(emptyList())
+        try {
+            lessons = app.extensions.listLessons()
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Exception) {
+            // 保留已有列表
+        }
+        try {
+            proposals = app.extensions.listDreamProposals("pending")
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Exception) {
+            // 保留已有列表
         }
     }
 
-    LaunchedEffect(runtimeReady) { reloadAll() }
+    LaunchedEffect(runtimeReady, refreshNonce) { reloadAllNow() }
 
     val q = searchQuery.trim().lowercase()
     val filteredLessons = remember(lessons, q) {
@@ -207,7 +234,7 @@ internal fun MemoryAndLessonsTab(
     }
 
     SectionHeader("长期经验 · ${filteredLessons.size}") {
-        CompactActionButton("刷新", enabled = runtimeReady && !busy, onClick = { reloadAll() })
+        CompactActionButton("刷新", enabled = runtimeReady && !busy, onClick = { scope.launch { reloadAllNow() } })
         CompactActionButton("新增", icon = GaliaisIcons.Add, primary = true, enabled = runtimeReady && !busy, onClick = { addingOpen = true })
     }
     if (filteredLessons.isEmpty()) {
@@ -254,7 +281,9 @@ internal fun MemoryAndLessonsTab(
                                 scope.launch {
                                     try {
                                         app.extensions.removeLesson(item.id)
-                                        reloadAll()
+                                        reloadAllNow()
+                                    } catch (c: CancellationException) {
+                                        throw c
                                     } catch (e: Exception) {
                                         app.conversations.notify("删除失败：${e.message}")
                                     } finally {
@@ -279,8 +308,25 @@ internal fun MemoryAndLessonsTab(
                 busy = true
                 scope.launch {
                     try {
-                        proposals = app.extensions.runMemoryDream(force = true)
-                        app.conversations.notify("整理完成，共 ${proposals.size} 条待审提案")
+                        val result = app.extensions.runMemoryDream(force = true)
+                        proposals = result.proposals.filter { it.isPending }
+                        if (result.skipped) {
+                            val reasonText = when (result.reason) {
+                                "person_turn_running" -> "有会话正在运行"
+                                "lock_busy" -> "已有整理任务在执行"
+                                "daily_auto_cap" -> "今日已达到整理上限"
+                                "min_hours_not_elapsed" -> "距上次整理间隔不足"
+                                "insufficient_new_activity" -> "暂无足够新增记录"
+                                else -> result.reason.ifBlank { "条件未满足" }
+                            }
+                            app.conversations.notify("已跳过本次整理：$reasonText")
+                        } else if (!result.ok) {
+                            app.conversations.notify("整理未完成：${result.reason.ifBlank { "请稍后重试" }}")
+                        } else {
+                            app.conversations.notify("整理完成，共 ${proposals.size} 条待审提案")
+                        }
+                    } catch (c: CancellationException) {
+                        throw c
                     } catch (e: Exception) {
                         app.conversations.notify("整理失败：${e.message}")
                     } finally {
@@ -323,7 +369,9 @@ internal fun MemoryAndLessonsTab(
                                 scope.launch {
                                     try {
                                         app.extensions.approveDreamProposal(p.id)
-                                        reloadAll()
+                                        reloadAllNow()
+                                    } catch (c: CancellationException) {
+                                        throw c
                                     } catch (e: Exception) {
                                         app.conversations.notify("批准失败：${e.message}")
                                     } finally {
@@ -340,7 +388,9 @@ internal fun MemoryAndLessonsTab(
                                 scope.launch {
                                     try {
                                         app.extensions.dismissDreamProposal(p.id)
-                                        reloadAll()
+                                        reloadAllNow()
+                                    } catch (c: CancellationException) {
+                                        throw c
                                     } catch (e: Exception) {
                                         app.conversations.notify("忽略失败：${e.message}")
                                     } finally {
@@ -375,7 +425,7 @@ internal fun MemoryAndLessonsTab(
                     value = newNegative,
                     onValueChange = { newNegative = it },
                     modifier = Modifier.fillMaxWidth(),
-                    label = { Text("避免项（可选）") },
+                    label = { Text("可选避免项") },
                     placeholder = { Text("例如：不要引入重型第三方依赖") },
                     singleLine = true,
                 )
@@ -401,7 +451,9 @@ internal fun MemoryAndLessonsTab(
                                     newRule = ""
                                     newNegative = ""
                                     addingOpen = false
-                                    reloadAll()
+                                    reloadAllNow()
+                                } catch (c: CancellationException) {
+                                    throw c
                                 } catch (e: Exception) {
                                     app.conversations.notify("保存失败：${e.message}")
                                 } finally {
@@ -446,13 +498,20 @@ internal fun SelAuditIntegrityCard(
                     when {
                         integrity == null -> TagPill("待校验", fg = G.inkMuted, bg = G.surfaceSubtle)
                         integrity.verified -> TagPill("完整 · ${integrity.valid}/${integrity.total}", fg = G.success, bg = G.successTint)
-                        else -> TagPill("异常 · ${integrity.tampered} 处", fg = G.danger, bg = G.dangerTint)
+                        integrity.tampered + integrity.chainBreaks + integrity.hmacMismatches == 0 ->
+                            TagPill("异常 · ${integrity.errorCount.coerceAtLeast(1)} 处", fg = G.danger, bg = G.dangerTint)
+                        else -> TagPill("异常 · ${integrity.tampered.coerceAtLeast(1)} 处", fg = G.danger, bg = G.dangerTint)
                     }
                 }
                 val summary = when {
                     integrity == null -> "HMAC-SHA256 防篡改审计链"
                     integrity.verified -> "链式签名与前序哈希校验通过"
-                    else -> "断链 ${integrity.chainBreaks} · 签名不匹配 ${integrity.hmacMismatches}"
+                    integrity.tampered + integrity.chainBreaks + integrity.hmacMismatches == 0 ->
+                        integrity.firstErrorReason.ifBlank { "审计校验失败，请检查日志文件与密钥" }
+                    else -> buildString {
+                        append("断链 ${integrity.chainBreaks} · 签名不匹配 ${integrity.hmacMismatches}")
+                        if (integrity.firstErrorReason.isNotBlank()) append(" · ${integrity.firstErrorReason}")
+                    }
                 }
                 Text(summary, style = SolTheme.typography.bodySmall, color = if (integrity?.verified == false) G.danger else G.inkMuted)
             }

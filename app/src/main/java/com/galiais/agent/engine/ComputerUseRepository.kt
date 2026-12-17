@@ -3,6 +3,7 @@ package com.galiais.agent.engine
 import androidx.compose.runtime.Immutable
 
 import android.util.Base64
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -579,16 +580,35 @@ data class PcAuditIntegrity(
     val tampered: Int = 0,
     val chainBreaks: Int = 0,
     val hmacMismatches: Int = 0,
+    val errorCount: Int = 0,
+    val firstErrorReason: String = "",
 ) {
     companion object {
-        fun fromJson(o: JSONObject) = PcAuditIntegrity(
-            verified = o.optBoolean("verified", false),
-            total = o.optInt("total", 0),
-            valid = o.optInt("valid", 0),
-            tampered = o.optInt("tampered", 0),
-            chainBreaks = o.optInt("chainBreaks", 0),
-            hmacMismatches = o.optInt("hmacMismatches", 0),
-        )
+        fun fromJson(o: JSONObject): PcAuditIntegrity {
+            val errs = o.optJSONArray("errors")
+            val errCount = errs?.length() ?: 0
+            val firstReason = if (errs != null && errCount > 0) {
+                when (val first = errs.opt(0)) {
+                    is JSONObject -> first.optString("reason")
+                        .ifBlank { first.optString("error") }
+                        .ifBlank { first.optString("message") }
+                    is String -> first
+                    else -> ""
+                }.trim()
+            } else {
+                o.optString("error").ifBlank { o.optString("reason") }.trim()
+            }
+            return PcAuditIntegrity(
+                verified = o.optBoolean("verified", false),
+                total = o.optInt("total", 0),
+                valid = o.optInt("valid", 0),
+                tampered = o.optInt("tampered", 0),
+                chainBreaks = o.optInt("chainBreaks", 0),
+                hmacMismatches = o.optInt("hmacMismatches", 0),
+                errorCount = errCount,
+                firstErrorReason = firstReason,
+            )
+        }
     }
 }
 
@@ -992,6 +1012,8 @@ class ComputerUseRepository(
             pingsFlow.value = pingsFlow.value + (hostId to res)
             runCatching { refreshHosts() }
             res
+        } catch (c: CancellationException) {
+            throw c
         } catch (e: Exception) {
             val res = PcPingResult(ok = false, error = e.message ?: "连通探测失败")
             pingsFlow.value = pingsFlow.value + (hostId to res)
@@ -1014,9 +1036,21 @@ class ComputerUseRepository(
 
     suspend fun verifyAudit(): PcAuditIntegrity? {
         if (!runtime.hubAvailable) return null
-        val res = runtime.hubRequest("computerUse/hosts", jsonOf("action" to "verify_audit"), timeoutMs = 10_000)
-        return res.optJSONObject("integrity")?.let(PcAuditIntegrity::fromJson)?.also {
-            _auditIntegrityFlow.value = it
+        return try {
+            val res = runtime.hubRequest("computerUse/hosts", jsonOf("action" to "verify_audit"), timeoutMs = 10_000)
+            val parsed = res.optJSONObject("integrity")?.let(PcAuditIntegrity::fromJson)
+                ?: PcAuditIntegrity(verified = false, errorCount = 1, firstErrorReason = "未返回审计校验摘要")
+            _auditIntegrityFlow.value = parsed
+            parsed
+        } catch (c: CancellationException) {
+            throw c
+        } catch (err: Exception) {
+            _auditIntegrityFlow.value = PcAuditIntegrity(
+                verified = false,
+                errorCount = 1,
+                firstErrorReason = err.message?.takeIf { it.isNotBlank() } ?: "校验失败",
+            )
+            throw err
         }
     }
 

@@ -19,7 +19,10 @@ import com.galiais.agent.ui.isFailedExecution
 import com.galiais.agent.ui.describeToolCall
 import com.galiais.agent.ui.extractTaskListMarker
 import com.galiais.agent.ui.groupIntoTurnBlocks
+import com.galiais.agent.ui.hasPendingTracePlan
+import com.galiais.agent.ui.isTracePlanActionable
 import com.galiais.agent.ui.parseFileLinkTarget
+import com.galiais.agent.ui.traceExpandedByDefault
 import org.commonmark.node.BulletList
 import org.commonmark.node.ListItem
 import org.commonmark.parser.Parser
@@ -453,5 +456,58 @@ class ChatInteractionSuiteTest {
         )
         assertEquals(15, ops.count { it.first == '+' })
         assertEquals(0, ops.count { it.first == '-' })
+    }
+
+    @Test
+    fun `mid-turn pending plan followed by trailing thought or tool stays visible and actionable`() {
+        val pendingPlan = TimelineItem.Plan(
+            id = "p-review",
+            text = "# 实施计划\n- [ ] 修改契约",
+            title = "实施计划",
+            requestFeedback = true,
+            status = ItemStatus.RUNNING,
+        )
+        val trailingThought = TimelineItem.Reasoning("r-tail", "核对实现细节", streaming = false)
+        val trailingTool = TimelineItem.ToolCall("tc-tail", "read_file", """{"path":"README.md"}""", "ok", ItemStatus.COMPLETED)
+        val finalReply = TimelineItem.AgentMessage("a-tail", "请审阅以上实施计划", streaming = false, phase = "final_answer")
+
+        val block = groupIntoTurnBlocks(
+            listOf(
+                TimelineItem.UserMessage("u-plan", "先规划再实施"),
+                pendingPlan,
+                trailingThought,
+                trailingTool,
+                finalReply,
+            ),
+            emptyMap(),
+            running = false,
+        ).single()
+
+        // 计划因后续仍有思考/工具而保持在 traceItems 原始时间位，但默认展开执行记录且保持可审批
+        assertTrue(block.planItems.isEmpty())
+        assertTrue(block.traceItems.any { it.id == "p-review" })
+        assertTrue(block.hasPendingTracePlan())
+        assertTrue(block.traceExpandedByDefault(expandByDefault = false))
+        assertTrue(block.isTracePlanActionable(pendingPlan, enablePlanActions = true))
+        assertFalse(block.isTracePlanActionable(pendingPlan, enablePlanActions = false))
+
+        // Plan Mode 下已完成但被后续工具尾随的最新计划仍可审批，较早的旧计划不重复暴露审批按钮
+        val oldPlan = TimelineItem.Plan("p-old", "# 旧草案", title = "旧草案", requestFeedback = false, status = ItemStatus.COMPLETED)
+        val latestPlan = TimelineItem.Plan("p-latest", "# 最终方案", title = "最终方案", requestFeedback = false, status = ItemStatus.COMPLETED)
+        val planModeBlock = groupIntoTurnBlocks(
+            listOf(
+                TimelineItem.UserMessage("u-pm", "制定方案"),
+                oldPlan,
+                latestPlan,
+                trailingTool,
+                finalReply,
+            ),
+            emptyMap(),
+            running = false,
+        ).single()
+        assertFalse(planModeBlock.hasPendingTracePlan())
+        assertFalse(planModeBlock.traceExpandedByDefault(expandByDefault = false))
+        assertFalse(planModeBlock.isTracePlanActionable(oldPlan, enablePlanActions = true))
+        assertTrue(planModeBlock.isTracePlanActionable(latestPlan, enablePlanActions = true))
     }
 }

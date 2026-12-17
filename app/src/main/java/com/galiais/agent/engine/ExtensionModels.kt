@@ -536,16 +536,60 @@ data class HostPluginSduiPayload(
     val subtitle: String = "",
     val nodes: List<JSONObject> = emptyList(),
     val hidden: Boolean = false,
+    val refreshIntervalMs: Int = 0,
+    val contentSignature: String = "",
 ) {
+    /** 结构化内容相等判断：规避 org.json.JSONObject 引用相等导致的无变化重组。 */
+    fun hasSameContentAs(other: HostPluginSduiPayload?): Boolean {
+        if (other == null) return false
+        if (this === other) return true
+        if (contentSignature.isNotEmpty() && other.contentSignature.isNotEmpty()) {
+            return contentSignature == other.contentSignature
+        }
+        return pluginId == other.pluginId &&
+            surfaceId == other.surfaceId &&
+            title == other.title &&
+            subtitle == other.subtitle &&
+            hidden == other.hidden &&
+            refreshIntervalMs == other.refreshIntervalMs &&
+            nodes.size == other.nodes.size &&
+            nodes.indices.all { nodes[it].toString() == other.nodes[it].toString() }
+    }
+
     companion object {
-        fun fromJson(obj: JSONObject) = HostPluginSduiPayload(
-            pluginId = obj.optString("pluginId"),
-            surfaceId = obj.optString("surfaceId", obj.optString("slotId")),
-            title = obj.optString("title"),
-            subtitle = obj.optString("subtitle"),
-            nodes = obj.arr("nodes").objects(),
-            hidden = obj.optBoolean("hidden", false),
-        )
+        internal fun clampRefreshIntervalMs(raw: Int): Int =
+            if (raw > 0) raw.coerceIn(1_000, 60_000) else 0
+
+        fun fromJson(obj: JSONObject): HostPluginSduiPayload {
+            val pluginId = obj.optString("pluginId")
+            val surfaceId = obj.optString("surfaceId", obj.optString("slotId"))
+            val title = obj.optString("title")
+            val subtitle = obj.optString("subtitle")
+            val nodes = obj.arr("nodes").objects()
+            val hidden = obj.optBoolean("hidden", false)
+            val refreshIntervalMs = clampRefreshIntervalMs(obj.optInt("refreshIntervalMs", 0))
+            val sig = buildString {
+                append(pluginId).append('\u001F')
+                append(surfaceId).append('\u001F')
+                append(title).append('\u001F')
+                append(subtitle).append('\u001F')
+                append(hidden).append('\u001F')
+                append(refreshIntervalMs)
+                for (n in nodes) {
+                    append('\u001E').append(n.toString())
+                }
+            }
+            return HostPluginSduiPayload(
+                pluginId = pluginId,
+                surfaceId = surfaceId,
+                title = title,
+                subtitle = subtitle,
+                nodes = nodes,
+                hidden = hidden,
+                refreshIntervalMs = refreshIntervalMs,
+                contentSignature = sig,
+            )
+        }
     }
 }
 
@@ -850,7 +894,11 @@ data class PendingSkillCandidate(
     companion object {
         fun fromJson(obj: JSONObject): PendingSkillCandidate {
             val slug = obj.firstNonBlankStr("slug") ?: throw IllegalArgumentException("PendingSkillCandidate requires slug")
-            val scripts = obj.arr("scripts").strings()
+            val scripts = when (val rawScripts = obj.opt("scripts")) {
+                is JSONArray -> rawScripts.strings()
+                is JSONObject -> rawScripts.keys().asSequence().map { it.trim() }.filter { it.isNotEmpty() }.sorted().toList()
+                else -> emptyList()
+            }
             return PendingSkillCandidate(
                 slug = slug,
                 name = obj.firstNonBlankStr("name") ?: slug,
@@ -861,7 +909,7 @@ data class PendingSkillCandidate(
                 target = obj.firstNonBlankStr("target") ?: slug,
                 baseVersion = obj.optFirstInt(0, "base_version", "baseVersion").coerceAtLeast(0),
                 contentSha256 = obj.firstNonBlankStr("content_sha256", "contentSha256") ?: "",
-                hasScripts = obj.optFirstBool(scripts.isNotEmpty(), "has_scripts", "hasScripts"),
+                hasScripts = obj.optFirstBool(scripts.isNotEmpty(), "has_scripts", "hasScripts") || scripts.isNotEmpty(),
                 scripts = scripts,
                 stagedAt = obj.optFirstLong(0L, "staged_at", "stagedAt"),
                 content = obj.optString("content"),
@@ -907,6 +955,12 @@ data class SkillVersionSnapshot(
 
         fun fromJsonList(arr: JSONArray?): List<SkillVersionSnapshot> =
             arr?.objects()?.mapNotNull { runCatching { fromJson(it) }.getOrNull() }.orEmpty()
+
+        fun fromRpcResponse(raw: JSONObject): List<SkillVersionSnapshot> {
+            val arr = raw.optJSONArray("versions")
+                ?: raw.optJSONObject("versions")?.optJSONArray("versions")
+            return fromJsonList(arr)
+        }
     }
 }
 
@@ -1030,5 +1084,27 @@ data class MemoryDreamProposal(
 
         fun fromJsonList(arr: JSONArray?): List<MemoryDreamProposal> =
             arr?.objects()?.mapNotNull { runCatching { fromJson(it) }.getOrNull() }.orEmpty()
+    }
+}
+
+@Immutable
+data class MemoryDreamRunResult(
+    val ok: Boolean = true,
+    val skipped: Boolean = false,
+    val reason: String = "",
+    val proposalsAdded: Int = 0,
+    val proposals: List<MemoryDreamProposal> = emptyList(),
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): MemoryDreamRunResult {
+            val skipped = obj.optBoolean("skipped", false)
+            return MemoryDreamRunResult(
+                ok = obj.optBoolean("ok", !skipped),
+                skipped = skipped,
+                reason = obj.optString("reason", ""),
+                proposalsAdded = obj.optFirstInt(0, "proposalsAdded", "proposals_added").coerceAtLeast(0),
+                proposals = MemoryDreamProposal.fromJsonList(obj.optJSONArray("proposals")),
+            )
+        }
     }
 }

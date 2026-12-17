@@ -52,6 +52,23 @@ class ExtensionRepository(
             "registry" to registry.toJson(),
             "secrets" to secrets,
         )
+
+        fun requireRpcOk(
+            raw: JSONObject,
+            fallbackMessage: String,
+            allowNestedOkObject: Boolean = false,
+        ) {
+            val nested = if (allowNestedOkObject) raw.optJSONObject("ok") else null
+            val target = nested ?: raw
+            if (!target.optBoolean("ok", false)) {
+                val reason = target.optString("error")
+                    .ifBlank { target.optString("rejected") }
+                    .ifBlank { target.optString("reason") }
+                    .ifBlank { raw.optString("error") }
+                    .ifBlank { fallbackMessage }
+                throw IllegalStateException(reason)
+            }
+        }
     }
 
     val registry: StateFlow<ExtensionRegistry> = registryFlow.asStateFlow()
@@ -267,6 +284,8 @@ class ExtensionRepository(
             )
             probesFlow.value = probesFlow.value + (server.id to res)
             res
+        } catch (c: CancellationException) {
+            throw c
         } catch (e: Exception) {
             val res = McpProbeResult(false, message = e.message ?: "探测失败")
             probesFlow.value = probesFlow.value + (server.id to res)
@@ -956,6 +975,8 @@ class ExtensionRepository(
             )
             hookTestsFlow.value = hookTestsFlow.value + (hook.id to res)
             res
+        } catch (c: CancellationException) {
+            throw c
         } catch (e: Exception) {
             val res = HookTestResult(ok = false, stderr = e.message ?: "试运行失败")
             hookTestsFlow.value = hookTestsFlow.value + (hook.id to res)
@@ -976,25 +997,28 @@ class ExtensionRepository(
         val payload = jsonOf("slug" to slug.trim())
         if (!expectedSha256.isNullOrBlank()) payload.put("expectedSha256", expectedSha256)
         val raw = runtime.hubRequest("skills/pendingApprove", payload, timeoutMs = 15_000)
-        return raw.optBoolean("ok", true)
+        requireRpcOk(raw, "批准技能失败")
+        return true
     }
 
     suspend fun dismissPendingSkill(slug: String): Boolean {
         check(runtime.hubAvailable) { "请先启动本地运行环境" }
         val raw = runtime.hubRequest("skills/pendingDismiss", jsonOf("slug" to slug.trim()), timeoutMs = 10_000)
-        return raw.optBoolean("ok", true)
+        requireRpcOk(raw, "忽略待审技能失败", allowNestedOkObject = true)
+        return true
     }
 
     suspend fun listSkillVersions(slug: String): List<SkillVersionSnapshot> {
         if (!runtime.hubAvailable) return emptyList()
         val raw = runtime.hubRequest("skills/versions", jsonOf("slug" to slug.trim()), timeoutMs = 10_000)
-        return SkillVersionSnapshot.fromJsonList(raw.optJSONArray("versions"))
+        return SkillVersionSnapshot.fromRpcResponse(raw)
     }
 
     suspend fun rollbackSkillVersion(slug: String, version: Int): Boolean {
         check(runtime.hubAvailable) { "请先启动本地运行环境" }
         val raw = runtime.hubRequest("skills/rollback", jsonOf("slug" to slug.trim(), "version" to version), timeoutMs = 15_000)
-        return raw.optBoolean("ok", true)
+        requireRpcOk(raw, "回滚技能版本失败")
+        return true
     }
 
     suspend fun listLessons(projectDir: String? = null): List<LessonItem> {
@@ -1017,13 +1041,15 @@ class ExtensionRepository(
         if (!negative.isNullOrBlank()) payload.put("negative", negative)
         if (!repoScope.isNullOrBlank()) payload.put("repoScope", repoScope)
         val raw = runtime.hubRequest("lessons/add", payload, timeoutMs = 10_000)
+        requireRpcOk(raw, "保存经验失败")
         return LessonItem.fromJson(raw.optJSONObject("lesson") ?: raw)
     }
 
     suspend fun removeLesson(id: String): Boolean {
         check(runtime.hubAvailable) { "请先启动本地运行环境" }
         val raw = runtime.hubRequest("lessons/remove", jsonOf("id" to id.trim()), timeoutMs = 10_000)
-        return raw.optBoolean("ok", true)
+        requireRpcOk(raw, "删除经验失败")
+        return true
     }
 
     suspend fun listDreamProposals(status: String = "pending"): List<MemoryDreamProposal> {
@@ -1032,21 +1058,23 @@ class ExtensionRepository(
         return MemoryDreamProposal.fromJsonList(raw.optJSONArray("proposals"))
     }
 
-    suspend fun runMemoryDream(force: Boolean = true): List<MemoryDreamProposal> {
+    suspend fun runMemoryDream(force: Boolean = true): MemoryDreamRunResult {
         check(runtime.hubAvailable) { "请先启动本地运行环境" }
         val raw = runtime.hubRequest("memory/dreamRun", jsonOf("force" to force), timeoutMs = 30_000)
-        return MemoryDreamProposal.fromJsonList(raw.optJSONArray("proposals"))
+        return MemoryDreamRunResult.fromJson(raw)
     }
 
     suspend fun approveDreamProposal(proposalId: String): Boolean {
         check(runtime.hubAvailable) { "请先启动本地运行环境" }
         val raw = runtime.hubRequest("memory/dreamApprove", jsonOf("id" to proposalId.trim()), timeoutMs = 15_000)
-        return raw.optBoolean("ok", true)
+        requireRpcOk(raw, "批准整理提案失败")
+        return true
     }
 
     suspend fun dismissDreamProposal(proposalId: String): Boolean {
         check(runtime.hubAvailable) { "请先启动本地运行环境" }
         val raw = runtime.hubRequest("memory/dreamDismiss", jsonOf("id" to proposalId.trim()), timeoutMs = 10_000)
-        return raw.optBoolean("ok", true)
+        requireRpcOk(raw, "忽略整理提案失败")
+        return true
     }
 }

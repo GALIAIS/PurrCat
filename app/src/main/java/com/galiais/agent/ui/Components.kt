@@ -1,6 +1,8 @@
 package com.galiais.agent.ui
 
-import com.galiais.agent.ui.ds.tabSlotLeft
+import com.galiais.agent.ui.ds.planScrollableTabWidths
+import com.galiais.agent.ui.ds.solScrollableTabEdgeFade
+import com.galiais.agent.ui.ds.drawSolTabPillIndicator
 import com.galiais.agent.ui.ds.SolVariableTabGeometry
 import com.galiais.agent.ui.ds.rememberTabScroll
 import com.galiais.agent.ui.ds.rememberTabIndicator
@@ -49,6 +51,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -79,14 +82,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toArgb
@@ -95,8 +95,14 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.IntrinsicMeasurable
+import androidx.compose.ui.layout.IntrinsicMeasureScope
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.Measurable
+import androidx.compose.ui.layout.MeasurePolicy
+import androidx.compose.ui.layout.MeasureResult
+import androidx.compose.ui.layout.MeasureScope
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
@@ -117,6 +123,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.IntOffset
@@ -839,7 +846,7 @@ fun GaliaisTextField(
  * 统一分段标签栏：
  * - `fillWidth = true`：零 `BoxWithConstraints` 子组合，采用归一化浮点索引 + GPU `drawBehind` 滑动指示器 + 文本色彩同步过渡，
  *   宽度变化不触发指示器飞入、不抖动、无双项闪烁；
- * - `fillWidth = false`：采用零重组绘制层 `solAnimatedSurface` 平滑渐变，固定字重避免相邻项横移。
+ * - `fillWidth = false`：采用可变宽 `drawBehind` 滑动指示器与纯内禀 `MeasurePolicy`，超宽时按比例压缩且固定字重避免相邻项横移。
  */
 @Composable
 fun <T> SegmentedPillBar(
@@ -888,6 +895,7 @@ fun <T> SegmentedPillBar(
         Row(
             modifier = modifier
                 .fillMaxWidth()
+                .selectableGroup()
                 .alpha(if (enabled) 1f else 0.5f)
                 .clip(outer)
                 .background(trackBg)
@@ -901,16 +909,7 @@ fun <T> SegmentedPillBar(
                             gapPx = gap.toPx(),
                             animatedIndex = animatedIndexState.value,
                         )
-                        if (slotW > 0f) {
-                            val rPx = innerRadius.toPx().coerceAtMost(minOf(slotW, size.height) / 2f)
-                            val cr = CornerRadius(rPx, rPx)
-                            val tl = Offset(tabSlotLeft(leftPx, slotW, size.width, layoutDirection), 0f)
-                            val sz = androidx.compose.ui.geometry.Size(slotW, size.height)
-                            drawRoundRect(color = activeBg, topLeft = tl, size = sz, cornerRadius = cr)
-                            if (activeBorder.alpha > 0f) {
-                                drawRoundRect(color = activeBorder, topLeft = tl, size = sz, cornerRadius = cr, style = Stroke(width = 0.75.dp.toPx()))
-                            }
-                        }
+                        drawSolTabPillIndicator(leftPx, slotW, innerRadius, activeBg, activeBorder, 0.75.dp)
                     }
                 },
             horizontalArrangement = Arrangement.spacedBy(gap),
@@ -968,14 +967,73 @@ fun <T> SegmentedPillBar(
     val wrapSelectedIndex = options.indexOfFirst { it.first == selected }
     val wrapAnimatedIndex = rememberTabIndicator(wrapSelectedIndex, options.size, reducedMotion)
     val wrapLefts = remember { SolVariableTabGeometry() }
+    val wrapMeasurePolicy = remember(gap) {
+        object : MeasurePolicy {
+            override fun MeasureScope.measure(measurables: List<Measurable>, constraints: Constraints): MeasureResult {
+                val gapPx = gap.roundToPx()
+                val loose = constraints.copy(minWidth = 0, minHeight = 0)
+                val count = measurables.size
+                val naturalWidths = IntArray(count) { measurables[it].maxIntrinsicWidth(Constraints.Infinity) }
+                val totalGap = if (count > 1) gapPx * (count - 1) else 0
+                val naturalSum = naturalWidths.sum() + totalGap
+                val placeables = when {
+                    count > 0 && constraints.minWidth > naturalSum -> {
+                        val extra = constraints.minWidth - naturalSum
+                        val baseExtra = extra / count
+                        val rem = extra % count
+                        measurables.mapIndexed { idx, m ->
+                            val w = (naturalWidths[idx] + baseExtra + if (idx < rem) 1 else 0).coerceAtMost(constraints.maxWidth)
+                            m.measure(loose.copy(minWidth = w, maxWidth = w))
+                        }
+                    }
+                    count > 0 && constraints.hasBoundedWidth && naturalSum > constraints.maxWidth -> {
+                        val avail = (constraints.maxWidth - totalGap).coerceAtLeast(0)
+                        val natTotal = naturalWidths.sum().coerceAtLeast(1)
+                        var accNat = 0
+                        var accAlloc = 0
+                        measurables.mapIndexed { idx, m ->
+                            accNat += naturalWidths[idx]
+                            val targetEnd = ((accNat.toLong() * avail.toLong()) / natTotal.toLong()).toInt()
+                            val w = (targetEnd - accAlloc).coerceAtLeast(0)
+                            accAlloc = targetEnd
+                            m.measure(loose.copy(minWidth = w, maxWidth = w))
+                        }
+                    }
+                    else -> measurables.map { it.measure(loose) }
+                }
+                val rowH = placeables.maxOfOrNull { it.height } ?: 0
+                val totalW = wrapLefts.record(placeables, gapPx).coerceIn(constraints.minWidth, constraints.maxWidth)
+                return layout(totalW, rowH) {
+                    for (i in 0 until count) {
+                        val p = placeables[i]
+                        p.placeRelative(wrapLefts.lefts[i].roundToInt(), (rowH - p.height) / 2)
+                    }
+                }
+            }
+            override fun IntrinsicMeasureScope.minIntrinsicWidth(measurables: List<IntrinsicMeasurable>, height: Int): Int {
+                val count = measurables.size
+                return if (count == 0) 0 else measurables.sumOf { it.minIntrinsicWidth(height) } + if (count > 1) gap.roundToPx() * (count - 1) else 0
+            }
+            override fun IntrinsicMeasureScope.maxIntrinsicWidth(measurables: List<IntrinsicMeasurable>, height: Int): Int {
+                val count = measurables.size
+                return if (count == 0) 0 else measurables.sumOf { it.maxIntrinsicWidth(height) } + if (count > 1) gap.roundToPx() * (count - 1) else 0
+            }
+            override fun IntrinsicMeasureScope.minIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int): Int =
+                measurables.maxOfOrNull { it.minIntrinsicHeight(Constraints.Infinity) } ?: 0
+            override fun IntrinsicMeasureScope.maxIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int): Int =
+                measurables.maxOfOrNull { it.maxIntrinsicHeight(Constraints.Infinity) } ?: 0
+        }
+    }
 
     Layout(
         modifier = modifier
+            .selectableGroup()
             .alpha(if (enabled) 1f else 0.5f)
             .clip(outer)
             .background(trackBg)
             .border(0.75.dp, trackBorder, outer)
             .padding(3.dp)
+            .clip(inner)
             .drawBehind {
                 if (wrapSelectedIndex >= 0 && size.width > 0f && size.height > 0f) {
                     val (leftPx, slotW) = computeVariableSlidingIndicatorBoundsPx(
@@ -983,18 +1041,10 @@ fun <T> SegmentedPillBar(
                         itemWidthsPx = wrapLefts.widths,
                         animatedIndex = wrapAnimatedIndex.value,
                     )
-                    if (slotW > 0f) {
-                        val rPx = innerRadius.toPx().coerceAtMost(minOf(slotW, size.height) / 2f)
-                        val cr = CornerRadius(rPx, rPx)
-                        val tl = Offset(tabSlotLeft(leftPx, slotW, size.width, layoutDirection), 0f)
-                        val sz = androidx.compose.ui.geometry.Size(slotW, size.height)
-                        drawRoundRect(color = activeBg, topLeft = tl, size = sz, cornerRadius = cr)
-                        if (activeBorder.alpha > 0f) {
-                            drawRoundRect(color = activeBorder, topLeft = tl, size = sz, cornerRadius = cr, style = Stroke(width = 0.75.dp.toPx()))
-                        }
-                    }
+                    drawSolTabPillIndicator(leftPx, slotW, innerRadius, activeBg, activeBorder, 0.75.dp)
                 }
             },
+        measurePolicy = wrapMeasurePolicy,
         content = {
             val wrapTextStyle = remember(labelFontFamily, textSize) {
                 TextStyle(
@@ -1037,29 +1087,7 @@ fun <T> SegmentedPillBar(
                 }
             }
         },
-    ) { measurables, constraints ->
-        val gapPx = gap.roundToPx()
-        val loose = constraints.copy(minWidth = 0, minHeight = 0)
-        val placeables = measurables.map { it.measure(loose) }
-        val count = placeables.size
-        val rowH = placeables.maxOfOrNull { it.height } ?: 0
-        val lefts = if (wrapLefts.lefts.size == count) wrapLefts.lefts else FloatArray(count).also { wrapLefts.lefts = it }
-        val widths = if (wrapLefts.widths.size == count) wrapLefts.widths else FloatArray(count).also { wrapLefts.widths = it }
-        var x = 0
-        for (i in 0 until count) {
-            lefts[i] = x.toFloat()
-            widths[i] = placeables[i].width.toFloat()
-            x += placeables[i].width
-            if (i < count - 1) x += gapPx
-        }
-        val totalW = x.coerceIn(constraints.minWidth, constraints.maxWidth)
-        layout(totalW, rowH) {
-            for (i in 0 until count) {
-                val p = placeables[i]
-                p.placeRelative(lefts[i].roundToInt(), (rowH - p.height) / 2)
-            }
-        }
-    }
+    )
 }
 
 /** 宽屏均分标签，窄屏仅滚动到能看清选中项的位置。 */
@@ -1093,6 +1121,52 @@ fun <T> GaliaisScrollableTabBar(
         fontWeight = FontWeight.Medium,
         textAlign = TextAlign.Center,
     )
+    val scrMeasurePolicy = remember(selectedIndex, gap) {
+        object : MeasurePolicy {
+            override fun MeasureScope.measure(measurables: List<Measurable>, constraints: Constraints): MeasureResult {
+                val gapPx = gap.roundToPx()
+                val loose = constraints.copy(minWidth = 0, maxWidth = Constraints.Infinity, minHeight = 0)
+                val count = measurables.size
+                val minWidths = IntArray(count) { measurables[it].maxIntrinsicWidth(Constraints.Infinity) }
+                val plannedWidths = planScrollableTabWidths(
+                    minWidthsPx = minWidths,
+                    viewportWidthPx = constraints.minWidth,
+                    gapPx = gapPx,
+                    minSidePadPx = 7.dp.roundToPx(),
+                    extraPreferredPerTabPx = 10.dp.roundToPx(),
+                    minPeekTextPx = 18.dp.roundToPx(),
+                    fillViewport = true,
+                    maxFlushExpandPerTabPx = 12.dp.roundToPx(),
+                )
+                val placeables = measurables.mapIndexed { idx, m ->
+                    val w = plannedWidths[idx]
+                    m.measure(loose.copy(minWidth = w, maxWidth = w))
+                }
+                val rowH = placeables.maxOfOrNull { it.height } ?: 0
+                val totalW = geometry.record(placeables, gapPx, selectedIndex).coerceAtLeast(constraints.minWidth)
+                return layout(totalW, rowH) {
+                    for (i in 0 until count) {
+                        val p = placeables[i]
+                        p.placeRelative(geometry.lefts[i].roundToInt(), (rowH - p.height) / 2)
+                    }
+                }
+            }
+            override fun IntrinsicMeasureScope.minIntrinsicWidth(measurables: List<IntrinsicMeasurable>, height: Int): Int {
+                val count = measurables.size
+                return if (count == 0) 0 else measurables.sumOf { it.minIntrinsicWidth(height) } + if (count > 1) gap.roundToPx() * (count - 1) else 0
+            }
+            override fun IntrinsicMeasureScope.maxIntrinsicWidth(measurables: List<IntrinsicMeasurable>, height: Int): Int {
+                val count = measurables.size
+                if (count == 0) return 0
+                val prefExtraPx = 10.dp.roundToPx()
+                return measurables.sumOf { it.maxIntrinsicWidth(height) + prefExtraPx } + if (count > 1) gap.roundToPx() * (count - 1) else 0
+            }
+            override fun IntrinsicMeasureScope.minIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int): Int =
+                measurables.maxOfOrNull { it.minIntrinsicHeight(Constraints.Infinity) } ?: 0
+            override fun IntrinsicMeasureScope.maxIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int): Int =
+                measurables.maxOfOrNull { it.maxIntrinsicHeight(Constraints.Infinity) } ?: 0
+        }
+    }
 
     Box(
         modifier = modifier
@@ -1102,59 +1176,14 @@ fun <T> GaliaisScrollableTabBar(
             .background(trackBg)
             .border(0.75.dp, trackBorder, outer)
             .padding(3.dp)
-            .drawWithCache {
-                // 不透明轨道底色直接用缓存渐变覆盖替代 CompositingStrategy.Offscreen，免去离屏 GPU FBO 分配
-                val fadePx = 14.dp.toPx().coerceAtMost(size.width * 0.16f)
-                val transparentTrack = trackBg.copy(alpha = 0f)
-                val startBrush = if (fadePx > 1f) {
-                    Brush.horizontalGradient(
-                        0f to trackBg,
-                        1f to transparentTrack,
-                        startX = 0f,
-                        endX = fadePx,
-                    )
-                } else null
-                val endStartX = (size.width - fadePx).coerceAtLeast(0f)
-                val endBrush = if (fadePx > 1f) {
-                    Brush.horizontalGradient(
-                        0f to transparentTrack,
-                        1f to trackBg,
-                        startX = endStartX,
-                        endX = size.width,
-                    )
-                } else null
-                onDrawWithContent {
-                    drawContent()
-                    val maxV = scrollState.maxValue
-                    if (maxV > 0 && maxV < Int.MAX_VALUE && fadePx > 1f) {
-                        val startDistance = if (layoutDirection == LayoutDirection.Rtl) maxV - scrollState.value else scrollState.value
-                        if (startDistance > 0 && startBrush != null) {
-                            val s = (startDistance.toFloat() / fadePx).coerceIn(0f, 1f)
-                            drawRect(
-                                brush = startBrush,
-                                topLeft = Offset.Zero,
-                                size = androidx.compose.ui.geometry.Size(fadePx, size.height),
-                                alpha = 0.88f * s,
-                            )
-                        }
-                        val remaining = maxV - startDistance
-                        if (remaining > 0 && endBrush != null) {
-                            val s = (remaining.toFloat() / fadePx).coerceIn(0f, 1f)
-                            drawRect(
-                                brush = endBrush,
-                                topLeft = Offset(endStartX, 0f),
-                                size = androidx.compose.ui.geometry.Size(fadePx, size.height),
-                                alpha = 0.88f * s,
-                            )
-                        }
-                    }
-                }
-            },
+            .clip(inner)
+            .solScrollableTabEdgeFade(scrollState = scrollState, trackBg = trackBg),
     ) {
         Layout(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(scrollState)
+                .selectableGroup()
                 .drawBehind {
                     if (selectedIndex >= 0 && size.width > 0f && size.height > 0f) {
                         val (leftPx, slotW) = computeVariableSlidingIndicatorBoundsPx(
@@ -1162,18 +1191,10 @@ fun <T> GaliaisScrollableTabBar(
                             itemWidthsPx = geometry.widths,
                             animatedIndex = animatedIndexState.value,
                         )
-                        if (slotW > 0f) {
-                            val rPx = innerRadius.toPx().coerceAtMost(minOf(slotW, size.height) / 2f)
-                            val cr = CornerRadius(rPx, rPx)
-                            val tl = Offset(tabSlotLeft(leftPx, slotW, size.width, layoutDirection), 0f)
-                            val sz = androidx.compose.ui.geometry.Size(slotW, size.height)
-                            drawRoundRect(color = activeBg, topLeft = tl, size = sz, cornerRadius = cr)
-                            if (activeBorder.alpha > 0f) {
-                                drawRoundRect(color = activeBorder, topLeft = tl, size = sz, cornerRadius = cr, style = Stroke(width = 0.75.dp.toPx()))
-                            }
-                        }
+                        drawSolTabPillIndicator(leftPx, slotW, innerRadius, activeBg, activeBorder, 0.75.dp)
                     }
                 },
+            measurePolicy = scrMeasurePolicy,
             content = {
                 options.forEach { (value, label) ->
                     val active = value == selected
@@ -1196,7 +1217,7 @@ fun <T> GaliaisScrollableTabBar(
                                     onSelect(value)
                                 }
                             }
-                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                            .padding(horizontal = 7.dp, vertical = 4.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         SolAnimatedSingleLineText(
@@ -1207,44 +1228,7 @@ fun <T> GaliaisScrollableTabBar(
                     }
                 }
             },
-        ) { measurables, constraints ->
-            val gapPx = gap.roundToPx()
-            val loose = constraints.copy(minWidth = 0, maxWidth = androidx.compose.ui.unit.Constraints.Infinity, minHeight = 0)
-            val count = measurables.size
-            val naturalWidths = measurables.map { it.maxIntrinsicWidth(androidx.compose.ui.unit.Constraints.Infinity) }
-            val totalGap = if (count > 1) gapPx * (count - 1) else 0
-            val naturalSum = naturalWidths.sum() + totalGap
-            val targetFillW = constraints.minWidth
-            val placeables = if (count > 0 && targetFillW > naturalSum) {
-                val extra = targetFillW - naturalSum
-                val baseExtra = extra / count
-                val rem = extra % count
-                measurables.mapIndexed { idx, m ->
-                    val w = naturalWidths[idx] + baseExtra + if (idx < rem) 1 else 0
-                    m.measure(loose.copy(minWidth = w, maxWidth = w))
-                }
-            } else {
-                measurables.map { it.measure(loose) }
-            }
-            val rowH = placeables.maxOfOrNull { it.height } ?: 0
-            val lefts = if (geometry.lefts.size == count) geometry.lefts else FloatArray(count).also { geometry.lefts = it }
-            val widths = if (geometry.widths.size == count) geometry.widths else FloatArray(count).also { geometry.widths = it }
-            var x = 0
-            for (i in 0 until count) {
-                lefts[i] = x.toFloat()
-                widths[i] = placeables[i].width.toFloat()
-                x += placeables[i].width
-                if (i < count - 1) x += gapPx
-            }
-            geometry.updateSelection(selectedIndex)
-            val totalW = x.coerceAtLeast(constraints.minWidth)
-            layout(totalW, rowH) {
-                for (i in 0 until count) {
-                    val p = placeables[i]
-                    p.placeRelative(lefts[i].roundToInt(), (rowH - p.height) / 2)
-                }
-            }
-        }
+        )
     }
 }
 

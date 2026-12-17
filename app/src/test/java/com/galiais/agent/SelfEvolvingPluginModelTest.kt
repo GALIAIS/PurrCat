@@ -19,6 +19,7 @@ import com.galiais.agent.engine.ProviderAuthMode
 import com.galiais.agent.engine.ProviderProtocol
 import com.galiais.agent.ui.PluginReviewGate
 import com.galiais.agent.ui.PluginReviewHost
+import com.galiais.agent.ui.sduiNodeKey
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -391,5 +392,38 @@ class SelfEvolvingPluginModelTest {
         assertTrue(runCatching { host.update { JSONObject().put("generationId", "invalid") } }.isFailure)
         host.update { response("new") }
         assertEquals("new", host.state.value.generationId)
+    }
+
+    @Test
+    fun `parses SDUI refreshIntervalMs clamping and structural content equality`() {
+        fun sampleJson(value: String, refresh: Int) = JSONObject()
+            .put("pluginId", "galiais.plugin.system-one-monitor")
+            .put("surfaceId", "monitor")
+            .put("title", "System One")
+            .put("subtitle", "live")
+            .put("refreshIntervalMs", refresh)
+            .put(
+                "nodes",
+                JSONArray().put(
+                    JSONObject().put("id", "kpi-1").put("type", "metric").put("label", "GPU").put("value", value),
+                ),
+            )
+
+        val a = HostPluginSduiPayload.fromJson(sampleJson("99%", 2000))
+        val aDup = HostPluginSduiPayload.fromJson(sampleJson("99%", 2000))
+        val b = HostPluginSduiPayload.fromJson(sampleJson("98%", 2000))
+        val tooFast = HostPluginSduiPayload.fromJson(sampleJson("99%", 200))
+        val tooSlow = HostPluginSduiPayload.fromJson(sampleJson("99%", 300_000))
+        val disabled = HostPluginSduiPayload.fromJson(sampleJson("99%", 0))
+
+        assertEquals(2000, a.refreshIntervalMs)
+        assertEquals(1000, tooFast.refreshIntervalMs)
+        assertEquals(60_000, tooSlow.refreshIntervalMs)
+        assertEquals(0, disabled.refreshIntervalMs)
+        assertTrue(a.hasSameContentAs(aDup))
+        assertFalse(a.hasSameContentAs(b))
+        assertFalse(a.hasSameContentAs(null))
+        assertEquals("kpi-1", sduiNodeKey(a.nodes.first(), 0))
+        assertEquals("metric:3", sduiNodeKey(JSONObject().put("type", "metric"), 3))
     }
 }

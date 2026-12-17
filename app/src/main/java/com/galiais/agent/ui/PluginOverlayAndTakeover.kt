@@ -334,14 +334,23 @@ fun PluginFullPageRouteScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             when {
-                error != null -> Surface(Modifier.fillMaxWidth(), shape = D.shape(10.dp), color = G.dangerTint) {
+                error != null && payload == null -> Surface(Modifier.fillMaxWidth(), shape = D.shape(10.dp), color = G.dangerTint) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(error, style = SolTheme.typography.bodySmall, color = G.danger)
                         SecondaryPillButton("返回上一页", onClick = onBack)
                     }
                 }
-                payload != null -> payload.nodes.forEach { node ->
-                    PluginSduiNode(node = node, formState = state.form, onAction = dispatch)
+                payload != null -> {
+                    if (error != null) {
+                        Surface(Modifier.fillMaxWidth(), shape = D.shape(10.dp), color = G.dangerTint) {
+                            Text(error, style = SolTheme.typography.bodySmall, color = G.danger, modifier = Modifier.padding(10.dp))
+                        }
+                    }
+                    payload.nodes.forEachIndexed { idx, node ->
+                        androidx.compose.runtime.key(sduiNodeKey(node, idx)) {
+                            PluginSduiNode(node = node, formState = state.form, onAction = dispatch)
+                        }
+                    }
                 }
                 loading -> Text("正在加载插件页面…", style = SolTheme.typography.bodySmall, color = G.inkSubtle)
             }

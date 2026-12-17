@@ -382,10 +382,12 @@ private fun SduiTableNode(node: JSONObject, onAction: (JSONObject) -> Unit, modi
         }
     }
     if (columns.isEmpty() && rawRows.isEmpty()) return
-    var sortCol by remember(node) { mutableIntStateOf(-1) }
-    var sortAsc by remember(node) { mutableStateOf(true) }
-    var query by remember(node) { mutableStateOf("") }
-    var showSearch by remember(node) { mutableStateOf(false) }
+    val tableIdentity = node.optString("id").ifBlank { "${node.optString("title")}|${columns.joinToString(",")}" }
+    var sortCol by remember(tableIdentity) { mutableIntStateOf(-1) }
+    var sortAsc by remember(tableIdentity) { mutableStateOf(true) }
+    var query by remember(tableIdentity) { mutableStateOf("") }
+    var showSearch by remember(tableIdentity) { mutableStateOf(false) }
+    if (sortCol >= columns.size) sortCol = -1
 
     val filtered = remember(rawRows, sortCol, sortAsc, query) {
         val q = query.trim().lowercase()
@@ -511,19 +513,28 @@ private fun SduiTabsNode(
 ) {
     val tabs = remember(node) { node.arr("tabs").objects() }
     if (tabs.isEmpty()) return
-    var activeIdx by remember(node) { mutableIntStateOf(node.optInt("initialIndex", 0).coerceIn(0, tabs.lastIndex)) }
+    val tabsIdentity = node.optString("id").ifBlank {
+        tabs.joinToString("|") { it.optString("label", it.optString("title")) }
+    }
+    var activeIdx by remember(tabsIdentity) {
+        mutableIntStateOf(node.optInt("initialIndex", 0).coerceIn(0, tabs.lastIndex))
+    }
+    val safeActiveIdx = activeIdx.coerceIn(0, tabs.lastIndex)
+    if (safeActiveIdx != activeIdx) activeIdx = safeActiveIdx
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         val entries = remember(tabs) {
             tabs.mapIndexed { index, tab -> SolSegmentItem(index, tab.optString("label", tab.optString("title", "标签 ${index + 1}"))) }
         }
-        SolTabs(entries, activeIdx, onSelect = { index ->
+        SolTabs(entries, safeActiveIdx, onSelect = { index ->
             activeIdx = index
             tabs[index].optJSONObject("action")?.let(onAction)
         })
-        AnimatedTabContent(activeIdx, Modifier.fillMaxWidth(), label = "pluginTabs") { index ->
+        AnimatedTabContent(safeActiveIdx, Modifier.fillMaxWidth(), animateSize = false, label = "pluginTabs") { index ->
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                tabs.getOrNull(index)?.arr("children")?.objects()?.forEach { child ->
-                    PluginSduiNode(child, formState, onAction)
+                tabs.getOrNull(index)?.arr("children")?.objects()?.forEachIndexed { cIdx, child ->
+                    androidx.compose.runtime.key(sduiNodeKey(child, cIdx)) {
+                        PluginSduiNode(child, formState, onAction)
+                    }
                 }
             }
         }
@@ -538,7 +549,8 @@ private fun SduiAccordionNode(
     modifier: Modifier,
 ) {
     val badge = node.optString("badge")
-    val state = remember(node) { com.galiais.agent.ui.ds.SolDisclosureState(node.optBoolean("expanded")) }
+    val accIdentity = node.optString("id").ifBlank { node.optString("title", "详情") }
+    val state = remember(accIdentity) { com.galiais.agent.ui.ds.SolDisclosureState(node.optBoolean("expanded")) }
     SolCard(modifier = modifier, contentPadding = PaddingValues(6.dp)) {
         SolDisclosure(
             title = node.optString("title", "详情"), state = state,
@@ -548,7 +560,11 @@ private fun SduiAccordionNode(
                 node.optString("text").takeIf { it.isNotBlank() }?.let {
                     Text(it, style = SolTheme.typography.bodySmall, color = G.inkMuted)
                 }
-                node.arr("children").objects().forEach { PluginSduiNode(it, formState, onAction) }
+                node.arr("children").objects().forEachIndexed { idx, child ->
+                    androidx.compose.runtime.key(sduiNodeKey(child, idx)) {
+                        PluginSduiNode(child, formState, onAction)
+                    }
+                }
             }
         }
     }
@@ -895,7 +911,8 @@ private fun SduiTreeBranch(item: JSONObject, depth: Int, onAction: (JSONObject) 
         return
     }
     val children = remember(item) { item.arr("children").objects() }
-    var expanded by remember(item) { mutableStateOf(item.optBoolean("expanded", depth < 1)) }
+    val branchIdentity = item.optString("id").ifBlank { "$depth:${item.optString("label", item.optString("title", item.optString("name")))}" }
+    var expanded by remember(branchIdentity) { mutableStateOf(item.optBoolean("expanded", depth < 1)) }
     val act = item.optJSONObject("action")
     Row(
         Modifier

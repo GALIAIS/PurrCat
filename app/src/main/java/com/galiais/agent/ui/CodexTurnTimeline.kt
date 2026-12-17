@@ -522,6 +522,7 @@ fun LazyListScope.turnBlockItems(
             )
         }
         if (traceExpanded) {
+            val latestTracePlanId = block.latestTracePlanId()
             // Tools are independent lazy items: long executions must not compose every row at once.
             items(block.traceItems, key = { "trace-${block.id}-${it.id}" }, contentType = { "trace-${it.javaClass.simpleName}" }) { traceItem ->
                 TraceItemRow(
@@ -534,6 +535,7 @@ fun LazyListScope.turnBlockItems(
                     onInspectSubagent = actions.onInspectSubagent,
                     onApprovePlan = if (enablePlanActions && !block.inProgress) actions.onApprovePlan else null,
                     onRevisePlan = if (enablePlanActions && !block.inProgress) actions.onRevisePlan else null,
+                    isLatestPlan = traceItem is TimelineItem.Plan && traceItem.id == latestTracePlanId,
                     turnRunning = block.inProgress,
                     awaitingApproval = awaitingApproval,
                 )
@@ -743,8 +745,19 @@ private fun LiveTraceHeaderText(
     )
 }
 
+internal fun TurnBlock.hasPendingTracePlan(): Boolean =
+    traceItems.any { it is TimelineItem.Plan && (it.requestFeedback || it.status == ItemStatus.RUNNING) }
+
+internal fun TurnBlock.latestTracePlanId(): String? =
+    if (planItems.isEmpty()) traceItems.lastOrNull { it is TimelineItem.Plan }?.id else null
+
+internal fun TurnBlock.isTracePlanActionable(plan: TimelineItem.Plan, enablePlanActions: Boolean): Boolean =
+    enablePlanActions && !inProgress && (
+        plan.id == latestTracePlanId() || plan.requestFeedback || plan.status == ItemStatus.RUNNING
+    )
+
 internal fun TurnBlock.traceExpandedByDefault(expandByDefault: Boolean): Boolean =
-    inProgress || expandByDefault || finalMessage == null
+    inProgress || expandByDefault || finalMessage == null || hasPendingTracePlan()
 
 internal fun formatTurnTraceStaticLabel(traceItems: List<TimelineItem>, durationMs: Long?): String {
     var reasoningCount = 0
@@ -830,6 +843,7 @@ private fun TraceItemRow(
     onInspectSubagent: ((SubagentInspectTarget?) -> Unit)?,
     onApprovePlan: ((TimelineItem.Plan) -> Unit)? = null,
     onRevisePlan: ((TimelineItem.Plan, String) -> Unit)? = null,
+    isLatestPlan: Boolean = false,
     turnRunning: Boolean,
     awaitingApproval: Boolean = false,
 ) {
@@ -852,7 +866,7 @@ private fun TraceItemRow(
                 Markdown(item.text, sourceItemId = item.id, streaming = item.streaming, onOpenArtifact = onOpenArtifact)
             }
             is TimelineItem.Plan -> {
-                val actionable = item.requestFeedback || item.status == ItemStatus.RUNNING
+                val actionable = isLatestPlan || item.requestFeedback || item.status == ItemStatus.RUNNING
                 val approveCb = remember(actionable, item, onApprovePlan) {
                     if (actionable && onApprovePlan != null) ({ onApprovePlan.invoke(item) }) else null
                 }
