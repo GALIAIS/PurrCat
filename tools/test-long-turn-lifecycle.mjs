@@ -8,6 +8,7 @@ import {createInterface} from "node:readline";
 import {fileURLToPath} from "node:url";
 import {setTimeout as delay} from "node:timers/promises";
 import {AcpDriver, AcpStreamStallError, computeStallTimeoutMs, extractStepUpdateDelta, parseAgyInternalRetryLine} from "../runtime/acp-driver.mjs";
+import {createProcessStallGuard} from "../runtime/liveness-oracle.mjs";
 import {CliBridgeDriver} from "../runtime/cli-bridge-driver.mjs";
 import {agyFailureMessage, agyToolDetails} from "../runtime/tool-details.mjs";
 import {agyModelOptions} from "../runtime/agent-model-options.mjs";
@@ -461,7 +462,7 @@ async function testAgyTimeouts(fixtureHome) {
     fs, path, process, HOME: fixtureHome, spawn, createInterface, clearTimeout, setInterval, clearInterval,
     // Accelerate a regressed 20-minute wall timer without changing stream or stall timing.
     setTimeout: (fn, ms, ...args) => { timers.push(ms); return setTimeout(fn, ms >= 20 * 60 * 1000 ? 160 : ms, ...args); },
-    AcpStreamStallError, computeStallTimeoutMs, extractStepUpdateDelta, parseAgyInternalRetryLine, agyFailureMessage, agyToolDetails, agyModelOptions, parsePlanSteps,
+    AcpStreamStallError, computeStallTimeoutMs, createProcessStallGuard, extractStepUpdateDelta, parseAgyInternalRetryLine, agyFailureMessage, agyToolDetails, agyModelOptions, parsePlanSteps,
     resolveAgyConcreteModel: model => model, hubDelegateTokenMap: new Map(),
   });
   const binary = path.join(fixtureHome, "agy-long-turn");
@@ -480,7 +481,7 @@ const timer = setInterval(() => {
   const driver = new Driver({agentId: "antigravity", binary, cwd: fixtureHome, env: process.env, onEvent() {}});
   try {
     assert.equal((await driver.prompt("default", "stream")).stopReason, "end_turn");
-    assert.equal(timers.length, 0, "Default Antigravity prompt must not schedule a wall timer");
+    assert.ok(!timers.some(ms => ms >= 20 * 60 * 1000), `Default Antigravity prompt must not schedule a >= 20m wall timer; saw ${JSON.stringify(timers)}`);
     await assert.rejects(driver.prompt("timeout", "stream", {timeoutMs: 180}), /Antigravity 执行超时/);
     assert.equal(driver.activeProcs.size, 0, "A timed out CLI must be reaped, including one that exits 0 on SIGTERM");
   } finally {

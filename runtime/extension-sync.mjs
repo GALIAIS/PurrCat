@@ -16,7 +16,7 @@ import toml from "./vendor-smol-toml.cjs";
 import {readDownloadNetwork, downloadEnvironment, githubDownloadUrl, redactNetworkText} from "./download-network.mjs";
 import {loadEffectiveUserEnv} from "./env-ssh-hub.mjs";
 import {getBuiltinCrystallizeSkills} from "./skill-crystallize.mjs";
-import {getStandingLessonsInstructionItems} from "./hub-extensions.mjs";
+import {getStandingLessonsInstructionItems, ensureMcpPoolGatewayDaemon} from "./hub-extensions.mjs";
 
 const execFileAsync = promisify(execFile);
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -329,6 +329,10 @@ export async function loadMcpServersForClaude(cwd) {
   const registry = await readJsonSafe(REGISTRY_FILE, {mcpServers: [], skills: [], plugins: []});
   const secrets = await readJsonSafe(SECRETS_FILE, {});
   const list = await resolveEffectiveServers(registry, secrets, "claude", cwd);
+  const needsPool = list.some(srv => srv.command && (srv.poolable === true || process.env.GALIAIS_MCP_POOL_ALL === "1"));
+  if (needsPool && !process.env.GALIAIS_MCP_POOL_SOCK) {
+    try { await ensureMcpPoolGatewayDaemon({homeDir: HOME}); } catch {}
+  }
   const result = {};
   for (const srv of list) {
     const key = tomlKey(srv.id);
@@ -356,6 +360,10 @@ export async function loadMcpServersForAcp(agentId, cwd) {
   const registry = await readJsonSafe(REGISTRY_FILE, {mcpServers: [], skills: [], plugins: []});
   const secrets = await readJsonSafe(SECRETS_FILE, {});
   const list = await resolveEffectiveServers(registry, secrets, agentId, cwd);
+  const needsPool = list.some(srv => srv.command && (srv.poolable === true || process.env.GALIAIS_MCP_POOL_ALL === "1"));
+  if (needsPool && !process.env.GALIAIS_MCP_POOL_SOCK) {
+    try { await ensureMcpPoolGatewayDaemon({homeDir: HOME}); } catch {}
+  }
   const result = [];
   for (const srv of list) {
     if ((srv.transport === "http" || srv.transport === "sse") && srv.url) {

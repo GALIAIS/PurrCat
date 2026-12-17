@@ -9,6 +9,7 @@ import {fileURLToPath} from "node:url";
 import {agyFailureMessage, agyToolDetails} from "../runtime/tool-details.mjs";
 import {agyModelOptions} from "../runtime/agent-model-options.mjs";
 import {AcpStreamStallError, computeStallTimeoutMs, extractStepUpdateDelta, isSoftAgentErrorReply, parseAgyInternalRetryLine} from "../runtime/acp-driver.mjs";
+import {createProcessStallGuard} from "../runtime/liveness-oracle.mjs";
 import {parsePlanSteps} from "../runtime/plan-progress.mjs";
 
 export async function testStreamCompletion() {
@@ -26,7 +27,7 @@ export async function testStreamCompletion() {
     const {Driver, createRecovery} = vm.runInNewContext(source.slice(start, end) +
       "\n({Driver: AgyStreamJsonDriver, createRecovery: createAgyStepRecovery})", {
       fs, path, process, HOME: home, spawn, createInterface,
-      setTimeout, clearTimeout, setInterval, clearInterval, AcpStreamStallError, computeStallTimeoutMs,
+      setTimeout, clearTimeout, setInterval, clearInterval, AcpStreamStallError, computeStallTimeoutMs, createProcessStallGuard,
       extractStepUpdateDelta, isSoftAgentErrorReply, parseAgyInternalRetryLine,
       agyFailureMessage, agyToolDetails, agyModelOptions, parsePlanSteps, resolveAgyConcreteModel: model => model, hubDelegateTokenMap: new Map(),
       writeAgyCustomSettings: () => settingsGate,

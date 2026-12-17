@@ -470,7 +470,7 @@ export async function runGaliaisCli(argv = process.argv.slice(2), env = process.
     if (!action) throw new Error(`未知 learn 子命令：${sub}，支持 add | list | remove | edit`);
     const payload = await parseJsonPayload(flags);
     if (sub === "add" && positional[2] && !payload.rule) payload.rule = positional.slice(2).join(" ");
-    if (sub === "add" && payload.inAgentShell === undefined && env.GALIAIS_DELEGATE_TOKEN) payload.inAgentShell = true;
+    if (sub === "add" && env.GALIAIS_DELEGATE_TOKEN) payload.inAgentShell = true;
     if ((sub === "remove" || sub === "edit") && positional[2] && !payload.id) payload.id = String(positional[2]);
     return emitOutput(await callHostControl(action, payload, callOpts), rawMode, action);
   }

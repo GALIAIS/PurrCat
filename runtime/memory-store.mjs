@@ -473,21 +473,33 @@ function evictionClass(lesson) {
   return 1; // unstated
 }
 
-function rowToLesson(row) {
+function rowToLesson(row, { now = Date.now(), minGate = 0.50, decayRates = DEFAULT_DECAY_RATES } = {}) {
   if (!row) return null;
+  const kind = String(row.kind || "rule");
+  const importance = Number(row.importance ?? 0.5);
+  const tags = parseJsonSafe(row.tags_json, []);
+  const createdAt = Number(row.created_at || 0);
+  const updatedAt = Number(row.updated_at || 0);
+  const ageDays = Math.max(0, (now - (updatedAt || createdAt || now)) / MS_PER_DAY);
+  const rate = effectiveDecayRate(tags.length > 0 ? tags : [kind || "rule"], decayRates);
+  const rawDays = daysToLine(0.7 + 0.3 * importance, rate, ageDays, minGate);
+  const daysToFade = Number.isFinite(rawDays) ? Math.round(rawDays * 10) / 10 : null;
+  const decayBand = decayState(rawDays);
   return {
     id: String(row.id),
     rule: String(row.rule),
     negative: String(row.negative || ""),
-    kind: String(row.kind || "rule"),
+    kind,
     scope: String(row.scope || "global"),
     applies: String(row.applies || ""),
     source: String(row.source || "agent_learn_add"),
-    importance: Number(row.importance ?? 0.5),
-    tags: parseJsonSafe(row.tags_json, []),
-    createdAt: Number(row.created_at || 0),
-    updatedAt: Number(row.updated_at || 0),
+    importance,
+    tags,
+    createdAt,
+    updatedAt,
     retiredAt: row.retired_at == null ? null : Number(row.retired_at),
+    daysToFade,
+    decayBand,
   };
 }
 

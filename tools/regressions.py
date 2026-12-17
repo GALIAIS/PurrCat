@@ -64,6 +64,10 @@ NODE = {
     "tools/test-security-event-log.mjs": "SECURITY_EVENT_LOG_TESTS_PASSED",
     "tools/test-policy-leaves.mjs": "POLICY_LEAVES_TESTS_PASSED",
     "tools/test-hub-extensions.mjs": "HUB_EXTENSIONS_TESTS_PASSED",
+    "tools/test-liveness-oracle.mjs": "LIVENESS_ORACLE_TESTS_PASSED",
+    "tools/test-pre-tool-gate.mjs": "PRE_TOOL_GATE_TESTS_PASSED",
+    "tools/test-network-recovery.mjs": "NETWORK_RECOVERY_TESTS_PASSED",
+    "tools/test-pi-rpc-driver.mjs": "test-pi-rpc-driver: ALL PASSED",
 }
 SELF_TESTS = {"tools/test-agent-config.mjs", "tools/test-super-agent-maintenance.mjs", "tools/test-super-agent-worktrees.mjs",
               "tools/test-claude-turn-lifecycle.mjs", "tools/test-provider-parameters.mjs",

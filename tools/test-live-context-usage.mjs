@@ -198,9 +198,12 @@ async function testHubLiveUsage() {
     assert.equal(changed.configOptions.find(o => o.id === "mode").currentValue, "build");
     await assert.rejects(hub.rpc("sessions/prompt", prompt), /权限/);
     await hub.rpc("sessions/setMode", {...owner, mode: "plan"});
+    await assert.rejects(hub.rpc("sessions/setBypass", {...owner, enabled: true}), /只读/);
+    await hub.rpc("sessions/setMode", {...owner, mode: "build"});
     await hub.rpc("sessions/setBypass", {...owner, enabled: true});
-    await assert.rejects(hub.rpc("sessions/prompt", prompt), /权限/);
+    await assert.rejects(hub.rpc("sessions/prompt", {...prompt, expectedBotPermissions: {mode: "build", bypassPermissions: false}}), /权限/);
     await hub.rpc("sessions/setBypass", {...owner, enabled: false});
+    await hub.rpc("sessions/setMode", {...owner, mode: "plan"});
     await fs.writeFile(path.join(home, "mode-changed"), "1");
     const refused = await hub.rpc("sessions/prompt", prompt).catch(error => ({error: error.message}));
     assert.match(String(refused.error), /未确认会话模式/);

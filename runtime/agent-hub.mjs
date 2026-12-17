@@ -64,6 +64,12 @@ import {
   listFileCheckpoints,
   revertFileCheckpoint,
 } from "./acp-driver.mjs";
+import {
+  createNetworkWaiterRegistry,
+  diagnoseAgyModelCatalogFailure,
+  formatWaitDurationZh,
+  waitRetryBackoffOrRecovery,
+} from "./network-recovery.mjs";
 import {CliBridgeDriver} from "./cli-bridge-driver.mjs";
 import {PiRpcDriver, preparePiGatewayAgentDir} from "./pi-rpc-driver.mjs";
 import {createDevToolsHub} from "./dev-tools-hub.mjs";
@@ -120,7 +126,7 @@ import {
   readAntigravityNativeTranscript,
 } from "./history-search.mjs";
 import {resolveHarnessCapabilities, pruneUnstartableMcpServers} from "./agent-capabilities.mjs";
-import {handleExtendedHubRpc, createHubAdaptiveController, closeSharedHubExtensions, stampTurnOrigin, markSessionCompacted, prepareSessionPromptInjection, scheduleIdleMemoryDream, ensureMcpPoolGatewayDaemon} from "./hub-extensions.mjs";
+import {handleExtendedHubRpc, createHubAdaptiveController, closeSharedHubExtensions, stampTurnOrigin, markSessionCompacted, resetPromptInjectionState, prepareSessionPromptInjection, scheduleIdleMemoryDream, evaluateHubPreToolUse, buildPermissionDenyDecision, PreToolAction, createProcessStallGuard, getSharedSecurityEventLog} from "./hub-extensions.mjs";
 import {
   listOpenCodeSubagents,
   readOpenCodeSubagentTranscript,
@@ -244,6 +250,7 @@ const sessions = new Map();        // `${agentId}:${sessionId}` -> session state
 const busySessions = new Map();
 const preparingPrompts = new Map();
 const activeTurns = new Map();
+const completedHumanSessionsSinceDream = new Set();
 const pluginDriverAborts = new Map(); // `${agentId}:${sessionId}` -> AbortController
 let packageOperation = null;
 const installationFailures = new Map();
@@ -2488,6 +2495,22 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
     if (allow?.optionId) return {outcome: {outcome: "selected", optionId: allow.optionId}};
     return {outcome: {outcome: "cancelled"}};
   };
+  const handlePermissionRequest = async (turn, isCurrent, agentId, params) => {
+    const live = sessions.get(key);
+    const gate = evaluateHubPreToolUse(params, {
+      agentId, sessionId, cwd: cwd || path.join(HOME, "workspace"), homeDir: HOME,
+      mode: live?.mode || launchOpts?.mode || "",
+      readOnly: Boolean(launchOpts?.readOnly || (live?.botSession && live?.mode === "plan")),
+      bypassPermissions: launchOpts.bypassPermissions === true,
+      isRemote: Boolean(effectiveManifest._isRemote), isBotSession: Boolean(live?.botSession),
+    });
+    if (gate.action === PreToolAction.DENY) return buildPermissionDenyDecision(params, gate.reason);
+    if (gate.action !== PreToolAction.ASK) { const auto = autoAllowPermission(params); if (auto) return auto; }
+    try {
+      const decision = await askClient("agent/requestPermission", {...params, agentId, sessionId, turnId: turn?.turnId, ...(gate.action === PreToolAction.ASK ? {gateNotice: gate.reason} : {})});
+      return isCurrent() ? decision : {outcome: {outcome: "cancelled"}};
+    } catch { return {outcome: {outcome: "cancelled"}}; }
+  };
   let drv;
   if (proto === "agy-stream-json") {
     drv = new AgyStreamJsonDriver({
@@ -2506,17 +2529,11 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
       env,
       cwd: activeAgyRemote ? HOME : cwd || path.join(HOME, "workspace"),
       sessionId,
+      readOnly: () => Boolean(launchOpts?.readOnly || (sessions.get(key)?.botSession && sessions.get(key)?.mode === "plan")),
+      bypassPermissions: () => Boolean(sessions.get(key)?.launchOpts?.bypassPermissions ?? sessions.get(key)?.bypassPermissions ?? launchOpts?.bypassPermissions),
+      sel: getSharedSecurityEventLog(HOME),
       onEvent,
-      onPermissionRequest: async (turn, isCurrent, agentId, params) => {
-        const auto = autoAllowPermission(params);
-        if (auto) return auto;
-        try {
-          const decision = await askClient("agent/requestPermission", {...params, agentId, sessionId, turnId: turn?.turnId});
-          return isCurrent() ? decision : {outcome: {outcome: "cancelled"}};
-        } catch {
-          return {outcome: {outcome: "cancelled"}};
-        }
-      },
+      onPermissionRequest: handlePermissionRequest,
       onUserInputRequest: async (turn, isCurrent, agentId, params) => {
         try {
           const decision = await askClient("agent/requestUserInput", {...params, agentId, sessionId, turnId: turn.turnId});
@@ -2606,16 +2623,7 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
       providerInfo,
       gatewayConfig,
       onEvent,
-      onPermissionRequest: async (turn, isCurrent, agentId, params) => {
-        const auto = autoAllowPermission(params);
-        if (auto) return auto;
-        try {
-          const decision = await askClient("agent/requestPermission", {...params, agentId, sessionId, turnId: turn?.turnId});
-          return isCurrent() ? decision : {outcome: {outcome: "cancelled"}};
-        } catch {
-          return {outcome: {outcome: "cancelled"}};
-        }
-      },
+      onPermissionRequest: handlePermissionRequest,
       onUserInputRequest: async (turn, isCurrent, agentId, params) => {
         try {
           const decision = await askClient("agent/requestUserInput", {...params, agentId, sessionId, ...(turn?.turnId ? {turnId: turn.turnId} : {})});
@@ -3589,7 +3597,6 @@ async function mcpServersForSession(agentId, sessionId, cwd, allowDelegation) {
       if (globalNames.length) managed = filterDuplicateAcpMcpServers(managed, globalNames);
     }
     if (Array.isArray(managed) && managed.length) {
-      if (list.some(s => s?.poolable === true) || process.env.GALIAIS_MCP_POOL_ALL === "1") await ensureMcpPoolGatewayDaemon({homeDir: HOME}).catch(() => {});
       managed = [...managed].sort((a, b) => String(a?.name || "").localeCompare(String(b?.name || "")));
       if (resolveHarnessCapabilities(agentId).pruneUnstartableMcp) managed = pruneUnstartableMcpServers(managed).runnable;
       list.push(...managed);
@@ -3749,10 +3756,17 @@ async function attachAcpSession(driver, record, options = {}) {
   // "failed to construct executor: unknown model key MODEL_PLACEHOLDER_...: model not found"。
   // 此处直接拦截并交由上层等待网络恢复后干净重建。
   if (isAgyEngine(record.agentId) && options.requireModelCatalog !== false && !hasModelCatalog) {
-    const err = new Error("Antigravity 模型目录初始化失败。后台网络受限，模型配置未加载");
+    const diag = await diagnoseAgyModelCatalogFailure(driver._agyLogFile).catch(() => null);
+    const reasonLabel = diag?.reasonLabel || "网络或代理异常导致模型配置未加载";
+    const detail = diag?.detail || "";
+    const msg = detail ? `Antigravity 模型目录初始化失败：${reasonLabel}（${detail}）` : `Antigravity 模型目录初始化失败：${reasonLabel}`;
+    const err = new Error(msg);
     err.code = "ACP_MODEL_CATALOG_UNAVAILABLE";
-    err.retryable = true;
-    err.needsNetworkWait = true;
+    err.retryable = diag ? diag.retryable !== false : true;
+    err.needsNetworkWait = diag ? diag.needsNetworkWait === true : true;
+    err.reasonLabel = reasonLabel;
+    if (detail) err.detail = detail;
+    if (diag?.kind) err.catalogFailureKind = diag.kind;
     throw err;
   }
   if (loadedModelCount > 0) {
@@ -4437,7 +4451,6 @@ class AgyStreamJsonDriver {
       const {stepThoughtEmitted, stepTextEmitted, onStepError, onInternalRetry} = createAgyStepRecovery(onEvent, () => {
         fullText = fullText.slice(0, committedFullTextLen);
       });
-      let lastProgressAt = Date.now();
       let timedOutError = null;
       let stalledError = null;
       let errorGraceTimer = null;
@@ -4447,7 +4460,7 @@ class AgyStreamJsonDriver {
         settled = true;
         if (timeoutTimer) clearTimeout(timeoutTimer);
         if (errorGraceTimer) clearTimeout(errorGraceTimer);
-        clearInterval(stallTimer);
+        stallGuard.stop();
         state.currentTurn = null;
         state.busy = false;
         if (convId) state.convId = convId;
@@ -4465,21 +4478,18 @@ class AgyStreamJsonDriver {
         this._killPersistent();
       }, Number(timeoutMs)) : null;
 
-      const stallTimer = setInterval(() => {
-        if (settled) return;
-        if (activeTools.size > 0) { lastProgressAt = Date.now(); return; }
-        if (Date.now() - lastProgressAt >= stallTimeoutMs) {
-          stalledError = new AcpStreamStallError(stallTimeoutMs);
-          this._killPersistent();
-        }
-      }, 5_000);
-      stallTimer.unref?.();
+      const stallGuard = typeof createProcessStallGuard === "function" ? createProcessStallGuard({
+        getPid: () => state.child?.pid || 0,
+        stallTimeoutMs,
+        hasActiveTools: () => activeTools.size > 0,
+        onStall: detail => { if (!settled) { stalledError = new AcpStreamStallError(stallTimeoutMs, detail); this._killPersistent(); } },
+      }) : {touch() {}, stop() {}};
 
       state.currentTurn = {
-        touch: () => { lastProgressAt = Date.now(); },
+        touch: () => { stallGuard.touch(); },
         onInternalRetry,
         onJsonLine: obj => {
-          lastProgressAt = Date.now();
+          stallGuard.touch();
           if (obj.conversation_id) convId = String(obj.conversation_id);
           if (obj.event === "error" || (obj.event !== "result" && (obj.result?.is_error || obj.result?.error))) {
             const detail = obj.error || obj.result?.error || obj.result?.response || obj.message;
@@ -4606,13 +4616,14 @@ class AgyStreamJsonDriver {
           }
         },
         onProcessExit: (codeOrErr, signal, stderrTail, initReceived) => {
-          if (this.closed || generation !== this.cancelGeneration || state.child?.galiaisCancelled || signal === "SIGTERM" || signal === "SIGINT") {
+          const explicitCancel = this.closed || generation !== this.cancelGeneration || state.child?.galiaisCancelled;
+          if (!explicitCancel && timedOutError) { timedOutError.promptStarted = receivedStep; if (convId) timedOutError.remoteSessionId = convId; finish(false, timedOutError); return; }
+          if (!explicitCancel && stalledError) { stalledError.promptStarted = receivedStep; if (convId) stalledError.remoteSessionId = convId; finish(false, stalledError); return; }
+          if (explicitCancel || signal === "SIGTERM" || signal === "SIGINT") {
             const ctxUsed = stepContextTokensOf(lastStepUsage || usage, true);
             finish(true, {text: fullText, stopReason: "cancelled", remoteSessionId: convId, usage, contextUsage: ctxUsed > 0 ? {used: ctxUsed, size: ctxWindowSize} : null});
             return;
           }
-          if (timedOutError) { timedOutError.promptStarted = receivedStep; if (convId) timedOutError.remoteSessionId = convId; finish(false, timedOutError); return; }
-          if (stalledError) { stalledError.promptStarted = receivedStep; if (convId) stalledError.remoteSessionId = convId; finish(false, stalledError); return; }
           if (!initReceived && !receivedStep && /unknown.*input-format|flag provided but not defined/i.test(stderrTail || "")) {
             this.persistentDisabled = true;
             const fb = new Error("PERSISTENT_FALLBACK");
@@ -4711,32 +4722,31 @@ class AgyStreamJsonDriver {
         fullText = fullText.slice(0, committedFullTextLen);
       });
       let stderrLineRemainder = "";
-      let lastProgressAt = Date.now();
       let stalledError = null;
       let timedOutError = null;
+      let killEscalationTimer = null;
+      let killSettleTimer = null;
       const stallTimeoutMs = typeof computeStallTimeoutMs === "function" ? computeStallTimeoutMs(effort) : 300_000;
+      const sendChildSignal = sig => { try { if (process.platform !== "win32" && child.pid) process.kill(-child.pid, sig); else child.kill(sig); } catch {} };
       const killChild = () => {
-        try {
-          if (process.platform !== "win32" && child.pid) process.kill(-child.pid, "SIGTERM");
-          else child.kill("SIGTERM");
-        } catch {}
+        sendChildSignal("SIGTERM");
+        if (!killEscalationTimer) { killEscalationTimer = setTimeout(() => { killEscalationTimer = null; sendChildSignal("SIGKILL"); }, 2500); killEscalationTimer.unref?.(); }
+        if (!killSettleTimer) { killSettleTimer = setTimeout(() => { killSettleTimer = null; rlClosed = true; procClosed = true; maybeFinish(); }, 4000); killSettleTimer.unref?.(); }
       };
+      child._galiaisKill = killChild;
       const timeoutTimer = Number(timeoutMs) > 0 ? setTimeout(() => {
         timedOutError = new Error("Antigravity 执行超时");
         killChild();
       }, Number(timeoutMs)) : null;
-      const stallTimer = setInterval(() => {
-        if (settled) return;
-        if (activeTools.size > 0) { lastProgressAt = Date.now(); return; }
-        if (Date.now() - lastProgressAt >= stallTimeoutMs) {
-          stalledError = new AcpStreamStallError(stallTimeoutMs);
-          killChild();
-        }
-      }, 5_000);
-      stallTimer.unref?.();
+      const stallGuard = typeof createProcessStallGuard === "function" ? createProcessStallGuard({
+        getPid: () => child.pid || 0,
+        stallTimeoutMs,
+        hasActiveTools: () => activeTools.size > 0,
+        onStall: detail => { if (!settled) { stalledError = new AcpStreamStallError(stallTimeoutMs, detail); killChild(); } },
+      }) : {touch() {}, stop() {}};
       const rl = createInterface({input: child.stdout, crlfDelay: Infinity});
       rl.on("line", line => {
-        lastProgressAt = Date.now();
+        stallGuard.touch();
         const trimmed = line.trim();
         if (!trimmed.startsWith("{")) return;
         let obj;
@@ -4868,7 +4878,7 @@ class AgyStreamJsonDriver {
       child.stderr.setEncoding("utf8");
       child.stderr.on("data", d => {
         const s = String(d || "");
-        if (/retrying|attempt|http_helpers|streamGenerateContent/i.test(s)) lastProgressAt = Date.now();
+        if (/retrying|attempt|http_helpers|streamGenerateContent/i.test(s)) stallGuard.touch();
         stderrTail = (stderrTail + s).slice(-4096);
         const combined = stderrLineRemainder + s;
         const lines = combined.split(/\r?\n/);
@@ -4882,7 +4892,9 @@ class AgyStreamJsonDriver {
         if (settled) return;
         settled = true;
         if (timeoutTimer) clearTimeout(timeoutTimer);
-        clearInterval(stallTimer);
+        if (killEscalationTimer) clearTimeout(killEscalationTimer);
+        if (killSettleTimer) clearTimeout(killSettleTimer);
+        stallGuard.stop();
         this.activeProcs.delete(child);
         reject(err);
       });
@@ -4894,7 +4906,9 @@ class AgyStreamJsonDriver {
         if (settled || !rlClosed || !procClosed) return;
         settled = true;
         if (timeoutTimer) clearTimeout(timeoutTimer);
-        clearInterval(stallTimer);
+        if (killEscalationTimer) clearTimeout(killEscalationTimer);
+        if (killSettleTimer) clearTimeout(killSettleTimer);
+        stallGuard.stop();
         this.activeProcs.delete(child);
         if (timedOutError) {
           timedOutError.promptStarted = receivedStep;
@@ -4939,10 +4953,8 @@ class AgyStreamJsonDriver {
     this._killPersistent();
     for (const child of this.activeProcs) {
       child.galiaisCancelled = true;
-      try {
-        if (process.platform !== "win32" && child.pid) process.kill(-child.pid, "SIGTERM");
-        else child.kill("SIGTERM");
-      } catch {}
+      if (typeof child._galiaisKill === "function") child._galiaisKill();
+      else { try { if (process.platform !== "win32" && child.pid) process.kill(-child.pid, "SIGTERM"); else child.kill("SIGTERM"); } catch {} }
     }
   }
 
@@ -6171,167 +6183,10 @@ function buildContextBridgedPrompt(record, text, userMsgId) {
   return `[以下为此会话此前的对话上下文，请自然承接继续回答，勿提及此系统提示]\n${picked.join("\n\n")}\n\n[当前用户消息]\n${text}`;
 }
 
-const networkWaiters = new Set();
+const networkWaiters = createNetworkWaiterRegistry();
 
-function wakeNetworkWaiters() {
-  let count = 0;
-  for (const wake of [...networkWaiters]) {
-    try { wake(); count++; } catch {}
-  }
-  return count;
-}
-
-function parseProxyTarget(env) {
-  const raw = env?.https_proxy || env?.HTTPS_PROXY || env?.http_proxy || env?.HTTP_PROXY || env?.all_proxy || env?.ALL_PROXY || "";
-  const trimmed = String(raw || "").trim();
-  if (!trimmed) return null;
-  try {
-    const normalized = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
-    const u = new URL(normalized);
-    if (!u.hostname) return null;
-    const protocol = u.protocol.toLowerCase();
-    const port = Number(u.port) || (protocol === "https:" ? 443 : protocol.startsWith("socks") ? 1080 : 80);
-    const host = u.hostname.replace(/^\[|\]$/g, "");
-    const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1";
-    const auth = (u.username || u.password)
-      ? Buffer.from(`${decodeURIComponent(u.username)}:${decodeURIComponent(u.password)}`).toString("base64")
-      : "";
-    return {protocol, host, port, isLoopback, auth};
-  } catch {
-    return null;
-  }
-}
-
-function probeTcpConnect(host, port, timeoutMs = 3500) {
-  return new Promise(resolve => {
-    let settled = false;
-    const finish = res => {
-      if (settled) return;
-      settled = true;
-      try { sock.destroy(); } catch {}
-      resolve(res);
-    };
-    const sock = net.createConnection({host, port});
-    sock.setTimeout(timeoutMs, () => finish({ok: false, code: "ETIMEDOUT", message: `connect timeout ${host}:${port}`}));
-    sock.once("connect", () => finish({ok: true}));
-    sock.once("error", err => finish({ok: false, code: err?.code || "ERR", message: err?.message || String(err)}));
-  });
-}
-
-function probeHttpProxyConnect(proxyHost, proxyPort, targetHost, targetPort, authBase64 = "", timeoutMs = 3500) {
-  return new Promise(resolve => {
-    let settled = false;
-    let buf = "";
-    const finish = res => {
-      if (settled) return;
-      settled = true;
-      try { sock.destroy(); } catch {}
-      resolve(res);
-    };
-    const sock = net.createConnection({host: proxyHost, port: proxyPort});
-    sock.setTimeout(timeoutMs, () => finish({ok: false, code: "ETIMEDOUT", message: "proxy connect timeout"}));
-    sock.once("connect", () => {
-      const authLine = authBase64 ? `Proxy-Authorization: Basic ${authBase64}\r\n` : "";
-      sock.write(`CONNECT ${targetHost}:${targetPort} HTTP/1.1\r\nHost: ${targetHost}:${targetPort}\r\n${authLine}Proxy-Connection: close\r\n\r\n`);
-    });
-    sock.on("data", chunk => {
-      buf += chunk.toString("utf8");
-      const nl = buf.indexOf("\r\n");
-      if (nl < 0 && buf.length < 256) return;
-      const firstLine = (nl >= 0 ? buf.slice(0, nl) : buf).trim();
-      if (/^HTTP\/\d\.\d\s+200\b/i.test(firstLine)) finish({ok: true});
-      else finish({ok: false, code: "EPROXY", message: firstLine || "proxy rejected"});
-    });
-    sock.once("error", err => finish({ok: false, code: err?.code || "ERR", message: err?.message || String(err)}));
-    sock.once("close", () => finish({ok: false, code: "ECONNRESET", message: "proxy closed"}));
-  });
-}
-
-async function probeOutboundNetwork(env, timeoutMs = 3500) {
-  const override = String(process.env.GALIAIS_NET_PROBE_TARGET || "").trim();
-  if (override.toLowerCase() === "skip") return {ok: true};
-  if (override) {
-    const idx = override.lastIndexOf(":");
-    const host = idx > 0 ? override.slice(0, idx) : override;
-    const port = idx > 0 ? (Number(override.slice(idx + 1)) || 443) : 443;
-    return await probeTcpConnect(host, port, timeoutMs);
-  }
-  const targetHost = "daily-cloudcode-pa.googleapis.com";
-  const targetPort = 443;
-  const proxy = parseProxyTarget(env);
-  if (proxy) {
-    if (proxy.isLoopback && (proxy.protocol === "http:" || proxy.protocol === "https:")) {
-      return await probeHttpProxyConnect(proxy.host, proxy.port, targetHost, targetPort, proxy.auth, timeoutMs);
-    }
-    return await probeTcpConnect(proxy.host, proxy.port, timeoutMs);
-  }
-  return await probeTcpConnect(targetHost, targetPort, timeoutMs);
-}
-
-async function waitForNetworkRecovery(turn, {agentId, sessionId, env, initialReason = ""}) {
-  const maxWaitMs = Number(process.env.GALIAIS_NET_WAIT_MAX_MS) > 0
-    ? Number(process.env.GALIAIS_NET_WAIT_MAX_MS)
-    : 10 * 60 * 1000;
-  const customPollMs = Number(process.env.GALIAIS_NET_WAIT_POLL_MS) > 0
-    ? Number(process.env.GALIAIS_NET_WAIT_POLL_MS)
-    : 0;
-  const startedAt = Date.now();
-  let lastError = initialReason;
-  let lastNoticeAt = 0;
-  let pollIdx = 0;
-
-  while (!turn.cancelled) {
-    const probeTimeout = customPollMs ? Math.min(2000, Math.max(300, customPollMs * 2)) : 3500;
-    const probe = await probeOutboundNetwork(env, probeTimeout);
-    if (turn.cancelled) return {recovered: false, cancelled: true, lastError};
-    if (probe.ok) {
-      notify("agent/event", {
-        agentId,
-        sessionId,
-        kind: "acp-update",
-        update: {sessionUpdate: "focus_update", focus: "网络已恢复，正在重新连接 Antigravity…"},
-      });
-      return {recovered: true, cancelled: false};
-    }
-    lastError = probe.message || probe.code || lastError;
-    const elapsed = Date.now() - startedAt;
-    if (elapsed >= maxWaitMs) {
-      return {recovered: false, cancelled: false, lastError};
-    }
-    const now = Date.now();
-    if (now - lastNoticeAt >= 8000 || pollIdx === 0) {
-      lastNoticeAt = now;
-      const isPerm = /EPERM|operation\s+not\s+permitted/i.test(`${probe.code || ""} ${probe.message || ""} ${initialReason}`);
-      const waitFocus = isPerm
-        ? "锁屏或后台网络受限，解锁或网络恢复后将自动继续"
-        : "网络暂时不可用，等待连接恢复后自动继续…";
-      notify("agent/event", {
-        agentId,
-        sessionId,
-        kind: "acp-update",
-        update: {sessionUpdate: "focus_update", focus: waitFocus},
-      });
-    }
-    const baseDelay = customPollMs || [1500, 2000, 3000, 4000][Math.min(pollIdx, 3)];
-    pollIdx++;
-    const remain = Math.max(40, Math.min(baseDelay, maxWaitMs - (Date.now() - startedAt)));
-    await new Promise(resolve => {
-      let done = false;
-      const finish = () => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        networkWaiters.delete(finish);
-        if (turn.abortRetry === finish) turn.abortRetry = null;
-        resolve();
-      };
-      networkWaiters.add(finish);
-      turn.abortRetry = finish;
-      const timer = setTimeout(finish, remain);
-      timer.unref?.();
-    });
-  }
-  return {recovered: false, cancelled: true, lastError};
+function wakeNetworkWaiters(source = "poke") {
+  return networkWaiters.wakeAll(source);
 }
 
 function sleepCancellable(turn, delayMs) {
@@ -6546,6 +6401,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           onHostCleanup: () => askClient("selfBuild/hostCleanup", {}),
           onDelegate: (action, actionParams = {}) => handleUnifiedDelegateAction(action, actionParams),
           onSessionControl: (action, actionParams = {}) => handleUnifiedSessionControl(action, actionParams),
+          isPersonTurnRunning: () => activeTurns.size > 0,
           onHealth: async () => ({
             runningDelegations: [...delegationJobs.values()].filter(j => j.status === "running").length,
             activeDrivers: drivers.size,
@@ -6696,12 +6552,12 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
     case "network/configure": {
       await updateNetworkConfig(params.network || params);
       sessionForceHttp1.clear();
-      wakeNetworkWaiters();
+      wakeNetworkWaiters("configure");
       return {ok: true};
     }
 
     case "network/poke": {
-      return {ok: true, woken: wakeNetworkWaiters()};
+      return {ok: true, woken: wakeNetworkWaiters("poke")};
     }
 
     case "network/test": {
@@ -7156,6 +7012,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           effort: explicitEffort || (typeof params.effort === "string" ? params.effort : null),
           bypassPermissions: launchOpts.bypassPermissions === true,
           launchOpts,
+          ...(params.isSubagent === true ? {isSubagent: true} : {}),
           availableModels,
           availableModes,
           configOptions,
@@ -7548,12 +7405,13 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
               const linkHint = linkedSessions.map(l => `\`galiais session read "${l.shortLink || l.sessionLink}"\``).join("、");
               promptTextForDriver = `${promptTextForDriver}\n\n用户引用了其他会话。可运行 ${linkHint} 读取上下文。支持 --tail N / --offset N --limit N / --query 关键词 / --include-tools。`;
             }
-            const memInj = await prepareSessionPromptInjection({homeDir: HOME, slotKey: key, liveUnitId: record.remoteSessionId || record.id, text: promptTextForDriver, cwd: record.cwd, isBotSession: Boolean(record.botSession), isSubagent: Boolean(params.isSubagent), consumedContextBridge});
+            const memInj = await prepareSessionPromptInjection({homeDir: HOME, slotKey: key, liveUnitId: record.remoteSessionId || record.id, text: promptTextForDriver, query: text, cwd: record.cwd, isBotSession: Boolean(record.botSession), isSubagent: Boolean(record.isSubagent || params.isSubagent || params.synthetic), consumedContextBridge, skipStandingRules: ["claude", "codex", "antigravity", "gemini"].includes(m.id), deferCommit: true});
             promptTextForDriver = memInj.text;
             const beforeHook = record.botSession ? {text: promptTextForDriver, notices: []} : await pluginKernel.runBeforePromptHooks({agentId: m.id, sessionId: record.id, cwd: record.cwd, text: promptTextForDriver});
             if (turn.cancelled) {
               stopReason = "cancelled";
             } else {
+              memInj.commit();
               promptTextForDriver = beforeHook.text;
               for (const notice of beforeHook.notices) {
                 notify("agent/event", {agentId: m.id, sessionId: record.id, turnId: turn.turnId, kind: "notice", text: `[插件:${notice.pluginId}] ${notice.message}`, error: false});
@@ -7639,6 +7497,8 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                 }
               } else if (isAgyStreamJson || m.protocol === "acp") {
                 const maxRetries = DEFAULT_NETWORK_MAX_RETRIES;
+                const retryLoopStartMs = Date.now();
+                const retryWaitState = {consecutiveImmediateProbeOk: 0};
                 let activePromptText = promptTextForDriver;
                 let includeImages = true;
                 let lastAttemptRemoteId = record.remoteSessionId;
@@ -7674,6 +7534,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                       notify("agent/event", {
                         agentId: m.id,
                         sessionId: record.id,
+                        turnId: turn.turnId,
                         kind: "acp-update",
                         update: {sessionUpdate: "focus_update", focus: `连接已重建，正在继续生成 · 第 ${attempt}/${maxRetries} 次重试`},
                       });
@@ -7827,13 +7688,18 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                     const canRetry = attempt < maxRetries && !streamStarted && isRetryableAcpError(attemptErr);
                     if (!canRetry) {
                       if (attemptErr?.isSoftNetwork || attemptErr?.code === "ACP_INTERNAL_RETRY_LOOP" || attemptErr?.code === "ACP_MODEL_CATALOG_UNAVAILABLE" || isAgyModelCatalogError(attemptErr?.message)) {
-                        const reasonLabel = formatAcpNetworkReason(attemptErr.message);
-                        throw new Error(`${reasonLabel}，已自动重试 ${attempt} 次仍失败，请检查网络或代理后重试`);
+                        const reasonLabel = attemptErr?.reasonLabel || formatAcpNetworkReason(attemptErr.message);
+                        const detailSuffix = attemptErr?.detail ? `（${attemptErr.detail}）` : "";
+                        if (attempt > 0) {
+                          const elapsedLabel = formatWaitDurationZh(Date.now() - retryLoopStartMs);
+                          throw new Error(`${reasonLabel}，已自动重试 ${attempt} 次（历时 ${elapsedLabel}）仍失败${detailSuffix}，请检查网络或代理后重试`);
+                        }
+                        throw new Error(`${reasonLabel}${detailSuffix}`);
                       }
                       throw attemptErr;
                     }
                     // 若官方 Antigravity 遭遇 HTTP/2 / unexpected EOF 流中断，切至 HTTP/1.1 兼容模式（GODEBUG=http2client=0）避开 VPN/NAT 长连接断流
-                    const switchToHttp1 = isAgyPrompt && !params.provider?.id && !sessionForceHttp1.get(key) && isHttp2OrStreamEofError(attemptErr);
+                    const switchToHttp1 = isAgyPrompt && !params.provider?.id && !drv?._forceHttp1 && !sessionForceHttp1.get(key) && isHttp2OrStreamEofError(attemptErr);
                     if (switchToHttp1) {
                       sessionForceHttp1.set(key, true);
                       if (sessionForceHttp1.size > 128) sessionForceHttp1.delete(sessionForceHttp1.keys().next().value);
@@ -7869,59 +7735,54 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                     rollbackUncommittedTurnStep(turn);
                     const needsNetworkWait = isAgyPrompt && !params.provider?.id && isSocketPermissionOrNetworkBlocked(attemptErr);
                     const delayMs = switchToHttp1 ? 1200 : computeRetryDelayMs(attempt);
-                    const reasonLabel = formatAcpNetworkReason(attemptErr.message);
+                    const reasonLabel = attemptErr?.reasonLabel || formatAcpNetworkReason(attemptErr.message);
                     const delaySec = Math.max(1, Math.round(delayMs / 1000));
                     const retryFocus = needsNetworkWait
-                      ? `${reasonLabel}，解锁或网络恢复后自动重连 · 第 ${attempt + 1}/${maxRetries} 次`
+                      ? `${reasonLabel}，正在检测连接并准备重试 · 第 ${attempt + 1}/${maxRetries} 次`
                       : switchToHttp1
                         ? `${reasonLabel}，切换至 HTTP/1.1 重建连接 · 第 ${attempt + 1}/${maxRetries} 次`
                         : `${reasonLabel}，${delaySec} 秒后重建连接 · 第 ${attempt + 1}/${maxRetries} 次`;
                     notify("agent/event", {
                       agentId: m.id,
                       sessionId: record.id,
+                      turnId: turn.turnId,
                       kind: "turn-retry",
                       attempt: attempt + 1,
                       maxAttempts: maxRetries,
-                      delayMs: needsNetworkWait ? 0 : delayMs,
+                      delayMs,
                       reason: reasonLabel,
                       focus: retryFocus,
                       clearPartialThought: true,
                       discardSoftReply: true,
                       discardUncommittedStep: true,
                     });
-                    // 主动停止失效进程以释放旧 Go HTTP/2 连接池与 0 模型缓存，并等待网络真正恢复后再冷启新进程
+                    // 主动停止失效进程以释放旧 Go HTTP/2 连接池与 0 模型缓存，并执行端到端 TLS/HTTP 恢复探测与退避后再冷启新进程
                     stopSessionDriver(key);
                     drv = null;
-                    if (needsNetworkWait) {
-                      const probeEnv = baseEnv(m, null, networkConfig, userGlobalEnv, null, record.id);
-                      const waitRes = await waitForNetworkRecovery(turn, {
-                        agentId: m.id,
-                        sessionId: record.id,
-                        env: probeEnv,
-                        initialReason: attemptErr?.message || reasonLabel,
-                      });
-                      if (waitRes.cancelled || turn.cancelled) {
-                        stopReason = "cancelled";
-                        replyText = "";
-                        break;
-                      }
-                      if (!waitRes.recovered) {
-                        throw new Error(`等待网络恢复超时。请解锁屏幕或检查网络和代理后重试。${reasonLabel}`);
-                      }
-                      const settleMs = Number(process.env.GALIAIS_NET_WAIT_POLL_MS) > 0 ? 50 : 350;
-                      const keepGoing = await sleepCancellable(turn, settleMs);
-                      if (!keepGoing || turn.cancelled) {
-                        stopReason = "cancelled";
-                        replyText = "";
-                        break;
-                      }
-                    } else {
-                      const keepGoing = await sleepCancellable(turn, delayMs);
-                      if (!keepGoing || turn.cancelled) {
-                        stopReason = "cancelled";
-                        replyText = "";
-                        break;
-                      }
+                    const probeEnv = needsNetworkWait ? baseEnv(m, null, networkConfig, userGlobalEnv, null, record.id) : null;
+                    const waitRes = await waitRetryBackoffOrRecovery(turn, {
+                      agentId: m.id,
+                      sessionId: record.id,
+                      attempt,
+                      maxRetries,
+                      delayMs,
+                      needsNetworkWait,
+                      reasonLabel,
+                      env: probeEnv,
+                      initialReason: attemptErr?.detail || attemptErr?.message || reasonLabel,
+                      state: retryWaitState,
+                      notify,
+                      waiters: networkWaiters,
+                    });
+                    if (waitRes.cancelled || turn.cancelled) {
+                      stopReason = "cancelled";
+                      replyText = "";
+                      break;
+                    }
+                    if (!waitRes.ok && waitRes.timedOut) {
+                      const waitLabel = formatWaitDurationZh(waitRes.waitedMs);
+                      const lastProbe = waitRes.lastError ? `（${waitRes.lastError}）` : "";
+                      throw new Error(`等待网络恢复超时（已等待 ${waitLabel}），请解锁屏幕或检查网络和代理后重试：${reasonLabel}${lastProbe}`);
                     }
                   }
                 }
@@ -7939,7 +7800,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                 if (record.effort) {
                   await drv.setConfigOption(record.id, "thought_level", record.effort).catch(() => {});
                 }
-                const res = await drv.prompt(record.id, promptTextForDriver, {images});
+                const res = await drv.prompt(record.id, promptTextForDriver, {images, stallTimeoutMs: computeStallTimeoutMs(record.effort)});
                 replyText = res.text || "";
                 stopReason = res.stopReason || "end_turn";
                 if (res.usage) exactUsage = res.usage;
@@ -8250,7 +8111,10 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           const textStreamed = Boolean(turn.hasStreamedAgent || (turn.text && turn.text === replyText));
           if (!record.botSession) {
             pluginKernel.emitObserve("session.completed", {agentId: m.id, sessionId: record.id, stopReason, cwd: record.cwd});
-            scheduleIdleMemoryDream({homeDir: HOME, isPersonTurnRunning: () => activeTurns.size > 0});
+            if (!record.isSubagent && !params.isSubagent && !params.synthetic) {
+              completedHumanSessionsSinceDream.add(key);
+              scheduleIdleMemoryDream({homeDir: HOME, isPersonTurnRunning: () => activeTurns.size > 0, getNewSessionsCount: () => completedHumanSessionsSinceDream.size, onDreamCompleted: () => completedHumanSessionsSinceDream.clear()});
+            }
           }
           const afterHook = record.botSession ? {notices: []} : await pluginKernel.runAfterResponseHooks({
             agentId: m.id,
@@ -8697,6 +8561,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         stopSessionDriver(key);
       }
       setRecordRemoteSessionId(record, null);
+      resetPromptInjectionState(key);
       record.plan = [];
       record.planExplanation = null;
       record.lastContextUsed = null;
@@ -8773,6 +8638,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         }
       }
       stopSessionDriver(key);
+      resetPromptInjectionState(key);
       sessionApiKeys.delete(key);
       await fs.rm(sessionFile(agentId, params.sessionId), {force: true});
       const indexDir = path.join(SESSIONS_ROOT, agentId, ".summaries");
@@ -9327,6 +9193,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       // The driver restarts to apply launch flags; never abort a working turn.
       if (activeTurns.has(`${m.id}:${record.id}`)) throw new Error("会话正在执行，请等待本轮结束后再切换执行权限");
       const enabled = params.enabled === true;
+      if (enabled && (record.launchOpts?.readOnly || (record.botSession && record.mode === "plan"))) throw new Error("只读会话禁止启用全自动放行模式");
       const previousLaunchOpts = record.launchOpts;
       const previousBypass = record.bypassPermissions;
       const previous = Boolean(record.launchOpts?.bypassPermissions ?? record.bypassPermissions);
@@ -10787,7 +10654,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         const hit = await pluginKernel.invokeRpc(method, params);
         if (hit.handled) return hit.result;
       }
-      const extHit = await handleExtendedHubRpc(method, params, {homeDir: HOME, isPersonTurnRunning: () => activeTurns.size > 0, getAdaptiveSnapshot: () => hubAdaptiveSampler?.policy?.snapshot?.() || null});
+      const extHit = await handleExtendedHubRpc(method, params, {homeDir: HOME, trustedHost: true, isPersonTurnRunning: () => activeTurns.size > 0, getAdaptiveSnapshot: () => hubAdaptiveSampler?.policy?.snapshot?.() || null});
       if (extHit.handled) return extHit.result;
       throw new Error(`Agent Hub 未知方法：${method}`);
     }

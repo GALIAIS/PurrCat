@@ -2620,21 +2620,12 @@ export class PluginKernel {
     const key = `${cleanId}:${String(surfaceId || "").trim()}`;
     const entry = this.surfaces.get(key);
     if (!entry || typeof entry.render !== "function") throw new Error(`未找到原生页面：${key}`);
-    const tree = await withTimeout(
-      Promise.resolve(entry.render({cwd: cwd || path.join(this.home, "workspace"), params: params || {}})),
-      10_000,
-      `渲染原生页面 ${entry.title}`,
-    );
+    const tree = await withTimeout(Promise.resolve(entry.render({cwd: cwd || path.join(this.home, "workspace"), params: params || {}})), 10_000, `渲染原生页面 ${entry.title}`);
     const check = validateSduiTree(tree);
     if (!check.ok) throw new Error(`SDUI 结构无效：${check.errors.join("；")}`);
-    return {
-      pluginId: cleanId,
-      surfaceId: entry.id,
-      title: String(tree.title || entry.title),
-      subtitle: String(tree.subtitle || ""),
-      nodes: Array.isArray(tree.nodes) ? tree.nodes : (Array.isArray(tree.children) ? tree.children : []),
-      nodeCount: check.nodeCount,
-    };
+    const rawRefreshMs = Number(tree.refreshIntervalMs ?? 0);
+    const refreshIntervalMs = Number.isFinite(rawRefreshMs) && rawRefreshMs > 0 ? Math.min(60_000, Math.max(1_000, Math.round(rawRefreshMs))) : 0;
+    return {pluginId: cleanId, surfaceId: entry.id, title: String(tree.title || entry.title), subtitle: String(tree.subtitle || ""), nodes: Array.isArray(tree.nodes) ? tree.nodes : (Array.isArray(tree.children) ? tree.children : []), nodeCount: check.nodeCount, refreshIntervalMs};
   }
 
   /** 渲染动态原生槽位（例如 home.banner 卡片，返回 null 或空 nodes 时宿主自动隐藏）。 */
@@ -2650,23 +2641,13 @@ export class PluginKernel {
     if (typeof entry.render !== "function") {
       return {pluginId: cleanId, slotId: entry.id, slot: entry.slot, label: entry.label, badge: entry.badge, nodes: []};
     }
-    const tree = await withTimeout(
-      Promise.resolve(entry.render({cwd: cwd || path.join(this.home, "workspace"), context: context || {}})),
-      8_000,
-      `渲染槽位 ${entry.slot}:${entry.id}`,
-    );
+    const tree = await withTimeout(Promise.resolve(entry.render({cwd: cwd || path.join(this.home, "workspace"), context: context || {}})), 8_000, `渲染槽位 ${entry.slot}:${entry.id}`);
     if (!tree) return {pluginId: cleanId, slotId: entry.id, slot: entry.slot, hidden: true, nodes: []};
     const check = validateSduiTree(tree);
     if (!check.ok) throw new Error(`槽位 SDUI 结构无效：${check.errors.join("；")}`);
-    return {
-      pluginId: cleanId,
-      slotId: entry.id,
-      slot: entry.slot,
-      title: String(tree.title || entry.label || ""),
-      subtitle: String(tree.subtitle || ""),
-      nodes: Array.isArray(tree.nodes) ? tree.nodes : (Array.isArray(tree.children) ? tree.children : []),
-      hidden: false,
-    };
+    const rawRefreshMs = Number(tree.refreshIntervalMs ?? 0);
+    const refreshIntervalMs = Number.isFinite(rawRefreshMs) && rawRefreshMs > 0 ? Math.min(60_000, Math.max(1_000, Math.round(rawRefreshMs))) : 0;
+    return {pluginId: cleanId, slotId: entry.id, slot: entry.slot, title: String(tree.title || entry.label || ""), subtitle: String(tree.subtitle || ""), nodes: Array.isArray(tree.nodes) ? tree.nodes : (Array.isArray(tree.children) ? tree.children : []), hidden: false, refreshIntervalMs};
   }
 
   /** 烟测插件原生 SDUI 页面，校验全部节点与动作契约。 */
@@ -2898,6 +2879,7 @@ export class PluginKernel {
       runUnitTests: true,
       fastDebugBuild: false,
       watchdogEnabled: true,
+      watchdogVerifyRuntime: true,
       watchdogTimeoutSec: 20,
       repoDir: "/home/agent/workspace/PurrCat",
       androidHome: "/home/agent/android-sdk",
@@ -2946,6 +2928,7 @@ export class PluginKernel {
       runUnitTests: merged.runUnitTests !== false,
       fastDebugBuild: merged.fastDebugBuild === true,
       watchdogEnabled: merged.watchdogEnabled !== false,
+      watchdogVerifyRuntime: merged.watchdogVerifyRuntime !== false,
       watchdogTimeoutSec,
       repoDir: cleanPath(merged.repoDir, defaults.repoDir) || defaults.repoDir,
       androidHome: cleanPath(merged.androidHome, defaults.androidHome) || defaults.androidHome,
@@ -3855,7 +3838,7 @@ export async function startPluginControlServer(kernel, options = {}) {
         return await options.onToolchain(action, params || {});
       }
       default: {
-        const ext = await handleExtendedControlAction(action, params || {}, {homeDir: process.env.HOME});
+        const ext = await handleExtendedControlAction(action, params || {}, {homeDir: process.env.HOME, fromControlBus: true, isPersonTurnRunning: options.isPersonTurnRunning});
         if (ext.handled) return ext.result;
         throw new Error(unknownActionMessage(action));
       }

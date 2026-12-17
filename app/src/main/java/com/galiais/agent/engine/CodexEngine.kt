@@ -965,8 +965,8 @@ class CodexEngine(
     }
 
     private fun scheduleNetworkRetry(key: ConversationKey, errorMsg: String, attemptIndex: Int, setupFailures: Int = 0) {
-        val nextAttempt = attemptIndex + 1
-        val delayMs = computeAgentRetryDelayMs(attemptIndex)
+        val nextAttempt = maxOf(attemptIndex, setupFailures) + 1
+        val delayMs = computeAgentRetryDelayMs(nextAttempt - 1)
         val waitForNetwork = needsNetworkRecoveryWait(errorMsg)
         val reason = formatAgentNetworkReason(errorMsg)
         val statusText = if (waitForNetwork) {
@@ -1035,7 +1035,7 @@ class CodexEngine(
                     scheduleNetworkRetry(key, msg, sentAttempts, failedSetups)
                 } else {
                     networkRetryCounts.remove(key.id)
-                    val finalMsg = "${formatAgentNetworkReason(msg)}，已自动重试 $sentAttempts 次仍失败：$msg"
+                    val finalMsg = maxOf(sentAttempts, failedSetups).let { n -> if (n > 0) "${formatAgentNetworkReason(msg)}，已自动重试 $n 次仍失败：$msg" else "${formatAgentNetworkReason(msg)}：$msg" }
                     repo.upsertItem(key, TimelineItem.Notice("net-retry-fail-${newId()}", finalMsg, error = true))
                     repo.update(key) { it.copy(running = false, activeTurnId = null, turnStartedAt = null, focusText = null) }
                     turnWaiters.remove(key.id)?.completeExceptionally(IllegalStateException(finalMsg))

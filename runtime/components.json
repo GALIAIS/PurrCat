@@ -246,6 +246,9 @@
     "skill-crystallize.mjs",
     "credential-redactor.mjs",
     "security-event-log.mjs",
+    "liveness-oracle.mjs",
+    "pre-tool-gate.mjs",
+    "network-recovery.mjs",
     "hub-extensions.mjs",
     "vendor-smol-toml.cjs",
     "vendor-smol-toml.LICENSE"

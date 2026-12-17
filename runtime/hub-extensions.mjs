@@ -44,10 +44,24 @@ import {
 import {SecurityEventLog} from "./security-event-log.mjs";
 import {classifyPathDisposition, assertPathAccess} from "./security-policy.mjs";
 import {AdaptiveSampler} from "./adaptive-policy.mjs";
+import {createProcessStallGuard} from "./liveness-oracle.mjs";
+import {evaluatePreToolUse, buildPermissionDenyDecision, PreToolAction} from "./pre-tool-gate.mjs";
+
+export {createProcessStallGuard, buildPermissionDenyDecision, PreToolAction};
+
+export function evaluateHubPreToolUse(req = {}, ctx = {}) {
+  const home = resolveHome(ctx.homeDir);
+  return evaluatePreToolUse(req, {
+    ...ctx,
+    homeDir: home,
+    sel: ctx.sel || getSharedSecurityEventLog(home),
+  });
+}
 
 const storeByHome = new Map();
 const selByHome = new Map();
 const mcpPoolByHome = new Map();
+const mcpPoolStartingByHome = new Map();
 const compactedLedgerSlots = new Set();
 const hydratedLedgerSlots = new Set();
 const hydratedLessonSlots = new Set();
@@ -59,7 +73,7 @@ function resolveHome(homeDir) {
 
 export function stampTurnOrigin(params = {}, record = null) {
   const isBot = Boolean(record?.botSession || params?.botSession);
-  const isSubagent = Boolean(params?.isSubagent || params?.delegateToken);
+  const isSubagent = Boolean(record?.isSubagent || params?.isSubagent || params?.delegateToken);
   const synthetic = Boolean(params?.synthetic || params?.human === false);
   if (!isBot && !isSubagent && !synthetic) {
     return {human: true};
@@ -95,29 +109,36 @@ export async function prepareSessionPromptInjection({
   slotKey = "",
   liveUnitId = "",
   text = "",
+  query = "",
   cwd = "",
   isBotSession = false,
   isSubagent = false,
   consumedContextBridge = false,
+  skipStandingRules = false,
+  deferCommit = false,
   rulesBudgetChars = 2400,
   findingsBudgetChars = 1200,
 } = {}) {
   const rawText = String(text ?? "");
-  const trimmed = rawText.trim();
+  const rawQuery = String(query || rawText);
+  const trimmedQuery = rawQuery.trim();
+  const noopCommit = () => {};
   if (
     process.env.GALIAIS_DISABLE_MEMORY_INJECT === "1" ||
     isBotSession ||
     isSubagent ||
-    !trimmed ||
-    trimmed.startsWith("/compact")
+    !trimmedQuery ||
+    trimmedQuery.startsWith("/compact")
   ) {
-    return {text: rawText, injectedLedger: false, injectedLessonIds: []};
+    return {text: rawText, injectedLedger: false, injectedLessonIds: [], commit: noopCommit};
   }
   const home = resolveHome(homeDir);
   const key = String(slotKey || "").trim();
   const parts = [];
   let injectedLedger = false;
   let injectedLessonIds = [];
+  let markLedgerHydrated = false;
+  let markLessonHydrated = false;
 
   const needLedger = Boolean(key) && (
     Boolean(consumedContextBridge) ||
@@ -139,8 +160,7 @@ export async function prepareSessionPromptInjection({
           injectedLedger = true;
         }
       }
-      hydratedLedgerSlots.add(key);
-      compactedLedgerSlots.delete(key);
+      markLedgerHydrated = true;
     } catch {}
   }
 
@@ -149,30 +169,43 @@ export async function prepareSessionPromptInjection({
     if (fs.existsSync(dbPath)) {
       const store = getSharedMemoryStore(home);
       const isFirstLessonInject = !key || !hydratedLessonSlots.has(key);
+      const effRulesBudget = (isFirstLessonInject && !skipStandingRules) ? rulesBudgetChars : 0;
       const rendered = store.renderLessonTiers({
-        query: rawText,
+        query: trimmedQuery,
         projectDir: String(cwd || ""),
-        rulesBudgetChars: isFirstLessonInject ? rulesBudgetChars : 0,
+        rulesBudgetChars: effRulesBudget,
         findingsBudgetChars,
       });
-      if (isFirstLessonInject && rendered?.combinedText) {
+      if (isFirstLessonInject && effRulesBudget > 0 && rendered?.combinedText) {
         parts.push(rendered.combinedText);
         injectedLessonIds = rendered.injectedIds || [];
-      } else if (!isFirstLessonInject && rendered?.findingsText && (rendered.injectedFindings?.length || 0) > 0) {
+      } else if (rendered?.findingsText && (rendered.injectedFindings?.length || 0) > 0) {
         parts.push(`## Relevant Lessons\n${rendered.findingsText}`);
         injectedLessonIds = rendered.injectedFindings.map(l => l.id);
       }
-      if (key) hydratedLessonSlots.add(key);
+      if (key) markLessonHydrated = true;
     }
   } catch {}
 
+  const commit = () => {
+    if (markLedgerHydrated && key) {
+      hydratedLedgerSlots.add(key);
+      compactedLedgerSlots.delete(key);
+    }
+    if (markLessonHydrated && key) {
+      hydratedLessonSlots.add(key);
+    }
+  };
+  if (!deferCommit) commit();
+
   if (!parts.length) {
-    return {text: rawText, injectedLedger: false, injectedLessonIds: []};
+    return {text: rawText, injectedLedger: false, injectedLessonIds: [], commit};
   }
   return {
     text: `${parts.join("\n\n")}\n\n${rawText}`,
     injectedLedger,
     injectedLessonIds,
+    commit,
   };
 }
 
@@ -205,6 +238,8 @@ export function getStandingLessonsInstructionItems(homeDir) {
 export function scheduleIdleMemoryDream({
   homeDir,
   isPersonTurnRunning = () => false,
+  getNewSessionsCount = () => 0,
+  onDreamCompleted = null,
   delayMs = 30_000,
   force = false,
 } = {}) {
@@ -218,7 +253,11 @@ export function scheduleIdleMemoryDream({
       const dbPath = path.join(home, ".galiais", "memory", "memory.db");
       if (!fs.existsSync(dbPath)) return;
       const store = getSharedMemoryStore(home);
-      runMemoryDream(store, {force, isPersonTurnRunning});
+      const newSessionsCount = typeof getNewSessionsCount === "function" ? Number(getNewSessionsCount()) || 0 : Number(getNewSessionsCount) || 0;
+      const res = runMemoryDream(store, {force, isPersonTurnRunning, newSessionsCount});
+      if (res?.ok && !res.skipped) {
+        try { onDreamCompleted?.(res); } catch {}
+      }
     } catch {}
   }, Math.max(10, Number(delayMs) || 30_000));
   timer.unref?.();
@@ -230,35 +269,46 @@ export async function ensureMcpPoolGatewayDaemon({homeDir, socketPath} = {}) {
   const home = resolveHome(homeDir);
   const existing = mcpPoolByHome.get(home);
   if (existing && !existing.closed) return existing;
-  const muxDir = path.join(home, ".galiais", "mux");
-  fs.mkdirSync(muxDir, {recursive: true, mode: 0o700});
-  const sock = socketPath || path.join(muxDir, "mcp-pool.sock");
-  const spawnGate = new SpawnGate({capacity: 4, floor: 1, ceiling: 8});
-  const pool = new McpBackendPool({
-    maxBackends: 16,
-    idleTimeoutMs: 300_000,
-    spawnGate,
-    spillOptions: {spillDir: path.join(home, ".galiais", "mcp-spill")},
-  });
-  const server = await startMcpPoolServer({socketPath: sock, pool, spawnGate});
-  const handle = {
-    socketPath: sock,
-    pool,
-    spawnGate,
-    server,
-    closed: false,
-    async close() {
-      if (this.closed) return;
-      this.closed = true;
-      try { await server.close(); } catch {}
-      try { await pool.close(); } catch {}
-      try { spawnGate.close(); } catch {}
-      if (mcpPoolByHome.get(home) === this) mcpPoolByHome.delete(home);
-    },
-  };
-  mcpPoolByHome.set(home, handle);
-  if (!process.env.GALIAIS_MCP_POOL_SOCK) process.env.GALIAIS_MCP_POOL_SOCK = sock;
-  return handle;
+  const inflight = mcpPoolStartingByHome.get(home);
+  if (inflight) return await inflight;
+  const startPromise = (async () => {
+    const muxDir = path.join(home, ".galiais", "mux");
+    fs.mkdirSync(muxDir, {recursive: true, mode: 0o700});
+    const sock = socketPath || path.join(muxDir, "mcp-pool.sock");
+    const spawnGate = new SpawnGate({capacity: 4, floor: 1, ceiling: 8});
+    const pool = new McpBackendPool({
+      maxBackends: 16,
+      idleTimeoutMs: 300_000,
+      spawnGate,
+      spillOptions: {spillDir: path.join(home, ".galiais", "mcp-spill")},
+    });
+    const server = await startMcpPoolServer({socketPath: sock, pool, spawnGate});
+    const handle = {
+      socketPath: sock,
+      pool,
+      spawnGate,
+      server,
+      closed: false,
+      async close() {
+        if (this.closed) return;
+        this.closed = true;
+        try { await server.close(); } catch {}
+        try { await pool.close(); } catch {}
+        try { spawnGate.close(); } catch {}
+        if (mcpPoolByHome.get(home) === this) mcpPoolByHome.delete(home);
+        if (process.env.GALIAIS_MCP_POOL_SOCK === this.socketPath) delete process.env.GALIAIS_MCP_POOL_SOCK;
+      },
+    };
+    mcpPoolByHome.set(home, handle);
+    if (!process.env.GALIAIS_MCP_POOL_SOCK) process.env.GALIAIS_MCP_POOL_SOCK = sock;
+    return handle;
+  })();
+  mcpPoolStartingByHome.set(home, startPromise);
+  try {
+    return await startPromise;
+  } finally {
+    if (mcpPoolStartingByHome.get(home) === startPromise) mcpPoolStartingByHome.delete(home);
+  }
 }
 
 export function getMcpPoolStats(homeDir) {
@@ -290,7 +340,7 @@ export function getSharedSecurityEventLog(homeDir) {
   let sel = selByHome.get(home);
   if (!sel) {
     sel = new SecurityEventLog({
-      logDir: path.join(home, ".galiais"),
+      logDir: path.join(home, ".galiais", "security"),
       trustDir: path.join(home, ".galiais", "trust"),
     });
     selByHome.set(home, sel);
@@ -456,10 +506,14 @@ const CONTROL_TO_RPC_METHOD = Object.freeze({
 export const EXTENDED_CONTROL_ACTIONS = new Set(Object.keys(CONTROL_TO_RPC_METHOD));
 
 export async function handleExtendedHubRpc(method, params = {}, ctx = {}) {
-  const home = resolveHome(ctx.homeDir || params?.homeDir);
+  const fromControlBus = ctx.fromControlBus === true;
+  const trustedHost = !fromControlBus && (ctx.trustedHost === true || ctx.inAgentShell !== true);
+  const home = resolveHome(ctx.homeDir || (!fromControlBus ? params?.homeDir : undefined));
   const irqDir = path.join(home, ".galiais", "irq");
   const ledgerDir = path.join(home, ".galiais", "session-ledger");
-  const skillsDir = params?.skillsDir || defaultSkillsDir(home);
+  const skillsDir = (!fromControlBus && ctx.allowCustomSkillsDir === true && params?.skillsDir)
+    ? params.skillsDir
+    : (ctx.skillsDir || defaultSkillsDir(home));
 
   switch (method) {
     case "irq/poll":
@@ -502,7 +556,7 @@ export async function handleExtendedHubRpc(method, params = {}, ctx = {}) {
     }
 
     case "sessions/ledgerRead": {
-      if (params?.isSubagent === true || ctx.isSubagent === true) {
+      if (params?.isSubagent === true || ctx.isSubagent === true || Boolean(ctx.expectedLedgerToken)) {
         verifyLedgerToken(ctx.expectedLedgerToken || "", params?.ledgerToken || "", true);
       }
       const slotKey = String(params?.slotKey || params?.sessionId || "").trim();
@@ -530,7 +584,7 @@ export async function handleExtendedHubRpc(method, params = {}, ctx = {}) {
       return {handled: true, result: {snapshot: renderLedgerSnapshot(state), state}};
     }
     case "sessions/ledgerRecord": {
-      if (params?.isSubagent === true || ctx.isSubagent === true) {
+      if (params?.isSubagent === true || ctx.isSubagent === true || Boolean(ctx.expectedLedgerToken)) {
         verifyLedgerToken(ctx.expectedLedgerToken || "", params?.ledgerToken || "", true);
       }
       const slotKey = String(params?.slotKey || params?.sessionId || "").trim();
@@ -548,39 +602,44 @@ export async function handleExtendedHubRpc(method, params = {}, ctx = {}) {
       const unitIds = Array.isArray(params?.unitIds) ? params.unitIds.map(String) : [];
       return {
         handled: true,
-        result: {ok: true, excluded: await excludeLedgerUnits({baseDir: ledgerDir, slotKey, unitIds})},
+        result: await excludeLedgerUnits({baseDir: ledgerDir, slotKey, unitIds}),
       };
     }
 
     case "lessons/add": {
       const store = getSharedMemoryStore(home);
       const rows = Array.isArray(params?.rows) ? params.rows : [];
-      const isExplicitUser = params?.source === "user_explicit" && params?.inAgentShell !== true;
-      const inAgentShell = params?.inAgentShell === true;
+      const inAgentShell = fromControlBus || ctx.inAgentShell === true || params?.inAgentShell === true;
+      const isExplicitUser = trustedHost && !inAgentShell && params?.source === "user_explicit";
+      const gateMode = fromControlBus ? "enforce" : (params?.originGateMode || (isExplicitUser ? "off" : "enforce"));
+      const rawKind = String(params?.kind || params?.category || "rule").trim().toLowerCase();
+      const normalizedKind = rawKind === "knowledge" ? "rule" : rawKind;
+      const normalizedScope = params?.scope ?? params?.repoScope ?? "global";
       const gated = gateLessonWrite(
         {
           rule: params?.rule,
-          negative: params?.negative ?? null,
-          category: params?.category || "knowledge",
+          negative: params?.negative ?? "",
+          kind: normalizedKind,
           applies: params?.applies || "on_topic",
-          repoScope: params?.repoScope ?? null,
-          source: params?.source || (inAgentShell ? "agent_learn_add" : "user_explicit"),
+          scope: normalizedScope || "global",
+          source: isExplicitUser ? "user_explicit" : (params?.source && params.source !== "user_explicit" ? params.source : "agent_learn_add"),
           importance: params?.importance,
         },
         rows,
-        {inAgentShell, mode: params?.originGateMode || (isExplicitUser ? "off" : "enforce")},
+        {inAgentShell, mode: gateMode},
       );
       const added = store.addLesson(gated.lesson);
       return {handled: true, result: {...added, downgraded: gated.downgraded === true, origin: gated.origin}};
     }
     case "lessons/list": {
       const store = getSharedMemoryStore(home);
+      const kindFilter = params?.kind || params?.category;
       return {
         handled: true,
         result: {
           lessons: store.listLessons({
             projectDir: params?.projectDir ? String(params.projectDir) : undefined,
-            category: params?.category ? String(params.category) : undefined,
+            kind: kindFilter ? String(kindFilter) : undefined,
           }),
         },
       };
@@ -596,12 +655,14 @@ export async function handleExtendedHubRpc(method, params = {}, ctx = {}) {
 
     case "memory/put": {
       const store = getSharedMemoryStore(home);
-      const rows = Array.isArray(params?.rows) ? params.rows : null;
-      if (rows) {
+      const allowUncheckedUser = trustedHost && !fromControlBus && params?.source === "user_explicit" && !Array.isArray(params?.rows);
+      if (!allowUncheckedUser) {
+        const rows = Array.isArray(params?.rows) ? params.rows : [];
+        const gateMode = fromControlBus ? "enforce" : (params?.originGateMode || "enforce");
         const gated = gateConsolidationFacts(
           {semantic: [{key: params?.key, value: params?.value}]},
           rows,
-          {mode: params?.originGateMode || "enforce", db: store.db},
+          {mode: gateMode, db: store.db},
         );
         if (!gated.result.semantic.length) {
           return {handled: true, result: {ok: false, gated: true, reason: "fact_origin_gate"}};
@@ -610,7 +671,7 @@ export async function handleExtendedHubRpc(method, params = {}, ctx = {}) {
       const item = store.putSemantic(String(params?.key || ""), String(params?.value || ""), {
         scope: params?.repoScope || params?.scope || "global",
         importance: params?.importance,
-        source: params?.source,
+        source: fromControlBus && params?.source === "user_explicit" ? "agent_memory_put" : params?.source,
       });
       return {handled: true, result: item};
     }
@@ -637,7 +698,7 @@ export async function handleExtendedHubRpc(method, params = {}, ctx = {}) {
         isPersonTurnRunning: typeof ctx.isPersonTurnRunning === "function" ? ctx.isPersonTurnRunning : () => false,
         newSessionsCount: Number(params?.newSessionsCount) || 0,
       });
-      return {handled: true, result: {...run, proposals: listDreamProposals(store)}};
+      return {handled: true, result: {...run, proposals: listDreamProposals(store, {status: "pending"})}};
     }
     case "memory/dreamList": {
       const store = getSharedMemoryStore(home);
@@ -667,9 +728,9 @@ export async function handleExtendedHubRpc(method, params = {}, ctx = {}) {
         },
       };
     case "skills/pendingDismiss":
-      return {handled: true, result: {ok: dismissPendingSkill(skillsDir, String(params?.slug || ""))}};
+      return {handled: true, result: dismissPendingSkill(skillsDir, String(params?.slug || ""))};
     case "skills/versions":
-      return {handled: true, result: {versions: listSkillVersions(skillsDir, String(params?.slug || ""))}};
+      return {handled: true, result: listSkillVersions(skillsDir, String(params?.slug || ""))};
     case "skills/rollback":
       return {
         handled: true,

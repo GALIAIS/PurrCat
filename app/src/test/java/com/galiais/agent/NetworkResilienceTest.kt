@@ -150,6 +150,9 @@ class NetworkResilienceTest {
             "网络连接被对端重置，Codex 正在自动重试…",
             "后台网络受限，等待锁屏解除或网络恢复后自动重连（第 2/5 次）…",
             "正在重连 Claude Code 并继续任务（第 1/3 次）…",
+            "网络已恢复，正在重连 Antigravity…",
+            "代理或 TLS 连接中断，等待网络恢复后自动重连 · 第 1/10 次",
+            "网络或代理连接中断导致模型配置未加载，15 秒后重建连接 · 第 5/10 次",
         )
         for (sample in transientSamples) {
             assertTrue("Expected transient network focus: $sample", isTransientNetworkStatusFocus(sample))

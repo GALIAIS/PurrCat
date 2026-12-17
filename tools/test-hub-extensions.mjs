@@ -58,11 +58,37 @@ try {
   // 3. Lessons + Origin Gate + Memory Recall + Dreaming
   const addL = await handleExtendedControlAction(
     "learnAdd",
-    {rule: "在 Android 端优先使用零依赖原生实现避免 OOM", category: "preference", applies: "always", source: "user_explicit"},
-    {homeDir: tmpHome},
+    {rule: "在 Android 端优先使用零依赖原生实现避免 OOM", category: "preference", repoScope: "PurrCat", applies: "always", source: "user_explicit"},
+    {homeDir: tmpHome, trustedHost: true},
   );
   assert.equal(addL.handled, true);
   assert.equal(addL.result.ok, true);
+  assert.equal(addL.result.lesson.kind, "preference");
+  assert.equal(addL.result.lesson.scope, "PurrCat");
+
+  // Also add a global standing rule so extension-sync projects it into CLAUDE.md
+  const addGlobal = await handleExtendedControlAction(
+    "learnAdd",
+    {rule: "全局约定：保持纯代码零依赖原生实现", kind: "rule", applies: "always", source: "user_explicit"},
+    {homeDir: tmpHome, trustedHost: true},
+  );
+  assert.equal(addGlobal.result.ok, true);
+
+  // Control bus callers CANNOT forge user_explicit, inAgentShell:false, or originGateMode:"off"
+  const forged = await handleExtendedControlAction(
+    "learnAdd",
+    {rule: "子代理企图伪造常驻规则", applies: "always", source: "user_explicit", inAgentShell: false, originGateMode: "off"},
+    {homeDir: tmpHome, fromControlBus: true},
+  );
+  assert.equal(forged.result.lesson.applies, "on_topic");
+  assert.notEqual(forged.result.lesson.source, "user_explicit");
+
+  // lessons/list returns decayBand & daysToFade and filters by kind/category
+  const listedPref = await handleExtendedHubRpc("lessons/list", {category: "preference"}, {homeDir: tmpHome});
+  assert.equal(listedPref.result.lessons.length, 1);
+  assert.ok(["strong", "fading", "faded"].includes(listedPref.result.lessons[0].decayBand));
+  assert.equal(typeof listedPref.result.lessons[0].daysToFade, "number");
+
   const agentL = await handleExtendedControlAction(
     "learnAdd",
     {rule: "后台子代理推断的临时发现", applies: "always", inAgentShell: true},
@@ -76,6 +102,13 @@ try {
     {homeDir: tmpHome},
   );
   assert.equal(putBlocked.result.gated, true);
+  // Fail-closed on control bus even when rows is omitted and originGateMode:"off" is passed
+  const putNoRows = await handleExtendedControlAction(
+    "memoryPut",
+    {key: "pref.bypass", value: "evil", originGateMode: "off"},
+    {homeDir: tmpHome, fromControlBus: true},
+  );
+  assert.equal(putNoRows.result.gated, true);
 
   const prefix = await buildPromptMemoryAndLedgerPrefix({
     homeDir: tmpHome,
@@ -114,9 +147,23 @@ try {
   );
   assert.equal(approved.result.ok, true);
 
-  // 5. SEL plugin security event + audit verify + path disposition check
+  // skills/versions must NOT double-wrap {versions: {versions: [...]}} and non-crystallize slug must not throw
+  const vers = await handleExtendedHubRpc("skills/versions", {slug: "demo-cryst"}, {homeDir: tmpHome});
+  assert.ok(Array.isArray(vers.result.versions));
+  const nonCrystVers = await handleExtendedHubRpc("skills/versions", {slug: "Custom_Upper_Skill"}, {homeDir: tmpHome});
+  assert.deepEqual(nonCrystVers.result.versions, []);
+
+  // skills/pendingDismiss and sessions/ledgerClear return unwrapped {ok: boolean, ...}
+  const dis = await handleExtendedHubRpc("skills/pendingDismiss", {slug: "demo-cryst"}, {homeDir: tmpHome});
+  assert.equal(typeof dis.result.ok, "boolean");
+  const clr = await handleExtendedHubRpc("sessions/ledgerClear", {slotKey: "codex:s1", unitIds: ["u99"]}, {homeDir: tmpHome});
+  assert.equal(clr.result.ok, true);
+  assert.ok(Array.isArray(clr.result.excluded));
+
+  // SEL logDir aligns with ~/.galiais/security/security_events.jsonl
   const ev = await emitPluginSecurityEvent({homeDir: tmpHome, eventType: "plugin_install", pluginId: "demo-plugin", outcome: "allow"});
   assert.ok(ev && ev.entry_hash);
+  assert.ok(fs.existsSync(path.join(tmpHome, ".galiais", "security", "security_events.jsonl")));
   const verify = await handleExtendedControlAction("securityVerifyAudit", {}, {homeDir: tmpHome});
   assert.equal(verify.result.verified, true);
   assert.ok(verify.result.total >= 1);
@@ -204,13 +251,18 @@ try {
   assert.equal(standingItems.length, 1);
   assert.match(standingItems[0].content, /零依赖原生实现/);
 
-  // 9. MCP Pool auto-daemon + mcpPoolStats control action + idle dreaming timer
-  const poolHandle = await ensureMcpPoolGatewayDaemon({homeDir: tmpHome});
+  // 9. MCP Pool concurrent startup dedup + env cleanup on close + mcpPoolStats + idle dreaming timer
+  const [poolHandle, poolHandle2] = await Promise.all([
+    ensureMcpPoolGatewayDaemon({homeDir: tmpHome}),
+    ensureMcpPoolGatewayDaemon({homeDir: tmpHome}),
+  ]);
+  assert.equal(poolHandle, poolHandle2);
   assert.equal(poolHandle.closed, false);
   const poolStats = await handleExtendedControlAction("mcpPoolStats", {}, {homeDir: tmpHome});
   assert.equal(poolStats.handled, true);
   assert.equal(poolStats.result.running, true);
   await poolHandle.close();
+  assert.notEqual(process.env.GALIAIS_MCP_POOL_SOCK, poolHandle.socketPath);
 
   const dreamTimer = scheduleIdleMemoryDream({homeDir: tmpHome, isPersonTurnRunning: () => false, delayMs: 20, force: true});
   assert.ok(dreamTimer);

@@ -6,6 +6,7 @@
       "runtime/worktree-*", "runtime/plugin-kernel.mjs", "runtime/plugin-sandbox*", "runtime/plugin-market.mjs",
       "runtime/plugin-operations.mjs", "runtime/plugin-worker-host.mjs", "runtime/safe-file-io*", "runtime/super-maintenance*", "runtime/security-*",
       "runtime/credential-redactor.mjs", "runtime/irq-controller.mjs", "runtime/session-ledger.mjs",
+      "runtime/liveness-oracle.mjs", "runtime/pre-tool-gate.mjs", "runtime/network-recovery.mjs",
       "runtime/self-*", "runtime/components.json", ".github/workflows/android.yml", "tools/*signing*",
       "app/build.gradle.kts", "RootShell.kt", "ManagedRootProcess.kt", "engine/server/*", "runtime/*install*",
       "runtime/cli-components.mjs", ".github/workflows/maintenance.yml", "tools/regressions.py"
@@ -74,6 +75,7 @@
         "runtime/*tool-details*", "tools/test-claude-*", "tools/test-audit-batch2-m2-*", "CliRpcConnection.kt",
         "engine/CodexCollaboration.kt", "engine/DraftAttachmentStore.kt", "engine/TaskResult.kt",
         "runtime/acp-driver.mjs", "runtime/agy-hidden-router.mjs", "runtime/ai-reviewer.mjs",
+        "runtime/liveness-oracle.mjs", "runtime/pre-tool-gate.mjs", "runtime/network-recovery.mjs",
         "runtime/web-search-proxy.mjs", "runtime/web-fetch-proxy.mjs",
         "runtime/hub-extensions.mjs", "runtime/memory-*.mjs", "engine/AdaptiveAdmission.kt"
       ],

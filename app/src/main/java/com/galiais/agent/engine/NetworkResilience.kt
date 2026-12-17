@@ -319,7 +319,7 @@ private val NETWORK_WAIT_REQUIRED_RE = Regex(
 )
 
 private val TRANSIENT_NETWORK_FOCUS_RE = Regex(
-    """网络波动|正在重试|自动重试|自动重连|正在重连|秒后重连|连接已重建，正在继续生成|等待网络|等待锁屏解除|切换至\s*HTTP/1\.1|重建连接|后台网络受限|HTTP/2\s*流|流式连接|连接超时|连接被|域名解析|网络不可达|上游服务|上游网关|服务端限流""",
+    """网络波动|网络已恢复|等待连接恢复|正在重新连接|模型配置未加载|秒后重试|代理或\s*TLS|准备重试|正在重试|自动重试|自动重连|正在重连|秒后重连|连接已重建，正在继续生成|等待网络|等待锁屏解除|切换至\s*HTTP/1\.1|重建连接|后台网络受限|HTTP/2\s*流|流式连接|连接超时|连接被|域名解析|网络不可达|上游服务|上游网关|服务端限流""",
     RegexOption.IGNORE_CASE,
 )
 
@@ -340,7 +340,7 @@ private val API_ERROR_STATUS_PREFIX_RE = Regex(
 )
 private val EDE_DIAGNOSTIC_PREFIX_RE = Regex("""^\[ede_diagnostic\](?:\s|$)""", RegexOption.IGNORE_CASE)
 private val ENGINE_ERROR_NOTICE_PREFIX_RE = Regex(
-    """^(?:(?:Claude\s*Code|Codex|Antigravity|Pi)\s*(?:本轮失败|执行失败|出错|失败)\s*[:：]\s*|.*已自动重试\s*\d+\s*次仍失败\s*[:：]\s*|进程非零退出(?:（\d+）\s*[:：]|\s*·\s*\d+\s*·)\s*|消息未发送\s*[:：]\s*)""",
+    """^(?:(?:Claude\s*Code|Codex|Antigravity|Pi)\s*(?:本轮失败|执行失败|出错|失败)\s*[:：]\s*|.*已自动重试\s*\d+\s*次(?:（[^）]+）)?仍失败\s*[:：]\s*|进程非零退出(?:（\d+）\s*[:：]|\s*·\s*\d+\s*·)\s*|消息未发送\s*[:：]\s*)""",
     RegexOption.IGNORE_CASE,
 )
 private val SHORT_ERROR_SIGNAL_RE = Regex(

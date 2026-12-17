@@ -16,6 +16,8 @@ import {historyWindow, historyResponse, readHistoryChunk} from "./session-histor
 import {claudeControlSession, claudeAttachmentMap, claudeAttachmentPrompts, claudeForkCheckpoint, interruptClaudeTurn, reloadClaudeMcp} from "./claude-turn-lifecycle.mjs";
 import {createClaudeCcrQuery, ClaudeRemoteTransport, NativeRemoteControlDaemonManager, RemoteEndpointStore} from "./native-remote-bridges.mjs";
 import {stripLocalOnlyToolsForRemote} from "./security-policy.mjs";
+import {evaluatePreToolUse, PreToolAction} from "./pre-tool-gate.mjs";
+import {getSharedSecurityEventLog} from "./hub-extensions.mjs";
 import {createDelegateMcpHandler} from "./delegate-mcp.mjs";
 import {createPluginControlMcpHandler} from "./plugin-mcp.mjs";
 import {callHostControl} from "./galiais-ctl-client.mjs";
@@ -704,11 +706,11 @@ async function openAccountClaudeSession(session, endpoint) {
   const query = createClaudeCcrQuery(endpoint, browser, {
     prompt: session.input,
     controller: session.controller,
-    onPermission: (toolName, input, request) => ask(session, "permission", {
-      toolName, input, defaultToNo: true, suppressAlwaysAllowRule: true,
-      decisionReason: "来自 Claude 远程会话，请核对电脑上的操作",
-      toolUseID: request.toolUseID, suggestions: [],
-    }, request.signal || session.controller.signal),
+    onPermission: (toolName, input, request) => {
+      const gate = evaluatePreToolUse({toolName, input}, {agentId: "claude", sessionId: id, cwd: session.cwd || homeDir, homeDir, mode: session.permissionMode || "default", readOnly: Boolean(session.readOnly), isBotSession: Boolean(session.isBotSession), isRemote: true, bypassPermissions: false, sel: getSharedSecurityEventLog(homeDir)});
+      if (gate.action === PreToolAction.DENY) return {behavior: "deny", message: gate.reason};
+      return ask(session, "permission", {toolName, input, defaultToNo: true, suppressAlwaysAllowRule: true, decisionReason: gate.action === PreToolAction.ASK ? gate.reason : "来自 Claude 远程会话，请核对电脑上的操作", toolUseID: request.toolUseID, suggestions: []}, request.signal || session.controller.signal);
+    },
     onElicitation: (request, {signal}) => ask(session, "elicitation", {request}, signal || session.controller.signal),
     onTruncated: () => fail("Claude 远程记录不完整，请重新打开会话同步。请先在电脑确认任务状态。"),
     onDelivery: update => {
@@ -758,19 +760,12 @@ async function openAccountClaudeSession(session, endpoint) {
 
 async function openRemoteClaudeSession(id, params, endpoint) {
   const session = {
-    id,
-    cwd: endpoint.remoteCwd || params.cwd || "",
-    controller: new AbortController(),
-    input: inputQueue(),
-    closed: false,
-    busy: false,
-    isRemote: true,
-    remoteEndpointId: endpoint.id,
-    remoteUpdatedAt: endpoint.updatedAt,
-    pinnedDesktop: params.remoteUpdatedAt != null,
-    remoteKind: endpoint.kind,
-    stderrTail: "",
-    lastActivity: Date.now(),
+    id, cwd: endpoint.remoteCwd || params.cwd || "", controller: new AbortController(), input: inputQueue(),
+    closed: false, busy: false, isRemote: true, permissionMode: params.permissionMode || "default",
+    readOnly: Boolean(params.readOnly), isBotSession: Boolean(params.isBotSession),
+    remoteEndpointId: endpoint.id, remoteUpdatedAt: endpoint.updatedAt,
+    pinnedDesktop: params.remoteUpdatedAt != null, remoteKind: endpoint.kind,
+    stderrTail: "", lastActivity: Date.now(),
     configFingerprint: `remote:${endpoint.id}:${endpoint.kind}:${params.model || ""}:${params.permissionMode || ""}`,
   };
   sessions.set(id, session);
@@ -1007,7 +1002,7 @@ async function openSession(params) {
   opening.add(id);
   let session;
   try {
-    session = {id,cwd,input:inputQueue(),controller:new AbortController(),closed:false,busy:false,lastActivity:Date.now(),stderrTail:"",configFingerprint,buildFingerprint,customProvider:params.customProvider === true,webSearch:webSearchMode(params.webSearch)};
+    session = {id,cwd,input:inputQueue(),controller:new AbortController(),closed:false,busy:false,lastActivity:Date.now(),stderrTail:"",configFingerprint,buildFingerprint,customProvider:params.customProvider === true,webSearch:webSearchMode(params.webSearch),permissionMode,readOnly:Boolean(params.readOnly),isBotSession:Boolean(params.isBotSession)};
     if (closing) throw new Error("Claude Code startup was cancelled");
     sessions.set(id,session);
     const mcpServers = {};
@@ -1159,6 +1154,7 @@ async function openSession(params) {
     const effectiveDisallowedTools = (proxiedSearch || session.webSearch === "disabled")
       ? [...new Set([...baseDisallowedTools, ...WEB_SEARCH_TOOLS])]
       : baseDisallowedTools;
+    const evalGate = (toolName, input) => evaluatePreToolUse({toolName, input}, {agentId: "claude", sessionId: id, cwd, homeDir, mode: session.permissionMode || permissionMode, readOnly: Boolean(session.readOnly), isBotSession: Boolean(session.isBotSession), bypassPermissions: (session.permissionMode || permissionMode) === "bypassPermissions", sel: getSharedSecurityEventLog(homeDir)});
     const options = {
       cwd,env,pathToClaudeCodeExecutable:executable,abortController:session.controller,
       permissionMode,allowDangerouslySkipPermissions:true,
@@ -1182,32 +1178,28 @@ async function openSession(params) {
       ...(params.model === undefined ? {} : {model:string(params.model,"model",256)}),
       ...(sdkEffort === null ? {} : {effort:sdkEffort}),
       ...(Object.keys(mergedSettings).length ? {settings:mergedSettings} : {}),
+      hooks:{PreToolUse:[{hooks:[async hookInput=>{
+        const gate = evalGate(hookInput?.tool_name, hookInput?.tool_input);
+        return gate.action === PreToolAction.PASS ? {} : {hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:gate.action === PreToolAction.DENY ? "deny" : "ask",permissionDecisionReason:gate.reason}};
+      }]}]},
       canUseTool:async (toolName,input,request)=>{
         const {signal,...details}=request;
-        // 为 Claude Code 原生 Edit/Write 写前同步等待统一文件检查点（限 2s 防阻塞，彻底避免先写后快照竞态）
+        const gate = evalGate(toolName, input);
+        if (gate.action === PreToolAction.DENY) return {behavior:"deny", message: gate.reason};
         if (toolName === "Edit" || toolName === "MultiEdit" || toolName === "Write" || toolName === "NotebookEdit") {
           const rawPath = input?.file_path || input?.path || input?.notebook_path;
           if (typeof rawPath === "string" && rawPath.trim()) {
-            await Promise.race([
-              resolveSafeHomePath(rawPath, {cwd, allowMissing: true})
-                .then(resolved => captureFileCheckpoint(resolved, {sessionId: id}))
-                .catch(() => {}),
-              new Promise(r => setTimeout(r, 2000)),
-            ]);
+            await Promise.race([resolveSafeHomePath(rawPath, {cwd, allowMissing: true}).then(resolved => captureFileCheckpoint(resolved, {sessionId: id})).catch(() => {}), new Promise(r => setTimeout(r, 2000))]);
           }
         }
-        // 委派工具本身会再向用户发起确认，这里不重复询问。
         if (details.autoModeUnchecked === true) {
           const decision = await ask(session,"permission",{toolName,input,...details,suggestions:[],defaultToNo:true},signal);
           if (decision?.behavior !== "allow") return decision;
           return {behavior:"allow",updatedInput:decision.updatedInput ?? input};
         }
+        if (gate.action === PreToolAction.ASK) return ask(session,"permission",{toolName,input,...details,defaultToNo:true,gateNotice:gate.reason},signal);
         if (delegateTools.has(toolName) && session.delegation) return {behavior:"allow"};
-        // Web search is gated before any permission prompt so "disabled" needs no user interaction.
-        if (WEB_SEARCH_TOOLS.has(toolName) && session.webSearch === "disabled") {
-          return {behavior:"deny", message:"Web search is disabled for this session. Enable it in the session options to use WebSearch or WebFetch."};
-        }
-        // The host-side web tools are always available unless the session turned search off.
+        if (WEB_SEARCH_TOOLS.has(toolName) && session.webSearch === "disabled") return {behavior:"deny", message:"Web search is disabled for this session. Enable it in the session options to use WebSearch or WebFetch."};
         if (toolName === session.hostWebSearch || toolName === session.hostWebFetch) {
           if (session.webSearch === "disabled") return {behavior:"deny", message:"Web access is disabled for this session. Enable web search in the session options to search or fetch pages."};
           return {behavior:"allow"};
@@ -1755,9 +1747,11 @@ async function dispatch(method, params) {
       const mode = string(params.mode,"permission mode",32);
       if (!["default","acceptEdits","plan","auto","dontAsk","bypassPermissions"].includes(mode)) throw new Error("Unsupported Claude Code permission mode: " + mode);
       const sess = getSession(params);
-      if (!sess.query) return {mode};
+      if (sess.readOnly && mode === "bypassPermissions") throw new Error("只读会话禁止启用全自动放行模式");
+      if (!sess.query) { sess.permissionMode = mode; return {mode}; }
       const res = await sess.query.setPermissionMode(mode);
       const effectiveMode = (typeof res?.mode === "string" && res.mode) ? res.mode : mode;
+      sess.permissionMode = effectiveMode;
       return {mode: effectiveMode};
     }
     case "session/listPermissionRules": {

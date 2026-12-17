@@ -165,9 +165,9 @@ export function assertNoSecretInArgv(args = []) {
 }
 
 /** 远端 SSH/云端会话降权过滤：移除仅限本机的危险工具与 MCP 服务器（对齐 Antigravity localOnly 隔离）。 */
-function currentToolName(value) {
+export function currentToolName(value) {
   const name = String(value || "").trim().toLowerCase();
-  return name.replace(legacyName + "_", "galiais_").replace(legacyName + "-", "galiais-");
+  return name.replaceAll(legacyName + "_", "galiais_").replaceAll(legacyName + "-", "galiais-");
 }
 
 export function stripLocalOnlyToolsForRemote(mcpServers = {}) {
@@ -400,6 +400,10 @@ export const GALIAIS_HIDDEN_LEAVES = Object.freeze([
   "release-signing.properties",
   "self-build-signing.properties",
   "gateway-runtime.json",
+  "providers.json",
+  "remote-endpoints.json",
+  "remote-endpoints.json.key",
+  "accounts",
 ]);
 
 /** ~/.galiais 下只读审计/策略/运行态叶子（可读供诊断，禁止通过普通文件通道写入篡改）。 */
@@ -459,6 +463,12 @@ export const HOME_SENSITIVE_PATHS = Object.freeze([
   ".git-credentials",
 ]);
 
+/** 家目录下特定敏感凭据子路径（仅隐藏凭据文件本身，不屏蔽同目录的 skills/instructions/config）。 */
+export const HOME_SENSITIVE_SUBPATHS = Object.freeze([
+  ".claude/.credentials.json",
+  ".codex/auth.json",
+]);
+
 const HIDDEN_LEAF_SET = new Set(GALIAIS_HIDDEN_LEAVES);
 const READONLY_LEAF_SET = new Set(GALIAIS_READONLY_LEAVES);
 const VISIBLE_LEAF_SET = new Set(GALIAIS_VISIBLE_LEAVES);
@@ -515,8 +525,12 @@ function classifySingleAbsPath(absPath, homeAbs, galiaisAbs) {
   }
   const relH = path.relative(homeAbs, absPath);
   if (relH && !relH.startsWith("..") && !path.isAbsolute(relH)) {
-    const first = relH.split(path.sep)[0];
-    if (HOME_SENSITIVE_SET.has(first)) return PathDisposition.HIDDEN;
+    const parts = relH.split(path.sep);
+    if (HOME_SENSITIVE_SET.has(parts[0])) return PathDisposition.HIDDEN;
+    const relHNorm = parts.join("/");
+    for (const sub of HOME_SENSITIVE_SUBPATHS) {
+      if (relHNorm === sub || relHNorm.startsWith(`${sub}/`)) return PathDisposition.HIDDEN;
+    }
   }
   return PathDisposition.EXTERNAL;
 }
@@ -525,17 +539,19 @@ function classifySingleAbsPath(absPath, homeAbs, galiaisAbs) {
  * 计算目标路径的安全处置分级（hidden / readonly / visible / external）。
  * 同时检查词法路径、realpath 与悬空符号链接目标，取最严格分级，杜绝符号链接绕过。
  */
-export function classifyPathDisposition(targetPath, {homeDir = os.homedir(), galiaisDir} = {}) {
+export function classifyPathDisposition(targetPath, {homeDir = os.homedir(), galiaisDir, lexicalOnly = false} = {}) {
   const raw = String(targetPath || "").trim();
   if (!raw || raw.includes("\0")) return PathDisposition.HIDDEN;
   const homeAbs = path.resolve(homeDir || process.env.HOME || os.homedir());
-  const realHomeAbs = resolveDeepestRealPath(homeAbs);
   const galiaisAbs = path.resolve(galiaisDir || path.join(homeAbs, ".galiais"));
-  const realGaliaisAbs = resolveDeepestRealPath(galiaisAbs);
   const abs = path.resolve(raw);
-  const realAbs = resolveDeepestRealPath(abs);
 
   let disp = classifySingleAbsPath(abs, homeAbs, galiaisAbs);
+  if (lexicalOnly) return disp;
+
+  const realHomeAbs = resolveDeepestRealPath(homeAbs);
+  const realGaliaisAbs = resolveDeepestRealPath(galiaisAbs);
+  const realAbs = resolveDeepestRealPath(abs);
   disp = strictestDisposition(disp, classifySingleAbsPath(realAbs, realHomeAbs, realGaliaisAbs));
   const linkTarget = resolveDanglingSymlinkTarget(abs);
   if (linkTarget) {
@@ -549,6 +565,7 @@ function hardlinkAliasesSensitiveFile(targetStat, homeAbs, galiaisAbs) {
   const dirsToScan = [
     ...GALIAIS_HIDDEN_LEAVES.map(leaf => path.join(galiaisAbs, leaf)),
     ...HOME_SENSITIVE_PATHS.map(name => path.join(homeAbs, name)),
+    ...HOME_SENSITIVE_SUBPATHS.map(sub => path.join(homeAbs, sub)),
   ];
   const checkNode = (p, depth) => {
     if (depth > 4) return false;
@@ -571,6 +588,22 @@ function hardlinkAliasesSensitiveFile(targetStat, homeAbs, galiaisAbs) {
     if (checkNode(root, 0)) return true;
   }
   return false;
+}
+
+/** 检测已存在目标文件是否为指向任一隐藏敏感路径的硬链接别名（nlink > 1 且 dev/ino 命中）。 */
+export function isHardlinkToSensitiveFile(targetPath, {homeDir = os.homedir(), galiaisDir} = {}) {
+  const raw = String(targetPath || "").trim();
+  if (!raw || raw.includes("\0")) return false;
+  const resolved = path.resolve(raw);
+  let st = null;
+  try { st = fs.lstatSync(resolved); } catch { return false; }
+  if (st.isSymbolicLink()) {
+    try { st = fs.statSync(resolved); } catch { return false; }
+  }
+  if (!st.isFile() || st.nlink <= 1) return false;
+  const homeAbs = path.resolve(homeDir || process.env.HOME || os.homedir());
+  const galiaisAbs = path.resolve(galiaisDir || path.join(homeAbs, ".galiais"));
+  return hardlinkAliasesSensitiveFile(st, homeAbs, galiaisAbs);
 }
 
 /**

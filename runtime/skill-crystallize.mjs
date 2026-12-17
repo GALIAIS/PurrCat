@@ -278,11 +278,11 @@ export function getPendingSkill(skillsDir, slug) {
     const dirCheck = inspectPendingDirectory(pendingDir, expectedScripts);
     if (!dirCheck.ok) return { ...meta, integrityError: dirCheck.error };
     const content = fs.readFileSync(mdPath, "utf8");
-    const scripts = {};
+    const scriptContents = {};
     for (const fname of expectedScripts) {
-      scripts[fname] = fs.readFileSync(path.join(pendingDir, "scripts", fname), "utf8");
+      scriptContents[fname] = fs.readFileSync(path.join(pendingDir, "scripts", fname), "utf8");
     }
-    return { ...meta, content, scripts };
+    return { ...meta, content, scripts: expectedScripts, scriptContents };
   } catch {
     return null;
   }
@@ -401,7 +401,11 @@ export function dismissPendingSkill(skillsDir, slug) {
 }
 
 export function listSkillVersions(skillsDir, slug) {
-  const safeSlug = assertValidSlug(slug);
+  const rawSlug = String(slug || "").trim();
+  if (!SKILL_SLUG_RE.test(rawSlug)) {
+    return { slug: rawSlug, currentVersion: 0, versions: [] };
+  }
+  const safeSlug = assertValidSlug(rawSlug);
   const root = resolveSkillsRoot(skillsDir);
   const liveDir = path.join(root, safeSlug);
   const versionsDir = path.join(liveDir, ".versions");

@@ -50,6 +50,7 @@ import {
   stripSoftErrorPrefix,
 } from "../runtime/acp-driver.mjs";
 import {parsePlanSteps} from "../runtime/plan-progress.mjs";
+import {createProcessStallGuard} from "../runtime/liveness-oracle.mjs";
 
 /** 最小 RFC 6455 测试 WebSocket 服务端（零外部依赖），用于实测 CodexRemoteTransport codex_ws 往返。 */
 function startEchoWebSocketServer(resultFor = msg => ({echoMethod: msg.method}), socketPath = null) {
@@ -742,7 +743,7 @@ export async function testDesktopParity() {
       const end = hubSource.indexOf("\nasync function queryAgyCatalog(", start);
       const Driver = vm.runInNewContext(hubSource.slice(start, end) + "\nAgyStreamJsonDriver", {
         fs: fsp, path, process, HOME: tmp, spawn, createInterface,
-        setTimeout, clearTimeout, setInterval, clearInterval, AcpStreamStallError, computeStallTimeoutMs,
+        setTimeout, clearTimeout, setInterval, clearInterval, AcpStreamStallError, computeStallTimeoutMs, createProcessStallGuard,
         extractStepUpdateDelta, parseAgyInternalRetryLine,
         isSoftAgentErrorReply, isSoftNetworkReply, stripSoftErrorPrefix, extractHttpStatusFromSoftError, splitTrailingSoftAgentError,
         agyFailureMessage, agyToolDetails, agyModelOptions, parsePlanSteps,

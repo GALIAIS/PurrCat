@@ -2405,7 +2405,7 @@ class AgentHubController(val repo: ConversationRepository) {
                     text = planMd,
                     title = extractPlanTitle(planMd, planPath),
                     filePath = planPath,
-                    status = ItemStatus.RUNNING,
+                    status = ItemStatus.RUNNING, requestFeedback = true,
                 ))
             }
             val diffChanges = acpFileDiffs(toolKind, rawInput, toolCall.arr("content").objects())
@@ -2415,7 +2415,7 @@ class AgentHubController(val repo: ConversationRepository) {
                 conversation = key,
                 toolName = title,
                 input = rawInput,
-                reason = toolCall.str("kind"),
+                reason = params.cleanStr("gateNotice") ?: toolCall.str("kind"),
                 changes = diffChanges,
                 permissionOptions = options,
                 isExitPlanMode = isPlanReview,
@@ -3996,6 +3996,7 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
             "agentId" to kind.id,
             "botBinding" to options.botBinding,
             "botSession" to options.botSession,
+            "isSubagent" to true.takeIf { options.parent != null },
             "cwd" to normCwd,
             "model" to resolvedModel,
             "mode" to defaultMode,
@@ -4203,7 +4204,8 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
                 "images" to imagesArr,
                 "provider" to hub.providerPayload(kind.id, current?.providerId, current?.model),
                 "apiKey" to directApiKey,
-                "async" to true,
+                "isSubagent" to true.takeIf { current?.summary?.parent != null },
+                "synthetic" to true.takeIf { isSynthetic }, "async" to true,
             ), timeoutMs = timeoutMs)
             if (res.optBoolean("accepted", false)) {
                 hub.turnTracker.markAccepted(key, clientId, res.str("turnId"))
