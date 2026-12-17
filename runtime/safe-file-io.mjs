@@ -3,6 +3,7 @@ import {constants, createReadStream} from "node:fs";
 import crypto from "node:crypto";
 import path from "node:path";
 import {createInterface} from "node:readline";
+import {assertPathAccess} from "./security-policy.mjs";
 
 const DEFAULT_CHECKPOINT_MAX_PER_SESSION = 30;
 const DEFAULT_CHECKPOINT_MAX_TOTAL_BYTES = 20 * 1024 * 1024;
@@ -277,6 +278,8 @@ export async function resolveSafeHomePath(rawPath, {
   cwd = "",
   allowedRoot = "",
   allowMissing = false,
+  enforcePolicyLeaves = false,
+  accessMode = "read",
 } = {}) {
   if (typeof rawPath !== "string" || !rawPath.trim()) throw new Error("文件路径不能为空");
   if (rawPath.includes("\0")) throw new Error("文件路径包含非法 NUL 字符");
@@ -296,7 +299,14 @@ export async function resolveSafeHomePath(rawPath, {
       if (real !== realRoot && !real.startsWith(realRootPrefix)) {
         throw new Error(`符号链接指向工作目录之外，已拒绝访问 · ${rawPath}`);
       }
-      return path.join(real, path.relative(ancestor, resolved));
+      const finalPath = path.join(real, path.relative(ancestor, resolved));
+      if (enforcePolicyLeaves) {
+        assertPathAccess(resolved, accessMode, {homeDir: rootDir, allowedRoot: rootDir});
+        if (finalPath !== resolved) {
+          assertPathAccess(finalPath, accessMode, {homeDir: realRoot, allowedRoot: realRoot});
+        }
+      }
+      return finalPath;
     } catch (error) {
       if (!allowMissing || error.code !== "ENOENT") throw error;
       const entry = await fs.lstat(ancestor).catch(cause => {

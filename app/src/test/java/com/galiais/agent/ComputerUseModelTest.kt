@@ -1,6 +1,7 @@
 package com.galiais.agent
 
 import com.galiais.agent.engine.PcAuditEntry
+import com.galiais.agent.engine.PcAuditIntegrity
 import com.galiais.agent.engine.PcBuildStatus
 import com.galiais.agent.engine.PcDiscoveredHost
 import com.galiais.agent.engine.PcGuardPolicy
@@ -275,5 +276,40 @@ class ComputerUseModelTest {
         assertEquals("critical", approval.riskLevel)
         assertEquals(500, approval.requiresDwellMs)
         assertEquals("底层磁盘擦写", approval.ruleTitle)
+    }
+
+    @Test
+    fun `parses PcAuditIntegrity cleanly and fails closed when verified is absent`() {
+        val ok = PcAuditIntegrity.fromJson(
+            JSONObject()
+                .put("verified", true)
+                .put("total", 12)
+                .put("valid", 12)
+                .put("tampered", 0)
+                .put("chainBreaks", 0)
+                .put("hmacMismatches", 0),
+        )
+        assertTrue(ok.verified)
+        assertEquals(12, ok.total)
+        assertEquals(12, ok.valid)
+        assertEquals(0, ok.tampered)
+
+        val broken = PcAuditIntegrity.fromJson(
+            JSONObject()
+                .put("verified", false)
+                .put("total", 12)
+                .put("valid", 10)
+                .put("tampered", 2)
+                .put("chainBreaks", 1)
+                .put("hmacMismatches", 2),
+        )
+        assertFalse(broken.verified)
+        assertEquals(2, broken.tampered)
+        assertEquals(1, broken.chainBreaks)
+        assertEquals(2, broken.hmacMismatches)
+
+        val missing = PcAuditIntegrity.fromJson(JSONObject())
+        assertFalse(missing.verified)
+        assertEquals(0, missing.total)
     }
 }

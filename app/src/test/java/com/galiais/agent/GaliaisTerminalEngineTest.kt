@@ -608,4 +608,57 @@ class GaliaisTerminalEngineTest {
         assertNotNull(snap.preTopRow)
         assertTrue(snap.preTopRow!!.toTrimmedString().startsWith("LINE_"))
     }
+
+    @Test
+    fun terminalSecretRedactorFastGateRedactAndClipAndNewProviderRules() {
+        val benign = "ordinary build log line without credentials or addresses"
+        assertFalse(TerminalSecretRedactor.mightContainSecret(benign))
+        assertEquals(benign, TerminalSecretRedactor.redactPlainText(benign))
+
+        // redactAndClip 必须先全文脱敏再截断（边界令牌不可泄露半截）
+        val boundaryInput = "a".repeat(45) + " glpat-AbCdEf1234567890XyZz998877"
+        val clipped = TerminalSecretRedactor.redactAndClip(boundaryInput, 60)
+        assertEquals(60, clipped.length)
+        assertTrue(clipped.endsWith("…"))
+        assertFalse(clipped.contains("glpat-"))
+        assertFalse(clipped.contains("AbCdEf"))
+
+        // preserveSafeIdentifiers=true 保留孤立 AKIA 与 40 位 Git SHA，但仍遮罩 300 字符内配对的 AWS Secret
+        val gitSha = "0123456789abcdef0123456789abcdef01234567"
+        val awsSecret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+        val awsLine = "commit=$gitSha key=AKIAIOSFODNN7EXAMPLE secret=$awsSecret"
+        val preserved = TerminalSecretRedactor.redactPlainText(awsLine, preserveSafeIdentifiers = true)
+        assertTrue(preserved.contains("AKIAIOSFODNN7EXAMPLE"))
+        assertTrue(preserved.contains(gitSha))
+        assertFalse(preserved.contains(awsSecret))
+
+        // PEM（含 RFC 1421 头与截断）、Bearer、URI（密码含 @）、KV、Telegram、Discord、npm、PyPI、GitLab
+        val pemTrunc = "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,AABBCCDD\n\nMIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn"
+        assertFalse(TerminalSecretRedactor.redactPlainText(pemTrunc).contains("MIIEpAIBAAKCAQEA"))
+
+        val uriRedacted = TerminalSecretRedactor.redactPlainText("postgres://admin:p@ssw0rd!@db.internal:5432/app")
+        assertTrue(uriRedacted.startsWith("postgres://admin:"))
+        assertTrue(uriRedacted.endsWith("@db.internal:5432/app"))
+        assertFalse(uriRedacted.contains("p@ssw0rd!"))
+
+        val authRedacted = TerminalSecretRedactor.redactPlainText("Authorization: Bearer superSecretBearerToken9988")
+        assertTrue(authRedacted.startsWith("Authorization: Bearer "))
+        assertFalse(authRedacted.contains("superSecretBearerToken9988"))
+
+        val kvRedacted = TerminalSecretRedactor.redactPlainText("aws_secret_access_key = mySuperSecretAwsKeyValue12345")
+        assertTrue(kvRedacted.startsWith("aws_secret_access_key = "))
+        assertFalse(kvRedacted.contains("mySuperSecretAwsKeyValue12345"))
+
+        val tokens = listOf(
+            listOf("123456789", "AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw").joinToString(":"),
+            listOf("MTIzNDU2Nzg5MDEyMzQ1Njc4", "GhIjKl", "abcdefghijklmnopqrstuvwxyz0123456789").joinToString("."),
+            listOf("npm", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789").joinToString("_"),
+            listOf("pypi", "AgEIcHlwaS5vcmcCJDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MA").joinToString("-"),
+            listOf("glpat", "1234567890abcdefghij").joinToString("-"),
+        )
+        for (tok in tokens) {
+            assertTrue("gate should match $tok", TerminalSecretRedactor.mightContainSecret(tok))
+            assertFalse("redactor should mask $tok", TerminalSecretRedactor.redactPlainText(tok).contains(tok))
+        }
+    }
 }

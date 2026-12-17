@@ -6,14 +6,14 @@ import tls from "node:tls";
 import dns from "node:dns/promises";
 import {execFile} from "node:child_process";
 import {promisify} from "node:util";
+import {redactCredentials} from "./credential-redactor.mjs";
 
 const execFileAsync = promisify(execFile);
 
-function redactDebugText(raw, maxLen = 12_000) {
-  let out = String(raw || "");
-  out = out.replace(/-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----/g, "[REDACTED_PRIVATE_KEY]");
-  out = out.replace(/(authorization\s*[:=]\s*bearer\s+|bearer\s+)([A-Za-z0-9._\-~+/=]{10,})/gi, "$1[REDACTED_TOKEN]");
-  out = out.replace(/\b(sk-[A-Za-z0-9_\-]{12,}|sk-ant-[A-Za-z0-9_\-]{12,}|AIza[0-9A-Za-z_\-]{20,}|gh[pousr]_[A-Za-z0-9]{16,})\b/g, (m) => `${m.slice(0, 4)}…[REDACTED]`);
+export function redactDebugText(raw, maxLen = 12_000) {
+  let out = redactCredentials(String(raw || ""));
+  out = out.replace(/(authorization\s*[:=]\s*bearer\s+|bearer\s+)([A-Za-z0-9._\-~+/=]{10,})/gi, "$1[REDACTED: credential]");
+  out = out.replace(/\b(sk-[A-Za-z0-9_\-]{12,})\b/g, "[REDACTED: credential]");
   if (maxLen > 0 && out.length > maxLen) {
     out = out.slice(out.length - maxLen);
   }

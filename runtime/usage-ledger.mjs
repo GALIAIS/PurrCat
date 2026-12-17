@@ -5,6 +5,7 @@ import fs from "node:fs/promises";
 import {createInterface} from "node:readline";
 import {Worker, parentPort, workerData} from "node:worker_threads";
 import path from "node:path";
+import {redactAndClip} from "./credential-redactor.mjs";
 
 const HOME = process.env.HOME || "/home/agent";
 export const USAGE_DIR = path.join(HOME, ".galiais", "usage");
@@ -143,12 +144,13 @@ export async function getLedgerFileVersion() {
   return stat ? `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}` : "empty";
 }
 
-export function redactUsageError(message) {
-  return String(message)
+export function redactUsageError(message, maxLen = 0) {
+  const preRedacted = String(message ?? "")
     .replace(/(\b(?:proxy-)?authorization["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\r\n,;}]+)/gi, "$1[redacted]")
     .replace(/(\b(?:x-(?:goog-)?api-key|x-galiais-token|api[_-]?key|access_token|token|key)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|\[redacted\]|[^\s&,;"'}\]]+)/gi, "$1[redacted]")
     .replace(/\b(Bearer|Basic)\s+(?:\[redacted\]|[^\s"',;}\]]+)/gi, "$1 [redacted]")
     .replace(/\bsk-[a-z0-9_-]+/gi, "[redacted]");
+  return redactAndClip(preRedacted, maxLen);
 }
 
 export function recordUsageEvent(entry) {
@@ -205,7 +207,7 @@ export function recordUsageEvent(entry) {
     tps: calcDecodeTps(outTok, genMs),
     e2eTps: calcE2eTps(outTok, ms),
     status: Number(entry.status || 200),
-    err: entry.err ? redactUsageError(entry.err).slice(0, 480) : "",
+    err: entry.err ? redactUsageError(entry.err, 480) : "",
     billingKind,
     priceRate,
     priceMatched: explicitCost ? true : priceMatched,

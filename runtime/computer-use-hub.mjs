@@ -2,6 +2,7 @@
 // 支持多台电脑管理（Windows / macOS / Linux）、多传输模式（LAN直连 / USB adb reverse / SSH 端口转发隧道 / 公网中继）、
 // HMAC-SHA256 挑战认证 + 重放防护、三档权限与高危操作拦截、双端急停、Wake-on-LAN 唤醒与完整审计日志。
 import fs from "node:fs/promises";
+import {constants as fsConstants} from "node:fs";
 import path from "node:path";
 import http from "node:http";
 import https from "node:https";
@@ -12,7 +13,9 @@ import {spawn} from "node:child_process";
 import {createHash, createHmac, randomBytes, randomUUID, timingSafeEqual} from "node:crypto";
 import {resolveSafeHomePath} from "./safe-file-io.mjs";
 import {AxBaselineStore} from "./ui-tree-diff.mjs";
-import {evaluateAppTier} from "./security-policy.mjs";
+import {evaluateAppTier, HmacPolicyStore, HOME_SENSITIVE_PATHS, PathDisposition, classifyPathDisposition} from "./security-policy.mjs";
+import {redactAndClip, redactDeep} from "./credential-redactor.mjs";
+import {SecurityEventLog} from "./security-event-log.mjs";
 import {
   defaultGuardPolicy,
   getBuiltinGuardianRuleCatalog,
@@ -86,13 +89,13 @@ function redactParamsForAudit(params) {
       out[k] = typeof v === "string" ? {type: "string", chars: v.length, bytes: Buffer.byteLength(v)} : "[redacted]";
     } else if (v && typeof v === "object") {
       out[k] = Array.isArray(v) ? {type: "array", length: v.length} : {type: "object"};
-    } else if (typeof v === "string" && v.length > 240) {
-      out[k] = v.slice(0, 240) + "…";
+    } else if (typeof v === "string") {
+      out[k] = redactAndClip(v, 240);
     } else {
       out[k] = v;
     }
   }
-  return out;
+  return redactDeep(out);
 }
 
 /** 根据动作和参数计算所需最低权限档位与是否属于高危操作。 */
@@ -564,8 +567,19 @@ function matchSavedHostForUsb(discovered, hosts) {
 /** 创建手机端 Computer Use 中枢（Root chroot 与免 Root PRoot 通用）。 */
 export function createComputerUseHub({home = process.env.HOME || "/home/agent", onNotify = () => {}, onApproveHighRisk = null} = {}) {
   const rootDir = path.join(home, ".galiais", "computer-use");
+  const trustDir = path.join(home, ".galiais", "trust");
   const hostsFile = path.join(rootDir, "hosts.json");
+  const guardPolicyFile = path.join(rootDir, "guard-policy.json");
   const auditFile = path.join(rootDir, "audit.jsonl");
+  const guardPolicyStore = new HmacPolicyStore(guardPolicyFile, {
+    keyDir: trustDir,
+    keyName: "computer-use.key",
+  });
+  const auditLog = new SecurityEventLog({
+    logDir: rootDir,
+    logFile: auditFile,
+    trustDir,
+  });
   const sshTunnels = new Map(); // hostId -> { child, localPort, remotePort, sshAlias, startedAt }
   const sshTunnelStarting = new Map(); // hostId -> Promise<number>
   const usbFastPath = new Map(); // hostId -> { port, tls, tlsFingerprint, verifiedAt }
@@ -574,15 +588,61 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
   let stopGeneration = 0;
   let stateWrite = Promise.resolve();
 
+  async function loadSignedGuardPolicy(legacyHostsGuardPolicy) {
+    const keyExists = await fs.lstat(guardPolicyStore.keyPath).then(() => true, () => false);
+    const res = await guardPolicyStore.read(null);
+    if (res.verified && !res.missing) {
+      return normalizeGuardPolicy(res.data);
+    }
+    if (res.missing) {
+      if (keyExists) {
+        await appendAudit({
+          action: "guard_policy_tamper",
+          blocked: "hmac_missing_file",
+          reason: "guard-policy.json missing while trust key exists; failing closed to default policy",
+          ok: false,
+        });
+        return defaultGuardPolicy();
+      }
+      return normalizeGuardPolicy(legacyHostsGuardPolicy);
+    }
+    // 仅在尚未建立 HMAC 信任密钥且文件为无封装头历史明文 JSON 时平滑纳管升级
+    if (!keyExists && res.reason === "策略文件缺少 HMAC 封装头") {
+      let fh;
+      try {
+        fh = await fs.open(guardPolicyFile, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0));
+        const st = await fh.stat();
+        if (st.isFile() && st.nlink === 1) {
+          const parsed = JSON.parse(await fh.readFile("utf8"));
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && !/-hmac-v1$/i.test(String(parsed.format || ""))) {
+            const adopted = normalizeGuardPolicy(parsed);
+            await guardPolicyStore.write(adopted);
+            return adopted;
+          }
+        }
+      } catch {} finally {
+        await fh?.close().catch(() => {});
+      }
+    }
+    await appendAudit({
+      action: "guard_policy_tamper",
+      blocked: "hmac_tamper",
+      reason: res.reason || "guard-policy.json HMAC verification failed",
+      ok: false,
+    });
+    return defaultGuardPolicy();
+  }
+
   async function loadState() {
     if (stateCache) return stateCache;
     const raw = await readJsonSafe(hostsFile, {hosts: [], defaultHostId: "", emergencyStop: false, guardPolicy: defaultGuardPolicy()});
+    const guardPolicy = await loadSignedGuardPolicy(raw.guardPolicy);
     if (stateCache) return stateCache;
     stateCache = {
       hosts: Array.isArray(raw.hosts) ? raw.hosts : [],
       defaultHostId: typeof raw.defaultHostId === "string" ? raw.defaultHostId : "",
       emergencyStop: Boolean(raw.emergencyStop),
-      guardPolicy: normalizeGuardPolicy(raw.guardPolicy),
+      guardPolicy,
     };
     return stateCache;
   }
@@ -598,37 +658,45 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
   async function saveState(st) {
     st.guardPolicy = normalizeGuardPolicy(st.guardPolicy);
     stateCache = st;
-    // 按操作顺序落盘，避免较早的主机设置覆盖较新的急停状态。
+    // 按操作顺序落盘，避免较早的主机设置覆盖较新的急停状态，并将 guard-policy 独立以 HMAC 签名落盘。
+    const normalizedPolicy = normalizeGuardPolicy(st.guardPolicy);
     const snapshot = {
       ...st,
       hosts: st.hosts.map(h => ({...h})),
-      guardPolicy: normalizeGuardPolicy(st.guardPolicy),
+      guardPolicy: normalizedPolicy,
     };
-    const write = () => writeJsonAtomic(hostsFile, snapshot, 0o600);
+    const write = async () => {
+      await guardPolicyStore.write(normalizedPolicy);
+      await writeJsonAtomic(hostsFile, snapshot, 0o600);
+    };
     stateWrite = stateWrite.then(write, write);
     await stateWrite;
   }
 
   async function appendAudit(entry) {
     try {
-      await fs.mkdir(rootDir, {recursive: true, mode: 0o700});
+      const sanitized = {...entry};
       // Guardian rationales and remote errors may echo keyboard or clipboard contents.
-      if (entry.action === "keyboard" || entry.action === "clipboard") {
+      if (sanitized.action === "keyboard" || sanitized.action === "clipboard") {
         for (const key of ["summary", "reason", "error"]) {
-          if (typeof entry[key] === "string") entry[key] = {chars: entry[key].length};
+          if (typeof sanitized[key] === "string") sanitized[key] = {chars: sanitized[key].length};
         }
+      } else {
+        if (typeof sanitized.error === "string") sanitized.error = redactAndClip(sanitized.error, 500);
+        if (typeof sanitized.reason === "string") sanitized.reason = redactAndClip(sanitized.reason, 500);
+        if (typeof sanitized.summary === "string") sanitized.summary = redactAndClip(sanitized.summary, 240);
       }
-      await fs.appendFile(auditFile, JSON.stringify({ts: Date.now(), ...entry}) + "\n", {mode: 0o600});
+      await auditLog.append({
+        event_type: `pc_${sanitized.action || "audit"}`,
+        ts: Date.now(),
+        ...sanitized,
+      });
     } catch {}
   }
 
   async function readAudit(limit = 50) {
     try {
-      const text = await fs.readFile(auditFile, "utf8");
-      const lines = text.trim().split("\n").filter(Boolean);
-      return lines.slice(-Math.max(1, Math.min(200, Number(limit) || 50))).map(l => {
-        try { return JSON.parse(l); } catch { return {raw: l}; }
-      }).reverse();
+      return await auditLog.recent({limit: Math.max(1, Math.min(200, Number(limit) || 50))});
     } catch {
       return [];
     }
@@ -860,11 +928,13 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
     return await callPcRpcDirect(host, ep, method, params, timeoutMs, beforeSend, undefined, operation);
   }
 
-  async function resolveSafeTransferPath(rawLocalPath, {allowMissing, allowSensitiveConfigDirs = false}) {
+  async function resolveSafeTransferPath(rawLocalPath, {allowMissing, allowSensitiveConfigDirs = false, accessMode = "read"}) {
     const resolved = await resolveSafeHomePath(String(rawLocalPath || ""), {
       cwd: home,
       allowedRoot: home,
       allowMissing,
+      enforcePolicyLeaves: !allowSensitiveConfigDirs,
+      accessMode,
     });
     const realHome = await fs.realpath(home).catch(() => path.resolve(home));
     const rel = path.relative(realHome, resolved);
@@ -872,7 +942,8 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
       throw new Error(`安全限制：手机端传输路径必须指向 ${home} 内的具体文件`);
     }
     const firstSeg = rel.split(path.sep)[0];
-    if (!allowSensitiveConfigDirs && (firstSeg === ".galiais" || firstSeg === ".ssh")) {
+    const disp = classifyPathDisposition(resolved, {homeDir: realHome});
+    if (disp === PathDisposition.HIDDEN || (!allowSensitiveConfigDirs && (firstSeg === ".galiais" || HOME_SENSITIVE_PATHS.includes(firstSeg)))) {
       throw new Error(`电脑操控通道禁止读写敏感配置目录 ~/${firstSeg}`);
     }
     return resolved;
@@ -1039,7 +1110,24 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
     }
 
     if (act === "audit") {
-      return {ok: true, entries: await readAudit(params.limit || 50)};
+      const [entries, integrity] = await Promise.all([
+        readAudit(params.limit || 50),
+        auditLog.verifyIntegrity().catch(err => ({
+          verified: false,
+          total: 0,
+          valid: 0,
+          tampered: 0,
+          chainBreaks: 0,
+          hmacMismatches: 0,
+          errors: [{line: 0, reason: err?.message || String(err)}],
+        })),
+      ]);
+      return {ok: true, entries, integrity};
+    }
+
+    if (act === "verify_audit") {
+      const integrity = await auditLog.verifyIntegrity();
+      return {ok: true, integrity};
     }
 
     if (act === "add" || act === "update") {
@@ -1552,7 +1640,8 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
     if (toolAction === "files" && String(effectiveParams.action || "").toLowerCase() === "pull") {
       const localPath = await resolveSafeTransferPath(effectiveParams.localPath, {
         allowMissing: true,
-        allowSensitiveConfigDirs: !guardPolicy.enabled,
+        allowSensitiveConfigDirs: false,
+        accessMode: "write",
       });
       await fs.mkdir(path.dirname(localPath), {recursive: true});
       const tmpLocal = `${localPath}.part-${randomBytes(4).toString("hex")}`;
@@ -1608,7 +1697,8 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
     if (toolAction === "files" && String(effectiveParams.action || "").toLowerCase() === "push") {
       const localPath = await resolveSafeTransferPath(effectiveParams.localPath, {
         allowMissing: false,
-        allowSensitiveConfigDirs: !guardPolicy.enabled,
+        allowSensitiveConfigDirs: false,
+        accessMode: "read",
       });
       const stat = await fs.stat(localPath);
       if (!stat.isFile()) throw new Error("仅支持推送普通文件，不支持直接推送目录或特殊文件");
@@ -1680,7 +1770,7 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
       }
       return {hostId: host.id, via, ...(data && typeof data === "object" ? data : {result: data})};
     } catch (err) {
-      await appendAudit({action: toolAction, hostId: host.id, params: redactParamsForAudit(params), ms: Date.now() - started, ok: false, error: err.message});
+      await appendAudit({action: toolAction, hostId: host.id, params: redactParamsForAudit(params), ms: Date.now() - started, ok: false, error: redactAndClip(err?.message || String(err), 500)});
       throw err;
     }
   }

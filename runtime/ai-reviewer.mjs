@@ -1,6 +1,13 @@
 // PurrCat 共享资源仓库 AI 安全审查引擎（静态恶意规则引擎 + LLM 语义安全门禁，严格 Fail-Closed）
 // 可同时运行于：① 独立仓库服务端 registry-server.mjs；② GitHub Actions PR 门禁 ci-audit.mjs；③ 客户端下载二次验真。
 import {createHash} from "node:crypto";
+import {redactAndClip} from "./credential-redactor.mjs";
+
+const DEFAULT_IGNORABLE_RE = /\p{Default_Ignorable_Code_Point}/gu;
+
+function stripDefaultIgnorables(text) {
+  return String(text || "").replace(DEFAULT_IGNORABLE_RE, "");
+}
 
 export const RESOURCE_KINDS = Object.freeze([
   "instruction",
@@ -110,7 +117,7 @@ function collectScannableSegments(bundle) {
 export function scanStaticSecurity(rawBundle, opts = {}) {
   const findings = [];
   const pushFinding = (ruleId, severity, title, location, detail) => {
-    findings.push({ruleId, severity, title, location, detail: String(detail || "").slice(0, 220)});
+    findings.push({ruleId, severity, title, location, detail: redactAndClip(String(detail || ""), 220)});
   };
 
   if (!rawBundle || typeof rawBundle !== "object" || Array.isArray(rawBundle)) {
@@ -164,11 +171,13 @@ export function scanStaticSecurity(rawBundle, opts = {}) {
 
   const segments = collectScannableSegments(rawBundle);
   for (const seg of segments) {
+    const cleanedForPromptInjection = stripDefaultIgnorables(seg.text);
     for (const rule of STATIC_RULES) {
       if (rule.onlyKinds && !rule.onlyKinds.includes(kind)) continue;
-      const m = rule.re.exec(seg.text);
+      const haystack = rule.id === "PROMPT_INJECTION" ? cleanedForPromptInjection : seg.text;
+      const m = rule.re.exec(haystack);
       if (m) {
-        pushFinding(rule.id, rule.severity, rule.title, seg.location, `命中片段: ${m[0].slice(0, 120)}`);
+        pushFinding(rule.id, rule.severity, rule.title, seg.location, `命中片段: ${redactAndClip(m[0], 120)}`);
       }
     }
   }
@@ -297,9 +306,9 @@ export async function reviewResourceBundle(bundle, options = {}) {
       const llmIssues = Array.isArray(llmRes.issues) ? llmRes.issues.map(i => ({
         ruleId: "AI_AUDIT",
         severity: ["low", "medium", "high", "critical"].includes(i?.severity) ? i.severity : "medium",
-        title: String(i?.title || "AI 风险提示").slice(0, 80),
+        title: redactAndClip(String(i?.title || "AI 风险提示"), 80),
         location: "ai-semantic",
-        detail: String(i?.detail || "").slice(0, 220),
+        detail: redactAndClip(String(i?.detail || ""), 220),
       })) : [];
       const mergedFindings = [...staticRes.findings, ...llmIssues];
       const hasHigh = mergedFindings.some(f => f.severity === "critical" || f.severity === "high");

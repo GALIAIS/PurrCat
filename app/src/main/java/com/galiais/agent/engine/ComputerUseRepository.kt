@@ -570,6 +570,28 @@ data class PcAuditEntry(
     }
 }
 
+/** 哈希链安全审计日志完整性校验摘要（对应 runtime `SecurityEventLog.verifyIntegrity()`）。 */
+@Immutable
+data class PcAuditIntegrity(
+    val verified: Boolean = true,
+    val total: Int = 0,
+    val valid: Int = 0,
+    val tampered: Int = 0,
+    val chainBreaks: Int = 0,
+    val hmacMismatches: Int = 0,
+) {
+    companion object {
+        fun fromJson(o: JSONObject) = PcAuditIntegrity(
+            verified = o.optBoolean("verified", false),
+            total = o.optInt("total", 0),
+            valid = o.optInt("valid", 0),
+            tampered = o.optInt("tampered", 0),
+            chainBreaks = o.optInt("chainBreaks", 0),
+            hmacMismatches = o.optInt("hmacMismatches", 0),
+        )
+    }
+}
+
 @Immutable
 data class PcHighRiskApproval(
     val id: String,
@@ -735,6 +757,10 @@ class ComputerUseRepository(
 
     private val auditFlow = MutableStateFlow<List<PcAuditEntry>>(emptyList())
     val auditEntries: StateFlow<List<PcAuditEntry>> = auditFlow.asStateFlow()
+
+    private val _auditIntegrityFlow = MutableStateFlow<PcAuditIntegrity?>(null)
+    val auditIntegrityFlow: StateFlow<PcAuditIntegrity?> = _auditIntegrityFlow.asStateFlow()
+    val auditIntegrity: StateFlow<PcAuditIntegrity?> = auditIntegrityFlow
 
     private val liveFrameFlow = MutableStateFlow<PcScreenFrame?>(null)
     val liveFrame: StateFlow<PcScreenFrame?> = liveFrameFlow.asStateFlow()
@@ -983,6 +1009,15 @@ class ComputerUseRepository(
         if (!runtime.hubAvailable) return
         val res = runtime.hubRequest("computerUse/hosts", jsonOf("action" to "audit", "limit" to limit), timeoutMs = 10_000)
         auditFlow.value = res.arr("entries").objects().map(PcAuditEntry::fromJson)
+        res.optJSONObject("integrity")?.let { _auditIntegrityFlow.value = PcAuditIntegrity.fromJson(it) }
+    }
+
+    suspend fun verifyAudit(): PcAuditIntegrity? {
+        if (!runtime.hubAvailable) return null
+        val res = runtime.hubRequest("computerUse/hosts", jsonOf("action" to "verify_audit"), timeoutMs = 10_000)
+        return res.optJSONObject("integrity")?.let(PcAuditIntegrity::fromJson)?.also {
+            _auditIntegrityFlow.value = it
+        }
     }
 
     suspend fun captureScreenshot(hostId: String, maxWidth: Int = 1080, quality: Int = 70, monitor: Int? = null): PcScreenFrame {
