@@ -4,6 +4,13 @@
 
 每节的 JVM 和设备行列出相对 `com.galiais.agent` 和 `com.galiais.agent.acceptance` 的测试方法。Node 行列出脚本路径，Python 行列出维护工具测试类和方法。设备行只代表必须验收的入口。
 
+## 高频核心 Composable 未标注 @UiComposable 触发 x86_64 CI Compose IR 栈溢出
+
+2026-12-17 在 GitHub Actions `ubuntu-24.04`（x86_64 默认 `-Xss1024k`，ARM64 本机默认 `2040k` 掩盖）干净非增量编译 `:app:compileDebugKotlin` / `:app:compileReleaseKotlin` 复现：Compose 编译器 2.3.21 的 `ApplierInferencer.restartable` 在排空 `pending` 观察者队列时存在重入递归（队列长度 `N` 直接展开为 `O(N)` 层调用栈）；字母序靠后的 `SolFoundationCore.kt`（`Text` 2,874 处、`Surface` 286 处）、`UiPrimitives.kt`（`CompactActionButton` 805 处）、`SolIcon.kt`（`SolIcon` 364 处）及 `Components.kt` / 递归 SDUI 节点未声明 `@UiComposable`，在全仓首次推断解析时触发超 2,500 帧递归导致 `StackOverflowError`；此外 `test-provider-parameters.mjs` 清理临时目录前未等待子进程退出偶发 `ENOTEMPTY`。现为上述核心原语与递归 SDUI Composable 显式标注 `@UiComposable` 封闭 applier 目标，并在 `test-provider-parameters.mjs` 清理前等待子进程退出并带重试删除。
+
+- JVM `SelfEvolvingPluginModelTest.recursiveSduiComposablesDeclareUiComposableToAvoidApplierInferencerStackOverflow`
+- Node `tools/test-provider-parameters.mjs`
+
 ## 划掉任务卡片重开每次闪现重新连接后台引擎
 
 2026-12-17 在 ColorOS 16（OnePlus 13 Root 模式）真机实测复现：划掉最近任务卡片会触发系统 Athena `o-kill(40)` 强杀 `com.galiais.agent` UI 宿主进程（Linux chroot 内 4 路 `guest-mux` 守护进程全程存活），重新打开 App 后每次都出现 2.6–3.5 秒的「正在重新连接后台引擎」。根因叠加四处：`VmRuntimeService.runtimeMain()` 在无活跃回合时每次冷跑全量资产校验、`syncResolvConf` 与 `syncHotRuntimeScripts`；`CliRpcConnection` 未直连同 UID 已就绪的 Unix 套接字，而是串行拉起 4 份 `su` + `chroot` + `node guest-mux.mjs` 代理进程并阻塞在 `cli/status` 与 `remote/list`；`chroot-keepalive.sh` 的 `revive_app_service_if_needed` 在宿主已死时仍死守 8 秒节流且首次即同步调用 `tempwhitelist`；首页 `ConversationListScreen` 在首帧 `connecting` 即立刻渲染 `RuntimeCard`。现新增 `RuntimeReattach.kt` 实现同 UID 世代校验的 `LocalSocket` 直连、空闲健康基线快速并行重连（4 通道并行建连、0 额外 Node 代理进程，异常自动回退完整路径），优化 Root 守卫宿主已死时 2 秒直连 `am` 复活（仅失败回退 `tempwhitelist`），并为首页瞬态重连卡片补 450ms 宽限防闪（保留停止/待命/报错/首次安装 0ms 即时展示）。

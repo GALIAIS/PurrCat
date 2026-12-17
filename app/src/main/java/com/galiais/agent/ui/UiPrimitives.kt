@@ -68,6 +68,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.UiComposable
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
@@ -599,7 +600,7 @@ fun GaliaisTopBar(
 /**
  * 轻量交互动作按钮（与主/次按钮同源设计语言，30dp 紧凑高度 + 扁平色阶按压反馈，支持 ghost 轻量文字形态）。
  */
-@Composable
+@Composable @UiComposable
 fun CompactActionButton(
     text: String,
     onClick: () -> Unit,
@@ -642,7 +643,7 @@ private fun guardDangerAction(onClick: () -> Unit): () -> Unit {
 }
 
 /** Keep short headings and actions inline. Wrap actions below a long heading without measuring it twice. */
-@Composable
+@Composable @UiComposable
 fun SectionHeader(
     title: String,
     modifier: Modifier = Modifier,
@@ -681,7 +682,7 @@ fun SectionHeader(
 }
 
 /** 统一底部抽屉脚手架：固定 titleLarge 顶栏 + 单层可滚正文 + Hairline 吸底操作栏 + 单次 ime.union(navigationBars) 避让。 */
-@Composable
+@Composable @UiComposable
 fun GaliaisSheetScaffold(
     title: String,
     onDismiss: () -> Unit,
@@ -750,7 +751,7 @@ fun GaliaisSheetScaffold(
 }
 
 /** 统一主题化对话框（同窗口 120Hz GPU 零卡顿渲染 + 独立窗口零动画回退，自动应用主题圆角、描边与滚动保护）。 */
-@Composable
+@Composable @UiComposable
 fun GaliaisAlertDialog(
     title: String,
     onDismissRequest: () -> Unit,
@@ -790,7 +791,7 @@ fun GaliaisAlertDialog(
 }
 
 /** 统一主题化对话框（兼容自定义 confirmButton / dismissButton / text 插槽，同窗口 120Hz 渲染零卡顿）。 */
-@Composable
+@Composable @UiComposable
 fun GaliaisAlertDialog(
     title: String,
     onDismissRequest: () -> Unit,
@@ -814,7 +815,7 @@ fun GaliaisAlertDialog(
 }
 
 /** 统一二次确认弹窗（区分危险红色与中性强调色，短文案免 ScrollState 开销）。 */
-@Composable
+@Composable @UiComposable
 fun GaliaisConfirmDialog(
     title: String,
     message: String,

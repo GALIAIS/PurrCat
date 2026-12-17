@@ -57,6 +57,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.UiComposable
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.Clipboard
@@ -441,6 +442,7 @@ internal fun rememberPluginCards(
  * 零 WebView 开销、完全跟随宿主配色与圆角规范，并支持 RPC/命令/面板/页面/剪贴板双向交互。
  */
 @Composable
+@UiComposable
 fun PluginSduiSheet(
     app: GaliaisApplication,
     pluginId: String,
@@ -507,6 +509,7 @@ fun PluginSduiSheet(
 
 /** 直接渲染已预加载好的首页插件 SDUI 卡片（不占位、支持全量交互动作；embedded=true 时不套外层 CrispCard）。 */
 @Composable
+@UiComposable
 fun PluginSduiBannerCard(
     app: GaliaisApplication,
     pluginId: String,
@@ -672,6 +675,7 @@ fun PluginSlotOverlayHost(
 
 /** `nav.tab` 动态底部导航独立整页：在应用主导航栏中整页渲染插件原生 SDUI 或快捷面板入口。 */
 @Composable
+@UiComposable
 fun PluginFullTabScreen(
     app: GaliaisApplication,
     slot: HostPluginUiSlot,
@@ -783,6 +787,7 @@ private fun sduiToneColors(tone: String): Pair<Color, Color> = when (tone.lowerc
 private val LocalSduiDepth = compositionLocalOf { 0 }
 
 @Composable
+@UiComposable
 internal fun PluginSduiNode(
     node: JSONObject,
     formState: MutableMap<String, Any>,
@@ -800,6 +805,7 @@ internal fun PluginSduiNode(
 }
 
 @Composable
+@UiComposable
 private fun RenderSduiNode(node: JSONObject, formState: MutableMap<String, Any>, onAction: (JSONObject) -> Unit, modifier: Modifier) {
     val enabled = node.optBoolean("enabled", true) && !node.optBoolean("disabled")
     when (val type = node.optString("type").trim().lowercase()) {

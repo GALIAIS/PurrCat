@@ -30,6 +30,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.UiComposable
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -49,6 +50,7 @@ import kotlinx.coroutines.launch
 
 /** 支持拖动手柄、内容到顶下拉、轻点遮罩和系统返回的底部抽屉。 */
 @Composable
+@UiComposable
 fun GaliaisSheet(
     onDismissRequest: () -> Unit,
     content: @Composable ColumnScope.() -> Unit,

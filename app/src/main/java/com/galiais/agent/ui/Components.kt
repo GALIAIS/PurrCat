@@ -77,6 +77,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.UiComposable
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
@@ -181,7 +182,7 @@ val LocalFlatCardContext = compositionLocalOf { false }
  * 显式传入 [background] 时视为语义着色卡片；在抽屉/弹窗/父卡片内自动切换为柔和内嵌层。
  */
 @OptIn(ExperimentalFoundationApi::class)
-@Composable
+@Composable @UiComposable
 fun CrispCard(
     modifier: Modifier = Modifier,
     radius: Dp = Dp.Unspecified,
@@ -214,7 +215,7 @@ fun CrispCard(
 internal val GaliaisColors.hairlineColor: Color
     get() = border.copy(alpha = if (dark) 0.82f else 0.72f)
 
-@Composable
+@Composable @UiComposable
 fun Hairline(modifier: Modifier = Modifier) {
     HorizontalDivider(
         modifier = modifier,
@@ -415,7 +416,7 @@ fun EngineLabel(engine: EngineKind, modifier: Modifier = Modifier) {
     }
 }
 
-@Composable
+@Composable @UiComposable
 fun TagPill(
     text: String,
     modifier: Modifier = Modifier,
@@ -440,7 +441,7 @@ fun TagPill(
 }
 
 /** 可选中的筛选芯片：与按钮同源圆角与微按压反馈，未选轻盈细边、选中语义高亮。 */
-@Composable
+@Composable @UiComposable
 fun SelectableChip(
     text: String,
     selected: Boolean,
@@ -461,7 +462,7 @@ fun SelectableChip(
     )
 }
 
-@Composable
+@Composable @UiComposable
 fun PrimaryPillButton(
     text: String,
     onClick: () -> Unit,
@@ -477,7 +478,7 @@ fun PrimaryPillButton(
     )
 }
 
-@Composable
+@Composable @UiComposable
 fun SecondaryPillButton(
     text: String,
     onClick: () -> Unit,
@@ -492,7 +493,7 @@ fun SecondaryPillButton(
     )
 }
 
-@Composable
+@Composable @UiComposable
 fun SectionLabel(text: String, modifier: Modifier = Modifier) {
     Text(
         text,
@@ -613,7 +614,7 @@ fun galiaisTextFieldColors(): SolTextFieldColors {
  * - 带标签时采用现代顶部置顶标签（内置于 `decorationBox` 保留完整合并语义，彻底消除 64dp 缺口割裂感）；
  * - 完整兼容多行拉伸（如 `Modifier.weight(1f)` 源码编辑器）、前后缀图标与校验文案。
  */
-@Composable
+@Composable @UiComposable
 fun GaliaisTextField(
     value: String,
     onValueChange: (String) -> Unit,
@@ -848,7 +849,7 @@ fun GaliaisTextField(
  *   宽度变化不触发指示器飞入、不抖动、无双项闪烁；
  * - `fillWidth = false`：采用可变宽 `drawBehind` 滑动指示器与纯内禀 `MeasurePolicy`，超宽时按比例压缩且固定字重避免相邻项横移。
  */
-@Composable
+@Composable @UiComposable
 fun <T> SegmentedPillBar(
     options: List<Pair<T, String>>,
     selected: T,
@@ -1091,7 +1092,7 @@ fun <T> SegmentedPillBar(
 }
 
 /** 宽屏均分标签，窄屏仅滚动到能看清选中项的位置。 */
-@Composable
+@Composable @UiComposable
 fun <T> GaliaisScrollableTabBar(
     options: List<Pair<T, String>>,
     selected: T,
@@ -1524,7 +1525,7 @@ fun SettingsNavRow(
 }
 
 /** 整行可点的设置开关行，支持可选左侧图标；内置宽裕图文间距、省略防挤压与触觉反馈。 */
-@Composable
+@Composable @UiComposable
 fun SettingsToggleRow(
     title: String,
     subtitle: String,
@@ -2177,7 +2178,7 @@ fun GaliaisAnchoredPopover(
 }
 
 /** 统一规范悬浮菜单项：同心圆角（`D.menuRowShape`）、固定 18dp 图标对齐槽、按压态柔和底色与触觉反馈。 */
-@Composable
+@Composable @UiComposable
 fun GaliaisMenuRow(
     title: String,
     onClick: () -> Unit,

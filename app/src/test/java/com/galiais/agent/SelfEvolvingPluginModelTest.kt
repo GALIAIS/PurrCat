@@ -426,4 +426,51 @@ class SelfEvolvingPluginModelTest {
         assertEquals("kpi-1", sduiNodeKey(a.nodes.first(), 0))
         assertEquals("metric:3", sduiNodeKey(JSONObject().put("type", "metric"), 3))
     }
+
+    @Test
+    fun recursiveSduiComposablesDeclareUiComposableToAvoidApplierInferencerStackOverflow() {
+        var root = java.io.File(System.getProperty("user.dir") ?: ".").canonicalFile
+        repeat(4) {
+            if (java.io.File(root, "app/src/main/java").isDirectory) return@repeat
+            root = root.parentFile ?: return@repeat
+        }
+        val foundation = java.io.File(root, "app/src/main/java/com/galiais/agent/ui/SolFoundationCore.kt").readText(Charsets.UTF_8)
+        for (sig in listOf("fun Text(\n    text: String,", "fun Text(\n    text: AnnotatedString,", "fun Surface(\n    modifier: Modifier", "fun Surface(\n    onClick: () -> Unit,", "fun IconButton(")) {
+            assertTrue(
+                "Expected @UiComposable directly on SolFoundationCore $sig",
+                foundation.contains("@Composable\n@UiComposable\n$sig"),
+            )
+        }
+        val primitives = java.io.File(root, "app/src/main/java/com/galiais/agent/ui/UiPrimitives.kt").readText(Charsets.UTF_8)
+        assertTrue(primitives.contains("@Composable @UiComposable\nfun CompactActionButton("))
+        val solIcon = java.io.File(root, "app/src/main/java/com/galiais/agent/ui/SolIcon.kt").readText(Charsets.UTF_8)
+        assertTrue(solIcon.contains("@Composable\n@UiComposable\ninternal fun SolIcon("))
+        val components = java.io.File(root, "app/src/main/java/com/galiais/agent/ui/Components.kt").readText(Charsets.UTF_8)
+        for (sig in listOf("fun CrispCard(", "fun Hairline(", "fun TagPill(", "fun GaliaisTextField(")) {
+            assertTrue(
+                "Expected @UiComposable directly on Components $sig",
+                components.contains("@Composable @UiComposable\n$sig"),
+            )
+        }
+        val renderer = java.io.File(root, "app/src/main/java/com/galiais/agent/ui/PluginSduiRenderer.kt").readText(Charsets.UTF_8)
+        for (sig in listOf("internal fun PluginSduiNode(", "private fun RenderSduiNode(")) {
+            assertTrue(
+                "Expected @UiComposable directly on $sig",
+                renderer.contains("@Composable\n@UiComposable\n$sig"),
+            )
+        }
+        val extended = java.io.File(root, "app/src/main/java/com/galiais/agent/ui/SduiExtendedNodes.kt").readText(Charsets.UTF_8)
+        for (sig in listOf(
+            "internal fun SduiExtendedNode(",
+            "private fun SduiTabsNode(",
+            "private fun SduiAccordionNode(",
+            "private fun SduiTreeBranch(",
+            "private fun SduiGridNode(",
+        )) {
+            assertTrue(
+                "Expected @UiComposable directly on $sig",
+                extended.contains("@Composable\n@UiComposable\n$sig"),
+            )
+        }
+    }
 }

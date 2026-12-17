@@ -171,5 +171,15 @@ try {
   console.log(`Provider parameters: ${count} gateway combinations, native response fidelity, validation and nested overrides passed.`);
 } finally {
   for (const item of pending.values()) clearTimeout(item.timer);
-  child.kill(); lines.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); fs.rmSync(directory, {recursive: true, force: true});
+  const exited = child.exitCode !== null || child.signalCode !== null
+    ? Promise.resolve()
+    : new Promise(resolve => {
+        const timer = setTimeout(() => { try { child.kill("SIGKILL"); } catch {} resolve(); }, 2000);
+        child.once("exit", () => { clearTimeout(timer); resolve(); });
+      });
+  child.kill();
+  lines.close();
+  server.closeAllConnections();
+  await Promise.all([exited, new Promise(resolve => server.close(resolve))]);
+  fs.rmSync(directory, {recursive: true, force: true, maxRetries: 5, retryDelay: 50});
 }

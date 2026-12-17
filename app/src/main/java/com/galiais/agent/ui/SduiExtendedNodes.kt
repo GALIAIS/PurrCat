@@ -68,6 +68,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.UiComposable
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -176,6 +177,7 @@ internal fun parseSduiDocument(raw: String, fallbackTitle: String = "交互组�
  * DAG 拓扑图、滑块、选择器、勾选清单、树形视图、Diff、警示横幅、图像对比、Markdown 与响应式网格。
  */
 @Composable
+@UiComposable
 internal fun SduiExtendedNode(
     node: JSONObject,
     formState: MutableMap<String, Any>,
@@ -505,6 +507,7 @@ private fun SduiTableNode(node: JSONObject, onAction: (JSONObject) -> Unit, modi
 
 
 @Composable
+@UiComposable
 private fun SduiTabsNode(
     node: JSONObject,
     formState: MutableMap<String, Any>,
@@ -542,6 +545,7 @@ private fun SduiTabsNode(
 }
 
 @Composable
+@UiComposable
 private fun SduiAccordionNode(
     node: JSONObject,
     formState: MutableMap<String, Any>,
@@ -897,6 +901,7 @@ private fun SduiChecklistNode(
 }
 
 @Composable
+@UiComposable
 private fun SduiTreeNode(node: JSONObject, onAction: (JSONObject) -> Unit, modifier: Modifier) {
     val items = remember(node) { node.arr("items").objects().ifEmpty { node.arr("children").objects() } }
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -905,6 +910,7 @@ private fun SduiTreeNode(node: JSONObject, onAction: (JSONObject) -> Unit, modif
 }
 
 @Composable
+@UiComposable
 private fun SduiTreeBranch(item: JSONObject, depth: Int, onAction: (JSONObject) -> Unit) {
     if (depth >= 24) {
         SolBadge("目录层级过深", tone = SolTone.Warning)
@@ -1159,6 +1165,7 @@ private fun SduiFlowchartNode(node: JSONObject, onAction: (JSONObject) -> Unit, 
 }
 
 @Composable
+@UiComposable
 private fun SduiGridNode(
     node: JSONObject,
     formState: MutableMap<String, Any>,
