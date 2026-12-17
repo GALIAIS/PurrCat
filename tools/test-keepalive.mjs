@@ -810,6 +810,81 @@ EOF
     echo "MIGRATE_OK"
   `], {encoding: "utf8"}).trim();
   assert.equal(migrateOut, "MIGRATE_OK");
+
+  // 10. Direct execution of revive_app_service_if_needed: dead host fast-path (2s gap, direct am without tempwhitelist) + fallback tempwhitelist on attempt 1 failure + live host 8s/120s throttle
+  const reviveOut = execFileSync("sh", ["-c", `
+    set -eu
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    GALIAIS_KEEPALIVE_LIB_ONLY=1 . "${scriptPath}"
+    hardening_disabled_file="$tmp/disabled"
+    stop_stamp_file="$tmp/stop"
+    target_state_file="$tmp/target.state"
+    revive_lock_dir="$tmp/.revive.lock"
+    revive_stamp_file="$tmp/revive.stamp"
+    revive_fail_file="$tmp/revive.fail"
+    user_id=0
+    PKG="com.galiais.agent"
+    printf 'running\n' > "$target_state_file"
+    calls="$tmp/calls.log"
+    : > "$calls"
+    escape_pid_cgroups() { :; }
+    set_pid_oom() { :; }
+    sleep() { :; }
+    now_t=1000
+    date() { printf '%s\n' "$now_t"; }
+    mock_apid=""
+    find_android_app_pid() { [ -n "$mock_apid" ] && printf '%s' "$mock_apid"; }
+    fail_first_am=0
+    run_bounded() {
+      shift
+      printf '%s\n' "$*" >> "$calls"
+      if [ "$1" = "am" ] && [ "$fail_first_am" = 1 ]; then
+        fail_first_am=0
+        return 1
+      fi
+      return 0
+    }
+
+    # Case A: Dead host PID -> attempt 1 invokes am directly without tempwhitelist
+    revive_app_service_if_needed immediate
+    grep -q '^am start-foreground-service' "$calls"
+    ! grep -q 'tempwhitelist' "$calls"
+
+    # Case B: Dead host PID at +1s is throttled (<2s), at +2s succeeds immediately (no 8s blind delay)
+    : > "$calls"
+    now_t=1001
+    revive_app_service_if_needed immediate
+    [ ! -s "$calls" ]
+    now_t=1002
+    revive_app_service_if_needed immediate
+    grep -q '^am start-foreground-service' "$calls"
+
+    # Case C: Live host PID still enforces 8s gap for immediate and 120s gap for lease
+    mock_apid="$$"
+    : > "$calls"
+    now_t=1006
+    revive_app_service_if_needed immediate
+    [ ! -s "$calls" ]
+    now_t=1010
+    revive_app_service_if_needed lease
+    [ ! -s "$calls" ]
+    now_t=1010
+    revive_app_service_if_needed immediate
+    grep -q '^am start-foreground-service' "$calls"
+
+    # Case D: Attempt 1 am failure triggers tempwhitelist fallback then retries am and clears fail counter
+    mock_apid=""
+    : > "$calls"
+    now_t=1020
+    fail_first_am=1
+    revive_app_service_if_needed immediate
+    am_cnt=$(grep -c '^am start-foreground-service' "$calls")
+    wl_cnt=$(grep -c '^cmd deviceidle tempwhitelist' "$calls")
+    [ "$am_cnt" = 2 ] && [ "$wl_cnt" = 1 ] && [ ! -f "$revive_fail_file" ]
+    echo "REVIVE_OK"
+  `], {encoding: "utf8"}).trim();
+  assert.equal(reviveOut, "REVIVE_OK");
 }
 
 async function testUpdateReplay() {

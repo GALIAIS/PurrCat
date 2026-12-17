@@ -673,10 +673,7 @@ revive_app_service_if_needed() {
     if [ -r "$revive_fail_file" ]; then
         fail_cnt=$(read_proc_int "$revive_fail_file" 0)
     fi
-    # 动态节流：
-    # - lease 周期巡检且宿主已存活时节流 120s（避免每 30s 反复唤醒 system_server / VmRuntimeService）；
-    # - 失败时退避 15s -> 30s -> 60s；
-    # - immediate（划卡断连/新任务启动）保持 8s 快速恢复。
+    # 动态节流：lease 且宿主存活 120s；失败退避 15/30/60s；宿主已死且无连续失败 2s 极速拉起，其余 8s。
     _min_gap=8
     if [ "$_rev_mode" = "lease" ] && [ -n "$apid" ] && [ -d "/proc/$apid" ]; then
         _min_gap=120
@@ -686,14 +683,14 @@ revive_app_service_if_needed() {
         _min_gap=30
     elif [ "$fail_cnt" -eq 1 ]; then
         _min_gap=15
+    elif [ -z "$apid" ] || [ ! -d "/proc/$apid" ]; then
+        _min_gap=2
     fi
     if [ "$now_rev" -gt 0 ] && [ "$prev_rev" -gt 0 ] && [ $((now_rev - prev_rev)) -lt "$_min_gap" ]; then
         release_dir_lock "$revive_lock_dir"
         return 0
     fi
-    # 先给予 30 秒临时白名单，确保 Android 12-16 允许无前台 Activity 时静默拉起前台服务；
-    # 所有系统 Binder 调用均施加硬超时（TERM + KILL 升级）。
-    run_bounded 6 cmd deviceidle tempwhitelist -d 30000 -u "$user_id" "$PKG" >/dev/null 2>&1 || true
+    # UID 0 直连 am 拉起前台服务；仅首次失败时补 30s 临时白名单再重试，省去无谓 Binder 延迟。
     _am_ok=0
     for _try in 1 2; do
         if run_bounded 8 am start-foreground-service --user "$user_id" \
@@ -704,7 +701,10 @@ revive_app_service_if_needed() {
             _am_ok=1
             break
         fi
-        [ "$_try" = 1 ] && sleep 1
+        if [ "$_try" = 1 ]; then
+            run_bounded 6 cmd deviceidle tempwhitelist -d 30000 -u "$user_id" "$PKG" >/dev/null 2>&1 || true
+            sleep 0.5 2>/dev/null || sleep 1
+        fi
     done
     printf '%s\n' "$now_rev" > "$revive_stamp_file.tmp.$$" 2>/dev/null || true
     mv -f "$revive_stamp_file.tmp.$$" "$revive_stamp_file" 2>/dev/null || true
@@ -872,11 +872,11 @@ run_guard_loop() {
                 ;;
             detach)
                 (
-                    sleep 0.25 2>/dev/null || sleep 1
+                    sleep 0.08 2>/dev/null || sleep 1
                     [ ! -f "$hardening_disabled_file" ] && [ ! -f "$stop_stamp_file" ] || exit 0
                     has_any_live_mux_daemon || exit 0
                     revive_app_service_if_needed immediate
-                    sleep 0.75 2>/dev/null || sleep 1
+                    sleep 2 2>/dev/null || sleep 2
                     [ ! -f "$hardening_disabled_file" ] && [ ! -f "$stop_stamp_file" ] || exit 0
                     has_any_live_mux_daemon || exit 0
                     revive_app_service_if_needed immediate

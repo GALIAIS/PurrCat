@@ -652,4 +652,108 @@ class RuntimeKeepAliveTest {
         assertTrue(isProtectedMuxStatus(MuxReloadProbeStatus.ACTIVE_WORK, upgrading = false))
         assertTrue(isProtectedMuxStatus(MuxReloadProbeStatus.ACTIVE_WORK, upgrading = true))
     }
+
+    @Test
+    fun fastReattachDecisionAndGenerationValidationContracts() {
+        assertTrue(
+            shouldFastReattachRuntime(
+                checkpointChanged = false,
+                hasHealthyBaseline = true,
+                recovered = false,
+                linuxReady = true,
+                vmProvisioned = true,
+                daemonPresent = true,
+                generationMatched = true,
+                runtimeScriptPresent = true,
+            ),
+        )
+        assertFalse(shouldFastReattachRuntime(true, true, false, true, true, true, true, true))
+        assertFalse(shouldFastReattachRuntime(false, false, false, true, true, true, true, true))
+        assertFalse(shouldFastReattachRuntime(false, true, true, true, true, true, true, true))
+        assertFalse(shouldFastReattachRuntime(false, true, false, false, true, true, true, true))
+        assertFalse(shouldFastReattachRuntime(false, true, false, true, false, true, true, true))
+        assertFalse(shouldFastReattachRuntime(false, true, false, true, true, false, true, true))
+        assertFalse(shouldFastReattachRuntime(false, true, false, true, true, true, false, true))
+        assertFalse(shouldFastReattachRuntime(false, true, false, true, true, true, true, false))
+
+        assertEquals(
+            "0.42.0",
+            resolveFastReattachCodexVersion(org.json.JSONObject("""{"userAgent":"codex_cli_rs/0.42.0 (Linux)"}"""), "fallback"),
+        )
+        assertEquals(
+            "fallback",
+            resolveFastReattachCodexVersion(org.json.JSONObject("""{"userAgent":"no-slash"}"""), "fallback"),
+        )
+        assertEquals("fallback", resolveFastReattachCodexVersion(null, "fallback"))
+
+        val tmpDir = java.nio.file.Files.createTempDirectory("galiais-reattach-gen").toFile()
+        try {
+            val sock = File(tmpDir, "gateway.sock")
+            val gen = File(tmpDir, "gateway.generation")
+            gen.writeText("native-v1:abc", Charsets.UTF_8)
+            assertTrue(isDirectMuxGenerationValid(sock, "native-v1:abc"))
+            assertTrue(isDirectMuxGenerationValid(sock, null))
+            assertTrue(isDirectMuxGenerationValid(sock, ""))
+            assertFalse(isDirectMuxGenerationValid(sock, "native-v2:abc"))
+            assertFalse(isDirectMuxGenerationValid(File(tmpDir, "missing.sock"), "native-v1:abc"))
+            val symGen = File(tmpDir, "sym.generation")
+            java.nio.file.Files.createSymbolicLink(symGen.toPath(), gen.toPath())
+            assertFalse(isDirectMuxGenerationValid(File(tmpDir, "sym.sock"), "native-v1:abc"))
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+
+        val bothRunning = java.util.concurrent.CountDownLatch(2)
+        val optionalFailures = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val parallel = connectChannelsInParallel(
+            startGateway = {
+                bothRunning.countDown()
+                assertTrue(bothRunning.await(3, java.util.concurrent.TimeUnit.SECONDS))
+                org.json.JSONObject().put("ch", "gateway")
+            },
+            startHub = {
+                bothRunning.countDown()
+                assertTrue(bothRunning.await(3, java.util.concurrent.TimeUnit.SECONDS))
+                org.json.JSONObject().put("ch", "agent-hub")
+            },
+            startCodex = { org.json.JSONObject().put("ch", "codex") },
+            startClaude = { throw IllegalStateException("claude offline") },
+            onOptionalFailure = { id, _ -> optionalFailures.add(id) },
+        )
+        assertEquals("gateway", parallel.gatewayInfo.getString("ch"))
+        assertEquals("agent-hub", parallel.hubInfo.getString("ch"))
+        assertEquals("codex", parallel.codexInfo?.getString("ch"))
+        assertNull(parallel.claudeInfo)
+        assertEquals(listOf("claude"), optionalFailures)
+
+        val requiredFailure = runCatching {
+            connectChannelsInParallel(
+                startGateway = { org.json.JSONObject().put("ok", true) },
+                startHub = { throw IllegalStateException("hub boom") },
+                startCodex = null,
+                startClaude = null,
+                onOptionalFailure = { _, _ -> },
+            )
+        }.exceptionOrNull()
+        assertTrue(requiredFailure?.message?.contains("Agent 服务：hub boom") == true)
+    }
+
+    @Test
+    fun transientRuntimeCardDeferralSuppressesFastReconnectFlashWithoutHidingActionableStates() {
+        assertTrue(shouldDeferTransientRuntimeCard("connecting", reattached = false, firstTimeSetup = false, installed = true))
+        assertTrue(shouldDeferTransientRuntimeCard("connecting", reattached = false, firstTimeSetup = false, installed = false))
+        assertTrue(shouldDeferTransientRuntimeCard("preparing", reattached = false, firstTimeSetup = false, installed = true))
+        assertFalse(shouldDeferTransientRuntimeCard("preparing", reattached = false, firstTimeSetup = false, installed = false))
+        assertTrue(shouldDeferTransientRuntimeCard("starting-engine", reattached = true, firstTimeSetup = false, installed = true))
+        assertTrue(shouldDeferTransientRuntimeCard("starting-engine", reattached = false, firstTimeSetup = false, installed = true))
+        assertFalse(shouldDeferTransientRuntimeCard("starting-engine", reattached = false, firstTimeSetup = false, installed = false))
+        assertFalse(shouldDeferTransientRuntimeCard("connecting", reattached = true, firstTimeSetup = true, installed = true))
+        assertFalse(shouldDeferTransientRuntimeCard("preparing", reattached = false, firstTimeSetup = true, installed = true))
+        for (immediateState in listOf("stopped", "standby", "error", "maintenance", "stopping", "ready")) {
+            assertFalse(
+                "State $immediateState must never be deferred",
+                shouldDeferTransientRuntimeCard(immediateState, reattached = true, firstTimeSetup = false, installed = true),
+            )
+        }
+    }
 }

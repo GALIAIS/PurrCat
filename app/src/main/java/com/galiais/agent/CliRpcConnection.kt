@@ -55,7 +55,9 @@ internal class ReplayCursor {
 class CliRpcConnection(private val context: Context, private val event: (JSONObject) -> Unit,
     private val stopped: (String) -> Unit, private val launcher: String = "launch-engine.sh",
     private val mode: String = RUNTIME_MODE_ROOT,
-    private val arguments: List<String> = emptyList()) : AutoCloseable {
+    private val arguments: List<String> = emptyList(),
+    private val directSocketFile: File? = null,
+    private val expectedGeneration: String? = null) : AutoCloseable {
     companion object {
         const val NO_TIMEOUT_MS = 0L
         const val MAX_TIMEOUT_MS = 1_800_000L
@@ -77,51 +79,71 @@ class CliRpcConnection(private val context: Context, private val event: (JSONObj
     private val queuedBytes = AtomicLong()
     @Volatile private var process: Process? = null
     @Volatile private var ownedProcess: ManagedProcess? = null
+    @Volatile private var directSocket: android.net.LocalSocket? = null
 
     @Synchronized fun start(): JSONObject {
         ensureOpen()
-        check(process == null) { "引擎已经启动" }
+        check(process == null && directSocket == null) { "引擎已经启动" }
         require(launcher in setOf(
             "launch-engine.sh", "launch-claude.sh", "launch-gateway.sh", "launch-agent-hub.sh",
             "launch-engine-proot.sh", "launch-claude-proot.sh", "launch-gateway-proot.sh", "launch-agent-hub-proot.sh",
             "run-linux.sh", "run-proot.sh",
         )) { "未知引擎启动器" }
-        val managed = launchPlatformProcess(context, mode, File(context.filesDir, "vm-runtime/$launcher"), arguments)
-        ownedProcess = managed
-        val child = managed.process
-        process = child
-        reader.execute {
-            try {
-                val input = java.io.InputStreamReader(child.inputStream, strictUtf8Decoder()).buffered()
-                managed.acknowledge(input)
-                launched.complete(Unit)
-                while (!isClosed) {
-                    val line = boundedTextLine(input) ?: break
-                    if (line.isNotBlank()) {
-                        val packet = if (line.startsWith("{\"galiaisDelivery\":")) DeliveredEvent(line, ::acknowledge, ::failure) else JSONObject(line)
-                        receive(packet)
-                    }
-                }
-                if (!isClosed) failure("引擎连接结束，退出码 ${child.waitFor()}")
-            } catch (error: Exception) { if (!isClosed) failure(error.message ?: "读取引擎失败") }
-        }
-        reader.execute {
-            try {
-                BufferedInputStream(child.errorStream).use { input ->
-                    val decoder = Charsets.UTF_8.newDecoder()
-                        .onMalformedInput(java.nio.charset.CodingErrorAction.REPLACE)
-                        .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPLACE)
-                    val readerErr = java.io.BufferedReader(java.io.InputStreamReader(input, decoder))
+        val attachedSocket = directSocketFile?.let { tryOpenDirectMuxSocket(it, expectedGeneration) }
+        if (attachedSocket != null) {
+            directSocket = attachedSocket
+            launched.complete(Unit)
+            reader.execute {
+                try {
+                    val input = java.io.InputStreamReader(attachedSocket.inputStream, strictUtf8Decoder()).buffered()
                     while (!isClosed) {
-                        val line = readerErr.readLine() ?: break
-                        // stderr 可能含用户内容，不复制到 Android 日志或构建产物。
-                        if (line.contains("No usable sandbox")) event(JSONObject().put("type", "platform-warning").put("message", "引擎仍要求当前设备不支持的沙箱，请检查引擎配置"))
+                        val line = boundedTextLine(input) ?: break
+                        if (line.isNotBlank()) {
+                            val packet = if (line.startsWith("{\"galiaisDelivery\":")) DeliveredEvent(line, ::acknowledge, ::failure) else JSONObject(line)
+                            receive(packet)
+                        }
                     }
+                    if (!isClosed) failure("后台引擎通道已断开")
+                } catch (error: Exception) { if (!isClosed) failure(error.message ?: "读取引擎失败") }
+            }
+        } else {
+            val managed = launchPlatformProcess(context, mode, File(context.filesDir, "vm-runtime/$launcher"), arguments)
+            ownedProcess = managed
+            val child = managed.process
+            process = child
+            reader.execute {
+                try {
+                    val input = java.io.InputStreamReader(child.inputStream, strictUtf8Decoder()).buffered()
+                    managed.acknowledge(input)
+                    launched.complete(Unit)
+                    while (!isClosed) {
+                        val line = boundedTextLine(input) ?: break
+                        if (line.isNotBlank()) {
+                            val packet = if (line.startsWith("{\"galiaisDelivery\":")) DeliveredEvent(line, ::acknowledge, ::failure) else JSONObject(line)
+                            receive(packet)
+                        }
+                    }
+                    if (!isClosed) failure("引擎连接结束，退出码 ${child.waitFor()}")
+                } catch (error: Exception) { if (!isClosed) failure(error.message ?: "读取引擎失败") }
+            }
+            reader.execute {
+                try {
+                    BufferedInputStream(child.errorStream).use { input ->
+                        val decoder = Charsets.UTF_8.newDecoder()
+                            .onMalformedInput(java.nio.charset.CodingErrorAction.REPLACE)
+                            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPLACE)
+                        val readerErr = java.io.BufferedReader(java.io.InputStreamReader(input, decoder))
+                        while (!isClosed) {
+                            val line = readerErr.readLine() ?: break
+                            // stderr 可能含用户内容，不复制到 Android 日志或构建产物。
+                            if (line.contains("No usable sandbox")) event(JSONObject().put("type", "platform-warning").put("message", "引擎仍要求当前设备不支持的沙箱，请检查引擎配置"))
+                        }
+                    }
+                } catch (_: java.io.IOException) {
+                    if (!isClosed) failure("引擎诊断通道断开")
+                } catch (_: Exception) {
+                    // 诊断流异常不导致引擎进程崩溃
                 }
-            } catch (_: java.io.IOException) {
-                if (!isClosed) failure("引擎诊断通道断开")
-            } catch (_: Exception) {
-                // 诊断流异常不导致引擎进程崩溃
             }
         }
         try {
@@ -146,7 +168,7 @@ class CliRpcConnection(private val context: Context, private val event: (JSONObj
     }
     @Synchronized fun request(method: String, params: JSONObject? = null, timeoutMs: Long = 120_000): CompletableFuture<Any?> {
         ensureOpen()
-        check(process != null) { "引擎尚未启动" }
+        check(process != null || directSocket != null) { "引擎尚未启动" }
         check(!recovering.get()) { "引擎正在恢复，请稍后重试" }
         require(method.isNotBlank() && method.length <= 200) { "引擎方法无效" }
         require(isValidRpcTimeoutMs(timeoutMs)) { "引擎超时范围无效" }
@@ -187,7 +209,7 @@ class CliRpcConnection(private val context: Context, private val event: (JSONObj
                 try {
                     ensureOpen()
                     if (!muxControl && generation != backendGeneration.get()) return@execute
-                    val output = process?.outputStream ?: error("引擎尚未启动")
+                    val output = directSocket?.outputStream ?: process?.outputStream ?: error("引擎尚未启动")
                     output.write(bytes); output.flush()
                 } catch (error: Exception) { if (!isClosed) failure(error.message ?: "发送引擎消息失败") }
                 finally { queuedBytes.addAndGet(-size) }
@@ -257,7 +279,12 @@ class CliRpcConnection(private val context: Context, private val event: (JSONObj
         pending.values.forEach { it.completeExceptionally(cause) }; pending.clear()
         var cleanupError: Exception? = null
         try {
-            try { ownedProcess?.close() } catch (error: Exception) { cleanupError = error }
+            directSocket?.let { sock ->
+                runCatching { sock.shutdownInput() }
+                runCatching { sock.shutdownOutput() }
+                try { sock.close() } catch (error: Exception) { cleanupError = error }
+            }
+            try { ownedProcess?.close() } catch (error: Exception) { if (cleanupError == null) cleanupError = error }
         } finally {
             timers.shutdownNow(); writer.shutdownNow(); reader.shutdownNow()
         }

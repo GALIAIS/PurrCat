@@ -642,32 +642,54 @@ class VmRuntimeService : Service() {
         }
     }
 
-    private fun canReattachExistingDaemons(mode: String, checkpoint: RuntimeCheckpoint): Boolean {
-        if (checkpoint.changed) return false
-        val linux = LinuxRuntime(this, mode)
-        if (!linux.ready || !linux.vmProvisioned) return false
-        val native = runCatching { RuntimeCheckpoint.activeNativeDirectory(this, mode).absolutePath }.getOrNull() ?: return false
+    private fun muxSocketFile(channel: String, mode: String = activeMode): File =
+        File(linuxRoot(mode), "home/agent/.galiais/mux/$channel.sock")
+
+    private fun expectedDaemonGeneration(mode: String): String? {
+        val native = runCatching { RuntimeCheckpoint.activeNativeDirectory(this, mode).absolutePath }.getOrNull() ?: return null
         val mounts = File(filesDir, "workspace-mounts.list")
         val suffix = if (mounts.length() == 0L) "" else {
             check(mounts.length() <= 1024 * 1024 && !java.nio.file.Files.isSymbolicLink(mounts.toPath()))
             ":" + java.security.MessageDigest.getInstance("SHA-256").digest(mounts.readBytes())
                 .joinToString("") { "%02x".format(it) }
         }
-        return linux.daemonGenerationMatches(native + suffix)
+        return native + suffix
+    }
+
+    private fun canReattachExistingDaemons(mode: String, checkpoint: RuntimeCheckpoint, expectedGen: String? = expectedDaemonGeneration(mode)): Boolean {
+        if (checkpoint.changed || expectedGen == null) return false
+        val linux = LinuxRuntime(this, mode)
+        return linux.ready && linux.vmProvisioned && linux.daemonGenerationMatches(expectedGen)
     }
 
     private fun runtimeMain(mode: String) {
         val checkpoint = RuntimeCheckpoint(this, mode)
         var recovered = checkpoint.useBaseline
-        val canReattach = canReattachExistingDaemons(mode, checkpoint)
+        val expectedGen = expectedDaemonGeneration(mode)
+        val canReattach = canReattachExistingDaemons(mode, checkpoint, expectedGen)
         // Before extracting, migrating or remounting, probe without initialize. Never cold-retry
         // across a live turn. The panel never enters this path when it rebinds.
         if (hasProtectedWork(mode, upgrading = !canReattach)) {
             check(canReattach) { "旧版引擎仍有任务或状态未知，已保留运行环境，请稍后重连" }
             reattached = true
             update("starting-engine", "正在连接原任务", progress = 0.68f, step = 2, label = "连接引擎")
-            startEngine(mode, recovered = recovered)
+            startEngine(mode, recovered = recovered, expectedGeneration = expectedGen, fastReattach = true)
+            if (!stopping.get() && !cancelled.get() && state == "ready") main.postDelayed(dnsSyncRunnable, 200L)
             return
+        }
+        val linux = LinuxRuntime(this, mode)
+        if (shouldFastReattachRuntime(checkpoint.changed, checkpoint.hasHealthyBaseline, recovered, linux.ready, linux.vmProvisioned, daemonPresent(mode), canReattach, File(filesDir, "vm-runtime/${runScript(mode)}").isFile)) {
+            reattached = true
+            try {
+                startEngine(mode, recovered = false, expectedGeneration = expectedGen, fastReattach = true)
+                if (!stopping.get() && !cancelled.get() && state == "ready") {
+                    main.postDelayed(dnsSyncRunnable, 200L)
+                    return
+                }
+            } catch (_: Exception) {
+                if (stopping.get() || cancelled.get()) return
+                closeStartupConnections(mode, stopDaemons = false)
+            }
         }
         try {
             startRuntimeVersion(mode, checkpoint, recovered)
@@ -736,10 +758,11 @@ class VmRuntimeService : Service() {
         linux.syncResolvConf(installControl)
         if (linux.ready && linux.vmProvisioned && (daemonPresent(mode) || linux.hasAnyMuxArtifacts())) {
             syncHotRuntimeScripts(mode)
-            if (daemonPresent(mode) && linux.daemonGenerationMatches(RuntimeCheckpoint.activeNativeDirectory(this, mode).absolutePath + mountGeneration)) {
+            val expectedGen = RuntimeCheckpoint.activeNativeDirectory(this, mode).absolutePath + mountGeneration
+            if (daemonPresent(mode) && linux.daemonGenerationMatches(expectedGen)) {
                 reattached = true
                 update("starting-engine", "正在重新连接后台引擎", progress = 0.68f, step = 2, label = "连接引擎")
-                startEngine(mode, recovered = recovered)
+                startEngine(mode, recovered = recovered, expectedGeneration = expectedGen, fastReattach = true)
                 return
             }
             check(!hasProtectedWork(mode, upgrading = true)) { "仍有后台任务，已暂停更新引擎" }
@@ -789,6 +812,8 @@ class VmRuntimeService : Service() {
             launcher = runScript(mode),
             mode = mode,
             arguments = listOf(GUEST_NODE, GUEST_MUX, channel),
+            directSocketFile = muxSocketFile(channel.replace(':', '-'), mode),
+            expectedGeneration = expectedDaemonGeneration(mode),
         )
         try {
             val info = conn.start()
@@ -1031,11 +1056,11 @@ class VmRuntimeService : Service() {
 
     private fun copyProotGuestAssets() {
         val cli = setOf(
-            "galiais-cli.mjs",
-            "galiais-ctl-client.mjs",
+            "galiais-cli.mjs", "galiais-ctl-client.mjs",
             "security-policy.mjs",
             "env-pty-bridge.mjs",
             "terminal-hub.mjs",
+            "agent-migration.mjs",
         )
         for (name in assets.list(RUNTIME_ASSETS).orEmpty()) {
             val directory = when {
@@ -1133,23 +1158,6 @@ class VmRuntimeService : Service() {
         } finally { managed.close() }
     }
 
-    private fun connectMux(socket: android.net.LocalSocket, file: File) {
-        fun connect(path: String) = socket.connect(
-            android.net.LocalSocketAddress(path, android.net.LocalSocketAddress.Namespace.FILESYSTEM)
-        )
-        if (file.path.toByteArray().size < 108) return connect(file.path)
-        // A full profile id on a secondary Android user can exceed sockaddr_un.sun_path.
-        val flags = android.system.OsConstants.O_RDONLY or android.system.OsConstants.O_NONBLOCK or
-            android.system.OsConstants.O_NOFOLLOW or android.system.OsConstants.O_CLOEXEC
-        val fd = Os.open(file.parentFile!!.path, flags, 0)
-        try {
-            check(android.system.OsConstants.S_ISDIR(Os.fstat(fd).st_mode)) { "后台通道目录无效" }
-            android.os.ParcelFileDescriptor.dup(fd).use { connect("/proc/self/fd/${it.fd}/${file.name}") }
-        } finally {
-            Os.close(fd)
-        }
-    }
-
     private fun probeMuxChannel(sock: File, name: String): MuxReloadProbeStatus {
         val stat = try { Os.lstat(sock.path) } catch (e: android.system.ErrnoException) {
             if (e.errno == android.system.OsConstants.ENOENT || e.errno == android.system.OsConstants.ENOTDIR) {
@@ -1161,7 +1169,7 @@ class VmRuntimeService : Service() {
         android.net.LocalSocket().use { socket ->
             var connected = false
             try {
-                connectMux(socket, sock)
+                connectUnixDomainSocket(socket, sock)
                 connected = true
                 socket.soTimeout = 1000
                 socket.outputStream.write("{\"method\":\"galiais/reloadState\"}\n".toByteArray())
@@ -1220,7 +1228,7 @@ class VmRuntimeService : Service() {
             if (!exists) return@any false
             try {
                 android.net.LocalSocket().use { ls ->
-                    connectMux(ls, sockFile)
+                    connectUnixDomainSocket(ls, sockFile)
                     true
                 }
             } catch (e: java.io.IOException) {
@@ -1451,7 +1459,7 @@ class VmRuntimeService : Service() {
         }
     }
     // Serialize disconnect handling with startup and reload. A late callback cannot clear a replacement.
-    private fun newOptionalConnection(id: String, launcher: String, mode: String): CliRpcConnection = synchronized(processLock) {
+    private fun newOptionalConnection(id: String, launcher: String, mode: String, expectedGeneration: String? = null): CliRpcConnection = synchronized(processLock) {
         check(!stopping.get()) { "运行环境正在停止" }
         lateinit var connection: CliRpcConnection
         connection = CliRpcConnection(this, { engineEvent(id, it) }, { reason ->
@@ -1467,56 +1475,94 @@ class VmRuntimeService : Service() {
                 engineEvent(id, JSONObject().put("method", "galiais/daemonRestarting")
                     .put("params", JSONObject().put("disconnected", true).put("reason", reason.take(512))))
             }
-        }, launcher, mode)
+        }, launcher, mode, directSocketFile = muxSocketFile(id, mode), expectedGeneration = expectedGeneration)
         if (id == "codex") engine = connection else claude = connection
         connection
     }
 
-    private fun startEngine(mode: String, recovered: Boolean = false) {
+    private fun startEngine(mode: String, recovered: Boolean = false, expectedGeneration: String? = expectedDaemonGeneration(mode), fastReattach: Boolean = false) {
         if (stopping.get() || gateway != null) return
         val engStep = if (firstTimeSetup) 3 else 2
         val proot = mode == RUNTIME_MODE_PROOT
-        update("starting-engine", "正在启动服务商网关", progress = if (firstTimeSetup) 0.80f else 0.72f, step = engStep, label = "连接引擎")
+        val gwLauncher = if (proot) "launch-gateway-proot.sh" else "launch-gateway.sh"
+        val hubLauncher = if (proot) "launch-agent-hub-proot.sh" else "launch-agent-hub.sh"
+        val codexLauncher = if (proot) "launch-engine-proot.sh" else "launch-engine.sh"
+        val claudeLauncher = if (proot) "launch-claude-proot.sh" else "launch-claude.sh"
+        if (!fastReattach) update("starting-engine", "正在启动服务商网关", progress = if (firstTimeSetup) 0.80f else 0.72f, step = engStep, label = "连接引擎")
         val gatewayConnection = synchronized(processLock) {
             if (stopping.get()) return
             CliRpcConnection(this, { engineEvent("gateway", it) }, { fail("协议网关：$it") },
-                if (proot) "launch-gateway-proot.sh" else "launch-gateway.sh", mode).also { gateway = it }
+                gwLauncher, mode, directSocketFile = muxSocketFile("gateway", mode), expectedGeneration = expectedGeneration).also { gateway = it }
         }
         var connecting = "协议网关"
         try {
-            val gatewayInfo = gatewayConnection.start()
-            connecting = "Agent 服务"
-            update("starting-engine", "正在启动工作区服务", progress = 0.86f, step = engStep, label = "连接服务")
-            val hub = synchronized(processLock) {
-                if (stopping.get()) return
-                CliRpcConnection(this, { engineEvent("agent-hub", it) }, ::hubDisconnected,
-                    if (proot) "launch-agent-hub-proot.sh" else "launch-agent-hub.sh", mode).also { agentHub = it }
+            val hub: CliRpcConnection
+            val gatewayInfo: JSONObject
+            val hubInfo: JSONObject
+            var codexInfo: JSONObject? = null
+            var claudeInfo: JSONObject? = null
+            if (fastReattach) {
+                hub = synchronized(processLock) {
+                    if (stopping.get()) return
+                    CliRpcConnection(this, { engineEvent("agent-hub", it) }, ::hubDisconnected,
+                        hubLauncher, mode, directSocketFile = muxSocketFile("agent-hub", mode), expectedGeneration = expectedGeneration).also { agentHub = it }
+                }
+                val liveCodex = runCatching { Os.lstat(muxSocketFile("codex", mode).path); true }.getOrDefault(false)
+                val liveClaude = runCatching { Os.lstat(muxSocketFile("claude", mode).path); true }.getOrDefault(false)
+                val codexConn = if (liveCodex) newOptionalConnection("codex", codexLauncher, mode, expectedGeneration) else null
+                val claudeConn = if (liveClaude) newOptionalConnection("claude", claudeLauncher, mode, expectedGeneration) else null
+                val par = connectChannelsInParallel(
+                    startGateway = gatewayConnection::start,
+                    startHub = hub::start,
+                    startCodex = codexConn?.let { c -> { c.start() } },
+                    startClaude = claudeConn?.let { c -> { c.start() } },
+                    onOptionalFailure = { id, error ->
+                        val failed = if (id == "codex") codexConn else claudeConn
+                        runCatching { failed?.close() }
+                        synchronized(processLock) { if (id == "codex" && engine === failed) engine = null else if (id == "claude" && claude === failed) claude = null }
+                        android.util.Log.w("VmRuntimeService", "$id 快速重连失败", error)
+                    },
+                )
+                gatewayInfo = par.gatewayInfo; hubInfo = par.hubInfo; codexInfo = par.codexInfo; claudeInfo = par.claudeInfo
+                connecting = "Agent 服务"
+            } else {
+                gatewayInfo = gatewayConnection.start()
+                connecting = "Agent 服务"
+                update("starting-engine", "正在启动工作区服务", progress = 0.86f, step = engStep, label = "连接服务")
+                hub = synchronized(processLock) {
+                    if (stopping.get()) return
+                    CliRpcConnection(this, { engineEvent("agent-hub", it) }, ::hubDisconnected,
+                        hubLauncher, mode, directSocketFile = muxSocketFile("agent-hub", mode), expectedGeneration = expectedGeneration).also { agentHub = it }
+                }
+                hubInfo = hub.start()
             }
-            val hubInfo = hub.start()
             val restoredSnapshot = WorkspaceArchive.restoreAfterVmResetIfNeeded(this, hub, mode)
             val info = JSONObject().put("gateway", gatewayInfo).put("agentHub", hubInfo)
-            val statuses = (hub.request("cli/status", JSONObject(), 15_000).get(16, TimeUnit.SECONDS) as JSONObject).getJSONArray("updates")
-            val desktopAgents = runCatching {
-                val snapshot = hub.request("remote/list", JSONObject(), 5_000).get(6, TimeUnit.SECONDS) as JSONObject
-                snapshot.optJSONObject("activeByEngine")?.takeIf { snapshot.optBoolean("verified") && !snapshot.optBoolean("tampered") }
-            }.getOrNull()
-            for (index in 0 until statuses.length()) {
-                val status = statuses.getJSONObject(index)
-                val id = status.getString("id")
-                if (id !in setOf("codex", "claude") || (status.optString("installedVersion").isBlank() &&
-                        desktopAgents?.optString(id).isNullOrBlank())) continue
-                if (stopping.get()) return
-                val label = if (id == "codex") "Codex" else "Claude Code"
-                val script = if (id == "codex") "launch-engine" else "launch-claude"
-                update("starting-engine", "正在连接 $label", progress = 0.93f, step = engStep, label = "连接引擎")
-                val connection = newOptionalConnection(id, script + if (proot) "-proot.sh" else ".sh", mode)
-                try {
-                    info.put(id, connection.start())
-                    if (id == "codex") codexVersion = status.optString("installedVersion").takeIf { it.isNotBlank() }
-                } catch (error: Exception) {
-                    runCatching { connection.close() }
-                    if (id == "codex") engine = null else claude = null
-                    android.util.Log.w("VmRuntimeService", "$label 未能启动", error)
+            codexInfo?.let { info.put("codex", it); codexVersion = resolveFastReattachCodexVersion(it, BuildConfig.BUNDLED_CODEX_VERSION) }
+            claudeInfo?.let { info.put("claude", it) }
+            if (codexInfo == null || claudeInfo == null) {
+                val statuses = (hub.request("cli/status", JSONObject(), 15_000).get(16, TimeUnit.SECONDS) as JSONObject).getJSONArray("updates")
+                val desktopAgents = runCatching {
+                    val snapshot = hub.request("remote/list", JSONObject(), 5_000).get(6, TimeUnit.SECONDS) as JSONObject
+                    snapshot.optJSONObject("activeByEngine")?.takeIf { snapshot.optBoolean("verified") && !snapshot.optBoolean("tampered") }
+                }.getOrNull()
+                for (index in 0 until statuses.length()) {
+                    val status = statuses.getJSONObject(index)
+                    val id = status.getString("id")
+                    if (id !in setOf("codex", "claude") || info.has(id) || (status.optString("installedVersion").isBlank() &&
+                            desktopAgents?.optString(id).isNullOrBlank())) continue
+                    if (stopping.get()) return
+                    val label = if (id == "codex") "Codex" else "Claude Code"
+                    if (!fastReattach) update("starting-engine", "正在连接 $label", progress = 0.93f, step = engStep, label = "连接引擎")
+                    val connection = newOptionalConnection(id, if (id == "codex") codexLauncher else claudeLauncher, mode, expectedGeneration)
+                    try {
+                        info.put(id, connection.start())
+                        if (id == "codex") codexVersion = status.optString("installedVersion").takeIf { it.isNotBlank() }
+                    } catch (error: Exception) {
+                        runCatching { connection.close() }
+                        if (id == "codex") engine = null else claude = null
+                        android.util.Log.w("VmRuntimeService", "$label 未能启动", error)
+                    }
                 }
             }
             engineInfo = info.toString()
@@ -1538,6 +1584,7 @@ class VmRuntimeService : Service() {
                 scheduleAsyncRootHardening(mode)
             }
         } catch (error: Exception) {
+            if (fastReattach && error is IllegalStateException) throw error
             throw IllegalStateException("$connecting：${error.message ?: "引擎连接失败"}", error)
         }
     }
@@ -1577,6 +1624,8 @@ class VmRuntimeService : Service() {
                                 ::hubDisconnected,
                                 if (proot) "launch-agent-hub-proot.sh" else "launch-agent-hub.sh",
                                 mode,
+                                directSocketFile = muxSocketFile("agent-hub", mode),
+                                expectedGeneration = expectedDaemonGeneration(mode),
                             ).also { agentHub = it }
                         }
                         val info = hubConnection.start()
@@ -2079,71 +2128,4 @@ class VmRuntimeActionReceiver : android.content.BroadcastReceiver() {
             }
         }
     }
-}
-
-internal enum class MuxReloadProbeStatus {
-    /** 套接字不存在或连接被明确拒绝。 */
-    UNAVAILABLE,
-    /** 超时、权限不足、旧版协议或回执中断，无法确认是否空闲。 */
-    UNKNOWN,
-    /** 守护进程空闲。 */
-    IDLE,
-    /** 无活跃回合或审批，仅残留旧连接未确认的重放通知。 */
-    REPLAY_ONLY,
-    /** 无活跃回合或审批，但尚有客户端连接（升级刚杀旧进程时可能正在 detach）。 */
-    CLIENT_ONLY,
-    /** 存在活跃任务（运行中回合、待审批请求、恢复/终止中）或旧版仅返回 busy=true。 */
-    ACTIVE_WORK,
-}
-
-internal fun isRecoverableMuxProbeIoError(error: java.io.IOException): Boolean {
-    if (error is java.net.SocketTimeoutException) return true
-    val msg = error.message.orEmpty()
-    return msg.contains("Try again", ignoreCase = true) ||
-        msg.contains("Resource temporarily unavailable", ignoreCase = true) ||
-        msg.contains("EAGAIN", ignoreCase = true) ||
-        msg.contains("EWOULDBLOCK", ignoreCase = true) ||
-        msg.contains("timed out", ignoreCase = true) ||
-        msg.contains("ETIMEDOUT", ignoreCase = true) ||
-        msg.contains("ECONNREFUSED", ignoreCase = true) ||
-        msg.contains("Connection refused", ignoreCase = true) ||
-        msg.contains("ENOENT", ignoreCase = true) ||
-        msg.contains("No such file", ignoreCase = true) ||
-        msg.contains("EACCES", ignoreCase = true) ||
-        msg.contains("EPERM", ignoreCase = true) ||
-        msg.contains("Permission denied", ignoreCase = true) ||
-        msg.contains("EPIPE", ignoreCase = true) ||
-        msg.contains("Broken pipe", ignoreCase = true) ||
-        msg.contains("ECONNRESET", ignoreCase = true) ||
-        msg.contains("Connection reset", ignoreCase = true)
-}
-
-internal fun classifyMuxProbeFailure(error: java.io.IOException, connected: Boolean): MuxReloadProbeStatus {
-    if (connected || error is java.net.SocketTimeoutException || !isRecoverableMuxProbeIoError(error)) {
-        return MuxReloadProbeStatus.UNKNOWN
-    }
-    val message = error.message.orEmpty()
-    val absent = listOf("ENOENT", "No such file", "ECONNREFUSED", "Connection refused")
-        .any { message.contains(it, ignoreCase = true) }
-    return if (absent) MuxReloadProbeStatus.UNAVAILABLE else MuxReloadProbeStatus.UNKNOWN
-}
-
-internal fun classifyMuxReloadReply(
-    reply: JSONObject,
-    peerPid: Int,
-    expectedChannel: String,
-): MuxReloadProbeStatus {
-    check(reply.getInt("pid") == peerPid && reply.getString("channel") == expectedChannel) { "后台引擎身份不匹配" }
-    val busy = reply.getBoolean("busy")
-    if (!busy) return MuxReloadProbeStatus.IDLE
-    if (!reply.has("activeWork")) return MuxReloadProbeStatus.ACTIVE_WORK
-    if (reply.optBoolean("activeWork", false)) return MuxReloadProbeStatus.ACTIVE_WORK
-    if (reply.optBoolean("hasClient", false)) return MuxReloadProbeStatus.CLIENT_ONLY
-    return MuxReloadProbeStatus.REPLAY_ONLY
-}
-
-internal fun isProtectedMuxStatus(status: MuxReloadProbeStatus, upgrading: Boolean): Boolean = when (status) {
-    MuxReloadProbeStatus.UNAVAILABLE, MuxReloadProbeStatus.IDLE -> false
-    MuxReloadProbeStatus.REPLAY_ONLY -> !upgrading
-    MuxReloadProbeStatus.UNKNOWN, MuxReloadProbeStatus.CLIENT_ONLY, MuxReloadProbeStatus.ACTIVE_WORK -> true
 }
