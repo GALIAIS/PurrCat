@@ -747,3 +747,288 @@ data class HostPluginCommandResult(
     val artifactKind: String = "html",
     val content: String = "",
 )
+
+// ── 记忆系统、离线做梦与技能结晶运行态 DTO（对接 memory-store / memory-dream / skill-crystallize） ──
+
+enum class MemoryDecayBand(val wire: String) {
+    STRONG("strong"),
+    FADING("fading"),
+    FADED("faded");
+
+    companion object {
+        fun fromWire(raw: String?): MemoryDecayBand = when (raw?.trim()?.lowercase()) {
+            "faded" -> FADED
+            "fading" -> FADING
+            "strong" -> STRONG
+            else -> STRONG
+        }
+
+        fun fromDaysUntil(daysUntil: Double?): MemoryDecayBand = when {
+            daysUntil == null -> STRONG
+            !daysUntil.isFinite() || daysUntil <= 0.0 -> FADED
+            daysUntil <= 7.0 -> FADING
+            else -> STRONG
+        }
+    }
+}
+
+private fun JSONObject.firstNonBlankStr(vararg keys: String): String? {
+    for (k in keys) {
+        val v = str(k)?.trim()
+        if (!v.isNullOrEmpty()) return v
+    }
+    return null
+}
+
+private fun JSONObject.optNullableDouble(vararg keys: String): Double? {
+    for (k in keys) {
+        if (has(k) && !isNull(k)) {
+            val v = optDouble(k, Double.NaN)
+            if (v.isFinite()) return v
+        }
+    }
+    return null
+}
+
+private fun JSONObject.optNullableLong(vararg keys: String): Long? {
+    for (k in keys) {
+        if (has(k) && !isNull(k)) return optLong(k)
+    }
+    return null
+}
+
+private fun JSONObject.optFirstInt(default: Int, vararg keys: String): Int {
+    for (k in keys) if (has(k) && !isNull(k)) return optInt(k, default)
+    return default
+}
+
+private fun JSONObject.optFirstLong(default: Long, vararg keys: String): Long {
+    for (k in keys) if (has(k) && !isNull(k)) return optLong(k, default)
+    return default
+}
+
+private fun JSONObject.optFirstBool(default: Boolean, vararg keys: String): Boolean {
+    for (k in keys) if (has(k) && !isNull(k)) return optBoolean(k, default)
+    return default
+}
+
+@Immutable
+data class PendingSkillCandidate(
+    val slug: String,
+    val name: String = slug,
+    val description: String = "",
+    val triggers: List<String> = emptyList(),
+    val source: String = "agent",
+    val kind: String = "new", // "new" | "update"
+    val target: String = slug,
+    val baseVersion: Int = 0,
+    val contentSha256: String = "",
+    val hasScripts: Boolean = false,
+    val scripts: List<String> = emptyList(),
+    val stagedAt: Long = 0L,
+    val content: String = "",
+    val integrityError: String? = null,
+) {
+    val isUpdate: Boolean get() = kind == "update"
+
+    fun toJson(): JSONObject = JSONObject()
+        .put("slug", slug)
+        .put("name", name)
+        .put("description", description)
+        .put("triggers", JSONArray(triggers))
+        .put("source", source)
+        .put("kind", kind)
+        .put("target", target)
+        .put("base_version", baseVersion)
+        .put("content_sha256", contentSha256)
+        .put("has_scripts", hasScripts)
+        .put("scripts", JSONArray(scripts))
+        .put("staged_at", stagedAt)
+        .put("content", content)
+        .put("integrityError", integrityError ?: JSONObject.NULL)
+
+    companion object {
+        fun fromJson(obj: JSONObject): PendingSkillCandidate {
+            val slug = obj.firstNonBlankStr("slug") ?: throw IllegalArgumentException("PendingSkillCandidate requires slug")
+            val scripts = obj.arr("scripts").strings()
+            return PendingSkillCandidate(
+                slug = slug,
+                name = obj.firstNonBlankStr("name") ?: slug,
+                description = obj.optString("description"),
+                triggers = obj.arr("triggers").strings(),
+                source = obj.firstNonBlankStr("source") ?: "agent",
+                kind = obj.firstNonBlankStr("kind") ?: "new",
+                target = obj.firstNonBlankStr("target") ?: slug,
+                baseVersion = obj.optFirstInt(0, "base_version", "baseVersion").coerceAtLeast(0),
+                contentSha256 = obj.firstNonBlankStr("content_sha256", "contentSha256") ?: "",
+                hasScripts = obj.optFirstBool(scripts.isNotEmpty(), "has_scripts", "hasScripts"),
+                scripts = scripts,
+                stagedAt = obj.optFirstLong(0L, "staged_at", "stagedAt"),
+                content = obj.optString("content"),
+                integrityError = obj.str("integrityError"),
+            )
+        }
+
+        fun fromJsonList(arr: JSONArray?): List<PendingSkillCandidate> =
+            arr?.objects()?.mapNotNull { runCatching { fromJson(it) }.getOrNull() }.orEmpty()
+    }
+}
+
+@Immutable
+data class SkillVersionSnapshot(
+    val version: Int,
+    val filename: String = "v$version-SKILL.md",
+    val path: String = "",
+    val sizeBytes: Long = 0L,
+    val mtimeMs: Long = 0L,
+    val sha256: String = "",
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("version", version)
+        .put("filename", filename)
+        .put("path", path)
+        .put("sizeBytes", sizeBytes)
+        .put("mtimeMs", mtimeMs)
+        .put("sha256", sha256)
+
+    companion object {
+        fun fromJson(obj: JSONObject): SkillVersionSnapshot {
+            val ver = obj.optInt("version", 0)
+            require(ver > 0) { "SkillVersionSnapshot requires positive version" }
+            return SkillVersionSnapshot(
+                version = ver,
+                filename = obj.firstNonBlankStr("filename") ?: "v$ver-SKILL.md",
+                path = obj.optString("path"),
+                sizeBytes = obj.optFirstLong(0L, "sizeBytes", "size_bytes").coerceAtLeast(0L),
+                mtimeMs = obj.optFirstLong(0L, "mtimeMs", "mtime_ms"),
+                sha256 = obj.optString("sha256"),
+            )
+        }
+
+        fun fromJsonList(arr: JSONArray?): List<SkillVersionSnapshot> =
+            arr?.objects()?.mapNotNull { runCatching { fromJson(it) }.getOrNull() }.orEmpty()
+    }
+}
+
+@Immutable
+data class LessonItem(
+    val id: String,
+    val rule: String,
+    val negative: String = "",
+    val kind: String = "rule",
+    val scope: String = "global",
+    val applies: String = "on_topic",
+    val source: String = "agent_learn_add",
+    val importance: Double = 0.5,
+    val tags: List<String> = emptyList(),
+    val createdAt: Long = 0L,
+    val updatedAt: Long = 0L,
+    val daysToFade: Double? = null,
+    val decayBand: MemoryDecayBand = MemoryDecayBand.STRONG,
+) {
+    val isStandingRule: Boolean get() = applies == "always"
+    val isUserExplicit: Boolean get() = source == "user_explicit"
+
+    fun toJson(): JSONObject = JSONObject()
+        .put("id", id)
+        .put("rule", rule)
+        .put("negative", negative)
+        .put("kind", kind)
+        .put("scope", scope)
+        .put("applies", applies)
+        .put("source", source)
+        .put("importance", importance)
+        .put("tags", JSONArray(tags))
+        .put("createdAt", createdAt)
+        .put("updatedAt", updatedAt)
+        .put("daysToFade", daysToFade ?: JSONObject.NULL)
+        .put("decayBand", decayBand.wire)
+
+    companion object {
+        fun fromJson(obj: JSONObject): LessonItem {
+            val id = obj.firstNonBlankStr("id") ?: throw IllegalArgumentException("LessonItem requires id")
+            val rule = obj.firstNonBlankStr("rule") ?: throw IllegalArgumentException("LessonItem requires rule")
+            val days = obj.optNullableDouble("daysToFade", "days_to_fade")
+            val rawBand = obj.firstNonBlankStr("decayBand", "decayState", "decay_band", "decay_state")
+            val band = if (rawBand != null) MemoryDecayBand.fromWire(rawBand) else MemoryDecayBand.fromDaysUntil(days)
+            val imp = (obj.optNullableDouble("importance") ?: 0.5).coerceIn(0.0, 1.0)
+            return LessonItem(
+                id = id,
+                rule = rule,
+                negative = obj.optString("negative"),
+                kind = obj.firstNonBlankStr("kind") ?: "rule",
+                scope = obj.firstNonBlankStr("scope") ?: "global",
+                applies = obj.firstNonBlankStr("applies") ?: "on_topic",
+                source = obj.firstNonBlankStr("source") ?: "agent_learn_add",
+                importance = imp,
+                tags = obj.arr("tags").strings(),
+                createdAt = obj.optFirstLong(0L, "createdAt", "created_at"),
+                updatedAt = obj.optFirstLong(0L, "updatedAt", "updated_at"),
+                daysToFade = days,
+                decayBand = band,
+            )
+        }
+
+        fun fromJsonList(arr: JSONArray?): List<LessonItem> =
+            arr?.objects()?.mapNotNull { runCatching { fromJson(it) }.getOrNull() }.orEmpty()
+    }
+}
+
+@Immutable
+data class MemoryDreamProposal(
+    val id: String,
+    val kind: String, // "exact_copy" | "near_duplicate" | "work_state" | "numbered_family" | "legacy_tier" | "skillify" | "retire_unused"
+    val status: String = "pending", // "pending" | "approved" | "dismissed" | "stale"
+    val scope: String = "global",
+    val summary: String = "",
+    val sourceIds: List<String> = emptyList(),
+    val targetIds: List<String> = emptyList(),
+    val leaderId: String? = null,
+    val mergedText: String? = null,
+    val reason: String = "",
+    val staleReason: String? = null,
+    val createdAt: Long = 0L,
+    val resolvedAt: Long? = null,
+) {
+    val isPending: Boolean get() = status == "pending"
+
+    fun toJson(): JSONObject = JSONObject()
+        .put("id", id)
+        .put("kind", kind)
+        .put("status", status)
+        .put("scope", scope)
+        .put("summary", summary)
+        .put("sourceIds", JSONArray(sourceIds))
+        .put("targetIds", JSONArray(targetIds))
+        .put("leaderId", leaderId ?: JSONObject.NULL)
+        .put("mergedText", mergedText ?: JSONObject.NULL)
+        .put("reason", reason)
+        .put("staleReason", staleReason ?: JSONObject.NULL)
+        .put("createdAt", createdAt)
+        .put("resolvedAt", resolvedAt ?: JSONObject.NULL)
+
+    companion object {
+        fun fromJson(obj: JSONObject): MemoryDreamProposal {
+            val id = obj.firstNonBlankStr("id") ?: throw IllegalArgumentException("MemoryDreamProposal requires id")
+            val kind = obj.firstNonBlankStr("kind") ?: throw IllegalArgumentException("MemoryDreamProposal requires kind")
+            return MemoryDreamProposal(
+                id = id,
+                kind = kind,
+                status = obj.firstNonBlankStr("status") ?: "pending",
+                scope = obj.firstNonBlankStr("scope") ?: "global",
+                summary = obj.optString("summary"),
+                sourceIds = (obj.optJSONArray("sourceIds") ?: obj.arr("source_ids")).strings(),
+                targetIds = (obj.optJSONArray("targetIds") ?: obj.arr("target_ids")).strings(),
+                leaderId = obj.str("leaderId") ?: obj.str("leader_id"),
+                mergedText = obj.str("mergedText") ?: obj.str("merged_text"),
+                reason = obj.optString("reason"),
+                staleReason = obj.str("staleReason") ?: obj.str("stale_reason"),
+                createdAt = obj.optFirstLong(0L, "createdAt", "created_at"),
+                resolvedAt = obj.optNullableLong("resolvedAt", "resolved_at"),
+            )
+        }
+
+        fun fromJsonList(arr: JSONArray?): List<MemoryDreamProposal> =
+            arr?.objects()?.mapNotNull { runCatching { fromJson(it) }.getOrNull() }.orEmpty()
+    }
+}

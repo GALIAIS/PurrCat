@@ -43,6 +43,7 @@ import com.galiais.agent.engine.ManagedSkill
 import com.galiais.agent.engine.ManagedSubagent
 import com.galiais.agent.engine.McpProbeResult
 import com.galiais.agent.engine.SkillCompanionFile
+import com.galiais.agent.engine.SkillVersionSnapshot
 import com.galiais.agent.engine.fs.FileRef
 import com.galiais.agent.engine.fs.FileScope
 import com.galiais.agent.ui.ds.solVerticalScrollFade
@@ -78,6 +79,8 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
     var creatingSkill by remember { mutableStateOf(false) }
     var viewingSkillFiles by remember { mutableStateOf<Triple<String, String, List<SkillCompanionFile>>?>(null) }
     var loadingSkillFiles by remember { mutableStateOf(false) }
+    var viewingSkillVersions by remember { mutableStateOf<Pair<String, List<SkillVersionSnapshot>>?>(null) }
+    var loadingSkillVersions by remember { mutableStateOf(false) }
 
     var editingInstruction by remember { mutableStateOf<ManagedInstruction?>(null) }
     var creatingInstruction by remember { mutableStateOf(false) }
@@ -205,6 +208,7 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
                     "instructions" to "指令",
                     "mcp" to "MCP",
                     "skills" to "技能",
+                    "memory" to "记忆",
                     "subagents" to "子代理",
                     "hooks" to "钩子",
                 ),
@@ -229,7 +233,7 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
 
         KeepAliveTabHost(
             activeTab = section,
-            tabOrder = listOf("plugins", "instructions", "mcp", "skills", "subagents", "hooks"),
+            tabOrder = listOf("plugins", "instructions", "mcp", "skills", "memory", "subagents", "hooks"),
             modifier = Modifier.weight(1f).fillMaxWidth(),
         ) { activeSection ->
             val tabScrollState = rememberScrollState()
@@ -557,6 +561,7 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
                         }
 
                         "skills" -> {
+                            PendingSkillsQueueSection(app = app, runtimeReady = runtime.ready)
                             val filteredManaged = remember(registry.skills, q) {
                                 if (q.isEmpty()) registry.skills
                                 else registry.skills.filter { it.name.lowercase().contains(q) || it.description.lowercase().contains(q) || it.id.lowercase().contains(q) }
@@ -610,6 +615,16 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
                                                                 val files = app.extensions.listSkillFiles(sk.dirPath)
                                                                 viewingSkillFiles = Triple(sk.name, sk.dirPath, files)
                                                             } finally { loadingSkillFiles = false }
+                                                        }
+                                                    })
+                                                    CompactActionButton(text = "版本", onClick = {
+                                                        loadingSkillVersions = true
+                                                        viewingSkillVersions = sk.id to emptyList()
+                                                        scope.launch {
+                                                            try {
+                                                                val vers = app.extensions.listSkillVersions(sk.id)
+                                                                viewingSkillVersions = sk.id to vers
+                                                            } finally { loadingSkillVersions = false }
                                                         }
                                                     })
                                                 }
@@ -682,6 +697,14 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
                                     }
                                 }
                             }
+                        }
+
+                        "memory" -> {
+                            MemoryAndLessonsTab(
+                                app = app,
+                                runtimeReady = runtime.ready,
+                                searchQuery = searchQuery,
+                            )
                         }
 
                         "subagents" -> {
@@ -934,6 +957,25 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
             onSave = {
                 app.extensions.saveLocalPluginPack(it)
                 creatingPluginPack = false; editingPluginPack = null
+            },
+        )
+    }
+    viewingSkillVersions?.let { (slug, versions) ->
+        SkillVersionsDialog(
+            slug = slug,
+            versions = versions,
+            loading = loadingSkillVersions,
+            onDismiss = { viewingSkillVersions = null },
+            onRollback = { ver ->
+                scope.launch {
+                    try {
+                        app.extensions.rollbackSkillVersion(slug, ver)
+                        app.conversations.notify("已回滚技能 $slug 至 v$ver")
+                        viewingSkillVersions = null
+                    } catch (e: Exception) {
+                        app.conversations.notify("回滚失败：${e.message}")
+                    }
+                }
             },
         )
     }

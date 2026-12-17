@@ -76,6 +76,8 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
     val guardPolicy by app.computerUse.guardPolicy.collectAsState()
     val pings by app.computerUse.pings.collectAsState()
     val auditEntries by app.computerUse.auditEntries.collectAsState()
+    val auditIntegrity by app.computerUse.auditIntegrity.collectAsState()
+    var verifyingAudit by remember { mutableStateOf(false) }
     val liveFrame by app.computerUse.liveFrame.collectAsState()
     val discoveredHosts by app.computerUse.discoveredHosts.collectAsState()
     val usbDetectedHosts by app.computerUse.usbDetectedHosts.collectAsState()
@@ -827,6 +829,28 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                     app = app,
                     policy = guardPolicy,
                     runtimeReady = runtime.ready,
+                )
+                SelAuditIntegrityCard(
+                    integrity = auditIntegrity,
+                    runtimeReady = runtime.ready,
+                    verifying = verifyingAudit,
+                    onVerify = {
+                        verifyingAudit = true
+                        scope.launch {
+                            try {
+                                val res = app.computerUse.verifyAudit()
+                                app.conversations.notify(when {
+                                    res == null -> "未获取到审计校验结果"
+                                    res.verified -> "审计链完整（${res.valid}/${res.total}）"
+                                    else -> "检测到 ${res.tampered} 处异常"
+                                })
+                            } catch (e: Exception) {
+                                app.conversations.notify("校验失败：${e.message}")
+                            } finally {
+                                verifyingAudit = false
+                            }
+                        }
+                    },
                 )
                 CrispCard(padding = PaddingValues(12.dp)) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
