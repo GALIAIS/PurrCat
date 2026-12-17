@@ -258,6 +258,88 @@ class ChatInteractionSuiteTest {
     }
 
     @Test
+    fun `groupIntoTurnBlocks keeps mid-turn plans visual widgets answered questions and superseded replies in chronological trace order`() {
+        val midPlan = TimelineItem.Plan("p-mid", "# 移植蓝图\n1. 模块划分", title = "移植蓝图", requestFeedback = false, status = ItemStatus.COMPLETED)
+        val visualWidget = TimelineItem.ToolCall(
+            "tc-vis",
+            "show_widget",
+            """{"title":"架构图","html":"<div>chart</div>"}""",
+            "ok",
+            ItemStatus.COMPLETED,
+        )
+        val answeredQuestion = TimelineItem.AgentMessage(
+            id = "q-ans",
+            text = "请选择方案",
+            questions = listOf(com.galiais.agent.engine.Question("q_0", "", "请选择方案", listOf("A", "B"), allowOther = true, secret = false)),
+            questionAnswers = mapOf("q_0" to listOf("A")),
+        )
+        val supersededFinal = TimelineItem.AgentMessage("a-old", "阶段性结论", streaming = false, phase = "final_answer")
+        val laterEdit = TimelineItem.FileEdit("fe-after", listOf(com.galiais.agent.engine.FileDiff("hub-extensions.mjs", "update", "+code")), ItemStatus.COMPLETED)
+        val laterThought = TimelineItem.Reasoning("r-after", "继续验证回归", streaming = true)
+
+        val runningItems = listOf(
+            TimelineItem.UserMessage("u1", "多子 agent 落地"),
+            TimelineItem.Reasoning("r1", "整理蓝图"),
+            midPlan,
+            visualWidget,
+            answeredQuestion,
+            supersededFinal,
+            laterEdit,
+            laterThought,
+        )
+        // 运行中：中途计划产物、可视化组件、已回答异步提问、被后续步骤接管的旧 final_answer 全部留在 traceItems 原始时间位，绝不挂在底部
+        val runningBlock = groupIntoTurnBlocks(runningItems, emptyMap(), running = true).single()
+        assertTrue(runningBlock.planItems.isEmpty())
+        assertTrue(runningBlock.visualToolCalls.isEmpty())
+        assertTrue(runningBlock.questionMessages.isEmpty())
+        assertNull(runningBlock.finalMessage)
+        assertEquals(
+            listOf("r1", "p-mid", "tc-vis", "q-ans", "a-old", "fe-after", "r-after"),
+            runningBlock.traceItems.map { it.id },
+        )
+
+        // 运行中即使刚生成完计划产物（尚无后续步骤），非等待审批的普通产物也留在 traceItems 防止后续步骤到来时底部跳动
+        val justWrittenPlan = groupIntoTurnBlocks(runningItems.take(3), emptyMap(), running = true).single()
+        assertTrue(justWrittenPlan.planItems.isEmpty())
+        assertEquals(listOf("r1", "p-mid"), justWrittenPlan.traceItems.map { it.id })
+
+        // 运行中若是明确 requestFeedback=true 且末尾无后续步骤的待审批计划，仍应浮出供用户点击审批
+        val pendingApprovalPlan = midPlan.copy(id = "p-wait", requestFeedback = true, status = ItemStatus.RUNNING)
+        val awaitingBlock = groupIntoTurnBlocks(listOf(TimelineItem.UserMessage("u1", "先出方案"), pendingApprovalPlan), emptyMap(), running = true).single()
+        assertEquals(listOf("p-wait"), awaitingBlock.planItems.map { it.id })
+
+        // 轮次结束后：因中途计划/可视化/已答提问后都有编辑与思考，仍严格保持在 traceItems 原始顺序位
+        val completedItems = runningItems.dropLast(1) + listOf(
+            laterThought.copy(streaming = false),
+            TimelineItem.AgentMessage("a-final", "全部落地完成", streaming = false, phase = "final_answer"),
+        )
+        val doneBlock = groupIntoTurnBlocks(completedItems, emptyMap(), running = false).single()
+        assertTrue(doneBlock.planItems.isEmpty())
+        assertTrue(doneBlock.visualToolCalls.isEmpty())
+        assertTrue(doneBlock.questionMessages.isEmpty())
+        assertEquals("a-final", doneBlock.finalMessage?.id)
+        assertEquals(
+            listOf("r1", "p-mid", "tc-vis", "q-ans", "a-old", "fe-after", "r-after"),
+            doneBlock.traceItems.map { it.id },
+        )
+
+        // 轮次结束后位于末尾的计划产物与可视化组件（其后仅有 finalMessage，无更多执行步骤）仍浮出到折叠轨迹外
+        val trailingDone = groupIntoTurnBlocks(
+            listOf(
+                TimelineItem.UserMessage("u2", "输出报告"),
+                TimelineItem.Reasoning("r2", "汇总"),
+                midPlan,
+                TimelineItem.AgentMessage("a2", "已输出报告"),
+            ),
+            emptyMap(),
+            running = false,
+        ).single()
+        assertEquals(listOf("p-mid"), trailingDone.planItems.map { it.id })
+        assertEquals(listOf("r2"), trailingDone.traceItems.map { it.id })
+        assertEquals("a2", trailingDone.finalMessage?.id)
+    }
+
+    @Test
     fun `all built-in agents advertise revert capability for edit-and-resend`() {
         assertTrue(AgentCatalog.capabilitiesOf(EngineKind.CODEX).revert)
         assertTrue(AgentCatalog.capabilitiesOf(EngineKind.CLAUDE).revert)

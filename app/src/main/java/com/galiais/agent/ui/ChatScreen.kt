@@ -5665,7 +5665,7 @@ private fun ChatTimelineViewport(
         turnBlocks.forEachIndexed { localIdx, block ->
             turnOffsets[block.id] = nextIndex
             val isLastTurn = localIdx == turnBlocks.lastIndex
-            val hasPendingPlan = block.planItems.any { it.requestFeedback || it.status == com.galiais.agent.engine.ItemStatus.RUNNING }
+            val hasPendingPlan = (block.planItems + block.traceItems.filterIsInstance<TimelineItem.Plan>()).any { it.requestFeedback || it.status == com.galiais.agent.engine.ItemStatus.RUNNING }
             val enablePlanActions = (isLastTurn && (inPlanMode || hasPendingPlan)) || hasPendingPlan
             turnBlockItems(
                 block = block,

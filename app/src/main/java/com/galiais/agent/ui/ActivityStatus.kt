@@ -113,11 +113,14 @@ private fun compactActivityText(text: String): String? = text.take(180)
     .replace("**", "").replace("`", "").trimStart('#', ' ', '\t')
     .replace(statusWhitespace, " ").trim().takeIf { it.isNotEmpty() }
 
+private val ACTIVITY_VISUAL_TOOL_NAMES = setOf("show_widget", "visualize", "render_artifact", "create_artifact")
+
 private fun TimelineItem.isActiveActivity(): Boolean = when (this) {
     is TimelineItem.CommandRun -> status == ItemStatus.RUNNING
     is TimelineItem.FileEdit -> status == ItemStatus.RUNNING
     is TimelineItem.ToolCall -> status == ItemStatus.RUNNING
     is TimelineItem.Delegation -> status == ItemStatus.RUNNING
+    is TimelineItem.Plan -> streaming
     is TimelineItem.Reasoning -> streaming
     is TimelineItem.AgentMessage -> streaming
     else -> false
@@ -138,6 +141,7 @@ internal fun traceActivityLabel(items: List<TimelineItem>, focusText: String?): 
         is TimelineItem.CommandRun -> commandActivityLabel(item)
         is TimelineItem.FileEdit -> withSubject("正在编辑文件", item.changes.firstOrNull()?.path?.substringAfterLast('/'))
         is TimelineItem.ToolCall -> {
+            if (item.name in ACTIVITY_VISUAL_TOOL_NAMES) return "正在生成可视化内容"
             val meta = describeToolCall(item.name, item.input, item.kind)
             meta.runningLabel?.let { return it }
             val verb = activityVerb(meta.kind) ?: "正在调用 ${item.name}"
@@ -159,6 +163,7 @@ internal fun traceActivityLabel(items: List<TimelineItem>, focusText: String?): 
         }
         is TimelineItem.Reasoning -> activityDetail(reasoningActivityLabel(item.summaryText))
             ?: items.asReversed().firstNotNullOfOrNull(::previousStep)?.let { "思考中 · $it" } ?: "正在思考"
+        is TimelineItem.Plan -> "正在制定计划"
         is TimelineItem.AgentMessage -> "正在回复"
         else -> waitingActivityLabel(items, focusText)
     }

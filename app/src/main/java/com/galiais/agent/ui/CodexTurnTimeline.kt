@@ -249,7 +249,10 @@ class TurnBlockIncrementalCache {
                 if (message.id.startsWith("steer-answer-") || message.id.startsWith("local-answer-")) {
                     message.text in replyTexts
                 } else {
-                    out.lastOrNull()?.questionMessages.orEmpty().any { it.replyText() == message.text }
+                    val prevBlock = out.lastOrNull()
+                    val prevQuestions = prevBlock?.questionMessages.orEmpty() +
+                        prevBlock?.traceItems.orEmpty().filterIsInstance<TimelineItem.AgentMessage>().filter { it.questions.isNotEmpty() }
+                    prevQuestions.any { it.replyText() == message.text }
                 }
             }
             val start = cursor
@@ -283,6 +286,20 @@ class TurnBlockIncrementalCache {
     }
 }
 
+private fun isChronologicalTraceWork(item: TimelineItem, excludedFinalId: String? = null): Boolean = when (item) {
+    is TimelineItem.CommandRun,
+    is TimelineItem.FileEdit,
+    is TimelineItem.ToolCall,
+    is TimelineItem.Delegation,
+    is TimelineItem.Reasoning,
+    is TimelineItem.Plan -> true
+    is TimelineItem.AgentMessage -> item.id != excludedFinalId && item.questions.isEmpty() && (item.text.isNotBlank() || item.streaming)
+    else -> false
+}
+
+private fun hasTraceWorkAfter(cleaned: List<TimelineItem>, idx: Int, excludedFinalId: String? = null): Boolean =
+    cleaned.drop(idx + 1).any { isChronologicalTraceWork(it, excludedFinalId) }
+
 private fun buildSingleTurnBlock(
     stableId: String,
     user: TimelineItem.UserMessage?,
@@ -299,15 +316,15 @@ private fun buildSingleTurnBlock(
     val finalCandidate: TimelineItem.AgentMessage? = run {
         val msgs = cleaned.filterIsInstance<TimelineItem.AgentMessage>().filter { it.questions.isEmpty() }
         val explicitFinal = msgs.lastOrNull { it.phase == "final_answer" && (it.text.isNotBlank() || it.streaming) }
-        if (explicitFinal != null) explicitFinal
-        else {
+        if (explicitFinal != null) {
+            val explicitIdx = cleaned.indexOfLast { it.id == explicitFinal.id }
+            if (!inProgress || !hasTraceWorkAfter(cleaned, explicitIdx, explicitFinal.id)) explicitFinal else null
+        } else {
             val lastMsg = msgs.lastOrNull { it.text.isNotBlank() || it.streaming }
             if (lastMsg == null) null
             else {
                 val lastMsgIdx = cleaned.indexOfLast { it.id == lastMsg.id }
-                val hasWorkAfter = cleaned.drop(lastMsgIdx + 1).any {
-                    it is TimelineItem.CommandRun || it is TimelineItem.FileEdit || it is TimelineItem.ToolCall || it is TimelineItem.Delegation
-                }
+                val hasWorkAfter = hasTraceWorkAfter(cleaned, lastMsgIdx, lastMsg.id)
                 if (!hasWorkAfter && lastMsg.phase != "commentary") lastMsg
                 else if (!inProgress) lastMsg
                 else null
@@ -320,19 +337,32 @@ private fun buildSingleTurnBlock(
     // 防止长任务期间底部堆积成片红框、顺序倒置或把最终成功的轮次误标为失败。
     val trailingNotices = cleaned.withIndex().mapNotNull { (idx, item) ->
         if (item !is TimelineItem.Notice || !item.error || isMidTurnTraceNotice(item)) return@mapNotNull null
-        val hasWorkAfter = cleaned.drop(idx + 1).any { next ->
-            next is TimelineItem.CommandRun ||
-                next is TimelineItem.FileEdit ||
-                next is TimelineItem.ToolCall ||
-                next is TimelineItem.Delegation ||
-                next is TimelineItem.Reasoning ||
-                (next is TimelineItem.AgentMessage && (next.text.isNotBlank() || next.streaming))
-        }
-        if (hasWorkAfter) null else item
+        if (hasTraceWorkAfter(cleaned, idx)) null else item
     }
-    val planItems = cleaned.filterIsInstance<TimelineItem.Plan>().filter { it.text.isNotBlank() || it.streaming }
-    val visualTools = cleaned.filter(::isVisualToolCallWithArtifact).filterIsInstance<TimelineItem.ToolCall>()
-    val questionMessages = cleaned.filterIsInstance<TimelineItem.AgentMessage>().filter { it.questions.isNotEmpty() }
+    // 计划产物 / 可视化组件 / 已回答的异步提问遵循与 InteractionReceipt 相同的严格时间序规则：
+    // 执行中（除非是正等待用户审阅的末尾计划或未回答提问）以及后续仍有思考/工具/编辑/计划步骤时，
+    // 一律留在 traceItems 原始创建位，绝不提至整个轨迹底部长期霸屏或倒置顺序。
+    val planItems = cleaned.withIndex().mapNotNull { (idx, item) ->
+        if (item !is TimelineItem.Plan || (item.text.isBlank() && !item.streaming)) return@mapNotNull null
+        if (hasTraceWorkAfter(cleaned, idx, finalCandidate?.id)) return@mapNotNull null
+        if (inProgress && !item.requestFeedback) return@mapNotNull null
+        item
+    }
+    val visualTools = if (inProgress) {
+        emptyList()
+    } else {
+        cleaned.withIndex().mapNotNull { (idx, item) ->
+            if (!isVisualToolCallWithArtifact(item)) return@mapNotNull null
+            if (hasTraceWorkAfter(cleaned, idx, finalCandidate?.id)) return@mapNotNull null
+            item as TimelineItem.ToolCall
+        }
+    }
+    val questionMessages = cleaned.withIndex().mapNotNull { (idx, item) ->
+        if (item !is TimelineItem.AgentMessage || item.questions.isEmpty()) return@mapNotNull null
+        val answered = !item.questionAnswers.isNullOrEmpty() || item.pendingQuestionReply != null
+        if (!answered) return@mapNotNull item
+        if (inProgress || hasTraceWorkAfter(cleaned, idx, finalCandidate?.id)) null else item
+    }
     val nonTraceIds = buildSet {
         questionMessages.forEach { add(it.id) }
         finalCandidate?.id?.let(::add)
@@ -502,6 +532,8 @@ fun LazyListScope.turnBlockItems(
                     onCancelDelegation = actions.onCancelDelegation,
                     onOpenArtifact = actions.onOpenArtifact,
                     onInspectSubagent = actions.onInspectSubagent,
+                    onApprovePlan = if (enablePlanActions && !block.inProgress) actions.onApprovePlan else null,
+                    onRevisePlan = if (enablePlanActions && !block.inProgress) actions.onRevisePlan else null,
                     turnRunning = block.inProgress,
                     awaitingApproval = awaitingApproval,
                 )
@@ -796,6 +828,8 @@ private fun TraceItemRow(
     onCancelDelegation: (String) -> Unit,
     onOpenArtifact: ((ChatArtifact) -> Unit)?,
     onInspectSubagent: ((SubagentInspectTarget?) -> Unit)?,
+    onApprovePlan: ((TimelineItem.Plan) -> Unit)? = null,
+    onRevisePlan: ((TimelineItem.Plan, String) -> Unit)? = null,
     turnRunning: Boolean,
     awaitingApproval: Boolean = false,
 ) {
@@ -812,8 +846,25 @@ private fun TraceItemRow(
             is TimelineItem.ToolCall -> if (item.name in VISUAL_TOOL_NAMES && !item.isFailedExecution()) {
                 TimelineItemView(item, onOpenConversation, onCancelDelegation, onOpenArtifact = onOpenArtifact, onInspectSubagent = onInspectSubagent)
             } else CompactToolRow(item, cwd, onOpenArtifact, onInspectSubagent)
-            is TimelineItem.AgentMessage -> if (item.text.isNotBlank()) {
+            is TimelineItem.AgentMessage -> if (item.questions.isNotEmpty()) {
+                AsyncQuestionCard(item)
+            } else if (item.text.isNotBlank()) {
                 Markdown(item.text, sourceItemId = item.id, streaming = item.streaming, onOpenArtifact = onOpenArtifact)
+            }
+            is TimelineItem.Plan -> {
+                val actionable = item.requestFeedback || item.status == ItemStatus.RUNNING
+                val approveCb = remember(actionable, item, onApprovePlan) {
+                    if (actionable && onApprovePlan != null) ({ onApprovePlan.invoke(item) }) else null
+                }
+                val reviseCb = remember(actionable, item, onRevisePlan) {
+                    if (actionable && onRevisePlan != null) ({ fb: String -> onRevisePlan.invoke(item, fb) }) else null
+                }
+                PlanArtifactCard(
+                    item = item,
+                    onOpenArtifact = onOpenArtifact,
+                    onApprovePlan = approveCb,
+                    onRevisePlan = reviseCb,
+                )
             }
             is TimelineItem.Reasoning -> ThinkingBlock(
                 if (turnRunning) item else item.copy(streaming = false),

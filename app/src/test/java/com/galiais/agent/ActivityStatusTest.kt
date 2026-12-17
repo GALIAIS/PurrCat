@@ -88,4 +88,11 @@ class ActivityStatusTest {
         assertEquals("执行记录 · 思考 · 12秒", formatTurnTraceStaticLabel(listOf(TimelineItem.Reasoning("r1", "ok")), 12_000L))
         assertEquals(ToolCallKind.SEARCH_CODE, classifyCommandRun(traceItems[1] as TimelineItem.CommandRun))
     }
+
+    @Test fun streamingPlanAndRunningVisualToolInTraceStillReportLiveActivity() {
+        val streamingPlan = TimelineItem.Plan("p1", "# Plan", streaming = true, status = ItemStatus.RUNNING)
+        assertEquals("正在制定计划", label(streamingPlan))
+        val visual = TimelineItem.ToolCall("v1", "show_widget", """{"title":"Chart","html":"<svg/>"}""", null, ItemStatus.RUNNING)
+        assertEquals("正在生成可视化内容", label(visual))
+    }
 }
