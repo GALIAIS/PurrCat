@@ -237,6 +237,7 @@ class RuntimeClient(val app: Application) {
     private var observer: AutoCloseable? = null
     @Volatile private var autoStartRequested = false
     @Volatile private var autoStartHandled = false
+    @Volatile private var forceRuntimeVerifyStart = false
 
     private val settingsState get() = (app as GaliaisApplication).settings.state.value
 
@@ -426,9 +427,10 @@ class RuntimeClient(val app: Application) {
      * 由前台界面调用：用户选定运行模式后，已完整安装时按设置自动启动；
      * 若后台仍有常驻虚拟机则直接重新挂接。尚未选择模式或尚未安装时绝不自动下载。
      */
-    fun requestAutoStart() {
+    fun requestAutoStart(forceForUpdateVerify: Boolean = false) {
         autoStartRequested = true
         autoStartHandled = false
+        if (forceForUpdateVerify) forceRuntimeVerifyStart = true
         maybeAutoStart()
     }
 
@@ -437,12 +439,14 @@ class RuntimeClient(val app: Application) {
         if (!autoStartRequested || autoStartHandled) return
         val chosenMode = settingsState.runtimeMode ?: return
         autoStartHandled = true
+        val forceVerify = forceRuntimeVerifyStart
+        forceRuntimeVerifyStart = false
         scope.launch {
             val linux = LinuxRuntime(app, chosenMode)
             val installed = linux.ready && linux.vmProvisioned
             val detachedVm = installed && linux.hasAnyMuxArtifacts()
             val autoStart = settingsState.autoStartRuntime
-            if (installed && (autoStart || detachedVm) && runtime.state in setOf("stopped", "standby")) {
+            if (installed && (autoStart || detachedVm || forceVerify) && runtime.state in setOf("stopped", "standby")) {
                 withContext(Dispatchers.Main) {
                     try { start(restartUpdatedRuntime = true) } catch (error: Exception) { Log.w("GALIAIS", "自动启动运行环境失败", error) }
                 }

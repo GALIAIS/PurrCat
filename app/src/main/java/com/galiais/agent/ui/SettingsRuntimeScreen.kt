@@ -119,6 +119,7 @@ fun RuntimeSettingsScreen(
     onOpenLinuxEnvs: (() -> Unit)? = null,
 ) {
     val runtime by app.runtime.snapshot.collectAsState()
+    val hostWatchdog by app.mobileUse.selfBuildHostStatusFlow.collectAsState()
     val settings by app.settings.state.collectAsState()
     val env by app.runtime.environment.collectAsState()
     val rootAvailable by app.runtime.rootAvailable.collectAsState()
@@ -138,6 +139,14 @@ fun RuntimeSettingsScreen(
     var diagnosticItems by remember { mutableStateOf<List<Triple<String, Boolean, String>>>(emptyList()) }
     var syncingAll by remember { mutableStateOf(false) }
     var showDownloadSheet by remember { mutableStateOf(false) }
+    var showEmergencyRollback by remember { mutableStateOf(false) }
+    if (showEmergencyRollback) {
+        EmergencySelfBuildRollbackDialog(
+            app = app,
+            backupVersionCode = hostWatchdog?.optLong("backupVersionCode", 0L) ?: 0L,
+            onDismiss = { showEmergencyRollback = false },
+        )
+    }
 
     val activeMode = settings.effectiveRuntimeMode
     val isProot = activeMode == RUNTIME_MODE_PROOT
@@ -145,6 +154,7 @@ fun RuntimeSettingsScreen(
     LaunchedEffect(activeMode) {
         app.runtime.refreshEnvironment(activeMode)
         app.runtime.probeRoot()
+        app.mobileUse.refreshSelfBuildHostStatus(silent = true)
     }
     LaunchedEffect(runtime.ready, settings.providers) {
         if (runtime.ready) {
@@ -164,7 +174,16 @@ fun RuntimeSettingsScreen(
             installed = env.isInstalledFor(activeMode),
             onRestart = { requestChange(RuntimeChange.RESTART) },
             onExitStandby = app.runtime::exitStandby,
+            onRollback = if (runtime.state == "error" && hostWatchdog?.optBoolean("hasBackup") == true) ({ showEmergencyRollback = true }) else null,
         )
+        if (runtime.ready && !app.runtime.hubAvailable && hostWatchdog?.optBoolean("hasBackup") == true) {
+            CrispCard(background = G.dangerTint, borderColor = G.danger.copy(alpha = 0.45f)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Agent 服务未就绪，可直接回滚上一稳定版本。", style = SolTheme.typography.bodySmall, color = G.danger, modifier = Modifier.weight(1f))
+                    CompactActionButton("回滚", onClick = { showEmergencyRollback = true })
+                }
+            }
+        }
         if (runtime.ready && (runtime.reattached || settings.keepRuntimeOnExit)) {
             CrispCard(background = G.successTint, borderColor = G.success.copy(alpha = 0.35f)) {
                 Text(

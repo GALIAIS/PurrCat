@@ -348,6 +348,132 @@ function testLaunchRetryAndJsonEscaping() {
   assert.match(parsed.logTail, /第二行测试/);
 }
 
+function testTwoStageRuntimeHealthVerification() {
+  const statusFn = section(wdSrc, "now_sec() {", "LAST_ERR=");
+  const verifyFns = section(wdSrc, "heartbeat_instance() {", "cleanup_staged_src()");
+
+  runShell(`
+    ${statusFn}
+    ${verifyFns}
+    WORK_DIR="$PWD/wd-rt"
+    STATUS_FILE="$WORK_DIR/status.json"
+    LOG_FILE="$WORK_DIR/watchdog.log"
+    HEARTBEAT_FILE="$WORK_DIR/hb.json"
+    user_id=10
+    PKG=mock
+    ACTIVITY=mock/.Main
+    TX_ID=tx-rt-1
+    TARGET_VERSION=15
+    TIMEOUT_SEC=5
+    RUNTIME_TIMEOUT_SEC=4
+    dmSubmitted=false
+    mkdir -p "$WORK_DIR"
+    regular_or_absent() { [ ! -L "$1" ] && { [ ! -e "$1" ] || [ -f "$1" ]; }; }
+    log_line() { printf '%s\\n' "$1" >> "$LOG_FILE"; }
+    pidof() { echo $$; }
+    expected_start=$(cut -d ' ' -f22 /proc/$$/stat)
+    write_hb() {
+      printf '{"txId":"%s","ok":1,"versionCode":15,"pid":%s,"processStartTime":%s,"runtimeState":"%s","runtimeError":"%s"}\\n' \
+        "$TX_ID" "$$" "$expected_start" "$1" "$2" > "$HEARTBEAT_FILE"
+    }
+
+    # Case 1: starting -> ready passes Stage 2 and records verifying_runtime
+    step=0
+    am() {
+      case "$*" in *"--ez galiaisVerifyRuntime true"*) ;; *) echo "missing verify flag" >&2; return 1 ;; esac
+      write_hb "starting" ""
+      echo "Starting: ok"
+    }
+    sleep() {
+      step=$((step + 1))
+      if [ "$step" -eq 2 ]; then write_hb "ready" ""; fi
+    }
+    launch_and_verify 1
+    test "$VERIFY_RUNTIME_CONFIRMED" -eq 1
+    grep -q '"phase":"verifying_runtime"' "$STATUS_FILE"
+
+    # Case 2: runtimeState=error fails immediately without burning timeout
+    sleep_calls=0
+    am() { write_hb "error" "agent-hub crashed"; echo "Starting: ok"; }
+    sleep() { sleep_calls=$((sleep_calls + 1)); }
+    if launch_and_verify 1; then echo "expected error failure" >&2; exit 1; fi
+    case "$VERIFY_FAIL_REASON" in *"运行环境启动失败"*"agent-hub crashed"*) ;; *) echo "bad reason: $VERIFY_FAIL_REASON" >&2; exit 1 ;; esac
+    test "$sleep_calls" -le 2
+
+    # Case 3: runtimeState=degraded (safe-mode fallback) fails immediately
+    am() { write_hb "degraded" "Root 安全模式已就绪"; echo "Starting: ok"; }
+    sleep() { :; }
+    if launch_and_verify 1; then echo "expected degraded failure" >&2; exit 1; fi
+    case "$VERIFY_FAIL_REASON" in *"安全模式"*) ;; *) echo "bad degraded reason: $VERIFY_FAIL_REASON" >&2; exit 1 ;; esac
+
+    # Case 4: stuck in starting times out and reports runtime timeout
+    am() { write_hb "starting" "connecting"; echo "Starting: ok"; }
+    if launch_and_verify 1; then echo "expected runtime timeout" >&2; exit 1; fi
+    case "$VERIFY_FAIL_REASON" in *"未检测到新版本运行环境就绪"*) ;; *) echo "bad timeout reason: $VERIFY_FAIL_REASON" >&2; exit 1 ;; esac
+
+    # Case 5: legacy APK omitting runtimeState passes cleanly (backwards compat)
+    am() {
+      printf '{"txId":"%s","ok":1,"versionCode":15,"pid":%s,"processStartTime":%s}\\n' "$TX_ID" "$$" "$expected_start" > "$HEARTBEAT_FILE"
+      echo "Starting: ok"
+    }
+    launch_and_verify 1
+    test "$VERIFY_RUNTIME_CONFIRMED" -eq 0
+
+    # Case 6: rollback Stage-1-only verification ignores runtimeState=error
+    am() { write_hb "error" "old env offline"; echo "Starting: ok"; }
+    launch_and_verify 0
+  `);
+}
+
+function testPreserveVerifiedBackupAndRecoverySnapshot() {
+  const copyFn = section(wdSrc, "copy_regular() {", "process_start() (");
+  const backupFns = section(wdSrc, "backup_current_apk() {", "pm_install_stream() {");
+  const cleanupFn = section(wdSrc, "cleanup_stale_artifacts() {", "check_free_space_for_update()");
+
+  runShell(`
+    ${copyFn}
+    ${backupFns}
+    ${cleanupFn}
+    WORK_DIR="$PWD/wd-preserve"
+    TX_DIR="$WORK_DIR/tx-1"
+    BACKUP_STAGE="$TX_DIR/backup"
+    GENERATION="$WORK_DIR/backup-good"
+    BACKUP_APK="$WORK_DIR/last-known-good.apk"
+    LOCK_DIR="$WORK_DIR/update.lock"
+    LOG_FILE="$WORK_DIR/watchdog.log"
+    script_dir="$PWD/mock-scripts"
+    user_id=10
+    PKG=com.galiais.agent
+    mkdir -p "$TX_DIR" "$PWD/app-good" "$script_dir" "$LOCK_DIR"
+    printf 'PK\\003\\004good-apk' > "$PWD/app-good/base.apk"
+    printf '#!/system/bin/sh\\necho ok\\n' > "$script_dir/self-update-watchdog.sh"
+    printf 'PKG=com.galiais.agent\\n' > "$script_dir/host-identity.sh"
+    regular_or_absent() { [ ! -L "$1" ] && { [ ! -e "$1" ] || [ -f "$1" ]; }; }
+    trusted_directory() { [ -d "$1" ] && [ ! -L "$1" ]; }
+    trusted_file_or_absent() { regular_or_absent "$1"; }
+    pm() { printf 'package:%s\\n' "$PWD/app-good/base.apk"; }
+    backup_current_apk
+    publish_backup
+    test -f "$WORK_DIR/recovery/self-update-watchdog.sh"
+    test -f "$WORK_DIR/recovery/host-identity.sh"
+    cleanup_stale_artifacts
+    test -f "$WORK_DIR/recovery/self-update-watchdog.sh"
+
+    # Unhealthy current build must preserve existing verified backup
+    CURRENT_HEALTHY=false
+    can_preserve_verified_backup
+
+    # Healthy current build replaces backup as usual
+    CURRENT_HEALTHY=true
+    if can_preserve_verified_backup; then exit 1; fi
+
+    # Corrupted existing backup cannot be preserved
+    CURRENT_HEALTHY=false
+    printf 'corrupted' > "$GENERATION/base.apk"
+    if can_preserve_verified_backup; then exit 1; fi
+  `);
+}
+
 try {
   testSyntaxAndStaticContracts();
   testBinderFdIsolationAtRuntime();
@@ -355,6 +481,8 @@ try {
   testBackupFallbackAndStalePublish();
   testCandidateVerificationDiskSpaceAndCleanup();
   testLaunchRetryAndJsonEscaping();
+  testTwoStageRuntimeHealthVerification();
+  testPreserveVerifiedBackupAndRecoverySnapshot();
   console.log("SELF_UPDATE_WATCHDOG_HARDENING_TESTS_PASSED");
 } finally {
   fs.rmSync(tmp, {recursive: true, force: true});

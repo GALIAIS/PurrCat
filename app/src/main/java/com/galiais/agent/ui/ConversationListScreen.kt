@@ -145,6 +145,9 @@ fun ConversationListScreen(
     onOpenDesktops: (() -> Unit)? = null,
 ) {
     val runtime by app.runtime.snapshot.collectAsState()
+    val hostWatchdog by app.mobileUse.selfBuildHostStatusFlow.collectAsState()
+    var showEmergencyRollback by remember { mutableStateOf(false) }
+    if (showEmergencyRollback) EmergencySelfBuildRollbackDialog(app, hostWatchdog?.optLong("backupVersionCode", 0L) ?: 0L) { showEmergencyRollback = false }
     val requestRuntimeChange = rememberRuntimeChange(app)
     val environment by app.runtime.environment.collectAsState()
     val summaries by app.conversations.summaries.collectAsState()
@@ -553,6 +556,10 @@ fun ConversationListScreen(
             val runtimeCardState = remember(runtime, settings.effectiveRuntimeMode) {
                 if (runtime.idle && runtime.mode != settings.effectiveRuntimeMode) runtime.copy(mode = settings.effectiveRuntimeMode) else runtime
             }
+            val runtimeInstalled = environment.isInstalledFor(settings.effectiveRuntimeMode)
+            val deferRuntimeCard = !runtime.ready && com.galiais.agent.shouldDeferTransientRuntimeCard(runtime.state, runtime.reattached, runtime.firstTimeSetup, runtimeInstalled)
+            var deferredCardReady by remember(runtime.ready, deferRuntimeCard) { mutableStateOf(false) }
+            LaunchedEffect(runtime.ready, deferRuntimeCard) { if (deferRuntimeCard) { delay(450L); deferredCardReady = true } }
             val listState = rememberLazyListState()
             LazyColumn(
                 state = listState,
@@ -583,17 +590,17 @@ fun ConversationListScreen(
                         onRefresh = { homeBannerRefreshSeq += 1 },
                     )
                 }
-                if (!runtime.ready) {
+                if (!runtime.ready && (!deferRuntimeCard || deferredCardReady)) {
                     item(key = "runtime-card", contentType = "runtime_card") {
                         RuntimeCard(
                             runtime = runtimeCardState,
                             onStart = app.runtime::start,
                             onStop = { requestRuntimeChange(RuntimeChange.STOP) },
-                            installed = environment.isInstalledFor(settings.effectiveRuntimeMode),
+                            installed = runtimeInstalled,
+                            onRollback = if (runtime.state == "error" && hostWatchdog?.optBoolean("hasBackup") == true) ({ showEmergencyRollback = true }) else null,
                         )
                     }
                 }
-
                 if (desktops.isNotEmpty()) {
                     item(key = "desktop-sessions") {
                         DesktopSessionTargets(desktops, onSelect = { desktop = it })
@@ -1121,6 +1128,7 @@ fun RuntimeCard(
     installed: Boolean = false,
     onRestart: (() -> Unit)? = null,
     onExitStandby: (() -> Unit)? = null,
+    onRollback: (() -> Unit)? = null,
 ) {
     val isProot = runtime.mode == RUNTIME_MODE_PROOT
     CrispCard {
@@ -1242,14 +1250,13 @@ fun RuntimeCard(
                     modifier = Modifier.weight(0.75f),
                 )
             }
+        } else if (runtime.state == "error" && onRollback != null) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                PrimaryPillButton(text = "重新启动", solid = true, onClick = onStart, enabled = runtime.bound, modifier = Modifier.weight(1f))
+                SecondaryPillButton(text = "回滚上一版", danger = true, onClick = onRollback, modifier = Modifier.weight(1f))
+            }
         } else {
-            PrimaryPillButton(
-                text = if (runtime.state == "error") "重新启动" else if (!installed) "安装运行环境" else "启动运行环境",
-                solid = true,
-                onClick = onStart,
-                enabled = runtime.bound,
-                modifier = Modifier.fillMaxWidth(),
-            )
+            PrimaryPillButton(text = if (runtime.state == "error") "重新启动" else if (!installed) "安装运行环境" else "启动运行环境", solid = true, onClick = onStart, enabled = runtime.bound, modifier = Modifier.fillMaxWidth())
         }
     }
 }

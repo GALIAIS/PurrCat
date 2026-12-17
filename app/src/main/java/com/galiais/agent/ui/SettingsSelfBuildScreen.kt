@@ -52,6 +52,10 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
     var customGradleArgs by remember(saved.customGradleArgs) { mutableStateOf(saved.customGradleArgs) }
 
     var statusJson by remember { mutableStateOf<JSONObject?>(null) }
+    val hostStatusJson by app.mobileUse.selfBuildHostStatusFlow.collectAsState()
+    val hostStatusError by app.mobileUse.selfBuildHostStatusErrorFlow.collectAsState()
+    val hostStatusLoading by app.mobileUse.selfBuildHostStatusLoadingFlow.collectAsState()
+    val rootAvailable by app.runtime.rootAvailable.collectAsState()
     var busyLabel by remember { mutableStateOf<String?>(null) }
     var panelOnly by remember { mutableStateOf(false) }
     var lastDigest by remember { mutableStateOf("") }
@@ -113,6 +117,10 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                 if (!silent) busyLabel = null
             }
         }
+    }
+
+    LaunchedEffect(settings.effectiveRuntimeMode, rootAvailable) {
+        app.mobileUse.refreshSelfBuildHostStatus(silent = true)
     }
 
     LaunchedEffect(runtime.ready, app.runtime.hubAvailable, saved.repoDir, saved.androidHome, saved.javaHome,
@@ -234,6 +242,16 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                         checked = saved.watchdogEnabled,
                         onCheckedChange = { persistAndSync(saved.copy(watchdogEnabled = it)) },
                     )
+                    AnimatedExpandable(expanded = saved.watchdogEnabled) {
+                        Column(Modifier.fillMaxWidth().padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            SettingsToggleRow(
+                                title = "同时验证运行环境启动",
+                                subtitle = "安装后等待本地环境与引擎就绪，失败自动回滚",
+                                checked = saved.watchdogVerifyRuntime,
+                                onCheckedChange = { persistAndSync(saved.copy(watchdogVerifyRuntime = it)) },
+                            )
+                        }
+                    }
                 }
             }
 
@@ -405,7 +423,227 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
         if (hasTextChanges) {
             Text("检查使用已保存的配置。请先保存修改再执行构建。", style = SolTheme.typography.bodySmall, color = G.warning)
         }
-        // 5. 本机工具链体检与手动运维
+        // 5a. 启动保护与应急回滚（直连宿主 Root 看门狗，完全不依赖 Linux 运行环境与 Agent Hub）
+        val hostSt = hostStatusJson ?: statusJson
+        val canUseRootWatchdog = settings.effectiveRuntimeMode != com.galiais.agent.engine.RUNTIME_MODE_PROOT || rootAvailable == true
+        val hasBackup = hostSt?.optBoolean("hasBackup", false) == true
+        val backupVer = hostSt?.optLong("backupVersionCode", 0L) ?: 0L
+        val runtimeBroken = runtime.state == "error" || (runtime.ready && !app.runtime.hubAvailable)
+        SectionLabel("启动保护与应急回滚")
+        CrispCard(
+            background = if (runtimeBroken && hasBackup) G.dangerTint.copy(alpha = 0.45f) else G.surface,
+            borderColor = if (runtimeBroken && hasBackup) G.danger.copy(alpha = 0.45f) else G.border,
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (!canUseRootWatchdog) {
+                    Text(
+                        "当前为免 Root 模式，无法在应用内静默降级回滚；异常时请通过 ADB 执行 adb install -r -d 恢复旧版。",
+                        style = SolTheme.typography.bodySmall,
+                        color = G.inkMuted,
+                    )
+                } else {
+                    if (runtimeBroken && hasBackup) {
+                        Text(
+                            "检测到本地运行环境异常，可直接回滚至上一稳定版本，无需先启动环境。",
+                            style = SolTheme.typography.bodySmall,
+                            color = G.danger,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                    if (!hostStatusError.isNullOrBlank()) {
+                        Text(
+                            "读取更新服务状态失败 · $hostStatusError",
+                            style = SolTheme.typography.labelSmall,
+                            color = G.warning,
+                        )
+                    }
+                    if (hostSt != null) {
+                        val wdObj = hostSt.optJSONObject("watchdogStatus")
+                        val wdDetail = wdObj?.cleanStr("detail").orEmpty()
+                        val wdPhase = wdObj?.cleanStr("phase").orEmpty()
+                        val wdTs = wdObj?.optLong("ts", 0L) ?: 0L
+                        val wdTx = wdObj?.cleanStr("txId").orEmpty()
+                        val wdTargetVer = wdObj?.optLong("targetVersionCode", 0L) ?: 0L
+                        val wdDmSubmitted = wdObj?.optBoolean("dmSubmitted", false) == true
+                        val wdActive = hostSt.optBoolean("watchdogActive", false)
+                        val wdActivePid = hostSt.optInt("watchdogActivePid", 0)
+                        val backupSizeBytes = hostSt.optLong("backupSizeBytes", 0L)
+                        val diskFreeMb = hostSt.optLong("diskFreeMb", 0L)
+                        val hbObj = hostSt.optJSONObject("heartbeat")
+                        val hbVerName = hbObj?.cleanStr("versionName").orEmpty()
+                        val hbVerCode = hbObj?.optLong("versionCode", 0L) ?: 0L
+                        val hbPid = hbObj?.optInt("pid", 0) ?: 0
+                        val hbRtState = hbObj?.cleanStr("runtimeState").orEmpty()
+                        val wdLogTail = hostSt.optString("watchdogLogTail", "").trim()
+                        Surface(Modifier.fillMaxWidth(), shape = D.shape(10.dp), color = G.surfaceSubtle) {
+                            Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    TagPill(
+                                        text = if (wdActive) "更新服务运行中 · PID $wdActivePid" else "更新服务就绪",
+                                        fg = if (wdActive) G.accent else G.success,
+                                        bg = if (wdActive) G.accentContainer else G.successTint,
+                                    )
+                                    if (wdPhase.isNotBlank()) {
+                                        val phaseColor = when {
+                                            wdObj?.optBoolean("rolledBack") == true -> G.warning
+                                            wdObj?.optBoolean("ok") == true -> G.success
+                                            wdPhase.contains("fail", ignoreCase = true) || wdPhase == "error" || wdPhase == "insufficient_space" -> G.danger
+                                            else -> G.inkMuted
+                                        }
+                                        val phaseBg = when {
+                                            wdObj?.optBoolean("rolledBack") == true -> G.warningTint
+                                            wdObj?.optBoolean("ok") == true -> G.successTint
+                                            wdPhase.contains("fail", ignoreCase = true) || wdPhase == "error" || wdPhase == "insufficient_space" -> G.dangerTint
+                                            else -> G.surface
+                                        }
+                                        TagPill(text = watchdogPhaseLabel(wdPhase), fg = phaseColor, bg = phaseBg)
+                                    }
+                                    TagPill(
+                                        text = if (hasBackup) {
+                                            buildString {
+                                                append("回滚点")
+                                                if (backupVer > 0L) append(" v$backupVer")
+                                                if (backupSizeBytes > 0L) append(" · %.0fMB".format(backupSizeBytes / (1024.0 * 1024.0)))
+                                            }
+                                        } else "无回滚点",
+                                        fg = if (hasBackup) G.success else G.inkMuted,
+                                        bg = if (hasBackup) G.successTint else G.surface,
+                                    )
+                                    if (wdDmSubmitted) {
+                                        TagPill(text = "含 .dm 优化", fg = G.accent, bg = G.accentContainer)
+                                    }
+                                    if (diskFreeMb > 0L) {
+                                        val lowSpace = diskFreeMb < 2048L
+                                        val spaceLabel = if (diskFreeMb >= 1024L) "可用 %.1f GB".format(diskFreeMb / 1024.0) else "可用 ${diskFreeMb} MB"
+                                        TagPill(
+                                            text = spaceLabel,
+                                            fg = if (lowSpace) G.warning else G.inkMuted,
+                                            bg = if (lowSpace) G.warningTint else G.surface,
+                                        )
+                                    }
+                                }
+                                if (wdDetail.isNotBlank()) {
+                                    val metaParts = buildList {
+                                        if (wdTs > 0L) add(UiTimeFormat.formatMonthDayTimeSec(wdTs))
+                                        if (wdTargetVer > 0L) add("v$wdTargetVer")
+                                        if (wdTx.isNotBlank()) add(wdTx.take(8))
+                                    }
+                                    if (metaParts.isNotEmpty()) {
+                                        Text(metaParts.joinToString(" · "), style = SolTheme.typography.labelSmall, fontFamily = Mono, color = G.inkSubtle)
+                                    }
+                                    Text(
+                                        wdDetail,
+                                        style = SolTheme.typography.labelSmall,
+                                        color = when {
+                                            wdObj?.optBoolean("rolledBack") == true -> G.warning
+                                            wdObj?.optBoolean("ok") == true -> G.success
+                                            wdPhase.contains("fail", ignoreCase = true) || wdPhase == "error" || wdPhase == "insufficient_space" -> G.danger
+                                            else -> G.inkMuted
+                                        },
+                                    )
+                                }
+                                if (hbVerCode > 0L || hbPid > 0) {
+                                    Text(
+                                        buildString {
+                                            append("当前心跳")
+                                            if (hbVerName.isNotBlank()) append(" · $hbVerName")
+                                            if (hbVerCode > 0L) append(" · 版本号 $hbVerCode")
+                                            if (hbPid > 0) append(" · PID $hbPid")
+                                            if (hbRtState.isNotBlank()) append(" · 环境 $hbRtState")
+                                        },
+                                        style = SolTheme.typography.labelSmall,
+                                        fontFamily = Mono,
+                                        color = G.inkSubtle,
+                                    )
+                                }
+                                if (wdLogTail.isNotBlank()) {
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text("更新服务日志", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+                                        TagPill(
+                                            text = if (showWatchdogLog) "收起日志" else "展开日志",
+                                            fg = G.accent,
+                                            bg = G.accentContainer,
+                                            onClick = { showWatchdogLog = !showWatchdogLog },
+                                        )
+                                    }
+                                    AnimatedExpandable(expanded = showWatchdogLog) {
+                                        Surface(
+                                            Modifier.fillMaxWidth().padding(top = 4.dp),
+                                            shape = D.shape(8.dp),
+                                            color = G.codeBg,
+                                        ) {
+                                            Text(
+                                                wdLogTail,
+                                                style = SolTheme.typography.labelSmall,
+                                                fontFamily = Mono,
+                                                color = G.codeInk,
+                                                modifier = Modifier.padding(8.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if (hostStatusLoading) {
+                        Text("正在读取宿主更新服务与回滚点状态…", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (hasBackup) {
+                            SecondaryPillButton(
+                                text = "回滚上一稳定版",
+                                enabled = busyLabel == null && !hostStatusLoading,
+                                danger = true,
+                                onClick = { confirmDialog = "rollback" },
+                                modifier = Modifier.weight(1.1f),
+                            )
+                        }
+                        SecondaryPillButton(
+                            text = "清理更新缓存",
+                            enabled = busyLabel == null && !hostStatusLoading,
+                            onClick = {
+                                scope.launch {
+                                    busyLabel = "正在清理更新记录和无关联的备份…"
+                                    try {
+                                        val res = app.mobileUse.cleanupSelfBuildWatchdog()
+                                        val freeMb = res.optLong("diskFreeMb", 0L)
+                                        app.conversations.notify(
+                                            if (freeMb > 0L) "已清理更新缓存 · 剩余 %.1f GB".format(freeMb / 1024.0)
+                                            else "更新缓存已清理",
+                                        )
+                                    } catch (cancel: CancellationException) {
+                                        throw cancel
+                                    } catch (e: Exception) {
+                                        app.conversations.notify("清理更新缓存失败 · ${e.message}")
+                                    } finally {
+                                        busyLabel = null
+                                    }
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        SecondaryPillButton(
+                            text = "刷新状态",
+                            enabled = busyLabel == null && !hostStatusLoading,
+                            onClick = {
+                                scope.launch {
+                                    val res = app.mobileUse.refreshSelfBuildHostStatus(silent = false)
+                                    if (res == null) app.conversations.notify("刷新更新服务状态失败")
+                                }
+                            },
+                            modifier = Modifier.weight(0.85f),
+                        )
+                    }
+                }
+            }
+        }
+        // 5b. 本机工具链体检与编译执行
         SectionLabel("工具链检查与手动操作", Modifier.settingsAnchor(SettingsTarget.BUILD_ACTIONS))
         CrispCard {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -451,146 +689,6 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                                     Column(Modifier.weight(1f)) {
                                         Text(label, style = SolTheme.typography.labelSmall, color = G.ink, fontWeight = FontWeight.Medium)
                                         Text(detail, style = SolTheme.typography.labelSmall, color = G.inkMuted)
-                                    }
-                                }
-                            }
-                            val wdObj = st.optJSONObject("watchdogStatus")
-                            val wdDetail = wdObj?.cleanStr("detail").orEmpty()
-                            val wdPhase = wdObj?.cleanStr("phase").orEmpty()
-                            val wdTs = wdObj?.optLong("ts", 0L) ?: 0L
-                            val wdTx = wdObj?.cleanStr("txId").orEmpty()
-                            val wdTargetVer = wdObj?.optLong("targetVersionCode", 0L) ?: 0L
-                            val wdDmSubmitted = wdObj?.optBoolean("dmSubmitted", false) == true
-                            val wdActive = st.optBoolean("watchdogActive", false)
-                            val wdActivePid = st.optInt("watchdogActivePid", 0)
-                            val hasBackup = st.optBoolean("hasBackup", false)
-                            val backupVer = st.optLong("backupVersionCode", 0L)
-                            val backupSizeBytes = st.optLong("backupSizeBytes", 0L)
-                            val diskFreeMb = st.optLong("diskFreeMb", 0L)
-                            val hbObj = st.optJSONObject("heartbeat")
-                            val hbVerName = hbObj?.cleanStr("versionName").orEmpty()
-                            val hbVerCode = hbObj?.optLong("versionCode", 0L) ?: 0L
-                            val hbPid = hbObj?.optInt("pid", 0) ?: 0
-                            val wdLogTail = st.optString("watchdogLogTail", "").trim()
-                            Hairline()
-                            Text("启动检查与回滚状态", style = SolTheme.typography.labelSmall, color = G.ink, fontWeight = FontWeight.Medium)
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                TagPill(
-                                    text = if (wdActive) "更新服务运行中 · PID $wdActivePid" else "更新服务就绪",
-                                    fg = if (wdActive) G.accent else G.success,
-                                    bg = if (wdActive) G.accentContainer else G.successTint,
-                                )
-                                if (wdPhase.isNotBlank()) {
-                                    val phaseColor = when {
-                                        wdObj?.optBoolean("rolledBack") == true -> G.warning
-                                        wdObj?.optBoolean("ok") == true -> G.success
-                                        wdPhase.contains("fail", ignoreCase = true) || wdPhase == "error" || wdPhase == "insufficient_space" -> G.danger
-                                        else -> G.inkMuted
-                                    }
-                                    val phaseBg = when {
-                                        wdObj?.optBoolean("rolledBack") == true -> G.warningTint
-                                        wdObj?.optBoolean("ok") == true -> G.successTint
-                                        wdPhase.contains("fail", ignoreCase = true) || wdPhase == "error" || wdPhase == "insufficient_space" -> G.dangerTint
-                                        else -> G.surface
-                                    }
-                                    TagPill(text = watchdogPhaseLabel(wdPhase), fg = phaseColor, bg = phaseBg)
-                                }
-                                TagPill(
-                                    text = if (hasBackup) {
-                                        buildString {
-                                            append("回滚点")
-                                            if (backupVer > 0L) append(" v$backupVer")
-                                            if (backupSizeBytes > 0L) append(" · %.0fMB".format(backupSizeBytes / (1024.0 * 1024.0)))
-                                        }
-                                    } else "无回滚点",
-                                    fg = if (hasBackup) G.success else G.inkMuted,
-                                    bg = if (hasBackup) G.successTint else G.surface,
-                                )
-                                if (wdDmSubmitted) {
-                                    TagPill(text = "含 .dm 优化", fg = G.accent, bg = G.accentContainer)
-                                }
-                                if (diskFreeMb > 0L) {
-                                    val lowSpace = diskFreeMb < 2048L
-                                    val spaceLabel = if (diskFreeMb >= 1024L) {
-                                        "可用 %.1f GB".format(diskFreeMb / 1024.0)
-                                    } else {
-                                        "可用 ${diskFreeMb} MB"
-                                    }
-                                    TagPill(
-                                        text = spaceLabel,
-                                        fg = if (lowSpace) G.warning else G.inkMuted,
-                                        bg = if (lowSpace) G.warningTint else G.surface,
-                                    )
-                                }
-                            }
-                            if (wdDetail.isNotBlank()) {
-                                val metaParts = buildList {
-                                    if (wdTs > 0L) add(UiTimeFormat.formatMonthDayTimeSec(wdTs))
-                                    if (wdTargetVer > 0L) add("v$wdTargetVer")
-                                    if (wdTx.isNotBlank()) add(wdTx.take(8))
-                                }
-                                if (metaParts.isNotEmpty()) {
-                                    Text(
-                                        metaParts.joinToString(" · "),
-                                        style = SolTheme.typography.labelSmall,
-                                        fontFamily = Mono,
-                                        color = G.inkSubtle,
-                                    )
-                                }
-                                Text(
-                                    wdDetail,
-                                    style = SolTheme.typography.labelSmall,
-                                    color = when {
-                                        wdObj?.optBoolean("rolledBack") == true -> G.warning
-                                        wdObj?.optBoolean("ok") == true -> G.success
-                                        wdPhase.contains("fail", ignoreCase = true) || wdPhase == "error" || wdPhase == "insufficient_space" -> G.danger
-                                        else -> G.inkMuted
-                                    },
-                                )
-                            }
-                            if (hbVerCode > 0L || hbPid > 0) {
-                                Text(
-                                    buildString {
-                                        append("当前心跳")
-                                        if (hbVerName.isNotBlank()) append(" · $hbVerName")
-                                        if (hbVerCode > 0L) append(" · 版本号 $hbVerCode")
-                                        if (hbPid > 0) append(" · PID $hbPid")
-                                    },
-                                    style = SolTheme.typography.labelSmall,
-                                    fontFamily = Mono,
-                                    color = G.inkSubtle,
-                                )
-                            }
-                            if (wdLogTail.isNotBlank()) {
-                                Row(
-                                    Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Text("更新服务日志", style = SolTheme.typography.labelSmall, color = G.inkMuted)
-                                    TagPill(
-                                        text = if (showWatchdogLog) "收起日志" else "展开日志",
-                                        fg = G.accent,
-                                        bg = G.accentContainer,
-                                        onClick = { showWatchdogLog = !showWatchdogLog },
-                                    )
-                                }
-                                AnimatedExpandable(expanded = showWatchdogLog) {
-                                    Surface(
-                                        Modifier.fillMaxWidth().padding(top = 4.dp),
-                                        shape = D.shape(8.dp),
-                                        color = G.codeBg,
-                                    ) {
-                                        Text(
-                                            wdLogTail,
-                                            style = SolTheme.typography.labelSmall,
-                                            fontFamily = Mono,
-                                            color = G.codeInk,
-                                            modifier = Modifier.padding(8.dp),
-                                        )
                                     }
                                 }
                             }
@@ -719,53 +817,13 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                             modifier = Modifier.weight(0.85f),
                         )
                     }
-                    if (!lastApkPath.isNullOrBlank() || statusJson?.optBoolean("hasBackup") == true || settings.effectiveRuntimeMode != com.galiais.agent.engine.RUNTIME_MODE_PROOT) {
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            if (!lastApkPath.isNullOrBlank()) {
-                                SecondaryPillButton(
-                                    text = "安装刚编译 APK",
-                                    enabled = canOperate,
-                                    onClick = { confirmDialog = "apply" },
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-                            if (statusJson?.optBoolean("hasBackup") == true) {
-                                SecondaryPillButton(
-                                    text = "回滚上一稳定版",
-                                    enabled = canOperate,
-                                    danger = true,
-                                    onClick = { confirmDialog = "rollback" },
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-                            if (settings.effectiveRuntimeMode != com.galiais.agent.engine.RUNTIME_MODE_PROOT) {
-                                SecondaryPillButton(
-                                    text = "清理更新缓存",
-                                    enabled = canOperate,
-                                    onClick = {
-                                        scope.launch {
-                                            busyLabel = "正在清理更新记录和无关联的备份…"
-                                            try {
-                                                val res = app.runtime.hubRequest("selfBuild/cleanup", jsonOf(), timeoutMs = 20_000)
-                                                val freeMb = res.optLong("diskFreeMb", 0L)
-                                                app.conversations.notify(
-                                                    if (freeMb > 0L) "已清理更新缓存 · 剩余 %.1f GB".format(freeMb / 1024.0)
-                                                    else "更新缓存已清理",
-                                                )
-                                                refreshStatus(silent = true)
-                                            } catch (cancel: CancellationException) {
-                                                throw cancel
-                                            } catch (e: Exception) {
-                                                app.conversations.notify("清理更新缓存失败 · ${e.message}")
-                                            } finally {
-                                                busyLabel = null
-                                            }
-                                        }
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-                        }
+                    if (!lastApkPath.isNullOrBlank()) {
+                        SecondaryPillButton(
+                            text = "安装刚编译 APK",
+                            enabled = canOperate,
+                            onClick = { confirmDialog = "apply" },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
                     }
                 }
                 if (!saved.enabled) {
@@ -828,27 +886,11 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
     }
 
     if (confirmDialog == "rollback") {
-        GaliaisConfirmDialog(
-            title = "确认回滚到上一稳定版本？",
-            message = "将使用 last-known-good.apk 覆盖安装当前版本并重启 $APP_NAME。",
-            confirmText = "确认回滚",
-            danger = true,
-            onConfirm = {
-                confirmDialog = null
-                scope.launch {
-                    busyLabel = "正在触发回滚安装…"
-                    try {
-                        app.runtime.hubRequest("selfBuild/rollback", jsonOf("confirmRollback" to true), timeoutMs = 30_000)
-                        app.conversations.notify("已触发回滚，应用即将自动重启…")
-                    } catch (cancel: CancellationException) {
-                        throw cancel
-                    } catch (e: Exception) {
-                        app.conversations.notify("回滚失败：${e.message}")
-                    } finally {
-                        busyLabel = null
-                    }
-                }
-            },
+        val bakVer = (hostStatusJson ?: statusJson)?.optLong("backupVersionCode", 0L) ?: 0L
+        EmergencySelfBuildRollbackDialog(
+            app = app,
+            backupVersionCode = bakVer,
+            onBusyChange = { busyLabel = it },
             onDismiss = { confirmDialog = null },
         )
     }
@@ -866,4 +908,39 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
             onDismiss = { confirmDialog = null },
         )
     }
+}
+
+/** 宿主直连应急回滚确认弹窗：直接通过 Root 看门狗恢复上一稳定版 APK，不依赖 Linux 运行环境或 Agent Hub。 */
+@Composable
+internal fun EmergencySelfBuildRollbackDialog(
+    app: GaliaisApplication,
+    backupVersionCode: Long,
+    onBusyChange: (String?) -> Unit = {},
+    onDismiss: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val verText = if (backupVersionCode > 0L) " v$backupVersionCode" else ""
+    GaliaisConfirmDialog(
+        title = "确认回滚到上一稳定版本？",
+        message = "将直接通过本机更新服务恢复备份版本$verText 并重启 $APP_NAME，无需启动运行环境。",
+        confirmText = "确认回滚",
+        danger = true,
+        onConfirm = {
+            onDismiss()
+            scope.launch {
+                onBusyChange("正在触发回滚安装…")
+                try {
+                    app.mobileUse.rollbackSelfBuildApk(requireConfirmation = false, emergencyFromHostUi = true)
+                    app.conversations.notify("已触发回滚，应用即将自动重启…")
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (e: Exception) {
+                    app.conversations.notify("回滚失败：${e.message}")
+                } finally {
+                    onBusyChange(null)
+                }
+            }
+        },
+        onDismiss = onDismiss,
+    )
 }

@@ -396,6 +396,7 @@ data class SelfBuildConfig(
     val installConfirmMode: String = SELF_BUILD_CONFIRM_DIALOG,
     val runUnitTests: Boolean = true,
     val watchdogEnabled: Boolean = true,
+    val watchdogVerifyRuntime: Boolean = true,
     val watchdogTimeoutSec: Int = 20,
     val repoDir: String = DEFAULT_SELF_BUILD_REPO,
     val androidHome: String = "/home/agent/android-sdk",
@@ -452,6 +453,7 @@ data class SelfBuildConfig(
         .put("installConfirmMode", installConfirmMode)
         .put("runUnitTests", runUnitTests)
         .put("watchdogEnabled", watchdogEnabled)
+        .put("watchdogVerifyRuntime", watchdogVerifyRuntime)
         .put("watchdogTimeoutSec", watchdogTimeoutSec)
         .put("repoDir", repoDir)
         .put("androidHome", androidHome)
@@ -477,6 +479,7 @@ data class SelfBuildConfig(
                         .takeIf { it in SELF_BUILD_CONFIRM_MODES } ?: SELF_BUILD_CONFIRM_DIALOG,
                     runUnitTests = obj.optBoolean("runUnitTests", true),
                     watchdogEnabled = obj.optBoolean("watchdogEnabled", true),
+                    watchdogVerifyRuntime = obj.optBoolean("watchdogVerifyRuntime", true),
                     watchdogTimeoutSec = obj.optInt("watchdogTimeoutSec", 20).coerceIn(10, 120),
                     repoDir = obj.optString("repoDir").ifBlank { DEFAULT_SELF_BUILD_REPO },
                     androidHome = obj.optString("androidHome", "/home/agent/android-sdk").ifBlank { "/home/agent/android-sdk" },

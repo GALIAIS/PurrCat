@@ -27,6 +27,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import com.galiais.agent.engine.fs.RootFsDaemon
 import com.galiais.agent.engine.fs.RootFsDaemon.CommandHandle
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.NonCancellable
@@ -522,22 +523,22 @@ class MobileUseEngine(
     @Volatile private var watchdogMonitorJob: Job? = null
     private val startupWatchdogChecked = AtomicBoolean(false)
     private val selfBuildCoordinator = SelfBuildInstallCoordinator(
-        scope = selfBuildScope,
-        agentBusyFlow = agentBusyFlow,
-        settleDelayMs = 2_000L,
-        executeInstall = { pending ->
-            executeVerifiedStagedApk(
-                staged = File(pending.stagedApkPath),
-                guestApkPath = pending.guestApkPath,
-                requireConfirmation = pending.requireConfirmation,
-                details = pending.details,
-                expectedDigest = pending.candidateSha256,
-            )
-        },
-        onCleanupStaged = { stagedLeases.discard(File(it)) },
-        onNotify = onNotify,
+        scope = selfBuildScope, agentBusyFlow = agentBusyFlow, settleDelayMs = 2_000L,
+        executeInstall = { p -> executeVerifiedStagedApk(File(p.stagedApkPath), p.guestApkPath, p.requireConfirmation, p.details, expectedDigest = p.candidateSha256) },
+        onCleanupStaged = { stagedLeases.discard(File(it)) }, onNotify = onNotify,
+    )
+    private val selfBuildRecovery = SelfBuildRecoveryHost(
+        app = app, runtime = runtime, scope = selfBuildScope,
+        canProbeRootWatchdog = { runtimeMode != RUNTIME_MODE_PROOT || runtime.rootAvailable.value == true },
+        fetchHostStatus = { selfBuildHostStatus() },
     )
     val pendingSelfBuildInstall: StateFlow<PendingSelfBuildInstall?> = selfBuildCoordinator.pendingInstall
+    val selfBuildHostStatusFlow: StateFlow<JSONObject?> = selfBuildRecovery.status
+    val selfBuildHostStatusErrorFlow: StateFlow<String?> = selfBuildRecovery.error
+    val selfBuildHostStatusLoadingFlow: StateFlow<Boolean> = selfBuildRecovery.loading
+    suspend fun refreshSelfBuildHostStatus(silent: Boolean = false): JSONObject? = selfBuildRecovery.refresh(silent)
+    fun observePostUpdateHealth(txId: String?, renderedFrame: Boolean, interactive: Boolean, verifyRuntime: Boolean, runtimeInstalled: Boolean) =
+        selfBuildRecovery.observePostUpdateHealth(txId, renderedFrame, interactive, verifyRuntime, runtimeInstalled)
 
     private fun coreBusy() = agentBusyFlow.value ||
         (app as? com.galiais.agent.GaliaisApplication)?.conversations?.updateBlocked() == true
@@ -3251,29 +3252,38 @@ class MobileUseEngine(
         cm.setPrimaryClip(ClipData.newPlainText("$APP_NAME Mobile-Use", text))
     }
 
+    private fun execWatchdogWithRecoveryFallback(args: List<String>, retryOnDisconnect: Boolean): RootFsDaemon.ExecOutput {
+        val primary = runCatching {
+            fileManager.rootDaemon.exec(RuntimeKeepAliveManager.trustedHostScriptCommand(app, "self-update-watchdog.sh", args), retryOnDisconnect = retryOnDisconnect)
+        }.getOrNull()
+        if (primary != null && primary.exitCode == 0) return primary
+        val fallback = runCatching {
+            fileManager.rootDaemon.exec(RuntimeKeepAliveManager.emergencyWatchdogCommand(app, args), retryOnDisconnect = false)
+        }.getOrNull()
+        if (fallback != null && fallback.exitCode == 0) return fallback
+        return primary ?: fallback ?: RootFsDaemon.ExecOutput(1, "无法执行更新服务脚本")
+    }
+
     suspend fun selfBuildHostStatus(): JSONObject = withContext(Dispatchers.IO) {
-        if (runtimeMode == RUNTIME_MODE_PROOT) return@withContext JSONObject().put("hasBackup", false)
-        val result = fileManager.rootDaemon.exec(
-            RuntimeKeepAliveManager.trustedHostScriptCommand(app, "self-update-watchdog.sh", listOf("--status")),
-        )
+        if (runtimeMode == RUNTIME_MODE_PROOT && runtime.rootAvailable.value != true) return@withContext JSONObject().put("hasBackup", false)
+        val result = execWatchdogWithRecoveryFallback(listOf("--status"), retryOnDisconnect = true)
         check(result.exitCode == 0) { "无法读取自更新状态：${result.stdout.take(300)}" }
-        parseSelfBuildHostStatus(result.stdout)
+        parseSelfBuildHostStatus(result.stdout).also { selfBuildRecovery.updateCachedStatus(it) }
     }
 
     suspend fun cleanupSelfBuildWatchdog(): JSONObject = withContext(Dispatchers.IO) {
-        check(runtimeMode != RUNTIME_MODE_PROOT) { "清理更新记录需要 Root 权限" }
-        val result = fileManager.rootDaemon.exec(
-            RuntimeKeepAliveManager.trustedHostScriptCommand(app, "self-update-watchdog.sh", listOf("--cleanup")),
-            retryOnDisconnect = false,
-        )
+        check(runtimeMode != RUNTIME_MODE_PROOT || runtime.rootAvailable.value == true) { "清理更新记录需要 Root 权限" }
+        val result = execWatchdogWithRecoveryFallback(listOf("--cleanup"), retryOnDisconnect = false)
         check(result.exitCode == 0) { "清理更新缓存失败 · ${result.stdout.take(300)}" }
-        extractLastJsonObject(result.stdout) ?: JSONObject().put("ok", true).put("cleaned", true)
+        val resp = extractLastJsonObject(result.stdout) ?: JSONObject().put("ok", true).put("cleaned", true)
+        runCatching { selfBuildHostStatus() }
+        resp
     }
 
-    /** 应用冷启首帧后检查一次看门狗最近状态：若刚发生自动回滚或回滚失败，立即向用户弹出提示。 */
+    /** 应用冷启首帧后检查一次看门狗最近状态：缓存回滚点信息，若刚发生自动回滚或回滚失败则立即向用户提示。 */
     fun checkRecentWatchdogOutcomeOnce() {
         if (!startupWatchdogChecked.compareAndSet(false, true)) return
-        if (runtimeMode == RUNTIME_MODE_PROOT || !settings.state.value.selfBuild.enabled) return
+        if (runtimeMode == RUNTIME_MODE_PROOT && runtime.rootAvailable.value != true) return
         selfBuildScope.launch {
             runCatching {
                 val host = selfBuildHostStatus()
@@ -3289,23 +3299,18 @@ class MobileUseEngine(
     }
 
     private fun startPostHandoffWatchdogMonitor(txId: String, timeoutSec: Int) {
-        if (txId.isBlank() || runtimeMode == RUNTIME_MODE_PROOT) return
+        if (txId.isBlank() || (runtimeMode == RUNTIME_MODE_PROOT && runtime.rootAvailable.value != true)) return
         watchdogMonitorJob?.cancel()
         watchdogMonitorJob = selfBuildScope.launch {
-            val deadlineMs = System.currentTimeMillis() + (timeoutSec.coerceIn(10, 120) + 45L) * 1000L
+            val deadlineMs = System.currentTimeMillis() + (timeoutSec.coerceIn(10, 300) + 45L) * 1000L
             while (System.currentTimeMillis() < deadlineMs) {
                 delay(1_500L)
-                val host = runCatching { selfBuildHostStatus() }.getOrNull() ?: continue
-                val wd = host.optJSONObject("watchdogStatus") ?: continue
+                val wd = runCatching { selfBuildHostStatus() }.getOrNull()?.optJSONObject("watchdogStatus") ?: continue
                 val phase = wd.optString("phase").trim()
                 if (wd.optString("txId").trim() != txId) continue
                 val notice = formatWatchdogOutcomeNotice(wd, expectedTxId = txId)
                 if (notice != null) {
-                    val txKey = "$txId:$phase:${wd.optLong("ts")}"
-                    runCatching {
-                        app.galiaisPreferences("galiais_watchdog_ui")
-                            .edit().putString("last_noticed_tx", txKey).apply()
-                    }
+                    runCatching { app.galiaisPreferences("galiais_watchdog_ui").edit().putString("last_noticed_tx", "$txId:$phase:${wd.optLong("ts")}").apply() }
                     onNotify(notice)
                     return@launch
                 }
@@ -3314,30 +3319,31 @@ class MobileUseEngine(
         }
     }
 
-    suspend fun rollbackSelfBuildApk(requireConfirmation: Boolean = false): JSONObject = withContext(Dispatchers.IO) {
-        check(!coreBusy()) { "任务结束后才能回滚主程序" }
+    suspend fun rollbackSelfBuildApk(
+        requireConfirmation: Boolean = false,
+        emergencyFromHostUi: Boolean = false,
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val runtimeLive = runtime.snapshot.value.ready && runtime.hubAvailable
+        if (!emergencyFromHostUi || runtimeLive) check(!coreBusy()) { "任务结束后才能回滚主程序" }
         selfBuildCoordinator.cancel()
         selfUpdateMutex.withLock {
-            check(settings.state.value.selfBuild.enabled) { "本机 APK 自构建已关闭" }
-            check(runtimeMode != RUNTIME_MODE_PROOT) { "版本回滚需要 Root 权限" }
+            if (!emergencyFromHostUi) check(settings.state.value.selfBuild.enabled) { "本机 APK 自构建已关闭" }
+            check(runtimeMode != RUNTIME_MODE_PROOT || runtime.rootAvailable.value == true) { "版本回滚需要 Root 权限" }
             if (requireConfirmation) {
                 opMutex.withLock {
                     requestUserConfirmation(Approval(UUID.randomUUID().toString(), "回滚应用", app.packageName,
                         "安装上一版本并重启应用，当前任务将中断。", returnToApp = false))
                 }
             }
-            check(!coreBusy()) { "任务结束后才能回滚主程序" }
-            val result = fileManager.rootDaemon.exec(
-                RuntimeKeepAliveManager.trustedHostScriptCommand(app, "self-update-watchdog.sh", listOf("--spawn-rollback")),
-                retryOnDisconnect = false,
-            )
+            if (!emergencyFromHostUi || (runtime.snapshot.value.ready && runtime.hubAvailable)) {
+                check(!coreBusy()) { "任务结束后才能回滚主程序" }
+            }
+            val result = execWatchdogWithRecoveryFallback(listOf("--spawn-rollback"), retryOnDisconnect = false)
             check(result.exitCode == 0) { "启动版本回滚失败：${result.stdout.take(300)}" }
             val resp = extractLastJsonObject(result.stdout)
                 ?: throw IllegalStateException("回滚服务返回格式异常 · ${result.stdout.take(300)}")
             val txId = resp.optString("txId").trim()
-            if (txId.isNotEmpty()) {
-                startPostHandoffWatchdogMonitor(txId, settings.state.value.selfBuild.watchdogTimeoutSec)
-            }
+            if (txId.isNotEmpty()) startPostHandoffWatchdogMonitor(txId, settings.state.value.selfBuild.watchdogTimeoutSec)
             resp
         }
     }
@@ -3454,7 +3460,7 @@ class MobileUseEngine(
         append(" · %.1f MB".format(mb))
         append('\n')
         if (cfg.watchdogEnabled) {
-            append("已启用启动检查，${cfg.watchdogTimeoutSec} 秒内未显示首帧将自动回滚。")
+            append(if (cfg.watchdogVerifyRuntime) "已启用启动检查，首帧或运行环境异常将自动回滚。" else "已启用启动检查，${cfg.watchdogTimeoutSec} 秒内未显示首帧将自动回滚。")
         } else {
             append("启动保护已关闭，安装后应用将重启。")
         }
@@ -3507,28 +3513,19 @@ class MobileUseEngine(
                         .put("message", "会话界面已安装，主程序继续运行")
                 }
                 if (runtimeMode != RUNTIME_MODE_PROOT) {
-                    val extraEnv = linkedMapOf(
-                        "GALIAIS_TARGET_VERSION" to verified.candidateVersionCode.toString(),
-                        "GALIAIS_CURRENT_VERSION" to verified.installedVersionCode.toString(),
-                        "GALIAIS_CANDIDATE_SHA256" to verified.candidateSha256,
-                        "GALIAIS_WATCHDOG_ENABLED" to cfg.watchdogEnabled.toString(),
-                        "GALIAIS_WATCHDOG_TIMEOUT" to cfg.watchdogTimeoutSec.toString(),
+                    val snap = runtime.snapshot.value
+                    val linux = com.galiais.agent.LinuxRuntime(app, runtimeMode)
+                    val extraEnv = buildWatchdogApplyEnv(
+                        candidateVersionCode = verified.candidateVersionCode,
+                        installedVersionCode = verified.installedVersionCode,
+                        candidateSha256 = verified.candidateSha256,
+                        cfg = cfg,
+                        sourceDir = app.applicationInfo.sourceDir,
+                        splitSourceDirs = app.applicationInfo.splitSourceDirs,
+                        runtimeInstalled = linux.ready && linux.vmProvisioned,
+                        currentRuntimeHealthy = snap.ready && runtime.hubAvailable && !snap.message.contains("安全模式"),
                     )
-                    app.applicationInfo.sourceDir?.takeIf { it.startsWith("/") && it.endsWith(".apk") }?.let {
-                        extraEnv["GALIAIS_CURRENT_APK"] = it
-                    }
-                    app.applicationInfo.splitSourceDirs
-                        ?.filter { it.startsWith("/") && it.endsWith(".apk") }
-                        ?.takeIf { it.isNotEmpty() }
-                        ?.let { splits ->
-                            extraEnv["GALIAIS_CURRENT_SPLIT_APKS"] = splits.joinToString("\n") { "package:$it" }
-                        }
-                    val command = RuntimeKeepAliveManager.trustedHostScriptCommand(
-                        context = app,
-                        entry = "self-update-watchdog.sh",
-                        arguments = listOf("--spawn", staged.absolutePath),
-                        extraEnv = extraEnv,
-                    )
+                    val command = RuntimeKeepAliveManager.trustedHostScriptCommand(app, "self-update-watchdog.sh", listOf("--spawn", staged.absolutePath), extraEnv)
                     if (coreBusy()) throw CoreBecameBusy()
                     stagedLeases.handOff(staged)
                     handedOff = true
@@ -3541,7 +3538,8 @@ class MobileUseEngine(
                         ?: throw IllegalStateException("更新服务返回格式异常 · ${result.stdout.take(300)}")
                     val txId = resp.optString("txId").trim()
                     if (txId.isNotEmpty()) {
-                        startPostHandoffWatchdogMonitor(txId, cfg.watchdogTimeoutSec)
+                        val totalWait = if (resp.optBoolean("verifyRuntime", false)) cfg.watchdogTimeoutSec + resp.optInt("runtimeTimeoutSec", 90) else cfg.watchdogTimeoutSec
+                        startPostHandoffWatchdogMonitor(txId, totalWait.coerceAtMost(300))
                     }
                     return@withLock resp
                 }

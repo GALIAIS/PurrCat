@@ -1,15 +1,23 @@
 package com.galiais.agent.engine.mobile
 
+import android.app.Application
+import android.os.Process
 import androidx.compose.runtime.Immutable
-
+import com.galiais.agent.BuildConfig
+import com.galiais.agent.engine.RuntimeClient
+import com.galiais.agent.engine.RuntimeSnapshot
+import com.galiais.agent.engine.SelfBuildConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.File
@@ -334,6 +342,7 @@ internal fun watchdogPhaseLabel(phase: String): String = when (phase) {
     "preparing" -> "准备与备份"
     "installing" -> "安装中"
     "verifying" -> "正在检查首帧"
+    "verifying_runtime" -> "正在验证运行环境"
     "healthy" -> "健康通过"
     "installed_no_watchdog" -> "已直接安装"
     "rolling_back" -> "正在回滚"
@@ -398,5 +407,245 @@ internal fun formatWatchdogOutcomeNotice(
         phase in setOf("rollback_launch_failed", "rollback_failed", "rollback_unavailable") ->
             "更新回滚警告 · ${watchdogPhaseLabel(phase)} · ${detail.ifEmpty { "请查看更新服务日志" }}"
         else -> null
+    }
+}
+
+internal data class SelfBuildRuntimeHealth(val state: String, val error: String = "")
+
+internal fun sanitizeHeartbeatField(raw: String, maxLen: Int = 180): String =
+    raw.replace(Regex("[\\r\\n\\t\"\\\\\\u0000-\\u001F]"), " ")
+        .replace(Regex(" {2,}"), " ")
+        .trim()
+        .take(maxLen)
+
+internal fun classifySelfBuildRuntimeHealth(
+    snapshot: RuntimeSnapshot,
+    hubAvailable: Boolean,
+    requireRuntime: Boolean,
+    runtimeInstalled: Boolean,
+): SelfBuildRuntimeHealth {
+    if (!requireRuntime) return SelfBuildRuntimeHealth("skipped")
+    if (snapshot.state == "error") {
+        return SelfBuildRuntimeHealth("error", sanitizeHeartbeatField(snapshot.message))
+    }
+    if (snapshot.ready && snapshot.message.contains("安全模式")) {
+        return SelfBuildRuntimeHealth("degraded", sanitizeHeartbeatField(snapshot.message))
+    }
+    if (snapshot.ready && hubAvailable) {
+        return SelfBuildRuntimeHealth("ready")
+    }
+    if (snapshot.ready) {
+        return SelfBuildRuntimeHealth("starting", "正在等待 Agent Hub 握手")
+    }
+    if (!runtimeInstalled && snapshot.idle) {
+        return SelfBuildRuntimeHealth("skipped")
+    }
+    return SelfBuildRuntimeHealth("starting", sanitizeHeartbeatField(snapshot.message))
+}
+
+internal fun buildWatchdogApplyEnv(
+    candidateVersionCode: Long,
+    installedVersionCode: Long,
+    candidateSha256: String,
+    cfg: SelfBuildConfig,
+    sourceDir: String?,
+    splitSourceDirs: Array<String>?,
+    runtimeInstalled: Boolean,
+    currentRuntimeHealthy: Boolean,
+): LinkedHashMap<String, String> {
+    val runtimeTimeoutSec = (cfg.watchdogTimeoutSec * 3).coerceIn(60, 150)
+    return linkedMapOf(
+        "GALIAIS_TARGET_VERSION" to candidateVersionCode.toString(),
+        "GALIAIS_CURRENT_VERSION" to installedVersionCode.toString(),
+        "GALIAIS_CANDIDATE_SHA256" to candidateSha256,
+        "GALIAIS_WATCHDOG_ENABLED" to cfg.watchdogEnabled.toString(),
+        "GALIAIS_WATCHDOG_TIMEOUT" to cfg.watchdogTimeoutSec.toString(),
+        "GALIAIS_REQUIRE_RUNTIME_HEALTH" to (cfg.watchdogEnabled && cfg.watchdogVerifyRuntime && runtimeInstalled).toString(),
+        "GALIAIS_RUNTIME_TIMEOUT" to runtimeTimeoutSec.toString(),
+        "GALIAIS_CURRENT_HEALTHY" to currentRuntimeHealthy.toString(),
+    ).apply {
+        sourceDir?.takeIf { it.startsWith("/") && it.endsWith(".apk") }?.let {
+            put("GALIAIS_CURRENT_APK", it)
+        }
+        splitSourceDirs
+            ?.filter { it.startsWith("/") && it.endsWith(".apk") }
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { splits ->
+                put("GALIAIS_CURRENT_SPLIT_APKS", splits.joinToString("\n") { "package:$it" })
+            }
+    }
+}
+
+internal fun writeSelfUpdateHealthHeartbeatFile(
+    filesDir: File,
+    packageName: String,
+    txId: String?,
+    renderedFrame: Boolean,
+    interactive: Boolean,
+    runtimeHealth: SelfBuildRuntimeHealth,
+) {
+    runCatching {
+        val startTime = File("/proc/self/stat").readText().substringAfterLast(") ")
+            .split(' ')[19].toLong()
+        val payload = JSONObject()
+            // The watchdog from the previous APK launches without a transaction extra.
+            .put("ok", if (txId == null) true else 1)
+            .put("txId", txId)
+            .put("processStartTime", startTime)
+            .put("packageName", packageName)
+            .put("versionName", BuildConfig.VERSION_NAME)
+            .put("versionCode", BuildConfig.VERSION_CODE)
+            .put("pid", Process.myPid())
+            .put("renderedFrame", renderedFrame)
+            .put("interactive", interactive)
+            .put("uiReady", 1)
+            .put("runtimeState", runtimeHealth.state)
+            .put("runtimeError", sanitizeHeartbeatField(runtimeHealth.error))
+            .put("ts", System.currentTimeMillis())
+            .toString() + "\n"
+        val target = File(filesDir, "self-update-healthy.json")
+        val tmp = File.createTempFile("self-update-", ".tmp", filesDir)
+        try {
+            tmp.writeText(payload, Charsets.UTF_8)
+            android.system.Os.rename(tmp.absolutePath, target.absolutePath)
+        } finally {
+            tmp.delete()
+        }
+    }
+}
+
+/**
+ * 宿主直连自更新恢复器（完全独立于 Linux 运行环境与 Node Agent Hub）：
+ * - 直接缓存并刷新 Root 看门狗状态与回滚点信息，运行环境启动失败时也能立刻呈现回滚入口；
+ * - 在更新后冷启阶段持续观测运行环境与 Agent Hub 就绪状态并原子刷新心跳文件，异常时秒级触发看门狗回滚。
+ */
+internal class SelfBuildRecoveryHost(
+    private val app: Application,
+    private val runtime: RuntimeClient,
+    private val scope: CoroutineScope,
+    private val canProbeRootWatchdog: () -> Boolean,
+    private val fetchHostStatus: suspend () -> JSONObject,
+) {
+    private val statusFlow = MutableStateFlow<JSONObject?>(null)
+    val status: StateFlow<JSONObject?> = statusFlow.asStateFlow()
+
+    private val errorFlow = MutableStateFlow<String?>(null)
+    val error: StateFlow<String?> = errorFlow.asStateFlow()
+
+    private val loadingFlow = MutableStateFlow(false)
+    val loading: StateFlow<Boolean> = loadingFlow.asStateFlow()
+
+    @Volatile private var verifyJob: Job? = null
+
+    init {
+        scope.launch {
+            var lastErrorState = false
+            runtime.snapshot.collect { snap ->
+                val isErr = snap.state == "error" || (snap.ready && !runtime.hubAvailable)
+                if (isErr && !lastErrorState && canProbeRootWatchdog()) {
+                    refresh(silent = true)
+                }
+                lastErrorState = isErr
+            }
+        }
+    }
+
+    fun updateCachedStatus(json: JSONObject) {
+        statusFlow.value = json
+        errorFlow.value = null
+    }
+
+    suspend fun refresh(silent: Boolean = false): JSONObject? {
+        if (!canProbeRootWatchdog()) {
+            statusFlow.value = JSONObject().put("hasBackup", false)
+            errorFlow.value = null
+            return statusFlow.value
+        }
+        if (!silent) loadingFlow.value = true
+        return try {
+            val fresh = fetchHostStatus()
+            statusFlow.value = fresh
+            errorFlow.value = null
+            fresh
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (e: Exception) {
+            errorFlow.value = e.message ?: "读取更新服务状态失败"
+            null
+        } finally {
+            if (!silent) loadingFlow.value = false
+        }
+    }
+
+    fun observePostUpdateHealth(
+        txId: String?,
+        renderedFrame: Boolean,
+        interactive: Boolean,
+        verifyRuntime: Boolean,
+        runtimeInstalled: Boolean,
+    ) {
+        verifyJob?.cancel()
+        val initial = classifySelfBuildRuntimeHealth(
+            snapshot = runtime.snapshot.value,
+            hubAvailable = runtime.hubAvailable,
+            requireRuntime = verifyRuntime && !txId.isNullOrBlank(),
+            runtimeInstalled = runtimeInstalled,
+        )
+        writeSelfUpdateHealthHeartbeatFile(
+            filesDir = app.filesDir,
+            packageName = app.packageName,
+            txId = txId,
+            renderedFrame = renderedFrame,
+            interactive = interactive,
+            runtimeHealth = initial,
+        )
+        if (!verifyRuntime || txId.isNullOrBlank() || initial.state == "skipped") return
+        verifyJob = scope.launch {
+            var lastWritten = initial
+            var autoStartAttempted = false
+            var readyWithoutHubSinceMs = 0L
+            var confirmedReadySinceMs = 0L
+            val deadlineMs = System.currentTimeMillis() + 200_000L
+            while (System.currentTimeMillis() < deadlineMs) {
+                val snap = runtime.snapshot.value
+                val hubOk = runtime.hubAvailable
+                if (!autoStartAttempted && runtimeInstalled && snap.bound && snap.state in setOf("stopped", "standby")) {
+                    autoStartAttempted = true
+                    withContext(Dispatchers.Main) {
+                        runCatching { runtime.requestAutoStart(forceForUpdateVerify = true) }
+                    }
+                }
+                var next = classifySelfBuildRuntimeHealth(snap, hubOk, requireRuntime = true, runtimeInstalled = runtimeInstalled)
+                val now = System.currentTimeMillis()
+                if (snap.ready && !hubOk && next.state == "starting") {
+                    if (readyWithoutHubSinceMs == 0L) readyWithoutHubSinceMs = now
+                    else if (now - readyWithoutHubSinceMs >= 15_000L) {
+                        next = SelfBuildRuntimeHealth("error", "运行环境已启动但 Agent Hub 握手超时")
+                    }
+                } else {
+                    readyWithoutHubSinceMs = 0L
+                }
+                if (next != lastWritten) {
+                    writeSelfUpdateHealthHeartbeatFile(
+                        filesDir = app.filesDir,
+                        packageName = app.packageName,
+                        txId = txId,
+                        renderedFrame = renderedFrame,
+                        interactive = interactive,
+                        runtimeHealth = next,
+                    )
+                    lastWritten = next
+                }
+                when (next.state) {
+                    "error", "degraded", "skipped" -> return@launch
+                    "ready" -> {
+                        if (confirmedReadySinceMs == 0L) confirmedReadySinceMs = now
+                        else if (now - confirmedReadySinceMs >= 5_000L) return@launch
+                    }
+                    else -> confirmedReadySinceMs = 0L
+                }
+                delay(500L)
+            }
+        }
     }
 }

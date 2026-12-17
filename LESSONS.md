@@ -4,6 +4,39 @@
 
 每节的 JVM 和设备行列出相对 `com.galiais.agent` 和 `com.galiais.agent.acceptance` 的测试方法。Node 行列出脚本路径，Python 行列出维护工具测试类和方法。设备行只代表必须验收的入口。
 
+## 划掉任务卡片重开每次闪现重新连接后台引擎
+
+2026-12-17 在 ColorOS 16（OnePlus 13 Root 模式）真机实测复现：划掉最近任务卡片会触发系统 Athena `o-kill(40)` 强杀 `com.galiais.agent` UI 宿主进程（Linux chroot 内 4 路 `guest-mux` 守护进程全程存活），重新打开 App 后每次都出现 2.6–3.5 秒的「正在重新连接后台引擎」。根因叠加四处：`VmRuntimeService.runtimeMain()` 在无活跃回合时每次冷跑全量资产校验、`syncResolvConf` 与 `syncHotRuntimeScripts`；`CliRpcConnection` 未直连同 UID 已就绪的 Unix 套接字，而是串行拉起 4 份 `su` + `chroot` + `node guest-mux.mjs` 代理进程并阻塞在 `cli/status` 与 `remote/list`；`chroot-keepalive.sh` 的 `revive_app_service_if_needed` 在宿主已死时仍死守 8 秒节流且首次即同步调用 `tempwhitelist`；首页 `ConversationListScreen` 在首帧 `connecting` 即立刻渲染 `RuntimeCard`。现新增 `RuntimeReattach.kt` 实现同 UID 世代校验的 `LocalSocket` 直连、空闲健康基线快速并行重连（4 通道并行建连、0 额外 Node 代理进程，异常自动回退完整路径），优化 Root 守卫宿主已死时 2 秒直连 `am` 复活（仅失败回退 `tempwhitelist`），并为首页瞬态重连卡片补 450ms 宽限防闪（保留停止/待命/报错/首次安装 0ms 即时展示）。
+
+- JVM `RuntimeKeepAliveTest.fastReattachDecisionAndGenerationValidationContracts` `RuntimeKeepAliveTest.transientRuntimeCardDeferralSuppressesFastReconnectFlashWithoutHidingActionableStates`
+- Node `tools/test-keepalive.mjs`
+
+## TUN 假通探测与模型目录重试跳过退避导致 10 秒空转失败
+
+2026-12-17 线上日志实测复现：在系统 TUN VPN 节点抖动或代理上游断流（`loadCodeAssist: EOF`）期间，`probeOutboundNetwork` 仅做裸 TCP 握手而被本地 TUN 栈毫秒级假通放行，且 `needsNetworkWait` 分支直接跳过指数退避仅睡 `350ms`，导致 `agent-hub.mjs` 在 8.7 秒内空转烧完全部 10 次重试并笼统报错「后台断网导致模型配置未加载」；此外模型目录为空时未区分登录态/地区不可重试错误。现将探测与恢复退避抽离至 `network-recovery.mjs`：默认及 HTTP/HTTPS/SOCKS5/SOCKS4a 代理均升级为端到端 TLS + `HEAD /` 实测（拒绝 `EOF` 与 `502/503/504`）；探针首次即通过时强制执行指数退避与防高频 `network/poke` 抖动门控；读取 `agy` 日志定位真实原因并对 `401/403` 鉴权与地区错误快速失败；同步扩展 Android 瞬态网络聚焦正则与 Claude/Codex 建连失败退避。
+
+- JVM `NetworkResilienceTest.identifiesTransientNetworkFocusStringsWithoutClearingNormalTaskFocus`
+- Node `tools/test-network-recovery.mjs` `tools/self-test.mjs`
+
+## 本机构建更新后运行环境启动失败无法自动与手动回滚
+
+2026-12-17 核查本机构建与自更新回滚链路发现三处联动隐患：一是看门狗 `self-update-watchdog.sh` 仅校验 UI 首帧即判健康退出，若新版本破坏本地 Linux 运行环境或 Agent Hub 启动不会触发自动回滚；二是 `SettingsSelfBuildScreen` 读取回滚状态、手动回滚与清理缓存全经 `hubRequest("selfBuild/...")` 绕道 Node Agent Hub，运行环境起不来时整个回滚入口完全消失或不可点击；三是故障版本之上再次安装可能覆盖真正稳定的旧版备份。现改为两阶段健康校验（UI 首帧 + 运行环境与 Hub 就绪，报错或降级安全模式秒级快速回滚）、不健康当前版本保留既有已验备份、冻结可信应急看门狗副本，并将宿主状态查询/回滚/清理直连 Android RootDaemon 并在首页与运行环境异常卡片露出直达回滚入口。
+
+- JVM `SelfBuildWatchdogHardeningTest.runtimeHealthClassificationCoversReadyErrorDegradedAndSkipped` `SelfBuildWatchdogHardeningTest.buildWatchdogApplyEnvAndConfigVerifyRuntimeRoundTrip` `SelfBuildWatchdogHardeningTest.hostDirectRollbackDecouplesFromRuntimeAndAgentHub`
+- Node `tools/test-self-update-watchdog.mjs`
+
+## 静态流超时误杀与工具调用缺少网关前置天花板
+
+2026-12-17 在 ACP / Pi / Antigravity / Claude 调用链路复核发现两类底层隐患：一是仅靠静态流静默超时无法区分长耗时编译与进程假死，且活跃工具无超时上限、Pi 驱动缺少停滞看门狗；二是 `bypassPermissions` 与本地 `fs/*` / `terminal/create` 缺少独立于底层 CLI 的网关前置策略拦截。新增轻量 `/proc` 活体看门狗（`liveness-oracle.mjs`）与网关 PreToolUse 天花板（`pre-tool-gate.mjs`），统一接入全部驱动与 SEL 脱敏审计链。
+
+- Node `tools/test-liveness-oracle.mjs` `tools/test-pre-tool-gate.mjs`
+
+## 可滚标签栏与分段栏尾部多出空段或残字死区
+
+2026-12-17 在资源库 7 标签及同类可滚/自适应分段栏复现。固定 12 dp 内距使贴边溢出几十 dp，末端在轨道内距与边缘渐隐后仅露出空白或半笔残字；`SolSegmentedControl(scrollable = true)` 在 `widthIn(min = ...)` 下过度拉伸，`SolTabs` 对短标签叠加额外最小宽并高估文本宽度，`SegmentedPillBar(fillWidth = false)` 在窄屏超宽时缺少按比例缩容与内圆角裁切，4 处尾随 Lambda `Layout` 在固有测量期间污染指示器状态。统一改用无副作用显式 `MeasurePolicy` 与 `planScrollableTabWidths` / `solScrollableTabEdgeFade`：可滚标签栏在舒适内距下能全部放下时铺满无溢出、真溢出时统一微调内距保证清晰露出下一项或齐平贴边，`SolTabs` 仅在显式覆写或规划后保底最小宽，`SegmentedPillBar(fillWidth = false)` 补齐超宽缩容与内圆角裁切。
+
+- JVM `UiTransitionAndTabStabilityTest.scrollableTabWidthPlannerEliminatesNearFitOverhangAndTrailingDeadZones`
+
 ## 设置搜索漏项与标签切换丢失现场
 
 2026-12-16 用 Debug 产物复现。「副屏」无结果，「保活」和「投递箱」只打开默认标签。旧测试只核对部分页面路径，无法发现控件位置和标签变化。首页与搜索共用目录，校验页面、标签和控件三者一致。搜索只导航，不能修改屏幕选择或启动服务。标签分别保存滚动位置，分享草稿和提取码只在当前页面内存中保留。停止和重启入口统一检查运行中的任务。

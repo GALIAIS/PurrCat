@@ -296,6 +296,33 @@ object RuntimeKeepAliveManager {
         """.trimIndent()
     }
 
+    /** 应急只读/回滚通道：直接执行上次成功备份时冻结在 /data/adb 下的可信恢复副本，防止新 APK 破坏自身看门狗脚本导致无法回滚。 */
+    internal fun emergencyWatchdogCommand(
+        context: Context,
+        arguments: List<String>,
+    ): String {
+        val uid = context.applicationInfo.uid
+        val pkg = context.packageName
+        require(pkg in setOf("com.galiais.agent", "com.galiais.agent.design", "com.galiais.agent.acceptance"))
+        val suffix = if (uid / 100000 == 0 && pkg == "com.galiais.agent") "" else "-$pkg-$uid"
+        val recDir = "/data/adb/galiais-self-update$suffix/recovery"
+        return """
+            (
+            set -eu
+            export PATH=/system/bin
+            ${androidHostEnvPrefix()}
+            export GALIAIS_APP_FILES=${shQuote(context.filesDir.absolutePath)}
+            export GALIAIS_HOST_UID=$uid GALIAIS_HOST_PACKAGE=$pkg
+            rec=$recDir
+            test ! -L /data/adb && test "${'$'}(stat -c %u /data/adb)" = 0 || { echo "不可信的 /data/adb 目录" >&2; exit 126; }
+            test -d "${'$'}rec" && test ! -L "${'$'}rec" && test "${'$'}(stat -c %u "${'$'}rec")" = 0 || { echo "未找到可信应急恢复脚本" >&2; exit 126; }
+            test -f "${'$'}rec/self-update-watchdog.sh" && test ! -L "${'$'}rec/self-update-watchdog.sh" && test "${'$'}(stat -c %u "${'$'}rec/self-update-watchdog.sh")" = 0 || { echo "应急回滚脚本无效" >&2; exit 126; }
+            test -f "${'$'}rec/host-identity.sh" && test ! -L "${'$'}rec/host-identity.sh" && test "${'$'}(stat -c %u "${'$'}rec/host-identity.sh")" = 0 || { echo "应急身份脚本无效" >&2; exit 126; }
+            exec /system/bin/sh "${'$'}rec/self-update-watchdog.sh" ${arguments.joinToString(" ", transform = ::shQuote)}
+            )
+        """.trimIndent()
+    }
+
     private data class ScriptResult(val code: Int, val stdout: String, val stderr: String)
 
     internal fun formatKeepAliveScriptFailure(

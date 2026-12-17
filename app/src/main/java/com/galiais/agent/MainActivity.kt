@@ -36,8 +36,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import org.json.JSONObject
-import java.io.File
 
 internal fun resolveHeartbeatFrameWaitMs(isInteractive: Boolean): Long =
     if (isInteractive) 6_000L else 1_200L
@@ -45,38 +43,29 @@ internal fun resolveHeartbeatFrameWaitMs(isInteractive: Boolean): Long =
 class MainActivity : ComponentActivity() {
     private val requestNotificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
-    /** 首帧渲染完成后原子写入启动健康心跳，供本机 APK 自迭代启动看门狗确认新版本正常存活。 */
+    /** 首帧渲染完成后原子写入启动健康心跳，并在更新校验模式下继续观测运行环境与引擎就绪状态。 */
     private suspend fun writeSelfUpdateHealthHeartbeat(
+        app: GaliaisApplication,
         explicitTxId: String? = null,
         renderedFrame: Boolean = true,
+        verifyRuntime: Boolean = false,
     ) = withContext(Dispatchers.IO) {
-        runCatching {
-            val startTime = File("/proc/self/stat").readText().substringAfterLast(") ")
-                .split(' ')[19].toLong()
-            val txId = explicitTxId ?: intent?.getStringExtra("galiaisUpdateTx") ?: intent?.getStringExtra("${PREVIOUS_NAMESPACE}UpdateTx")
-            val interactive = runCatching {
-                getSystemService(PowerManager::class.java)?.isInteractive == true
-            }.getOrDefault(true)
-            val payload = JSONObject()
-                // The watchdog from the previous APK launches without a transaction extra.
-                .put("ok", if (txId == null) true else 1)
-                .put("txId", txId)
-                .put("processStartTime", startTime)
-                .put("packageName", packageName)
-                .put("versionName", BuildConfig.VERSION_NAME)
-                .put("versionCode", BuildConfig.VERSION_CODE)
-                .put("pid", android.os.Process.myPid())
-                .put("renderedFrame", renderedFrame)
-                .put("interactive", interactive)
-                .put("ts", System.currentTimeMillis())
-                .toString() + "\n"
-            val target = File(filesDir, "self-update-healthy.json")
-            val tmp = File.createTempFile("self-update-", ".tmp", filesDir)
-            try {
-                tmp.writeText(payload, Charsets.UTF_8)
-                android.system.Os.rename(tmp.absolutePath, target.absolutePath)
-            } finally { tmp.delete() }
-        }
+        val txId = explicitTxId ?: intent?.getStringExtra("galiaisUpdateTx") ?: intent?.getStringExtra("${PREVIOUS_NAMESPACE}UpdateTx")
+        val interactive = runCatching {
+            getSystemService(PowerManager::class.java)?.isInteractive == true
+        }.getOrDefault(true)
+        val mode = app.settings.state.value.effectiveRuntimeMode
+        val installed = runCatching {
+            val linux = LinuxRuntime(this@MainActivity, mode)
+            linux.ready && linux.vmProvisioned
+        }.getOrDefault(false)
+        app.mobileUse.observePostUpdateHealth(
+            txId = txId,
+            renderedFrame = renderedFrame,
+            interactive = interactive,
+            verifyRuntime = verifyRuntime,
+            runtimeInstalled = installed,
+        )
     }
 
     private var shareDelivery = SystemShareDelivery()
@@ -98,8 +87,9 @@ class MainActivity : ComponentActivity() {
         val app = application as GaliaisApplication
         shareDelivery = SystemShareDelivery(savedInstanceState?.getBoolean("shareDeliveryHandled") == true)
         handleIncomingShareIntent(app, intent)
-        // 已安装环境：每次打开应用按设置自动启动；若后台仍有常驻引擎则自动重新挂接（旋转等配置变更不重复触发）。
-        if (savedInstanceState == null) app.runtime.requestAutoStart()
+        // 已安装环境：每次打开应用按设置自动启动；更新验证拉起时强制启动运行环境以验证新组件可用性。
+        val verifyRuntimeOnLaunch = intent?.getBooleanExtra("galiaisVerifyRuntime", false) == true
+        if (savedInstanceState == null) app.runtime.requestAutoStart(forceForUpdateVerify = verifyRuntimeOnLaunch)
         setContent {
             val settings by app.settings.state.collectAsState()
             val theme = settings.theme
@@ -130,12 +120,12 @@ class MainActivity : ComponentActivity() {
                         withFrameNanos { }
                         true
                     } == true
-                    // 首帧渲染（或息屏完成初始组合）后立即写入健康心跳，不被冷引擎预热阻塞。
-                    writeSelfUpdateHealthHeartbeat(renderedFrame = frameRendered)
+                    // 首帧渲染（或息屏完成初始组合）后立即写入阶段一心跳，并异步继续验证运行环境就绪状态。
+                    writeSelfUpdateHealthHeartbeat(app, renderedFrame = frameRendered, verifyRuntime = verifyRuntimeOnLaunch)
                     if (!frameRendered) {
                         launch {
                             withFrameNanos { }
-                            writeSelfUpdateHealthHeartbeat(renderedFrame = true)
+                            writeSelfUpdateHealthHeartbeat(app, renderedFrame = true, verifyRuntime = verifyRuntimeOnLaunch)
                         }
                     }
                     runCatching {
@@ -177,8 +167,11 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         handleIncomingShareIntent(application as GaliaisApplication, intent)
         val updateTx = (intent.getStringExtra("galiaisUpdateTx") ?: intent.getStringExtra("${PREVIOUS_NAMESPACE}UpdateTx"))?.takeIf { it.isNotBlank() }
+        val verifyRt = intent.getBooleanExtra("galiaisVerifyRuntime", false)
         if (updateTx != null) {
-            lifecycleScope.launch { writeSelfUpdateHealthHeartbeat(updateTx) }
+            val app = application as GaliaisApplication
+            if (verifyRt) app.runtime.requestAutoStart(forceForUpdateVerify = true)
+            lifecycleScope.launch { writeSelfUpdateHealthHeartbeat(app, explicitTxId = updateTx, renderedFrame = true, verifyRuntime = verifyRt) }
         }
     }
 
