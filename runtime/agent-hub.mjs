@@ -119,6 +119,8 @@ import {
   resolveAntigravitySubagentByHint,
   readAntigravityNativeTranscript,
 } from "./history-search.mjs";
+import {resolveHarnessCapabilities, pruneUnstartableMcpServers} from "./agent-capabilities.mjs";
+import {handleExtendedHubRpc, createHubAdaptiveController, closeSharedHubExtensions, stampTurnOrigin, markSessionCompacted, prepareSessionPromptInjection, scheduleIdleMemoryDream, ensureMcpPoolGatewayDaemon} from "./hub-extensions.mjs";
 import {
   listOpenCodeSubagents,
   readOpenCodeSubagentTranscript,
@@ -3298,6 +3300,7 @@ function validateAndResolveDelegateRequest(req, {allowUntokenized = false} = {})
   const rawTier = typeof req.serviceTier === "string" ? req.serviceTier : (typeof req.service_tier === "string" ? req.service_tier : "");
   const serviceTier = rawTier.trim() ? rawTier.trim().slice(0, 48) : undefined;
   const resumeSessionId = typeof req.resumeSessionId === "string" && req.resumeSessionId.trim() ? req.resumeSessionId.trim().slice(0, 128) : undefined;
+  const readOnly = req.readOnly === true || req.read_only === true;
   return {
     ctx,
     token: String(req.token || req.delegateToken || "").trim(),
@@ -3312,6 +3315,7 @@ function validateAndResolveDelegateRequest(req, {allowUntokenized = false} = {})
       ...(effort ? {effort} : {}),
       ...(serviceTier ? {serviceTier} : {}),
       ...(resumeSessionId ? {resumeSessionId} : {}),
+      ...(readOnly ? {readOnly: true} : {}),
     },
   };
 }
@@ -3585,7 +3589,9 @@ async function mcpServersForSession(agentId, sessionId, cwd, allowDelegation) {
       if (globalNames.length) managed = filterDuplicateAcpMcpServers(managed, globalNames);
     }
     if (Array.isArray(managed) && managed.length) {
+      if (list.some(s => s?.poolable === true) || process.env.GALIAIS_MCP_POOL_ALL === "1") await ensureMcpPoolGatewayDaemon({homeDir: HOME}).catch(() => {});
       managed = [...managed].sort((a, b) => String(a?.name || "").localeCompare(String(b?.name || "")));
+      if (resolveHarnessCapabilities(agentId).pruneUnstartableMcp) managed = pruneUnstartableMcpServers(managed).runnable;
       list.push(...managed);
     }
   } catch {}
@@ -7301,7 +7307,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         : `user-${now}`;
       const savedImages = await persistSessionImages(sessionsDirForAgent(m.id), images);
       if (preparingPrompts.get(sessKey)?.cancelled) throw new Error("已取消发送");
-      record.messages.push({id: userMsgId, role: "user", text, imageCount: savedImages.length, images: savedImages, ts: now});
+      record.messages.push({id: userMsgId, role: "user", text, imageCount: savedImages.length, images: savedImages, ts: now, meta: stampTurnOrigin(params, record)});
       // Antigravity 由原生会话生成标题，这里只保留首条消息预览；其它 Agent 仍用首行作为临时标题。
       const firstPreview = isAgyPrompt && !record.firstPromptPreview && !record.title;
       if (firstPreview) {
@@ -7542,12 +7548,9 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
               const linkHint = linkedSessions.map(l => `\`galiais session read "${l.shortLink || l.sessionLink}"\``).join("、");
               promptTextForDriver = `${promptTextForDriver}\n\n用户引用了其他会话。可运行 ${linkHint} 读取上下文。支持 --tail N / --offset N --limit N / --query 关键词 / --include-tools。`;
             }
-            const beforeHook = record.botSession ? {text: promptTextForDriver, notices: []} : await pluginKernel.runBeforePromptHooks({
-              agentId: m.id,
-              sessionId: record.id,
-              cwd: record.cwd,
-              text: promptTextForDriver,
-            });
+            const memInj = await prepareSessionPromptInjection({homeDir: HOME, slotKey: key, liveUnitId: record.remoteSessionId || record.id, text: promptTextForDriver, cwd: record.cwd, isBotSession: Boolean(record.botSession), isSubagent: Boolean(params.isSubagent), consumedContextBridge});
+            promptTextForDriver = memInj.text;
+            const beforeHook = record.botSession ? {text: promptTextForDriver, notices: []} : await pluginKernel.runBeforePromptHooks({agentId: m.id, sessionId: record.id, cwd: record.cwd, text: promptTextForDriver});
             if (turn.cancelled) {
               stopReason = "cancelled";
             } else {
@@ -8245,7 +8248,10 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           refreshNativeTitle(record, m);
           const completedText = Buffer.byteLength(replyText || "", "utf8") <= 2 * 1024 * 1024 ? (replyText || "") : "";
           const textStreamed = Boolean(turn.hasStreamedAgent || (turn.text && turn.text === replyText));
-          if (!record.botSession) pluginKernel.emitObserve("session.completed", {agentId: m.id, sessionId: record.id, stopReason, cwd: record.cwd});
+          if (!record.botSession) {
+            pluginKernel.emitObserve("session.completed", {agentId: m.id, sessionId: record.id, stopReason, cwd: record.cwd});
+            scheduleIdleMemoryDream({homeDir: HOME, isPersonTurnRunning: () => activeTurns.size > 0});
+          }
           const afterHook = record.botSession ? {notices: []} : await pluginKernel.runAfterResponseHooks({
             agentId: m.id,
             sessionId: record.id,
@@ -8474,6 +8480,21 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           }
         } catch {}
       }
+      const harnessCaps = resolveHarnessCapabilities(m.id, m);
+      if (activeTurn && drv && !drv.closed && !wantFollowUp && harnessCaps.steerProtocol === "session-steer" && typeof drv.sendSteerNotification === "function" && record.remoteSessionId) {
+        try {
+          const promptBlocks = [];
+          if (text.trim()) promptBlocks.push({type: "text", text});
+          for (const img of images) {
+            if (img?.base64 && img?.mimeType) promptBlocks.push({type: "image", data: img.base64, mimeType: img.mimeType});
+          }
+          drv.sendSteerNotification(record.remoteSessionId, promptBlocks);
+          const savedImages = await persistSessionImages(sessionsDirForAgent(m.id), images);
+          recordInTurnSteerMessage(record, activeTurn, m.id, {userMsgId, text, savedImages, now});
+          await saveSession(record);
+          return {ok: true, mode: "native", turnId: activeTurn.turnId, messageId: userMsgId, steerNeedsLossRecovery: harnessCaps.steerNeedsLossRecovery};
+        } catch {}
+      }
       if (activeTurn && drv && !drv.closed && typeof drv.steerSession === "function" && record.remoteSessionId) {
         try {
           const promptBlocks = [];
@@ -8486,7 +8507,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
             const savedImages = await persistSessionImages(sessionsDirForAgent(m.id), images);
             recordInTurnSteerMessage(record, activeTurn, m.id, {userMsgId, text, savedImages, now});
             await saveSession(record);
-            return {ok: true, mode: "native", turnId: activeTurn.turnId, messageId: userMsgId};
+            return {ok: true, mode: "native", turnId: activeTurn.turnId, messageId: userMsgId, steerNeedsLossRecovery: harnessCaps.steerNeedsLossRecovery};
           }
         } catch {
           // Agent does not support `_session/steering` or turn already closing; fall through to cancel + prompt.
@@ -8556,6 +8577,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           await drv.switchSession(record.remoteSessionId).catch(() => {});
         }
         const res = await drv.compact(params.instructions || null);
+        markSessionCompacted(key);
         const stats = typeof drv.getSessionStats === "function" ? await drv.getSessionStats().catch(() => null) : null;
         if (typeof stats?.tokens?.total === "number" && stats.tokens.total >= 0) {
           record.lastContextUsed = stats.tokens.total;
@@ -8574,9 +8596,8 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         }
         return {ok: true, native: true, result: res ?? {}};
       }
-      const compactText = isOpenCodeEngine(m.id)
-        ? "/compact"
-        : (params.instructions ? `/compact ${params.instructions}` : "/compact");
+      markSessionCompacted(key);
+      const compactText = isOpenCodeEngine(m.id) ? "/compact" : (params.instructions ? `/compact ${params.instructions}` : "/compact");
       return await handleRequest("sessions/prompt", {
         agentId: m.id,
         sessionId: record.id,
@@ -10766,6 +10787,8 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         const hit = await pluginKernel.invokeRpc(method, params);
         if (hit.handled) return hit.result;
       }
+      const extHit = await handleExtendedHubRpc(method, params, {homeDir: HOME, isPersonTurnRunning: () => activeTurns.size > 0, getAdaptiveSnapshot: () => hubAdaptiveSampler?.policy?.snapshot?.() || null});
+      if (extHit.handled) return extHit.result;
       throw new Error(`Agent Hub 未知方法：${method}`);
     }
   }
@@ -11149,9 +11172,18 @@ rl.on("line", line => {
     .catch(err => output({id: msg.id, error: {code: -32000, message: cleanInstallOutput(err?.message || String(err))}}));
 });
 
+const hubAdaptiveSampler = createHubAdaptiveController({
+  onPressureUpdate: payload => {
+    if (!closing && clientAttached) notify("galiais/pressureUpdate", payload);
+  },
+});
+hubAdaptiveSampler.start();
+
 function shutdown() {
   if (closing) return;
   closing = true;
+  try { hubAdaptiveSampler.stop(); } catch {}
+  try { closeSharedHubExtensions(); } catch {}
   if (usageNotifyTimer) { clearTimeout(usageNotifyTimer); usageNotifyTimer = null; }
   stopUsageWatchers();
   if (driverIdleTimer) { clearInterval(driverIdleTimer); driverIdleTimer = null; }

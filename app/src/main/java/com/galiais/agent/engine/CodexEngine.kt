@@ -3560,6 +3560,7 @@ class CodexEngine(
                         effort = arguments.str("effort"),
                         serviceTier = arguments.str("service_tier") ?: arguments.str("serviceTier"),
                         resumeSessionId = arguments.str("resume_session_id"),
+                        readOnly = arguments.optBoolean("read_only", arguments.optBoolean("readOnly", false)),
                     )
                 } else if (toolName == DELEGATE_TO_AGENT && arguments?.str("task") != null) {
                     val rawTarget = arguments.str("agent_id")?.trim()?.lowercase()
@@ -3576,6 +3577,7 @@ class CodexEngine(
                         effort = arguments.str("effort"),
                         serviceTier = arguments.str("service_tier") ?: arguments.str("serviceTier"),
                         resumeSessionId = arguments.str("resume_session_id"),
+                        readOnly = arguments.optBoolean("read_only", arguments.optBoolean("readOnly", false)),
                     )
                 } else if (isHostControlTool(toolName)) {
                     repo.scope.launch {

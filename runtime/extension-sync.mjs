@@ -15,10 +15,13 @@ import {resolveSafeHomePath} from "./safe-file-io.mjs";
 import toml from "./vendor-smol-toml.cjs";
 import {readDownloadNetwork, downloadEnvironment, githubDownloadUrl, redactNetworkText} from "./download-network.mjs";
 import {loadEffectiveUserEnv} from "./env-ssh-hub.mjs";
+import {getBuiltinCrystallizeSkills} from "./skill-crystallize.mjs";
+import {getStandingLessonsInstructionItems} from "./hub-extensions.mjs";
 
 const execFileAsync = promisify(execFile);
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_MCP_SCRIPT = path.join(THIS_DIR, "plugin-mcp.mjs");
+const MCP_POOL_STUB_SCRIPT = path.join(THIS_DIR, "mcp-pool-stub.mjs");
 const HOME = process.env.HOME || "/home/agent";
 export const EXT_ROOT = path.join(HOME, ".galiais", "extensions");
 const BUILTIN_SKILLS_DIR = path.join(EXT_ROOT, "builtin-skills");
@@ -336,12 +339,13 @@ export async function loadMcpServersForClaude(cwd) {
         ...(Object.keys(srv.resolvedHeaders).length ? {headers: srv.resolvedHeaders} : {}),
       };
     } else if (srv.command) {
-      result[key] = {
-        type: "stdio",
-        command: srv.command,
-        args: Array.isArray(srv.args) ? srv.args.map(String) : [],
-        ...(Object.keys(srv.resolvedEnv).length ? {env: srv.resolvedEnv} : {}),
-      };
+      const poolSock = (srv.poolable === true || process.env.GALIAIS_MCP_POOL_ALL === "1") ? String(process.env.GALIAIS_MCP_POOL_SOCK || "").trim() : "";
+      if (poolSock) {
+        const spec = {serverName: key, command: srv.command, args: Array.isArray(srv.args) ? srv.args.map(String) : [], env: srv.resolvedEnv || {}, workDir: cwd || ""};
+        result[key] = {type: "stdio", command: process.execPath, args: [MCP_POOL_STUB_SCRIPT], env: {GALIAIS_MCP_POOL_SOCKET: poolSock, GALIAIS_MCP_SPEC_JSON: JSON.stringify(spec)}};
+      } else {
+        result[key] = {type: "stdio", command: srv.command, args: Array.isArray(srv.args) ? srv.args.map(String) : [], ...(Object.keys(srv.resolvedEnv).length ? {env: srv.resolvedEnv} : {})};
+      }
     }
   }
   return result;
@@ -362,12 +366,14 @@ export async function loadMcpServersForAcp(agentId, cwd) {
         headers: Object.entries(srv.resolvedHeaders).map(([name, value]) => ({name, value: String(value)})),
       });
     } else if (srv.command) {
-      result.push({
-        name: tomlKey(srv.id),
-        command: srv.command,
-        args: Array.isArray(srv.args) ? srv.args.map(String) : [],
-        env: Object.entries(srv.resolvedEnv).map(([name, value]) => ({name, value: String(value)})),
-      });
+      const srvName = tomlKey(srv.id);
+      const poolSock = (srv.poolable === true || process.env.GALIAIS_MCP_POOL_ALL === "1") ? String(process.env.GALIAIS_MCP_POOL_SOCK || "").trim() : "";
+      if (poolSock) {
+        const spec = {serverName: srvName, command: srv.command, args: Array.isArray(srv.args) ? srv.args.map(String) : [], env: srv.resolvedEnv || {}, workDir: cwd || ""};
+        result.push({name: srvName, command: process.execPath, args: [MCP_POOL_STUB_SCRIPT], env: [{name: "GALIAIS_MCP_POOL_SOCKET", value: poolSock}, {name: "GALIAIS_MCP_SPEC_JSON", value: JSON.stringify(spec)}]});
+      } else {
+        result.push({name: srvName, command: srv.command, args: Array.isArray(srv.args) ? srv.args.map(String) : [], env: Object.entries(srv.resolvedEnv).map(([name, value]) => ({name, value: String(value)}))});
+      }
     }
   }
   return result;
@@ -920,7 +926,7 @@ async function syncAllInstructions(registry) {
     {key: "piInstructions", file: path.join(piDir, "AGENTS.md"), agents: ["pi"]},
     {key: "ompInstructions", file: path.join(ompDir, "AGENTS.md"), agents: ["omp"]},
   ];
-  const globalItems = all.filter(i => !i.scope || i.scope === "global");
+  const globalItems = [...all.filter(i => !i.scope || i.scope === "global"), ...getStandingLessonsInstructionItems(HOME)];
   const stats = {};
   for (const target of globalFiles) {
     const items = globalItems.filter(i => target.agents.some(agent => matchesTarget(i.targets, agent)));
@@ -1490,12 +1496,23 @@ async function ensureBuiltinNativeCtlSkill() {
   return {safeId: "native-ctl", dirPath: dir};
 }
 
+async function ensureBuiltinCrystallizeSkills() {
+  const entries = [];
+  for (const [slug, content] of Object.entries(getBuiltinCrystallizeSkills())) {
+    const dir = path.join(BUILTIN_SKILLS_DIR, slug);
+    await writeAtomic(path.join(dir, "SKILL.md"), String(content), 0o644);
+    entries.push({safeId: slug, dirPath: dir});
+  }
+  return entries;
+}
+
 async function syncSkillSymlinks(registry) {
   const enabledPluginIds = new Set((registry.plugins || []).filter(p => p && p.enabled !== false).map(p => p.id));
   const skills = (registry.skills || []).filter(s => s && s.enabled !== false && (!s.pluginId || enabledPluginIds.has(s.pluginId)));
   const sdkSkill = await ensureBuiltinPluginSdkSkill().catch(() => null);
   const nativeSkill = await ensureBuiltinNativeCtlSkill().catch(() => null);
-  const builtinEntries = [nativeSkill, sdkSkill].filter(Boolean);
+  const extraBuiltinSkills = await ensureBuiltinCrystallizeSkills().catch(() => []);
+  const builtinEntries = [nativeSkill, sdkSkill, ...extraBuiltinSkills].filter(Boolean);
   // ~/.agents/skills is the shared cross-agent location read by Codex, Pi, OMP and OpenCode.
   const sharedEntries = [...builtinEntries];
   const claudeEntries = [...builtinEntries];

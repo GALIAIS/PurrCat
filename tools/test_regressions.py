@@ -192,6 +192,31 @@ class RepositoryTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             guard.node_receipts("tools/test-catalog-frames.mjs", "# tests 1\n# skipped 1\n# pass 0")
 
+    def test_file_line_cap_and_ratchet_monotonicity(self):
+        Path("tools/baselines").mkdir(parents=True, exist_ok=True)
+        big = Path("runtime/huge-fixture.mjs")
+        big.write_text("\n".join(["// line"] * 2005) + "\n")
+        Path("tools/baselines/file-line-cap-baseline.txt").write_text("2005 runtime/huge-fixture.mjs\n")
+        self.commit()
+        guard.verify_file_line_cap()
+        # Growth beyond baseline fails
+        big.write_text("\n".join(["// line"] * 2006) + "\n")
+        with self.assertRaises(SystemExit):
+            guard.verify_file_line_cap()
+        # Loosening baseline vs base fails
+        Path("tools/baselines/file-line-cap-baseline.txt").write_text("2006 runtime/huge-fixture.mjs\n")
+        with self.assertRaises(SystemExit):
+            guard.verify_ratchet_monotonic("HEAD")
+        # Stale entry <= 2000 fails
+        big.write_text("// small\n")
+        Path("tools/baselines/file-line-cap-baseline.txt").write_text("2005 runtime/huge-fixture.mjs\n")
+        with self.assertRaises(SystemExit):
+            guard.verify_file_line_cap()
+        # Node .skip( is forbidden
+        Path("tools/test-skip-bad.mjs").write_text("test.skip('nope', () => {});\n")
+        with self.assertRaises(SystemExit):
+            guard.verify_node_no_skip()
+
 
 class DeviceReportTest(unittest.TestCase):
     def setUp(self):

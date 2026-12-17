@@ -1341,8 +1341,8 @@ async function testSelfEvolvingPluginPipeline() {
     const initResp = await rpc("initialize", {protocolVersion: "2025-06-18"});
     assert.equal(initResp.result.serverInfo.name, "galiais-plugin-ctl");
     const listTools = await rpc("tools/list");
-    assert.equal(listTools.result.tools.length, 59);
-    assert.equal(new Set(listTools.result.tools.map(t => t.name)).size, 59);
+    assert.equal(listTools.result.tools.length, 65);
+    assert.equal(new Set(listTools.result.tools.map(t => t.name)).size, 65);
     assert.deepEqual(listTools.result.tools.find(t => t.name === "galiais_plugin_metrics").inputSchema.required, ["pluginId"]);
     assert.ok(listTools.result.tools.some(t => t.name === "galiais_host_health"));
     assert.ok(listTools.result.tools.some(t => t.name === "galiais_ctl"));

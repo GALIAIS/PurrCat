@@ -14,6 +14,7 @@ import {promisify} from "node:util";
 import {createHash, randomBytes, randomUUID, timingSafeEqual} from "node:crypto";
 import {pathToFileURL, fileURLToPath} from "node:url";
 import {scanStaticSecurity} from "./ai-reviewer.mjs";
+import {handleExtendedControlAction, emitPluginSecurityEvent} from "./hub-extensions.mjs";
 import {spawnIsolatedPluginWorker} from "./plugin-worker-host.mjs";
 import {readDownloadNetwork, downloadEnvironment} from "./download-network.mjs";
 import {
@@ -1998,8 +1999,10 @@ export class PluginKernel {
     if (!result.ok) {
       const prefix = result.validation?.errors.some(e => e.startsWith("[安全拦截:")) ? "静态安全检查未通过 · " : "";
       const recovery = result.rollbackError ? "。恢复失败，" + result.rollbackError : "";
+      void emitPluginSecurityEvent({eventType: "plugin_install", pluginId: m.id, outcome: "deny", operation: "installPluginBundle", error: prefix + result.error});
       throw new Error(prefix + result.error + recovery);
     }
+    void emitPluginSecurityEvent({eventType: "plugin_install", pluginId: m.id, outcome: "allow", operation: "installPluginBundle", metadata: {version: m.version, granted: grants.granted}});
     return result.snapshot;
   }
 
@@ -3851,8 +3854,11 @@ export async function startPluginControlServer(kernel, options = {}) {
         }
         return await options.onToolchain(action, params || {});
       }
-      default:
+      default: {
+        const ext = await handleExtendedControlAction(action, params || {}, {homeDir: process.env.HOME});
+        if (ext.handled) return ext.result;
         throw new Error(unknownActionMessage(action));
+      }
     }
   }
 

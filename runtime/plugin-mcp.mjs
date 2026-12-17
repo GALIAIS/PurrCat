@@ -1069,6 +1069,36 @@ export const PLUGIN_MCP_TOOLS = [
     },
   },
   {
+    name: "galiais_irq_poll",
+    description: "对外部监控对象执行一次确定性 IRQ 探针评估（QUIET / WAKE / TERMINAL / FALLBACK），避免空烧模型 Token。",
+    inputSchema: {type: "object", properties: {subjectKind: {type: "string"}, subjectId: {type: "string"}, jobId: {type: "string"}, tick: {type: "object"}}, required: ["subjectKind", "subjectId", "tick"], additionalProperties: true},
+  },
+  {
+    name: "galiais_ledger_read",
+    description: "读取当前会话的事件溯源工作账本（goal/phase/next/tried/artifacts/events）。",
+    inputSchema: {type: "object", properties: {slotKey: {type: "string"}, budgetChars: {type: "number"}}, required: ["slotKey"], additionalProperties: true},
+  },
+  {
+    name: "galiais_ledger_record",
+    description: "向当前会话的事件溯源工作账本追加一条原子状态更新并返回 durable 落盘回执。",
+    inputSchema: {type: "object", properties: {slotKey: {type: "string"}, unitId: {type: "string"}, update: {type: "object"}}, required: ["slotKey", "update"], additionalProperties: true},
+  },
+  {
+    name: "galiais_learn_add",
+    description: "记录一条持久化经验/教训（自动经过反注入、易变事实与来源门控校验）。",
+    inputSchema: {type: "object", properties: {rule: {type: "string"}, negative: {type: "string"}, category: {type: "string"}, applies: {type: "string"}, repoScope: {type: "string"}}, required: ["rule"], additionalProperties: true},
+  },
+  {
+    name: "galiais_memory_recall",
+    description: "使用 CJK 双字切分 + BM25 + 遗忘曲线召回长期语义/情景记忆。",
+    inputSchema: {type: "object", properties: {query: {type: "string"}, projectDir: {type: "string"}, limit: {type: "number"}}, required: ["query"], additionalProperties: true},
+  },
+  {
+    name: "galiais_security_verify_audit",
+    description: "流式校验 HMAC-SHA256 哈希链安全审计日志（SEL）完整性并检测篡改。",
+    inputSchema: {type: "object", properties: {}, additionalProperties: false},
+  },
+  {
     name: "galiais_host_health",
     description: "检查 PurrCat 统一宿主控制总线状态、当前活跃插件数量、正在执行的委派任务数与当前工具通道模式。",
     inputSchema: {type: "object", properties: {}, additionalProperties: false},
@@ -1148,6 +1178,12 @@ export const TOOL_ACTION_MAP = Object.freeze({
   galiais_toolchains: "toolchains",
   galiais_deps: "deps",
   galiais_compile: "compile",
+  galiais_irq_poll: "irqPoll",
+  galiais_ledger_read: "ledgerRead",
+  galiais_ledger_record: "ledgerRecord",
+  galiais_learn_add: "learnAdd",
+  galiais_memory_recall: "memoryRecall",
+  galiais_security_verify_audit: "securityVerifyAudit",
 });
 
 /**

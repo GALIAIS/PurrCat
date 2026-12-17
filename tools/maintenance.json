@@ -5,6 +5,7 @@
       "engine/SuperAgentStore*", "engine/Maintenance*", "engine/UsbPc*", "app/src/main/AndroidManifest.xml",
       "runtime/worktree-*", "runtime/plugin-kernel.mjs", "runtime/plugin-sandbox*", "runtime/plugin-market.mjs",
       "runtime/plugin-operations.mjs", "runtime/plugin-worker-host.mjs", "runtime/safe-file-io*", "runtime/super-maintenance*", "runtime/security-*",
+      "runtime/credential-redactor.mjs", "runtime/irq-controller.mjs", "runtime/session-ledger.mjs",
       "runtime/self-*", "runtime/components.json", ".github/workflows/android.yml", "tools/*signing*",
       "app/build.gradle.kts", "RootShell.kt", "ManagedRootProcess.kt", "engine/server/*", "runtime/*install*",
       "runtime/cli-components.mjs", ".github/workflows/maintenance.yml", "tools/regressions.py"
@@ -73,7 +74,8 @@
         "runtime/*tool-details*", "tools/test-claude-*", "tools/test-audit-batch2-m2-*", "CliRpcConnection.kt",
         "engine/CodexCollaboration.kt", "engine/DraftAttachmentStore.kt", "engine/TaskResult.kt",
         "runtime/acp-driver.mjs", "runtime/agy-hidden-router.mjs", "runtime/ai-reviewer.mjs",
-        "runtime/web-search-proxy.mjs", "runtime/web-fetch-proxy.mjs"
+        "runtime/web-search-proxy.mjs", "runtime/web-fetch-proxy.mjs",
+        "runtime/hub-extensions.mjs", "runtime/memory-*.mjs", "engine/AdaptiveAdmission.kt"
       ],
       "jvm": [
         "ActivityStatusTest", "AsyncUserQuestionsTest", "ChatAgentsDrawerModelTest", "ChatComposerAndDraftTest",
@@ -122,13 +124,14 @@
         "ui/ProgressiveGlassChrome.kt", "ui/Sol*", "ui/ds/*", "ui/*RefreshRate*", "ui/*Settings*",
         "engine/Theme*", "app/src/main/res/*", "app/src/main/assets/*", "docs/design/*", "tools/*frames*",
         "tools/UiSnapshotCheck.java", "ThemeArtwork.kt", "island/*", "ui/Haptics.kt", "ui/ScrollableItems.kt",
-        "MainActivity.kt", "app/src/catalogBenchmark/*"
+        "MainActivity.kt", "app/src/catalogBenchmark/*", "app/src/test/resources/*"
       ],
       "jvm": [
         "BackdropFilesTest", "ChoiceGridTest", "DynamicIslandTest", "PerfAndFlickerTest", "SettingsAndProviderUiTest",
         "RetryPauseRecallAndThemeTest", "SolAtomicComponentsTest", "SolComponentContractTest",
         "SolDesignSystemTest", "SolDesignV3Test", "ThemeContrastAndDesignTest", "ThemeInlineStyleTest",
-        "UiTransitionAndTabStabilityTest", "YarnGlyphTest", "YarnThemeTest", "AuditBatch2M3IslandTest"
+        "UiTransitionAndTabStabilityTest", "YarnGlyphTest", "YarnThemeTest", "AuditBatch2M3IslandTest",
+        "UiCopyLengthRatchetTest"
       ],
       "device": [
         "AdaptiveAppearanceAcceptanceTest", "AtomicComponentsAcceptanceTest", "BackdropImportAcceptanceTest",
@@ -145,12 +148,13 @@
         "Runtime*.kt", "engine/PortForwardManager.kt", "engine/ssh/*",
         "engine/terminal/*", "app/src/test/java/com/galiais/agent/*TerminalEngineTest.kt", "runtime/runtime-migration.sh", "runtime/dev-tools-hub.mjs", "runtime/distro-ops.mjs",
         "tools/test-agent-cloning-and-linux-envs.mjs", "runtime/env-pty-*", "runtime/guest-mux.mjs", "runtime/mux-replay.mjs", "tools/test-keepalive.mjs", "runtime/oci-*", "runtime/project-deps-*",
-        "app/src/main/jniLibs/*", "tools/TOOLCHAIN_TESTING.md", "tools/qemu-x86_64/*"
+        "app/src/main/jniLibs/*", "tools/TOOLCHAIN_TESTING.md", "tools/qemu-x86_64/*",
+        "runtime/adaptive-*.mjs", "engine/AdaptiveAdmission.kt"
       ],
       "jvm": [
         "AgentProfileAndLinuxEnvTest", "RuntimeKeepAliveTest", "NativeSshTerminalTest", "SshAndTerminalUiLogicTest",
         "TerminalColorAndLayoutTest", "GaliaisTerminalEngineTest", "ToolchainModelTest",
-        "AuditBatch3M5TermSshTest", "AuditBatch3M1Test"
+        "AuditBatch3M5TermSshTest", "AuditBatch3M1Test", "AdaptiveAdmissionTest"
       ],
       "device": ["LinuxManagementTest", "CloneEnvironmentAcceptanceTest", "OnDemandRuntimeTest", "LiveRuntimeAcceptanceTest"]
     },
@@ -171,9 +175,9 @@
       "paths": [
         "engine/Extension*", "engine/HostPlugin*", "engine/PluginWorkbench*", "ui/*Extension*", "ui/*Plugin*", "plugins/*", "runtime/*extension*",
         "runtime/*plugin*", "runtime/*mcp*", "tools/test-plugin-*.mjs", "tools/plugin-publish.mjs", "tools/runtime-assets.cjs", "ui/Sdui*",
-        "ui/ArtifactStudioSheet.kt", "docs/plugins.md"
+        "ui/ArtifactStudioSheet.kt", "ui/MemoryAndPendingSkillsSection.kt", "docs/plugins.md", "runtime/memory-*.mjs", "runtime/skill-crystallize.mjs"
       ],
-      "jvm": ["ExtensionResourceSuiteTest", "SelfEvolvingPluginModelTest", "PluginSurfaceStateTest", "PluginWorkbenchTest", "BotCoordinatorTest"],
+      "jvm": ["ExtensionResourceSuiteTest", "SelfEvolvingPluginModelTest", "PluginSurfaceStateTest", "PluginWorkbenchTest", "BotCoordinatorTest", "MemoryAndCrystallizeModelTest"],
       "device": ["DesignSystemAcceptanceTest", "BotRoomAcceptanceTest"]
     },
     "手机与桌面桥接": {
@@ -184,7 +188,8 @@
         "runtime/galiais-cli.mjs", "runtime/plugin-kernel.mjs", "runtime/plugin-mcp.mjs",
         "runtime/extension-sync.mjs", "runtime/agent-hub.mjs", "engine/CodexEngine.kt",
         "app/src/main/aidl/*", "engine/server/*", "ui/QrScannerDialog.kt", "runtime/*remote-*", "tools/test-desktop-parity.mjs", "tools/test-pc-usb-autodetect.mjs", "tools/test-computer-use-guard.mjs",
-        "runtime/security-policy.mjs", "app/src/androidTest/java/com/galiais/agent/displaytest/*",
+        "runtime/security-policy.mjs", "runtime/security-event-log.mjs", "runtime/credential-redactor.mjs",
+        "app/src/androidTest/java/com/galiais/agent/displaytest/*",
         "app/src/androidTest/*/IsolatedTestDisplay.kt", "app/src/catalogBenchmark/*/AcceptanceIme.kt"
       ],
       "jvm": [
@@ -195,7 +200,7 @@
     "持续维护": {
       "paths": [
         "engine/Maintenance*", "engine/ExecutionRegistry.kt", "engine/SuperAgentStore*", "ui/Maintenance*", "runtime/super-maintenance*",
-        "tools/test-super-agent-maintenance*", "docs/super-agent-*"
+        "runtime/irq-controller.mjs", "tools/test-super-agent-maintenance*", "docs/super-agent-*"
       ],
       "jvm": ["MaintenancePolicyTest", "SuperAgentCoordinatorTest"],
       "device": ["MaintenanceEditorTest", "MaintenanceStoreTest", "SuperAgentDeliveryTest"]
@@ -216,7 +221,8 @@
       "paths": [
         "AGENTS.md", "GEMINI.md", "CLAUDE.md", "LESSONS.md", "docs/*", ".agents/*", ".github/*", "tools/*.py",
         "tools/test-*.mjs", "tools/maintenance.json", "tools/self-test.mjs", "tools/*cli*", ".gitignore",
-        "*.md", ".claude/*", ".gitattributes", "LICENSE", "tools/device-acceptance-receiver.mjs"
+        "*.md", ".claude/*", ".gitattributes", "LICENSE", "tools/device-acceptance-receiver.mjs",
+        "tools/baselines/*"
       ],
       "jvm": [],
       "device": []

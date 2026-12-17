@@ -50,6 +50,20 @@ NODE = {
     "tools/test-provider-model-catalog.mjs": "PROVIDER_MODEL_CATALOG_TESTS_PASSED",
     "tools/test-unified-gateway-models.mjs": "UNIFIED_GATEWAY_MODELS_TESTS_PASSED",
     "tools/test-resource-projection.mjs": "resource-projection: ok",
+    "tools/test-computer-use-guard.mjs": "COMPUTER_USE_GUARD_TESTS_PASSED",
+    "tools/test-agent-capabilities.mjs": "AGENT_CAPABILITIES_TESTS_PASSED",
+    "tools/test-mcp-spawn-gate.mjs": "MCP_SPAWN_GATE_TESTS_PASSED",
+    "tools/test-mcp-pool-gateway.mjs": "MCP_POOL_GATEWAY_TESTS_PASSED",
+    "tools/test-adaptive-backpressure.mjs": "ADAPTIVE_BACKPRESSURE_TESTS_PASSED",
+    "tools/test-irq-controller.mjs": "IRQ_CONTROLLER_TESTS_PASSED",
+    "tools/test-session-ledger.mjs": "SESSION_LEDGER_TESTS_PASSED",
+    "tools/test-memory-scoring.mjs": "MEMORY_SCORING_TESTS_PASSED",
+    "tools/test-memory-lessons-and-gate.mjs": "MEMORY_LESSONS_GATE_TESTS_PASSED",
+    "tools/test-memory-dream-and-crystallize.mjs": "MEMORY_DREAM_CRYSTALLIZE_TESTS_PASSED",
+    "tools/test-credential-redactor.mjs": "CREDENTIAL_REDACTOR_TESTS_PASSED",
+    "tools/test-security-event-log.mjs": "SECURITY_EVENT_LOG_TESTS_PASSED",
+    "tools/test-policy-leaves.mjs": "POLICY_LEAVES_TESTS_PASSED",
+    "tools/test-hub-extensions.mjs": "HUB_EXTENSIONS_TESTS_PASSED",
 }
 SELF_TESTS = {"tools/test-agent-config.mjs", "tools/test-super-agent-maintenance.mjs", "tools/test-super-agent-worktrees.mjs",
               "tools/test-claude-turn-lifecycle.mjs", "tools/test-provider-parameters.mjs",
@@ -210,6 +224,85 @@ def verify_rules():
         sources = [p for p in gaps if p.startswith(("app/src/", "runtime/", "pc-agent/", "pc-agent-native/"))]
         if sources:
             raise SystemExit(f"请为新增源码登记关联测试或人工验收入口 {sources[:8]}")
+    verify_file_line_cap()
+    verify_node_no_skip()
+
+
+FILE_LINE_CAP = 2000
+FILE_LINE_CAP_BASELINE = Path("tools/baselines/file-line-cap-baseline.txt")
+UI_COPY_BASELINE = Path("app/src/test/resources/ui-copy-length-baseline.json")
+LINE_CAP_EXTS = {".mjs", ".kt", ".py", ".sh", ".c"}
+SKIP_TEST_RE = re.compile(r"\b(?:test|it|describe)\.skip\s*\(|\{\s*skip\s*:\s*true\b")
+
+
+def parse_line_cap_baseline(text):
+    rows = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            raise SystemExit(f"行数基线格式错误 {raw}")
+        rows.append((parts[1], int(parts[0])))
+    paths = [p for p, _ in rows]
+    if paths != sorted(paths) or len(paths) != len(set(paths)):
+        raise SystemExit("行数基线必须按相对路径升序且无重复")
+    return dict(rows)
+
+
+def verify_file_line_cap():
+    if not FILE_LINE_CAP_BASELINE.is_file():
+        return
+    baseline = parse_line_cap_baseline(FILE_LINE_CAP_BASELINE.read_text())
+    tracked = project_files() if Path(".git").exists() else [p.as_posix() for p in Path(".").rglob("*") if p.is_file()]
+    actual = {}
+    for rel in tracked:
+        if any(seg in rel.split("/") for seg in ("build", ".gradle", "node_modules", "dist", "downloads")):
+            continue
+        p = Path(rel)
+        if p.suffix not in LINE_CAP_EXTS or not p.is_file():
+            continue
+        count = len(p.read_text(errors="replace").splitlines())
+        if count > FILE_LINE_CAP or rel in baseline:
+            actual[rel] = count
+    for rel, count in sorted(actual.items()):
+        if count > FILE_LINE_CAP:
+            if rel not in baseline:
+                raise SystemExit(f"文件超出 {FILE_LINE_CAP} 行上限且未在基线中：{rel} ({count})")
+            if count > baseline[rel]:
+                raise SystemExit(f"基线大文件不允许继续膨胀：{rel} ({count} > {baseline[rel]})")
+    for rel, limit in sorted(baseline.items()):
+        count = actual.get(rel, 0)
+        if count <= FILE_LINE_CAP:
+            raise SystemExit(f"请从行数基线移除已缩减至上限内的文件：{rel} ({count} <= {FILE_LINE_CAP})")
+
+
+def verify_node_no_skip():
+    tools_dir = Path("tools")
+    if not tools_dir.is_dir():
+        return
+    for file in sorted(tools_dir.glob("test-*.mjs")):
+        if SKIP_TEST_RE.search(file.read_text(errors="replace")):
+            raise SystemExit(f"Node 测试禁止跳过用例 {file}")
+
+
+def verify_ratchet_monotonic(base):
+    if not base or not Path(".git").exists():
+        return
+    commit = revision(base)
+    if FILE_LINE_CAP_BASELINE.is_file() and git("ls-tree", "--name-only", commit, str(FILE_LINE_CAP_BASELINE)):
+        old_cap = parse_line_cap_baseline(git("show", f"{commit}:{FILE_LINE_CAP_BASELINE}"))
+        new_cap = parse_line_cap_baseline(FILE_LINE_CAP_BASELINE.read_text())
+        for rel, limit in new_cap.items():
+            if rel not in old_cap or limit > old_cap[rel]:
+                raise SystemExit(f"行数基线只允许收紧，禁止新增或放大：{rel} ({limit})")
+    if UI_COPY_BASELINE.is_file() and git("ls-tree", "--name-only", commit, str(UI_COPY_BASELINE)):
+        old_ui = json.loads(git("show", f"{commit}:{UI_COPY_BASELINE}"))
+        new_ui = json.loads(UI_COPY_BASELINE.read_text())
+        for key, limit in new_ui.items():
+            if key not in old_ui or limit > old_ui[key]:
+                raise SystemExit(f"UI 文案基线只允许收紧，禁止新增或放大：{key} ({limit})")
 
 
 def verify(base=None):
@@ -224,6 +317,7 @@ def verify(base=None):
                 missing = old - required[kind]
                 if missing:
                     raise SystemExit(f"删除了历史回归 {kind} {sorted(missing)}")
+        verify_ratchet_monotonic(base)
     areas = matrix()["areas"]
     for kind, source, field in [("JVM", "test", "jvm"), ("设备", "androidTest", "device")]:
         inventory = test_inventory(source)

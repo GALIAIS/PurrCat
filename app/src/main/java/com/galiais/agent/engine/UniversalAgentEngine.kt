@@ -2374,6 +2374,7 @@ class AgentHubController(val repo: ConversationRepository) {
                 effort = params.str("effort"),
                 serviceTier = params.str("serviceTier") ?: params.str("service_tier"),
                 resumeSessionId = params.str("resumeSessionId"),
+                readOnly = params.optBoolean("readOnly", params.optBoolean("read_only", false)),
             )
             return
         }
@@ -2517,6 +2518,11 @@ class AgentHubController(val repo: ConversationRepository) {
             }
             "usage/updated" -> {
                 usageLedgerVersionFlow.value += 1L
+            }
+            AdaptiveAdmissionEvaluator.METHOD_PRESSURE_UPDATE -> {
+                val snapshot = AdaptiveAdmissionEvaluator.parsePressureUpdate(params)
+                val state = AdaptiveAdmissionEvaluator.evaluate(repo.settings.state.value.maxParallelWorkers, snapshot)
+                repo.executionRegistry.setEffectiveCap(if (state.throttled) state.effectiveCap else null, state.reason)
             }
             "accounts/changed" -> {
                 val changedAgent = params.optString("agentId").trim().lowercase()
@@ -3934,22 +3940,19 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
                         }
                     }
                 }
-                val existingPlanPaths = filterIsInstance<TimelineItem.Plan>().mapNotNull { it.filePath }.toSet()
+                val existingPlans = filterIsInstance<TimelineItem.Plan>()
+                val existingPlanPaths = existingPlans.mapNotNull { it.filePath?.trimEnd('/') }.toSet()
+                val existingPlanIds = existingPlans.mapTo(hashSetOf()) { it.id }
                 session.arr("brainPlans").objects().forEach { bp ->
-                    val p = bp.str("path")
+                    val p = bp.str("path")?.trimEnd('/')
+                    val bpId = bp.str("id") ?: p?.let { hub.sanitizeBrainPlanId(it) }
                     val md = bp.optString("markdown")
-                    if (md.isBlank() || (p != null && p in existingPlanPaths)) return@forEach
-                    val reqFb = bp.optBoolean("requestFeedback", false)
+                    if (md.isBlank() || (p != null && p in existingPlanPaths) || (bpId != null && bpId in existingPlanIds)) return@forEach
                     add(TimelineItem.Plan(
-                        id = bp.str("id") ?: p?.let { hub.sanitizeBrainPlanId(it) } ?: "brain-${newId()}",
-                        text = md,
-                        title = bp.str("title") ?: extractPlanTitle(md, p),
-                        streaming = false,
-                        filePath = p,
-                        status = ItemStatus.COMPLETED,
-                        requestFeedback = reqFb,
-                        summary = bp.str("summary"),
-                        artifactType = bp.str("artifactType") ?: "plan",
+                        id = bpId ?: "brain-${newId()}", text = md,
+                        title = bp.str("title") ?: extractPlanTitle(md, p), streaming = false, filePath = p,
+                        status = ItemStatus.COMPLETED, requestFeedback = bp.optBoolean("requestFeedback", false),
+                        summary = bp.str("summary"), artifactType = bp.str("artifactType") ?: "plan",
                     ))
                 }
             }

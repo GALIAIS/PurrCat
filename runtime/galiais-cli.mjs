@@ -308,6 +308,7 @@ export async function runGaliaisCli(argv = process.argv.slice(2), env = process.
         ...(flags.effort ? {effort: String(flags.effort)} : {}),
         ...((flags["service-tier"] || flags.serviceTier || flags.speed) ? {serviceTier: String(flags["service-tier"] || flags.serviceTier || flags.speed)} : {}),
         ...(flags.resume ? {resumeSessionId: String(flags.resume)} : {}),
+        ...(flags["read-only"] === true || flags.readOnly === true ? {readOnly: true} : {}),
         cwd: typeof flags.cwd === "string" ? path.resolve(flags.cwd) : (basePayload.cwd || process.cwd()),
       };
       const action = sub === "start" ? "delegateStart" : "delegateRun";
@@ -440,6 +441,77 @@ export async function runGaliaisCli(argv = process.argv.slice(2), env = process.
     if (flags.refresh) payload.refresh = true;
     const reply = await callHostControl(action, payload, callOpts);
     return emitOutput(reply, rawMode, action);
+  }
+
+  if (group === "irq") {
+    const sub = String(positional[1] || "list").trim().toLowerCase();
+    const map = {poll: "irqPoll", status: "irqStatus", list: "irqList", reset: "irqReset"};
+    const action = Object.hasOwn(map, sub) ? map[sub] : null;
+    if (!action) throw new Error(`未知 irq 子命令：${sub}，支持 poll | status | list | reset`);
+    const payload = await parseJsonPayload(flags);
+    return emitOutput(await callHostControl(action, payload, callOpts), rawMode, action);
+  }
+
+  if (group === "ledger") {
+    const sub = String(positional[1] || "read").trim().toLowerCase();
+    const map = {read: "ledgerRead", record: "ledgerRecord", snapshot: "ledgerSnapshot", clear: "ledgerClear"};
+    const action = Object.hasOwn(map, sub) ? map[sub] : null;
+    if (!action) throw new Error(`未知 ledger 子命令：${sub}，支持 read | record | snapshot | clear`);
+    const payload = await parseJsonPayload(flags);
+    if (flags.slot && !payload.slotKey) payload.slotKey = String(flags.slot);
+    if (flags.unit && !payload.unitId) payload.unitId = String(flags.unit);
+    return emitOutput(await callHostControl(action, payload, callOpts), rawMode, action);
+  }
+
+  if (group === "learn") {
+    const sub = String(positional[1] || "list").trim().toLowerCase();
+    const map = {add: "learnAdd", list: "learnList", remove: "learnRemove", edit: "learnEdit"};
+    const action = Object.hasOwn(map, sub) ? map[sub] : null;
+    if (!action) throw new Error(`未知 learn 子命令：${sub}，支持 add | list | remove | edit`);
+    const payload = await parseJsonPayload(flags);
+    if (sub === "add" && positional[2] && !payload.rule) payload.rule = positional.slice(2).join(" ");
+    if (sub === "add" && payload.inAgentShell === undefined && env.GALIAIS_DELEGATE_TOKEN) payload.inAgentShell = true;
+    if ((sub === "remove" || sub === "edit") && positional[2] && !payload.id) payload.id = String(positional[2]);
+    return emitOutput(await callHostControl(action, payload, callOpts), rawMode, action);
+  }
+
+  if (group === "memory") {
+    const sub = String(positional[1] || "status").trim().toLowerCase();
+    const payload = await parseJsonPayload(flags);
+    if (sub === "dream") {
+      const dreamSub = String(positional[2] || "list").trim().toLowerCase();
+      const dMap = {run: "memoryDreamRun", list: "memoryDreamList", approve: "memoryDreamApprove", dismiss: "memoryDreamDismiss"};
+      const action = Object.hasOwn(dMap, dreamSub) ? dMap[dreamSub] : null;
+      if (!action) throw new Error(`未知 memory dream 子命令：${dreamSub}，支持 run | list | approve | dismiss`);
+      if (positional[3] && !payload.id) payload.id = String(positional[3]);
+      return emitOutput(await callHostControl(action, payload, callOpts), rawMode, action);
+    }
+    const map = {recall: "memoryRecall", put: "memoryPut", status: "memoryStatus"};
+    const action = Object.hasOwn(map, sub) ? map[sub] : null;
+    if (!action) throw new Error(`未知 memory 子命令：${sub}，支持 recall | put | status | dream`);
+    if (sub === "recall" && positional[2] && !payload.query) payload.query = positional.slice(2).join(" ");
+    return emitOutput(await callHostControl(action, payload, callOpts), rawMode, action);
+  }
+
+  if (group === "skill") {
+    const sub = String(positional[1] || "pending").trim().toLowerCase();
+    const map = {pending: "skillPendingList", stage: "skillPendingStage", approve: "skillPendingApprove", dismiss: "skillPendingDismiss", versions: "skillVersions", rollback: "skillRollback"};
+    const action = Object.hasOwn(map, sub) ? map[sub] : null;
+    if (!action) throw new Error(`未知 skill 子命令：${sub}，支持 pending | stage | approve | dismiss | versions | rollback`);
+    const payload = await parseJsonPayload(flags);
+    if (positional[2] && !payload.slug) payload.slug = String(positional[2]);
+    if (sub === "rollback" && positional[3] && payload.version === undefined) payload.version = Number(positional[3]);
+    return emitOutput(await callHostControl(action, payload, callOpts), rawMode, action);
+  }
+
+  if (group === "security") {
+    const sub = String(positional[1] || "verify-audit").trim().toLowerCase();
+    const map = {"verify-audit": "securityVerifyAudit", events: "securityRecentEvents", "check-path": "securityCheckPath"};
+    const action = Object.hasOwn(map, sub) ? map[sub] : null;
+    if (!action) throw new Error(`未知 security 子命令：${sub}，支持 verify-audit | events | check-path`);
+    const payload = await parseJsonPayload(flags);
+    if (sub === "check-path" && positional[2] && !payload.path) payload.path = String(positional[2]);
+    return emitOutput(await callHostControl(action, payload, callOpts), rawMode, action);
   }
 
   throw new Error(`未知命令 ${group}，请运行 galiais --help 查看用法`);

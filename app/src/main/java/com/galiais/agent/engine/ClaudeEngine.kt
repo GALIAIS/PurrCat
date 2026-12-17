@@ -3594,6 +3594,7 @@ class ClaudeEngine(
                             effort = params.str("effort"),
                             serviceTier = params.str("serviceTier") ?: params.str("service_tier"),
                             resumeSessionId = params.str("resumeSessionId"),
+                            readOnly = params.optBoolean("readOnly", params.optBoolean("read_only", false)),
                         )
                     }
                     null
