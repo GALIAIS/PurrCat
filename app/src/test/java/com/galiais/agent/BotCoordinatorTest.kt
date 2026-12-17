@@ -1210,4 +1210,104 @@ class BotCoordinatorTest {
         assertEquals(1, calls.size)
         assertTrue(data.routines.single().notice.contains("费用上限"))
     }
+
+    @Test fun voteModeRunsIndependentVotersAndTalliesWinnerTieAndInvalidBallots() = runScenario {
+        send("选型：SQLite 还是 JSONL？", mode = BotMode.VOTE)
+        waitCalls(2)
+        // VOTE runs blindly in parallel (capped by maxParallelWorkers=2)
+        assertTrue(calls[0].contains("VOTE:"))
+        active[0].complete("倾向 SQLite\nVOTE: SQLite")
+        waitCalls(3)
+        assertFalse(calls[2].contains("倾向 SQLite"))
+        active[1].complete("JSONL 更简单\nVOTE: JSONL")
+        active[2].complete("经过复核\nVOTE: SQLite")
+        idle()
+        val round = data.rounds.single()
+        assertTrue(round.completed)
+        assertNull(round.chair)
+
+        val tally = tallyBotVotes(round.steps.map { it.name to it.text }, options = listOf("SQLite", "JSONL"))
+        assertEquals("SQLite", tally.winner)
+        assertFalse(tally.isTie)
+        assertEquals("SQLite", tally.verdict)
+        assertEquals(mapOf("SQLite" to 2, "JSONL" to 1), tally.counts)
+        assertTrue(tally.invalidVoters.isEmpty())
+
+        // TIE, final-line precedence, and invalid ballots
+        val tie = tallyBotVotes(
+            listOf(
+                "甲" to "最初 VOTE: A\n最终修改\nVOTE: B",
+                "乙" to "**VOTE:** a",
+                "丙" to "弃权，没有投票行",
+                "丁" to "VOTE: C",
+            ),
+            options = listOf("A", "B"),
+        )
+        assertNull(tie.winner)
+        assertTrue(tie.isTie)
+        assertEquals("TIE", tie.verdict)
+        assertEquals(listOf("B", "A"), tie.tiedOptions)
+        assertEquals(listOf("丙", "丁"), tie.invalidVoters)
+    }
+
+    @Test fun adversarialAndPanelChairUseBrandBlindLabelsAndSeverityWeightedVerdicts() = runScenario {
+        send("审查鉴权重构", mode = BotMode.ADVERSARIAL)
+        waitCalls(2)
+        assertTrue(calls[0].contains("对抗评审模式"))
+        active[callForStep(0)].complete("BLOCKER: token 校验绕过\nVERDICT: REJECT")
+        active[callForStep(1)].complete("MINOR: 变量命名略长\nVERDICT: SHIP")
+        waitCalls(3)
+        val chairPrompt = calls.last()
+        assertTrue(chairPrompt.contains("你是主持人"))
+        assertTrue(chairPrompt.contains("Response 1"))
+        assertTrue(chairPrompt.contains("Response 2"))
+        // Brand-blind JSON: peer labels must not leak real Bot names "乙" / "丙"
+        val jsonLine = chairPrompt.lineSequence().first { it.trimStart().startsWith("{") }
+        val currentReplies = JSONObject(jsonLine).getJSONArray("currentReplies")
+        assertEquals(2, currentReplies.length())
+        assertEquals("Response 1", currentReplies.getJSONObject(0).getString("bot"))
+        assertEquals("Response 2", currentReplies.getJSONObject(1).getString("bot"))
+        active.last().complete("综合裁决：REJECT")
+        idle()
+        val round = data.rounds.single()
+        assertTrue(round.completed)
+        // UI steps retain real Bot names
+        assertEquals(listOf("乙", "丙", "甲"), round.steps.map { it.name })
+
+        // Severity-weighted verdict: 1 BLOCKER beats 3 SHIPs
+        val rejected = parseAdversarialVerdict(
+            listOf(
+                "R1" to "- [BLOCKER] SQL injection in query builder\nVERDICT: REJECT",
+                "R2" to "BLOCKER: none\nVERDICT: SHIP",
+                "R3" to "MINOR: typo in comment\nVERDICT: SHIP",
+                "R4" to "Looks great\nVERDICT: SHIP",
+            ),
+        )
+        assertEquals("REJECT", rejected.verdict)
+        assertEquals(1, rejected.blockerCount)
+        assertEquals(0, rejected.majorCount)
+        assertEquals(1, rejected.minorCount)
+        assertEquals(AdversarialSeverity.BLOCKER, rejected.findings.first().severity)
+
+        // 1 MAJOR beats 2 SHIPs -> REVISE
+        val revised = parseAdversarialVerdict(
+            listOf(
+                "R1" to "MAJOR: missing null check on retry\nVERDICT: REVISE",
+                "R2" to "VERDICT: SHIP",
+                "R3" to "MINOR: format spacing\nVERDICT: SHIP",
+            ),
+        )
+        assertEquals("REVISE", revised.verdict)
+        assertEquals(1, revised.majorCount)
+
+        // Minor-only + SHIP -> SHIP
+        val shipped = parseAdversarialVerdict(
+            listOf(
+                "R1" to "MINOR: extract helper\nVERDICT: SHIP",
+                "R2" to "VERDICT: SHIP",
+            ),
+        )
+        assertEquals("SHIP", shipped.verdict)
+        assertEquals(1, shipped.minorCount)
+    }
 }

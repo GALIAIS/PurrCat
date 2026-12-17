@@ -564,4 +564,55 @@ class MaintenancePolicyTest {
         assertEquals(30 * 60_000L, p.retryDelay(2))
         assertEquals(64 * 15 * 60_000L, p.retryDelay(99))
     }
+
+    @Test fun blindBackstopAlertsAtThresholdThrottlesRealertsAndResetsOnReadableResult() {
+        var cur = state
+        // 5 consecutive environment failures stay below default threshold 6
+        repeat(5) { idx ->
+            val (next, notify) = recordBlindOutcome(cur, isEnvironmentFailure = true, nowMillis = now + idx * 60_000L)
+            assertFalse(notify)
+            assertEquals(idx + 1, next.blindErrors)
+            assertEquals(0L, next.blindAlertedAt)
+            cur = next
+        }
+        // 6th consecutive environment failure triggers blind alert and stamps blindAlertedAt
+        val alertAt = now + 10 * 60_000L
+        val (alerted, notified) = recordBlindOutcome(cur, isEnvironmentFailure = true, nowMillis = alertAt)
+        assertTrue(notified)
+        assertEquals(6, alerted.blindErrors)
+        assertEquals(alertAt, alerted.blindAlertedAt)
+
+        // JSON persistence round-trip & legacy JSON backwards compatibility
+        val parsed = MaintenanceState.parse(JSONObject(alerted.toJson().toString()))
+        assertEquals(6, parsed.blindErrors)
+        assertEquals(alertAt, parsed.blindAlertedAt)
+        val legacyJson = alerted.toJson().apply { remove("blindErrors"); remove("blindAlertedAt") }
+        val legacyParsed = MaintenanceState.parse(legacyJson)
+        assertEquals(0, legacyParsed.blindErrors)
+        assertEquals(0L, legacyParsed.blindAlertedAt)
+
+        // 7th within 6h realert window does NOT re-alert
+        val (suppressed, notify7) = recordBlindOutcome(alerted, isEnvironmentFailure = true, nowMillis = alertAt + 2 * HOUR)
+        assertFalse(notify7)
+        assertEquals(7, suppressed.blindErrors)
+        assertEquals(alertAt, suppressed.blindAlertedAt)
+
+        // Past 6h realert window -> re-alerts
+        val realertAt = alertAt + 6 * HOUR
+        val (realerted, notifyRe) = recordBlindOutcome(suppressed, isEnvironmentFailure = true, nowMillis = realertAt)
+        assertTrue(notifyRe)
+        assertEquals(8, realerted.blindErrors)
+        assertEquals(realertAt, realerted.blindAlertedAt)
+
+        // Clock rollback -> blind considered stale, re-alerts rather than suppressing indefinitely
+        val (rolled, notifyRollback) = recordBlindOutcome(realerted, isEnvironmentFailure = true, nowMillis = realertAt - HOUR)
+        assertTrue(notifyRollback)
+        assertEquals(realertAt - HOUR, rolled.blindAlertedAt)
+
+        // Any readable check (pass or non-environment finding) clears blind state
+        val (recovered, notifyRec) = recordBlindOutcome(rolled, isEnvironmentFailure = false, nowMillis = realertAt + HOUR)
+        assertFalse(notifyRec)
+        assertEquals(0, recovered.blindErrors)
+        assertEquals(0L, recovered.blindAlertedAt)
+    }
 }

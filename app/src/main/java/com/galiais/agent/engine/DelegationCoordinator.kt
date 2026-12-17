@@ -96,6 +96,8 @@ internal data class DelegationLaunchConfig(
     val webSearch: String? = null,
     val inheritConfiguration: Boolean = false,
     val bypassPermissions: Boolean = false,
+    val readOnly: Boolean = false,
+    val sandboxMode: String? = null,
 )
 
 @Immutable
@@ -106,6 +108,7 @@ internal data class DelegationApprovalSnapshot(
     val cwd: String,
     val original: DelegationLaunchConfig,
     val resuming: Boolean,
+    val readOnly: Boolean = false,
 ) {
     fun edited(override: DelegationOverride): DelegationLaunchConfig = resolveDelegationLaunchConfig(
         from, parent, settings, cwd,
@@ -115,6 +118,7 @@ internal data class DelegationApprovalSnapshot(
         explicitEffort = override.effort,
         explicitServiceTier = override.serviceTier,
         applyUserDefaults = false,
+        readOnly = readOnly,
     ).let { if (resuming) it.copy(inheritsParent = false) else it }
 }
 
@@ -249,6 +253,9 @@ internal fun CustomProvider.supportsDelegationAgent(agentId: String): Boolean = 
  * - 用户在设置、子代理管理面板或审批卡指定目标引擎、模型、推理强度时精准覆盖；
  * - 跨引擎派生且父会话为完全访问模式时，自动映射等价免确认模式（Claude 仅在目录已信任时放行）。
  */
+internal fun delegationWriteLockPath(readOnly: Boolean, cwd: String?, defaultCwd: String): String? =
+    if (readOnly) null else (cwd ?: defaultCwd)
+
 internal fun resolveDelegationLaunchConfig(
     from: EngineKind,
     parentState: ConversationState?,
@@ -261,6 +268,7 @@ internal fun resolveDelegationLaunchConfig(
     sessionOverride: DelegationOverride? = null,
     applyUserDefaults: Boolean = true,
     explicitServiceTier: String? = null,
+    readOnly: Boolean = false,
 ): DelegationLaunchConfig {
     // null 会话覆盖表示跟随全局；空覆盖表示本会话明确继承父会话，不混入全局配置。
     val defaults = if (!applyUserDefaults) DelegationOverride() else sessionOverride?.normalized(settings.customReasoningEfforts, settings.customServiceTiers)
@@ -305,6 +313,12 @@ internal fun resolveDelegationLaunchConfig(
     val targetBase = target.baseEngineId
     val parentFullAccess = isParentInFullAccessMode(from, parentState, settings)
     val permissionMode = when {
+        readOnly -> when (targetBase) {
+            "codex" -> "read-only"
+            "claude" -> "plan"
+            "opencode2" -> "plan"
+            else -> "plan"
+        }
         sameEngineAsParent -> when (targetBase) {
             "codex" -> parentState?.approvalPolicy ?: settings.approvalPolicy
             "claude" -> when (val mode = parentState?.permissionMode ?: "default") {
@@ -327,6 +341,7 @@ internal fun resolveDelegationLaunchConfig(
         }
     }
     val resolvedBypass = when {
+        readOnly -> false
         sameEngineAsParent && targetBase !in setOf("codex", "claude") -> parentState?.bypassPermissions == true || permissionMode == "bypass"
         parentFullAccess && targetBase !in setOf("codex", "claude") -> true
         else -> permissionMode == "bypass"
@@ -338,14 +353,17 @@ internal fun resolveDelegationLaunchConfig(
         effort = effort,
         permissionMode = permissionMode,
         inheritsParent = matchesParentModel && effort == parentState.effort && (!target.isCodexFamily || resolvedServiceTier == parentState.serviceTier),
-        approvalsReviewer = if (sameEngineAsParent && target.isCodexFamily) parentState?.approvalsReviewer ?: settings.approvalsReviewer else "user",
+        approvalsReviewer = if (readOnly) "user" else if (sameEngineAsParent && target.isCodexFamily) parentState?.approvalsReviewer ?: settings.approvalsReviewer else "user",
         reasoningSummary = (if (sameEngineAsParent) parentState?.reasoningSummary else null)
             ?: settings.defaultReasoningSummaryFor(target),
         serviceTier = resolvedServiceTier,
         fastMode = if (!target.isClaudeFamily) null else if (matchesParentModel) parentState.fastMode
             else settings.claudeFastMode.takeIf { useTargetModelDefaults },
-        collaborationMode = if (target.isCodexFamily) (if (sameEngineAsParent) parentState?.collaborationMode else null)
-            ?: settings.codexCollaborationMode else null,
+        collaborationMode = when {
+            readOnly && target.isCodexFamily -> "plan"
+            target.isCodexFamily -> (if (sameEngineAsParent) parentState?.collaborationMode else null) ?: settings.codexCollaborationMode
+            else -> null
+        },
         webSearch = when (targetBase) {
             "codex" -> (if (sameEngineAsParent) parentState?.webSearch else null) ?: settings.codexWebSearch
             "claude" -> (if (sameEngineAsParent) parentState?.webSearch else null) ?: settings.claudeWebSearch
@@ -354,6 +372,8 @@ internal fun resolveDelegationLaunchConfig(
         // 已解析的 null 也是快照的一部分，创建时不能再次混入后来改变的全局默认。
         inheritConfiguration = true,
         bypassPermissions = resolvedBypass,
+        readOnly = readOnly,
+        sandboxMode = if (readOnly && target.isCodexFamily) "read-only" else null,
     )
 }
 
@@ -618,6 +638,7 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
         effort: String? = null,
         serviceTier: String? = null,
         resumeSessionId: String? = null,
+        readOnly: Boolean = false,
     ) {
         val token = "${from.id}:$requestId"
         if (token in accepted || token in pendingConfigs || token in preparing) return
@@ -655,7 +676,7 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
                     currentCoroutineContext().ensureActive()
                     check(repo.state(resumeKey)?.loaded == true) { "子代理上下文尚未加载" }
                     preparing.remove(token, entry)
-                    requested(from, requestId, parent, target, task, cwd, description, model, effort, serviceTier, resumeSessionId)
+                    requested(from, requestId, parent, target, task, cwd, description, model, effort, serviceTier, resumeSessionId, readOnly)
                     entry.completed.complete(Unit)
                 } catch (cancel: CancellationException) { entry.fail("准备中的委派已取消"); throw cancel }
                 catch (error: Exception) { entry.fail("恢复子代理失败：" + error.message) }
@@ -680,6 +701,7 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
                 explicitEffort = effort,
                 explicitServiceTier = serviceTier,
                 applyUserDefaults = false,
+                readOnly = readOnly,
             ).copy(inheritsParent = false)
         } else resolveDelegationLaunchConfig(
             from = from,
@@ -691,6 +713,7 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
             explicitEffort = effort,
             explicitServiceTier = serviceTier,
             sessionOverride = parent?.let { sessionOverridesFlow.value[it] },
+            readOnly = readOnly,
         )
         val resolvedTarget = launchConfig.target
         val effectiveCwd = resumedState?.summary?.cwd ?: resolvedCwd
@@ -731,6 +754,7 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
             serviceTier = launchConfig.serviceTier,
             resumeSessionId = cleanResume,
             inheritsParent = launchConfig.inheritsParent,
+            readOnly = readOnly,
         )
         if (shouldAutoApproveDelegation(from, parentState, settingsState, resolvedTarget, effectiveCwd, resolvedParent in sessionAutoApproved)) {
             startRun(resolvedParent, req, launchConfig)
@@ -742,6 +766,7 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
                 cwd = effectiveCwd,
                 original = launchConfig,
                 resuming = resumedState != null,
+                readOnly = readOnly,
             )
             repo.addRequest(req)
         }
@@ -862,7 +887,8 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
             }
         }
         val itemId = delegationItemId(request.engine, request.requestId)
-        if (!repo.executionRegistry.acquire("delegation:$itemId", settings.maxParallelWorkers, request.cwd ?: settings.defaultCwd)) {
+        val writeLockPath = delegationWriteLockPath(request.readOnly || launchConfig.readOnly, request.cwd, settings.defaultCwd)
+        if (!repo.executionRegistry.acquire("delegation:$itemId", settings.maxParallelWorkers, writeLockPath)) {
             respond(request.engine, request.requestId, "执行槽位已满或目录正在写入，请稍后重试", false)
             return
         }
@@ -1252,6 +1278,13 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
                 "子代理服务商或工作目录已改变，请重新发起委派"
             }
             check(!repo.isConversationBusy(existingKey)) { "子代理正在处理其他操作" }
+            if (launch.readOnly) {
+                val childReadOnly = when (launch.target.baseEngineId) {
+                    "codex" -> loaded.codexSandboxMode == "read-only" && loaded.approvalPolicy != "never"
+                    else -> loaded.permissionMode == "plan" && !loaded.bypassPermissions
+                }
+                check(childReadOnly) { "不能以只读模式续跑可写或完全访问的子代理会话，请新建只读委派" }
+            }
             return existingKey
         }
         return repo.create(
@@ -1261,18 +1294,19 @@ class DelegationCoordinator(private val repo: ConversationRepository) {
                 providerId = launch.providerId,
                 model = launch.model,
                 effort = launch.effort,
-                permissionMode = launch.permissionMode,
+                permissionMode = if (launch.readOnly && launch.target.isCodexFamily) "untrusted" else launch.permissionMode,
                 approvalsReviewer = launch.approvalsReviewer,
                 reasoningSummary = launch.reasoningSummary,
                 serviceTier = launch.serviceTier,
                 fastMode = launch.fastMode,
                 collaborationMode = launch.collaborationMode,
                 webSearch = launch.webSearch,
-                bypassPermissions = launch.bypassPermissions,
+                bypassPermissions = if (launch.readOnly) false else launch.bypassPermissions,
                 inheritConfiguration = launch.inheritConfiguration,
                 parent = parent,
                 parentKind = ConversationParentKind.DELEGATION,
                 allowDelegation = false,
+                sandboxMode = launch.sandboxMode,
             ),
         )
     }

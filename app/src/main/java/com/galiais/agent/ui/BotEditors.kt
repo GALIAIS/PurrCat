@@ -241,20 +241,28 @@ internal fun MemberChoices(data: BotSpace, candidates: List<String>, selected: L
 }
 
 internal fun allowedBotModes(policy: BotWorkspacePolicy): List<BotMode> = when (policy) {
-    BotWorkspacePolicy.READ_ONLY -> listOf(BotMode.PARALLEL, BotMode.RELAY, BotMode.PANEL, BotMode.DEBATE)
+    BotWorkspacePolicy.READ_ONLY -> listOf(
+        BotMode.PARALLEL,
+        BotMode.RELAY,
+        BotMode.PANEL,
+        BotMode.DEBATE,
+        BotMode.VOTE,
+        BotMode.ADVERSARIAL,
+    )
     BotWorkspacePolicy.ISOLATED_WORKTREE -> listOf(BotMode.RELAY, BotMode.ARENA)
     BotWorkspacePolicy.DIRECT_WORKSPACE -> listOf(BotMode.RELAY)
 }
 
 @Composable
 internal fun BotOrderPreview(data: BotSpace, members: List<String>, mode: BotMode) {
-    if (members.size < 2 || mode == BotMode.PARALLEL) return
+    if (members.size < 2 || mode == BotMode.PARALLEL || mode == BotMode.VOTE) return
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         BotPortraits(data, members, 26.dp)
         val label = when (mode) {
             BotMode.PANEL -> "主持 · ${data.profile(members.first()).name}"
             BotMode.DEBATE -> if (members.size >= 3) "主持 · ${data.profile(members.first()).name} · 2 轮质询" else "2 轮交叉质询"
             BotMode.ARENA -> "各自独立工作树并行实现（限 3 位）"
+            BotMode.ADVERSARIAL -> "裁决 · ${data.profile(members.first()).name} · 红蓝对抗"
             else -> members.joinToString(" → ") { data.profile(it).name }
         }
         BotCaption(label, Modifier.weight(1f), lines = 2)
@@ -277,6 +285,8 @@ internal fun BotModeChoices(
         BotMode.PANEL -> "第一位担任主持人，等其他成员回答后汇总结论。"
         BotMode.DEBATE -> "先盲答立论再互相质询纠错，3 人及以上由首位主持裁决。"
         BotMode.ARENA -> "每位成员在独立 Git 工作树实现方案，对比 Diff 后择优合并。"
+        BotMode.VOTE -> "成员盲投 VOTE: 选项，自动确定性计票裁定多数结果。"
+        BotMode.ADVERSARIAL -> "挑刺与辩护对抗评审，按缺陷严重度给出 SHIP/REVISE/REJECT。"
     })
 }
 

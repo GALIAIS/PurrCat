@@ -320,6 +320,7 @@ data class MaintenanceState(
     val lastAt: Long = 0, val missedSince: Long = 0, val lastMissedMs: Long = 0, val retryAt: Long = 0,
     val lastRepairInput: String = "", val repairTicket: String = "", val triggered: Boolean = false,
     val githubRetryAt: Long = 0, val retriesScheduled: Int = 0,
+    val blindErrors: Int = 0, val blindAlertedAt: Long = 0L,
 ) {
     fun active(now: Long) = enabled && now < plan.expires
     // retryAt throttles both scheduled and event-driven work, even before the next regular window.
@@ -377,15 +378,40 @@ data class MaintenanceState(
         "findings" to JSONArray(findings.map { it.toJson() }), "status" to status, "last" to lastAt,
         "missed" to missedSince, "delay" to lastMissedMs, "retryAt" to retryAt,
         "lastRepair" to lastRepairInput, "ticket" to repairTicket, "triggered" to triggered, "githubRetryAt" to githubRetryAt,
-        "retriesScheduled" to retriesScheduled)
+        "retriesScheduled" to retriesScheduled, "blindErrors" to blindErrors, "blindAlertedAt" to blindAlertedAt)
     companion object {
         fun parse(o: JSONObject) = MaintenanceState(MaintenancePlan.parse(o.getJSONObject("plan")),
             o.getLong("revision"), o.getBoolean("enabled"), o.getLong("next"), o.optLong("lastPassed"),
             o.optString("baseline"), o.optString("head"), o.optInt("failures"),
             o.arr("findings").objects().map(Finding::parse), o.optString("status"), o.optLong("last"),
             o.optLong("missed"), o.optLong("delay"), o.optLong("retryAt"), o.optString("lastRepair"),
-            o.optString("ticket"), o.optBoolean("triggered"), o.optLong("githubRetryAt"), o.optInt("retriesScheduled"))
+            o.optString("ticket"), o.optBoolean("triggered"), o.optLong("githubRetryAt"), o.optInt("retriesScheduled"),
+            o.optInt("blindErrors"), o.optLong("blindAlertedAt"))
     }
+}
+
+/** 盲区兜底状态机：连续环境故障达到阈值且距上次告警超过 realertMillis（或时钟回拨）时触发告警；任一非环境结果立即清零恢复。 */
+fun recordBlindOutcome(
+    state: MaintenanceState,
+    isEnvironmentFailure: Boolean,
+    nowMillis: Long,
+    threshold: Int = 6,
+    realertMillis: Long = 6 * 3_600_000L,
+): Pair<MaintenanceState, Boolean> {
+    if (!isEnvironmentFailure) {
+        return if (state.blindErrors == 0 && state.blindAlertedAt == 0L) {
+            state to false
+        } else {
+            state.copy(blindErrors = 0, blindAlertedAt = 0L) to false
+        }
+    }
+    val nextErrors = if (state.blindErrors < Int.MAX_VALUE) state.blindErrors + 1 else Int.MAX_VALUE
+    val effectiveThreshold = threshold.coerceAtLeast(1)
+    val elapsed = nowMillis - state.blindAlertedAt
+    val blindFresh = state.blindAlertedAt > 0L && elapsed >= 0L && elapsed < realertMillis
+    val shouldNotify = nextErrors >= effectiveThreshold && !blindFresh
+    val nextAlertedAt = if (shouldNotify) nowMillis else state.blindAlertedAt
+    return state.copy(blindErrors = nextErrors, blindAlertedAt = nextAlertedAt) to shouldNotify
 }
 
 internal class RepairProgress(private val grant: RepairAuthorization) {

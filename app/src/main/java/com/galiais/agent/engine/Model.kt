@@ -1196,6 +1196,7 @@ sealed interface PendingRequest {
         val serviceTier: String? = null,
         val resumeSessionId: String? = null,
         val inheritsParent: Boolean = false,
+        val readOnly: Boolean = false,
     ) : PendingRequest {
         override val surfaceId: String = java.util.UUID.randomUUID().toString()
         override val title: String

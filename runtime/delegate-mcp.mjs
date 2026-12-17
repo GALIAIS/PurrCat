@@ -32,6 +32,10 @@ const optionalSubagentProperties = {
     type: "string",
     description: "可选：传入此前由本会话派生的子代理 session_id，以复用其完整上下文继续追问或迭代",
   },
+  read_only: {
+    type: "boolean",
+    description: "可选：设为 true 时强制子代理以只读/计划模式运行且不占用目录写锁，支持同目录并行评审与只读分析",
+  },
 };
 
 export const DELEGATE_TOOLS = [
@@ -166,6 +170,11 @@ export function validateDelegateTaskArgs(name, args) {
   if (resumeSessionId !== undefined && !/^[a-zA-Z0-9._-]{1,128}$/.test(resumeSessionId)) {
     throw Object.assign(new Error("Invalid resume_session_id"), {code: -32602});
   }
+  const rawReadOnly = safeArgs.read_only !== undefined ? safeArgs.read_only : safeArgs.readOnly;
+  if (rawReadOnly !== undefined && typeof rawReadOnly !== "boolean") {
+    throw Object.assign(new Error("Invalid read_only: expected boolean"), {code: -32602});
+  }
+  const readOnly = rawReadOnly === true;
   return {
     targetAgent,
     task,
@@ -174,6 +183,7 @@ export function validateDelegateTaskArgs(name, args) {
     ...(rawEffort ? {effort: rawEffort} : {}),
     ...(rawServiceTier ? {serviceTier: rawServiceTier} : {}),
     ...(resumeSessionId ? {resumeSessionId} : {}),
+    ...(readOnly ? {readOnly: true} : {}),
   };
 }
 

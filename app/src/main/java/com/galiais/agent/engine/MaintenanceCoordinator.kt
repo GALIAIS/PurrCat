@@ -283,7 +283,13 @@ class MaintenanceCoordinator internal constructor(private val repo: Conversation
                 catch (limit: IssueLimited) { githubRetry = limit.until; null }
                 catch (_: Exception) { null }
             } else null
-            var next = s.finish(now(), evidence)
+            val finishedAt = now()
+            val (finishedState, notifyBlind) = recordBlindOutcome(
+                s.finish(finishedAt, evidence),
+                isEnvironmentFailure = evidence.environmentFailure,
+                nowMillis = finishedAt,
+            )
+            var next = finishedState
             if (evidence.links != null && p.github.isNotEmpty()) {
                 val note = when {
                     githubRetry > 0 -> " · GitHub 已限流"
@@ -321,7 +327,9 @@ class MaintenanceCoordinator internal constructor(private val repo: Conversation
             if (p.options.notifyRecovery && s.failures > 0 && evidence.passed && !evidence.skipped) {
                 repo.notify("${p.title} · 已恢复正常")
             }
-            if (!evidence.passed && (s.failures == 0 || evidence.code == "revoked" ||
+            if (notifyBlind) {
+                repo.notify("${p.title} · 连续 ${next.blindErrors} 次检查受阻（盲区告警）：${next.status}")
+            } else if (!evidence.passed && (s.failures == 0 || evidence.code == "revoked" ||
                     !evidence.environmentFailure && s.findings.none { it.active && it.code == evidence.code })) {
                 repo.notify("${p.title} · ${next.status}")
             }

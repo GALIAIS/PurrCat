@@ -205,7 +205,7 @@ internal class BotCoordinator(
             return BotStep(id, p.name, p.route.copy(providerId = provider, model = model), pass = pass)
         }
         return when (mode) {
-            BotMode.PANEL -> (recipients.drop(1) + recipients.first()).map { stepFor(it, 1) }
+            BotMode.PANEL, BotMode.ADVERSARIAL -> (recipients.drop(1) + recipients.first()).map { stepFor(it, 1) }
             BotMode.DEBATE -> {
                 if (recipients.size >= 3) {
                     val chair = recipients.first()
@@ -279,7 +279,7 @@ internal class BotCoordinator(
             "执行策略已更改，请重新发送任务"
         }
         val targets = when (old.mode) {
-            BotMode.PANEL -> listOf(old.steps.last().bot) + old.steps.dropLast(1).map { it.bot }
+            BotMode.PANEL, BotMode.ADVERSARIAL -> listOf(old.steps.last().bot) + old.steps.dropLast(1).map { it.bot }
             BotMode.DEBATE -> {
                 val p1 = old.steps.filter { it.pass == 1 }.map { it.bot }
                 val chair = old.steps.firstOrNull { it.pass == 3 }?.bot
@@ -794,7 +794,7 @@ internal class BotCoordinator(
             val limit = 140000 / task.steps.size.coerceAtLeast(1)
             val text = if (reply.length <= limit) reply else reply.take(limit) + "\n完整回答见原会话"
             val isFinalOrSolo = task.steps.size == 1 ||
-                (task.mode != BotMode.PARALLEL && task.mode != BotMode.ARENA && step.stepKey == task.steps.last().stepKey)
+                (task.mode !in setOf(BotMode.PARALLEL, BotMode.ARENA, BotMode.VOTE) && step.stepKey == task.steps.last().stepKey)
             val nextSyncedSeq = if (isFinalOrSolo) task.seq else (task.seq - 1).coerceAtLeast(0)
             val finalStep = step.copy(
                 phase = BotPhase.DONE,
@@ -871,4 +871,174 @@ private suspend fun loadBotImageAttachments(attachments: List<BotAttachment>): L
         }
         result
     }
+}
+
+internal data class BotVoteTally(
+    val winner: String?,
+    val isTie: Boolean,
+    val tiedOptions: List<String> = emptyList(),
+    val counts: Map<String, Int> = emptyMap(),
+    val ballots: Map<String, String> = emptyMap(),
+    val invalidVoters: List<String> = emptyList(),
+    val totalResponses: Int = 0,
+) {
+    val verdict: String
+        get() = when {
+            isTie -> "TIE"
+            winner != null -> winner
+            else -> "INVALID"
+        }
+}
+
+internal enum class AdversarialSeverity(val weight: Int) {
+    BLOCKER(3),
+    MAJOR(2),
+    MINOR(1),
+}
+
+internal data class BotAdversarialFinding(
+    val reviewer: String,
+    val severity: AdversarialSeverity,
+    val detail: String,
+)
+
+internal data class BotAdversarialSummary(
+    val verdict: String,
+    val findings: List<BotAdversarialFinding> = emptyList(),
+    val blockerCount: Int = 0,
+    val majorCount: Int = 0,
+    val minorCount: Int = 0,
+    val reviewerVerdicts: Map<String, String> = emptyMap(),
+)
+
+private val VOTE_LINE_RE = Regex("""^\s*(?:[-*•]\s*)?(?:\*\*)?VOTE(?:\*\*)?\s*[:：]\s*(.+?)\s*$""", RegexOption.IGNORE_CASE)
+private val ADVERSARIAL_FINDING_RE = Regex(
+    """^\s*(?:[-*•]|\d+[.)])?\s*(?:\*\*)?(?:\[(BLOCKER|MAJOR|MINOR)\]|(BLOCKER|MAJOR|MINOR)\s*[:：\-—])(?:\*\*)?\s*(.+)$""",
+    RegexOption.IGNORE_CASE,
+)
+private val ADVERSARIAL_VERDICT_RE = Regex(
+    """^\s*(?:[-*•]\s*)?(?:\*\*)?(?:(?:FINAL\s+)?VERDICT\s*[:：]\s*)?(?:\*\*)?(SHIP|REVISE|REJECT)(?:\*\*)?\s*[.。!]?\s*$""",
+    RegexOption.IGNORE_CASE,
+)
+private val NONE_FINDING_RE = Regex("""^(?:none|n/a|na|0|无|没有|暂无)[.。]?$""", RegexOption.IGNORE_CASE)
+
+/** 确定性计票：提取每位成员最终一行 `VOTE:` 选票，统计票数、严格识别平票（TIE）与无效票。 */
+internal fun tallyBotVotes(
+    responses: List<Pair<String, String>>,
+    options: List<String> = emptyList(),
+): BotVoteTally {
+    val canonicalOptions = options.map { it.trim() }.filter { it.isNotEmpty() }
+    val optionLookup = canonicalOptions.associateBy { it.lowercase() }
+    val counts = linkedMapOf<String, Int>()
+    val ballots = linkedMapOf<String, String>()
+    val invalid = mutableListOf<String>()
+    val seenFreeCase = linkedMapOf<String, String>()
+
+    for ((voter, body) in responses) {
+        val rawMatch = body.lineSequence()
+            .mapNotNull { line -> VOTE_LINE_RE.matchEntire(line)?.groupValues?.getOrNull(1) }
+            .lastOrNull()
+        val cleaned = rawMatch
+            ?.trim()
+            ?.trim('*', '`', '"', '\'')
+            ?.trimEnd('.', '。', ';', '；')
+            ?.trim()
+            .orEmpty()
+        if (cleaned.isEmpty()) {
+            invalid += voter
+            continue
+        }
+        val normalized: String? = if (canonicalOptions.isNotEmpty()) {
+            optionLookup[cleaned.lowercase()] ?: canonicalOptions.filter { opt ->
+                cleaned.startsWith(opt, ignoreCase = true) &&
+                    cleaned.length > opt.length &&
+                    cleaned[opt.length] in setOf(' ', ':', '：', '-', '—', '(', '（')
+            }.singleOrNull()
+        } else {
+            seenFreeCase.getOrPut(cleaned.lowercase()) { cleaned }
+        }
+        if (normalized == null) {
+            invalid += voter
+        } else {
+            ballots[voter] = normalized
+            counts[normalized] = (counts[normalized] ?: 0) + 1
+        }
+    }
+
+    val sortedCounts = counts.entries
+        .sortedByDescending { it.value }
+        .associateTo(LinkedHashMap()) { it.key to it.value }
+    if (sortedCounts.isEmpty()) {
+        return BotVoteTally(
+            winner = null,
+            isTie = false,
+            counts = emptyMap(),
+            ballots = ballots,
+            invalidVoters = invalid,
+            totalResponses = responses.size,
+        )
+    }
+    val maxVotes = sortedCounts.values.max()
+    val leaders = sortedCounts.filterValues { it == maxVotes }.keys.toList()
+    return BotVoteTally(
+        winner = leaders.singleOrNull(),
+        isTie = leaders.size > 1,
+        tiedOptions = if (leaders.size > 1) leaders else emptyList(),
+        counts = sortedCounts,
+        ballots = ballots,
+        invalidVoters = invalid,
+        totalResponses = responses.size,
+    )
+}
+
+/** 严重度加权对抗评审解析：单条 BLOCKER 或 REJECT 即判 REJECT，单条 MAJOR 或 REVISE 即判 REVISE，拒绝简单多数掩盖高危缺陷。 */
+internal fun parseAdversarialVerdict(responses: List<Pair<String, String>>): BotAdversarialSummary {
+    if (responses.isEmpty()) {
+        return BotAdversarialSummary(verdict = "REVISE")
+    }
+    val findings = mutableListOf<BotAdversarialFinding>()
+    val reviewerVerdicts = linkedMapOf<String, String>()
+    var blockers = 0
+    var majors = 0
+    var minors = 0
+
+    for ((reviewer, body) in responses) {
+        var lastVerdict: String? = null
+        for (line in body.lineSequence()) {
+            val fm = ADVERSARIAL_FINDING_RE.matchEntire(line)
+            if (fm != null) {
+                val rawSev = (fm.groupValues[1].ifEmpty { fm.groupValues[2] }).uppercase()
+                val detail = fm.groupValues[3].trim().trim('*').trim()
+                if (detail.isNotEmpty() && !NONE_FINDING_RE.matches(detail)) {
+                    val sev = when (rawSev) {
+                        "BLOCKER" -> { blockers++; AdversarialSeverity.BLOCKER }
+                        "MAJOR" -> { majors++; AdversarialSeverity.MAJOR }
+                        else -> { minors++; AdversarialSeverity.MINOR }
+                    }
+                    findings += BotAdversarialFinding(reviewer, sev, detail)
+                }
+            }
+            val vm = ADVERSARIAL_VERDICT_RE.matchEntire(line)
+            if (vm != null) {
+                lastVerdict = vm.groupValues[1].uppercase()
+            }
+        }
+        if (lastVerdict != null) {
+            reviewerVerdicts[reviewer] = lastVerdict
+        }
+    }
+
+    val finalVerdict = when {
+        blockers > 0 || reviewerVerdicts.values.any { it == "REJECT" } -> "REJECT"
+        majors > 0 || reviewerVerdicts.values.any { it == "REVISE" } -> "REVISE"
+        else -> "SHIP"
+    }
+    return BotAdversarialSummary(
+        verdict = finalVerdict,
+        findings = findings.sortedByDescending { it.severity.weight },
+        blockerCount = blockers,
+        majorCount = majors,
+        minorCount = minors,
+        reviewerVerdicts = reviewerVerdicts,
+    )
 }

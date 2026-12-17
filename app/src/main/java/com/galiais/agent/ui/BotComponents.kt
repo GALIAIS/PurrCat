@@ -23,6 +23,8 @@ internal val BotMode.symbol: ImageVector
         BotMode.PANEL -> GaliaisIcons.Sparkles
         BotMode.DEBATE -> GaliaisIcons.SwapHoriz
         BotMode.ARENA -> GaliaisIcons.Layers
+        BotMode.VOTE -> GaliaisIcons.CheckCircle
+        BotMode.ADVERSARIAL -> GaliaisIcons.ShieldCheck
     }
 
 internal val BotBoardKind.tone: SolTone

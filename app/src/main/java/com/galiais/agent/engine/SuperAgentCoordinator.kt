@@ -768,17 +768,21 @@ class SuperAgentCoordinator internal constructor(
         return created.toSortedMap().values.toList()
     }
 
-    private fun buildOrchestratorPlanPrompt(goal: String, repoCwd: String): String = buildString {
+    internal fun buildOrchestratorPlanPrompt(goal: String, repoCwd: String): String = buildString {
         appendLine("你是 $APP_NAME Super-Agent 的「总控规划」架构师，当前工作目录：`$repoCwd`。")
-        appendLine("请只读分析项目结构，将用户目标拆解为 1~5 个边界清晰、尽量可并行执行且减少文件冲突的子工单。切勿直接修改代码文件。")
+        appendLine("请只读分析项目结构，将用户目标拆解为 1~5 个边界清晰、尽量可并行执行且无文件冲突的子工单。切勿直接修改代码文件。")
+        appendLine("严格规划纪律：")
+        appendLine("1. 原样复述目标（Verbatim Goal Restatement）：在 summary 与子任务说明中必须原样保留用户目标的核心约束与验收条件，不得擅自删减、软化或扩写需求。")
+        appendLine("2. 单条件直做自检（Single-Condition DIY Test）：若目标属于单一高内聚改动（单文件或紧密耦合的单一模块，可在单次提交内闭环验证），请仅输出 1 个子工单，切勿为并行而人为拆分。")
+        appendLine("3. 并行子任务文件归属互斥（Non-Overlapping Ownership）：任意两个可并行执行（无传递 dependsOn 关系）的子工单，必须在 task 中显式列出各自独占修改的文件/产物清单且严格互不重叠；共享接口、清单或集成接线必须下沉到显式依赖前置任务的下游子工单中。")
         appendLine("请只输出一个 JSON 代码块，结构严格如下：")
         appendLine("```json")
-        appendLine("""{"summary":"一句话总体方案","tasks":[{"title":"简短标题","task":"明确改动范围、目标与验证方式","role":"worker","dependsOn":[]}]}""")
+        appendLine("""{"summary":"原样保留核心目标的一句话总体方案","tasks":[{"title":"简短标题","task":"明确独占文件/产物范围、改动目标与验证方式","role":"worker","dependsOn":[]}]}""")
         appendLine("```")
         appendLine("role 可选 worker 或 reviewer。dependsOn 是前置任务索引数组，从 0 开始。无依赖时填空数组。支持多个前置任务，禁止循环依赖。")
         appendLine("dependencyGate 默认 DEFAULT。需等待所有前置交付用 DELIVERED，通过实测用 VERIFIED，所有前置结束且有失败用 FAILURE，任意结果均可用 FINISHED。")
         appendLine()
-        appendLine("用户目标：")
+        appendLine("用户目标（原样）：")
         append(goal)
     }
 
