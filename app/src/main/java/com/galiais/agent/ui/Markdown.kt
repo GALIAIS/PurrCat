@@ -116,6 +116,11 @@ internal data class ParsedMarkdownDoc(val document: Node, val protectedMath: Pro
 private val parsedMarkdownDocCache = LinkedHashMap<ParsedMarkdownCacheKey, ParsedMarkdownDoc>(128, 0.75f, true)
 private var parsedMarkdownCacheChars = 0
 
+internal fun clearMarkdownDocCache() = synchronized(parsedMarkdownDocCache) {
+    parsedMarkdownDocCache.clear()
+    parsedMarkdownCacheChars = 0
+}
+
 internal fun peekParsedMarkdownCache(markdown: String, renderMath: Boolean = true): ParsedMarkdownDoc? {
     if (markdown.length > 64_000) return null
     return synchronized(parsedMarkdownDocCache) { parsedMarkdownDocCache[ParsedMarkdownCacheKey(markdown, renderMath)] }
@@ -366,27 +371,6 @@ private fun MarkdownBody(
                             style = if (compact) SolTheme.typography.bodyMedium else SolTheme.typography.bodyLarge,
                             color = overrideTextColor ?: if (compact) G.inkMuted else G.ink,
                         )
-                    } else if (blocks.size > 40) {
-                        LazyColumn(Modifier.fillMaxWidth().heightIn(max = 600.dp), verticalArrangement = Arrangement.spacedBy(if (compact) 5.dp else 9.dp)) {
-                            items(blocks.size, key = { it }, contentType = { blocks[it]::class.java.simpleName }) { blockIdx ->
-                                val child = blocks[blockIdx]
-                                val isActiveTail = streaming && isLastSegment && blockIdx == blocks.lastIndex
-                                OptionalSelectionContainer(!streaming) {
-                                    RenderedBlockView(
-                                        block = child,
-                                        compact = compact,
-                                        sourceItemId = sourceItemId,
-                                        streaming = streaming,
-                                        overrideTextColor = overrideTextColor,
-                                        onOpenArtifact = onOpenArtifact,
-                                        isActiveStreamTail = isActiveTail,
-                                        streamStyle = streamStyle,
-                                        tailEffectKey = "$tailEffectKey:s$segIdx:b$blockIdx",
-                                        mathContext = parsed?.protectedMath,
-                                    )
-                                }
-                            }
-                        }
                     } else {
                         OptionalSelectionContainer(!streaming) {
                             Column(verticalArrangement = Arrangement.spacedBy(if (compact) 5.dp else 9.dp)) {

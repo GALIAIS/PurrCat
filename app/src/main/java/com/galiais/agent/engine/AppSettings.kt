@@ -65,6 +65,7 @@ data class SettingsState(
     val artifactsModeEnabled: Boolean = true,
     val providers: List<CustomProvider> = emptyList(),
     val routingGroups: List<RoutingGroup> = emptyList(),
+    val customProtocols: List<CustomProtocolSpec> = emptyList(),
     /** Codex 审批策略：on-request（按需询问）、untrusted（严格询问）或 never（完全访问）。 */
     val approvalPolicy: String = "on-request",
     /** Codex 审批审校者：user（人工审批）或 auto_review（Guardian AI 自动审校）。 */
@@ -402,9 +403,9 @@ data class SelfBuildConfig(
     val androidHome: String = "/home/agent/android-sdk",
     val javaHome: String = "",
     val aapt2Path: String = "",
-    val signingPropertiesPath: String = "/home/agent/.galiais/self-build-signing.properties",
+    val signingPropertiesPath: String = "/home/agent/.galiais/release-signing.properties",
     val targetAbis: String = "arm64-v8a",
-    val variant: String = "debug",
+    val variant: String = "release",
     val fastDebugBuild: Boolean = false,
     val gradleHeapMb: Int = 4096,
     val customGradleArgs: String = "",
@@ -471,27 +472,31 @@ data class SelfBuildConfig(
             if (raw.isNullOrBlank()) return SelfBuildConfig()
             return try {
                 val obj = JSONObject(raw)
-                SelfBuildConfig(
-                    enabled = obj.optBoolean("enabled", false),
-                    allowAgentBuild = obj.optBoolean("allowAgentBuild", false),
-                    allowAgentApply = obj.optBoolean("allowAgentApply", false),
-                    installConfirmMode = obj.optString("installConfirmMode", SELF_BUILD_CONFIRM_DIALOG)
-                        .takeIf { it in SELF_BUILD_CONFIRM_MODES } ?: SELF_BUILD_CONFIRM_DIALOG,
-                    runUnitTests = obj.optBoolean("runUnitTests", true),
-                    watchdogEnabled = obj.optBoolean("watchdogEnabled", true),
-                    watchdogVerifyRuntime = obj.optBoolean("watchdogVerifyRuntime", true),
-                    watchdogTimeoutSec = obj.optInt("watchdogTimeoutSec", 20).coerceIn(10, 120),
-                    repoDir = obj.optString("repoDir").ifBlank { DEFAULT_SELF_BUILD_REPO },
-                    androidHome = obj.optString("androidHome", "/home/agent/android-sdk").ifBlank { "/home/agent/android-sdk" },
-                    javaHome = obj.optString("javaHome", ""),
-                    aapt2Path = obj.optString("aapt2Path", ""),
-                    signingPropertiesPath = obj.optString("signingPropertiesPath", "/home/agent/.galiais/self-build-signing.properties"),
-                    targetAbis = obj.optString("targetAbis", "arm64-v8a").takeIf { it in SELF_BUILD_ABIS } ?: "arm64-v8a",
-                    variant = obj.optString("variant", "debug").takeIf { it in SELF_BUILD_VARIANTS } ?: "debug",
-                    fastDebugBuild = obj.optBoolean("fastDebugBuild", false),
-                    gradleHeapMb = obj.optInt("gradleHeapMb", 4096).takeIf { it in SELF_BUILD_HEAP_OPTIONS } ?: 4096,
-                    customGradleArgs = obj.optString("customGradleArgs", ""),
-                )
+                    val rawSigning = obj.optString("signingPropertiesPath", "/home/agent/.galiais/release-signing.properties")
+                        .ifBlank { "/home/agent/.galiais/release-signing.properties" }
+                    val legacyDebugSigning = rawSigning.endsWith("/self-build-signing.properties")
+                    val rawVariant = obj.optString("variant", "release").takeIf { it in SELF_BUILD_VARIANTS } ?: "release"
+                    SelfBuildConfig(
+                        enabled = obj.optBoolean("enabled", false),
+                        allowAgentBuild = obj.optBoolean("allowAgentBuild", false),
+                        allowAgentApply = obj.optBoolean("allowAgentApply", false),
+                        installConfirmMode = obj.optString("installConfirmMode", SELF_BUILD_CONFIRM_DIALOG)
+                            .takeIf { it in SELF_BUILD_CONFIRM_MODES } ?: SELF_BUILD_CONFIRM_DIALOG,
+                        runUnitTests = obj.optBoolean("runUnitTests", true),
+                        watchdogEnabled = obj.optBoolean("watchdogEnabled", true),
+                        watchdogVerifyRuntime = obj.optBoolean("watchdogVerifyRuntime", true),
+                        watchdogTimeoutSec = obj.optInt("watchdogTimeoutSec", 20).coerceIn(10, 120),
+                        repoDir = obj.optString("repoDir").ifBlank { DEFAULT_SELF_BUILD_REPO },
+                        androidHome = obj.optString("androidHome", "/home/agent/android-sdk").ifBlank { "/home/agent/android-sdk" },
+                        javaHome = obj.optString("javaHome", ""),
+                        aapt2Path = obj.optString("aapt2Path", ""),
+                        signingPropertiesPath = if (legacyDebugSigning) "/home/agent/.galiais/release-signing.properties" else rawSigning,
+                        targetAbis = obj.optString("targetAbis", "arm64-v8a").takeIf { it in SELF_BUILD_ABIS } ?: "arm64-v8a",
+                        variant = if (legacyDebugSigning && rawVariant == "debug") "release" else rawVariant,
+                        fastDebugBuild = obj.optBoolean("fastDebugBuild", false),
+                        gradleHeapMb = obj.optInt("gradleHeapMb", 4096).takeIf { it in SELF_BUILD_HEAP_OPTIONS } ?: 4096,
+                        customGradleArgs = obj.optString("customGradleArgs", ""),
+                    )
             } catch (_: Exception) {
                 SelfBuildConfig()
             }
@@ -646,22 +651,24 @@ class AppSettings(context: Context) {
 
     private fun loadProviders(): List<CustomProvider> {
         val raw = prefs.getString("providers.list", null) ?: return emptyList()
-        return try {
-            JSONArray(raw).objects().mapNotNull { obj ->
-                val id = obj.optString("id")
-                if (id.isBlank()) null else {
-                    val hasSecret = prefs.contains(PROVIDER_SECRET_PREFIX + id) || prefs.contains(PROVIDER_KEYPOOL_PREFIX + id)
-                    val storedCount = obj.optInt("keyPoolCount", -1)
-                    val poolSize = when {
-                        !hasSecret -> 0
-                        storedCount > 0 -> storedCount
-                        else -> cachedProviderKeyCount(id)
+        return memoizedParse("providers.list", raw) {
+            try {
+                JSONArray(raw).objects().mapNotNull { obj ->
+                    val id = obj.optString("id")
+                    if (id.isBlank()) null else {
+                        val hasSecret = prefs.contains(PROVIDER_SECRET_PREFIX + id) || prefs.contains(PROVIDER_KEYPOOL_PREFIX + id)
+                        val storedCount = obj.optInt("keyPoolCount", -1)
+                        val poolSize = when {
+                            !hasSecret -> 0
+                            storedCount > 0 -> storedCount
+                            else -> cachedProviderKeyCount(id)
+                        }
+                        val hasAny = poolSize > 0 || hasSecret
+                        CustomProvider.fromJson(obj, hasAny, poolSize.coerceAtLeast(if (hasAny) 1 else 0))
                     }
-                    val hasAny = poolSize > 0 || hasSecret
-                    CustomProvider.fromJson(obj, hasAny, poolSize.coerceAtLeast(if (hasAny) 1 else 0))
                 }
-            }
-        } catch (_: Exception) { emptyList() }
+            } catch (_: Exception) { emptyList() }
+        }
     }
 
     private fun loadRoutingGroups(): List<RoutingGroup> {
@@ -764,6 +771,7 @@ class AppSettings(context: Context) {
             artifactsModeEnabled = prefs.getBoolean("chat.artifactsMode", true),
             providers = providers,
             routingGroups = routingGroups,
+            customProtocols = decodeCustomProtocolsJson(prefs.getString("providers.customProtocols", null)),
             approvalPolicy = prefs.getString("codex.approvalPolicy", "on-request")?.takeIf { it in CODEX_APPROVAL_POLICIES } ?: "on-request",
             approvalsReviewer = prefs.getString("codex.approvalsReviewer", "user")?.takeIf { it in CODEX_APPROVAL_REVIEWERS } ?: "user",
             claudePermissionMode = prefs.getString("claude.permissionMode", "default")!!.takeIf { it in CLAUDE_PERMISSION_MODES } ?: "default",
@@ -1593,6 +1601,7 @@ class AppSettings(context: Context) {
         val next = if (existingIdx >= 0) existingList.toMutableList().apply { this[existingIdx] = cleaned } else existingList + cleaned
         val array = JSONArray().apply { next.forEach { put(it.toMetadataJson()) } }
         providerKeyCountCache[cleaned.id] = effectiveCount
+        parsedJsonCache.remove("providers.list")
         edit {
             putString("providers.list", array.toString())
             if (clearKey) {
@@ -1626,6 +1635,7 @@ class AppSettings(context: Context) {
 
     fun deleteProvider(id: String) {
         providerKeyCountCache.remove(id)
+        parsedJsonCache.remove("providers.list")
         val next = stateFlow.value.providers.filterNot { it.id == id }
         val array = JSONArray().apply { next.forEach { put(it.toMetadataJson()) } }
         val prunedGroups = stateFlow.value.routingGroups.map { g -> g.copy(targets = g.targets.filterNot { it.providerId == id }) }
@@ -1675,6 +1685,8 @@ class AppSettings(context: Context) {
             putString("agents.efforts", JSONObject().apply { nextAgentEfforts.forEach { (k, v) -> put(k, v) } }.toString())
         }
     }
+
+    fun setCustomProtocols(list: List<CustomProtocolSpec>) = edit { putString("providers.customProtocols", encodeCustomProtocolsJson(list.map { it.validated() }.distinctBy { it.id })) }
 
     fun providerApiKeys(id: String): List<String> {
         val rawPool = prefs.getString(PROVIDER_KEYPOOL_PREFIX + id, null)?.let(::decrypt)

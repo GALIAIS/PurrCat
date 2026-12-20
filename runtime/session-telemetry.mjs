@@ -179,7 +179,7 @@ export function inferContextWindowForModel(model = "", agent = "") {
   if (m.startsWith("gpt-4.1")) return 1_047_576;
   if (m.startsWith("gpt-6.2-sol") || m.startsWith("gpt-6.1-sol") || m.startsWith("gpt-6.1-terra")) return 500_000;
   if (m.startsWith("gpt-daybreak-red")) return 372_000;
-  if (m.startsWith("gpt-6") || m.startsWith("gpt-5") || m.includes("codex") || m.startsWith("gpt-daybreak")) return 272_000;
+  if (m.startsWith("gpt-6") || m.startsWith("gpt-5") || m.startsWith("gpt-reserve") || m.includes("codex") || m.startsWith("gpt-daybreak")) return 272_000;
   if (m.startsWith("o1") || m.startsWith("o3") || m.startsWith("o4")) return 200_000;
   if (m.startsWith("claude") || m.includes("claude-") || m === "sonnet" || m === "opus" || m === "haiku" || m === "fable") return 200_000;
   if (m.includes("qwen3") || m.includes("qwen-3")) return 262_144;
@@ -267,12 +267,14 @@ export function decodeAgyGenerationProto(rawBuf) {
 
   let inputTokens = 0;
   let outputTokens = 0;
+  let cacheWriteTokens = 0;
   let cacheReadTokens = 0;
   let thinkingTokens = 0;
   let responseTokens = 0;
   for (const uf of decodeProtoFields(usageBuf)) {
     if (uf.fieldNo === 2 && uf.wireType === 0) inputTokens = Number(uf.value);
     else if (uf.fieldNo === 3 && uf.wireType === 0) outputTokens = Number(uf.value);
+    else if (uf.fieldNo === 4 && uf.wireType === 0) cacheWriteTokens = Number(uf.value);
     else if (uf.fieldNo === 5 && uf.wireType === 0) cacheReadTokens = Number(uf.value);
     else if (uf.fieldNo === 9 && uf.wireType === 0) thinkingTokens = Number(uf.value);
     else if (uf.fieldNo === 10 && uf.wireType === 0) responseTokens = Number(uf.value);
@@ -299,6 +301,7 @@ export function decodeAgyGenerationProto(rawBuf) {
     model: modelId || modelDisplay || "",
     modelDisplay: modelDisplay || modelId || "",
     inputTokens: Math.max(0, inputTokens),
+    cacheWriteTokens: Math.max(0, cacheWriteTokens),
     cacheReadTokens: Math.max(0, cacheReadTokens),
     outputTokens: Math.max(0, outputTokens),
     thinkingTokens: Math.max(0, thinkingTokens),
@@ -394,7 +397,7 @@ export async function readAntigravitySessionTelemetry(sidOrOpts = {}, maybeOpts 
               if (!gRow?.data) continue;
               const g = decodeAgyGenerationProto(gRow.data);
               if (!g) continue;
-              const totalIn = g.inputTokens + g.cacheReadTokens;
+              const totalIn = g.inputTokens + g.cacheReadTokens + (g.cacheWriteTokens || 0);
               const outTok = g.outputTokens;
               if (totalIn <= 0 && outTok <= 0) continue;
               let stepTs = null;
@@ -417,7 +420,7 @@ export async function readAntigravitySessionTelemetry(sidOrOpts = {}, maybeOpts 
                 in: totalIn,
                 uncachedIn: g.inputTokens,
                 cacheRead: g.cacheReadTokens,
-                cacheWrite: 0,
+                cacheWrite: g.cacheWriteTokens || 0,
                 out: outTok,
                 reasoning: g.thinkingTokens,
                 ms: durationMs,
@@ -482,7 +485,7 @@ export async function readAntigravitySessionTelemetry(sidOrOpts = {}, maybeOpts 
       inputTokens: last.in,
       totalInputTokens: last.in,
       cachedInputTokens: last.cacheRead,
-      cacheWriteTokens: 0,
+      cacheWriteTokens: last.cacheWrite || 0,
       outputTokens: last.out,
       totalOutputTokens: last.out,
       reasoningTokens: last.reasoning,
@@ -1245,9 +1248,10 @@ export async function reconcileSessionTelemetryToLedger({
                 ? "OMP 官方"
                 : `${baseAgent} 官方`;
     let pendingReplacePrefix = replacesPrefix ? String(replacesPrefix) : "";
+    const batch = [];
     for (const st of telemetry.steps) {
       if ((st.in || 0) <= 0 && (st.out || 0) <= 0) continue;
-      const res = await recordUsageEvent({
+      batch.push({
         t: st.t || Date.now(),
         dedupeKey: st.dedupeKey,
         ...(pendingReplacePrefix ? {replacesPrefix: pendingReplacePrefix} : {}),
@@ -1274,9 +1278,15 @@ export async function reconcileSessionTelemetryToLedger({
         source: "direct",
         accountEmail: accountEmail || "",
       });
-      if (res !== false && res?.skipped !== true) {
-        newlyRecorded++;
-        pendingReplacePrefix = "";
+      pendingReplacePrefix = "";
+    }
+    if (batch.length > 0 && typeof recordUsageEvent.batch === "function") {
+      const res = await recordUsageEvent.batch(batch);
+      newlyRecorded = Number(res?.recorded || 0);
+    } else {
+      for (const item of batch) {
+        const res = await recordUsageEvent(item);
+        if (res !== false && res?.skipped !== true) newlyRecorded++;
       }
     }
   }

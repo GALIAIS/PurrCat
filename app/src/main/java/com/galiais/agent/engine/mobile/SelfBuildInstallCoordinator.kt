@@ -418,6 +418,17 @@ internal fun sanitizeHeartbeatField(raw: String, maxLen: Int = 180): String =
         .trim()
         .take(maxLen)
 
+internal fun shouldAutoRestartBlockedUpgradeDaemon(
+    snapshot: RuntimeSnapshot,
+    requireRuntime: Boolean,
+    runtimeInstalled: Boolean,
+    alreadyRetried: Boolean,
+): Boolean = requireRuntime &&
+    runtimeInstalled &&
+    !alreadyRetried &&
+    snapshot.state == "error" &&
+    com.galiais.agent.isUpgradeBlockedRuntimeError(snapshot.message)
+
 internal fun classifySelfBuildRuntimeHealth(
     snapshot: RuntimeSnapshot,
     hubAvailable: Boolean,
@@ -585,12 +596,24 @@ internal class SelfBuildRecoveryHost(
         runtimeInstalled: Boolean,
     ) {
         verifyJob?.cancel()
-        val initial = classifySelfBuildRuntimeHealth(
-            snapshot = runtime.snapshot.value,
-            hubAvailable = runtime.hubAvailable,
-            requireRuntime = verifyRuntime && !txId.isNullOrBlank(),
+        val requireRuntime = verifyRuntime && !txId.isNullOrBlank()
+        val initialSnap = runtime.snapshot.value
+        val initialUpgradeBlocked = shouldAutoRestartBlockedUpgradeDaemon(
+            snapshot = initialSnap,
+            requireRuntime = requireRuntime,
             runtimeInstalled = runtimeInstalled,
+            alreadyRetried = false,
         )
+        val initial = if (initialUpgradeBlocked) {
+            SelfBuildRuntimeHealth("starting", "正在重启旧版后台引擎以加载新版本")
+        } else {
+            classifySelfBuildRuntimeHealth(
+                snapshot = initialSnap,
+                hubAvailable = runtime.hubAvailable,
+                requireRuntime = requireRuntime,
+                runtimeInstalled = runtimeInstalled,
+            )
+        }
         writeSelfUpdateHealthHeartbeatFile(
             filesDir = app.filesDir,
             packageName = app.packageName,
@@ -599,16 +622,43 @@ internal class SelfBuildRecoveryHost(
             interactive = interactive,
             runtimeHealth = initial,
         )
-        if (!verifyRuntime || txId.isNullOrBlank() || initial.state == "skipped") return
+        if (!requireRuntime || initial.state == "skipped") return
         verifyJob = scope.launch {
             var lastWritten = initial
             var autoStartAttempted = false
+            var upgradeBlockRestarted = false
             var readyWithoutHubSinceMs = 0L
             var confirmedReadySinceMs = 0L
             val deadlineMs = System.currentTimeMillis() + 200_000L
             while (System.currentTimeMillis() < deadlineMs) {
                 val snap = runtime.snapshot.value
                 val hubOk = runtime.hubAvailable
+                if (shouldAutoRestartBlockedUpgradeDaemon(snap, true, runtimeInstalled, upgradeBlockRestarted)) {
+                    upgradeBlockRestarted = true
+                    val blockedRevision = snap.revision
+                    val handoffHealth = SelfBuildRuntimeHealth("starting", "正在重启旧版后台引擎以加载新版本")
+                    if (handoffHealth != lastWritten) {
+                        writeSelfUpdateHealthHeartbeatFile(
+                            filesDir = app.filesDir,
+                            packageName = app.packageName,
+                            txId = txId,
+                            renderedFrame = renderedFrame,
+                            interactive = interactive,
+                            runtimeHealth = handoffHealth,
+                        )
+                        lastWritten = handoffHealth
+                    }
+                    withContext(Dispatchers.Main) {
+                        runCatching { runtime.restart() }
+                    }
+                    val waitUntil = System.currentTimeMillis() + 10_000L
+                    while (System.currentTimeMillis() < waitUntil) {
+                        delay(250L)
+                        val cur = runtime.snapshot.value
+                        if (cur.state != "error" || cur.revision != blockedRevision) break
+                    }
+                    continue
+                }
                 if (!autoStartAttempted && runtimeInstalled && snap.bound && snap.state in setOf("stopped", "standby")) {
                     autoStartAttempted = true
                     withContext(Dispatchers.Main) {

@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import {redactAndClip} from "./credential-redactor.mjs";
 import os from "node:os";
 import path from "node:path";
 import net from "node:net";
@@ -201,6 +202,8 @@ export function createDebugHub({home}) {
     const nameMap = {
       "agent-hub": ["agent-hub.log", "galiais-hub.log"],
       "gateway": ["provider-gateway.log", "gateway.log"],
+      "guest-mux": ["guest-mux.log"],
+      "claude-host": ["claude-host.log"],
       "self-build": ["self-build.log", "self-update-watchdog.log"],
       "plugin": ["plugin-kernel.log", "plugin-worker.log"],
     };
@@ -371,8 +374,8 @@ export function createDebugHub({home}) {
       javaVer ? `Java: ${javaVer}` : null,
       `Home: ${home}`,
       `PID: ${process.pid} · RSS ${m.hubHeapMb} MB`,
-      `HTTP_PROXY: ${process.env.HTTP_PROXY || process.env.http_proxy || "未设置"}`,
-      `HTTPS_PROXY: ${process.env.HTTPS_PROXY || process.env.https_proxy || "未设置"}`,
+      `HTTP_PROXY: ${redactAndClip(process.env.HTTP_PROXY || process.env.http_proxy || "未设置", 160).replace(/:\/\/[^/@\s]+@/g, "://***@")}`,
+      `HTTPS_PROXY: ${redactAndClip(process.env.HTTPS_PROXY || process.env.https_proxy || "未设置", 160).replace(/:\/\/[^/@\s]+@/g, "://***@")}`,
     ].filter(Boolean).join("\n");
     return {ok: true, summary, metrics: m};
   }

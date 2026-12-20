@@ -310,7 +310,7 @@ is_guard_cmdline() {
 # 纯 POSIX 读取纯数字 PID 文件（无外部子进程派生）
 read_pid_file() {
     _rpf_path="$1"
-    [ -r "$_rpf_path" ] || return 1
+    [ -f "$_rpf_path" ] && [ ! -L "$_rpf_path" ] && [ -r "$_rpf_path" ] || return 1
     _rpf_raw=""
     IFS= read -r _rpf_raw < "$_rpf_path" 2>/dev/null || true
     _rpf_raw="${_rpf_raw#"${_rpf_raw%%[! 	]*}"}"
@@ -601,13 +601,20 @@ harden_host_only() {
     printf '{"ok":true,"hardened":true}\n'
 }
 
+list_mux_channels() {
+    printf '%s\n' gateway codex claude agent-hub mcp-pool
+    for _pf in "$mux_dir"/codex-*.pid "$mux_dir"/claude-*.pid; do
+        [ -r "$_pf" ] || continue
+        _bn=${_pf##*/}; printf '%s\n' "${_bn%.pid}"
+    done
+}
 harden_all_daemons() {
     [ "$(id -u)" = 0 ] || { echo '{"ok":false,"error":"需要 Root 权限"}' >&2; exit 1; }
     verify_zero_brick_invariants
     rm -f "$hardening_disabled_file" 2>/dev/null || true
     harden_android_app_process
     hardened=0
-    for ch in gateway codex claude agent-hub; do
+    for ch in $(list_mux_channels); do
         pf="$mux_dir/$ch.pid"
         [ -r "$pf" ] || continue
         pid=$(cat "$pf" 2>/dev/null | tr -dc '0-9' || true)
@@ -616,34 +623,24 @@ harden_all_daemons() {
             hardened=$((hardened + 1))
         fi
     done
-    # 顺带加固正在运行的 guard 自身，并确保编译守护进程（Gradle/Kotlin）不继承 -500 高权重
     if [ -r "$guard_pid_file" ]; then
         gpid=$(cat "$guard_pid_file" 2>/dev/null | tr -dc '0-9' || true)
         if [ -n "$gpid" ] && kill -0 "$gpid" 2>/dev/null; then
-            escape_pid_cgroups "$gpid" daemon
-            set_pid_oom "$gpid" -800
+            escape_pid_cgroups "$gpid" daemon; set_pid_oom "$gpid" -800
         fi
     fi
     demote_build_daemons
     printf '{"ok":true,"hardenedCount":%s}\n' "$hardened"
 }
-
 script_fingerprint() {
-    if command -v cksum >/dev/null 2>&1; then
-        cksum "$0" 2>/dev/null | cut -d' ' -f1-2 || true
-    else
-        wc -c < "$0" 2>/dev/null | tr -dc '0-9' || echo 0
-    fi
+    if command -v cksum >/dev/null 2>&1; then cksum "$0" 2>/dev/null | cut -d' ' -f1-2 || true
+    else wc -c < "$0" 2>/dev/null | tr -dc '0-9' || echo 0; fi
 }
-
 has_any_live_mux_daemon() {
-    for _ch in gateway codex claude agent-hub; do
-        _pf="$mux_dir/$_ch.pid"
-        [ -r "$_pf" ] || continue
+    for _ch in $(list_mux_channels); do
+        _pf="$mux_dir/$_ch.pid"; [ -r "$_pf" ] || continue
         _p=$(cat "$_pf" 2>/dev/null | tr -dc '0-9' || true)
-        if [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null && is_our_runtime_pid "$_p"; then
-            return 0
-        fi
+        if [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null && is_our_runtime_pid "$_p"; then return 0; fi
     done
     return 1
 }
@@ -782,18 +779,13 @@ write_guard_meta() {
 }
 
 ensure_fifo() {
+    for _ef_d in "$root" "$root/home" "$root/home/agent" "$root/home/agent/.galiais" "$mux_dir"; do [ ! -L "$_ef_d" ] || return 1; done
     mkdir -p "$mux_dir" 2>/dev/null || true
-    if [ -e "$fifo_path" ] && [ ! -p "$fifo_path" ]; then
-        rm -f "$fifo_path" 2>/dev/null || true
-    fi
-    if [ ! -p "$fifo_path" ]; then
-        mkfifo "$fifo_path" 2>/dev/null || mknod "$fifo_path" p 2>/dev/null || true
-    fi
-    if [ -p "$fifo_path" ]; then
-        if [ "$app_uid" -ge 10000 ]; then
-            chown "$app_uid:$app_uid" "$fifo_path" 2>/dev/null || true
-            chown "$app_uid:$app_uid" "$mux_dir" 2>/dev/null || true
-        fi
+    [ -d "$mux_dir" ] && [ ! -L "$mux_dir" ] || return 1
+    if [ -L "$fifo_path" ] || { [ -e "$fifo_path" ] && [ ! -p "$fifo_path" ]; }; then rm -f "$fifo_path" 2>/dev/null || true; fi
+    [ -p "$fifo_path" ] || mkfifo "$fifo_path" 2>/dev/null || mknod "$fifo_path" p 2>/dev/null || true
+    if [ -p "$fifo_path" ] && [ ! -L "$fifo_path" ]; then
+        [ "$app_uid" -ge 10000 ] && chown -h "$app_uid:$app_uid" "$fifo_path" "$mux_dir" 2>/dev/null || true
         chmod 660 "$fifo_path" 2>/dev/null || true
     fi
 }
@@ -1324,6 +1316,7 @@ start_power_guard() {
     # 脚本已更新或旧守卫异常退出：先清干净旧守卫进程组及其所有遗留子进程，绝不写入用户主动停止标记
     stop_guard_process_only
     rm -f "$guard_pid_file" "$guard_meta_file" "$guard_ver_file" "$guard_state_file" 2>/dev/null || true
+    [ -f "$guard_log_file" ] && [ "$(wc -c < "$guard_log_file" 2>/dev/null || echo 0)" -ge 524288 ] && mv -f "$guard_log_file" "${guard_log_file}.1" 2>/dev/null || true
     _launch_tok="sg-$(date +%s 2>/dev/null || echo 0)-$$"
     if command -v setsid >/dev/null 2>&1; then
         GALIAIS_GUARD_TOKEN="$_launch_tok" setsid /system/bin/sh "$0" --guard-loop </dev/null >/dev/null 2>>"$guard_log_file" &
@@ -1479,7 +1472,7 @@ disable_system_hardening() {
     apid=$(find_android_app_pid || true)
     [ -n "$apid" ] && set_pid_oom "$apid" 0
     reverted=0
-    for ch in gateway codex claude agent-hub; do
+    for ch in $(list_mux_channels); do
         pf="$mux_dir/$ch.pid"
         [ -r "$pf" ] || continue
         pid=$(cat "$pf" 2>/dev/null | tr -dc '0-9' || true)
@@ -1664,8 +1657,10 @@ verify_boot_health() {
             });
         }
         async function verify() {
+            const chans = ["gateway", "agent-hub"];
+            for (const opt of ["codex", "claude"]) if (fs.existsSync(path.join(home, ".galiais", "cli", opt, "active.json"))) chans.push(opt);
             for (let i = 0; i < 20; i++) {
-                const ready = await Promise.all(["gateway", "codex", "claude", "agent-hub"].map(connect));
+                const ready = await Promise.all(chans.map(connect));
                 if (ready.every(Boolean)) return;
                 await new Promise(resolve => setTimeout(resolve, 500));
             }
@@ -1717,7 +1712,8 @@ export GALIAIS_APP_FILES="$base"
     fi
     /system/bin/sh "$host_dir/chroot-keepalive.sh" --start-power-guard >/dev/null 2>&1 || exit 1
     if [ -f "$base/native-lib.path" ] && [ -f "$host_dir/run-linux.sh" ]; then
-        for ch in gateway codex claude agent-hub; do
+        for ch in gateway agent-hub codex claude; do
+            case "\$ch" in codex|claude) [ -f "$root/home/agent/.galiais/cli/\$ch/active.json" ] || continue ;; esac
             setsid /system/bin/sh "$host_dir/run-linux.sh" \
                 /opt/galiais-codex/usr/lib/chatgpt/resources/node \
                 /opt/galiais-codex/android/guest-mux.mjs --daemon "\$ch" </dev/null >/dev/null 2>&1 &
@@ -1923,7 +1919,7 @@ read_pid_cgroup() {
 is_cgroup_escaped() {
     cg="$1"
     case "$cg" in
-        ""|*"/uid_"*|*"/apps"*|*"/background"*|*"/frozen"*|*"/restricted"*) return 1 ;;
+        ""|*"/uid_"*|*"/apps"*|*"/frozen"*|*"/restricted"*) return 1 ;;
         *) return 0 ;;
     esac
 }
@@ -2046,7 +2042,7 @@ print_status() {
     oom_ok_count=0
     sample_cg=""
 
-    for ch in gateway codex claude agent-hub; do
+    for ch in $(list_mux_channels); do
         pid=$(read_pid_file "$mux_dir/$ch.pid" || true)
         if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && is_our_runtime_pid "$pid"; then
             live_count=$((live_count + 1))

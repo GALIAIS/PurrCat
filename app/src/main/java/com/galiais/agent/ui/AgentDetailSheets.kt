@@ -229,9 +229,7 @@ fun UniversalAgentDetailScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(D.space(10.dp)),
         ) {
-            // 状态与主操作卡
-            item(key = "detail-config-entry") { AgentConfigurationEntry(app, agentId) }
-            item(key = "detail-model-efforts") { ProviderModelEffortsCard(app, agentId) }
+            // 状态与主操作卡优先置顶，未安装 Agent 打开即可直接安装
             item(key = "detail-status-card") {
             CrispCard {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -308,6 +306,8 @@ fun UniversalAgentDetailScreen(
                 }
             }
             }
+            item(key = "detail-config-entry") { AgentConfigurationEntry(app, agentId) }
+            item(key = "detail-model-efforts") { ProviderModelEffortsCard(app, agentId) }
 
             if (logs.isNotEmpty() && (status?.showInstallationProgress(manifest) == true || !status?.installError.isNullOrBlank())) {
                 item(key = "detail-install-logs") {
@@ -355,7 +355,7 @@ fun UniversalAgentDetailScreen(
                             !runtime.ready -> "运行环境未就绪"
                             authStatus?.loggedIn == true -> when (cleanAuthMethod) {
                                 "llm-gateway" -> "已通过本地网关连接"
-                                "oauth-personal", "consumer" -> "已登录 · Google 个人" + (cleanAuthEmail?.let { " · $it" } ?: "")
+                                "oauth-personal", "consumer" -> "已登录 · Google 账号" + (cleanAuthEmail?.let { " · $it" } ?: "")
                                 "oauth-business", "enterprise", "business" -> "已登录 · Gemini Enterprise" + (cleanAuthEmail?.let { " · $it" } ?: "")
                                 "gemini-api-key" -> "已认证 · Gemini API Key"
                                 "agent-platform" -> "已认证 · Agent Platform"
@@ -559,7 +559,7 @@ fun UniversalAgentDetailScreen(
                         listOf(
                             Triple("default", "默认询问", "编辑文件与执行命令前确认"),
                             Triple("accept-edits", "自动允许编辑", "自动放行文件修改，命令仍确认"),
-                            Triple("auto", "自动审批", "自动放行安全操作，高风险前确认"),
+                            Triple("auto", "自动审批", "自动放行安全操作；若当前 ACP 不支持则降级为自动允许编辑"),
                             Triple("plan", "计划模式", "先制定计划，确认后再执行"),
                             Triple("bypass", "完全访问", "跳过全部权限确认"),
                         ).forEach { (modeId, title, desc) ->

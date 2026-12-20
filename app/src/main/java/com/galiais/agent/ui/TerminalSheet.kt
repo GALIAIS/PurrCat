@@ -155,7 +155,6 @@ fun TerminalSheet(
     val density = LocalDensity.current
     val isImeOpen = WindowInsets.ime.getBottom(density) > 0
     val appWasDark = G.dark
-    val termPrefs = remember(app) { app.getSharedPreferences("galiais_terminal", Context.MODE_PRIVATE) }
     val chromePalette = remember(scheme) { TerminalChromePalette.from(scheme) }
 
     var selectedId by rememberSaveable(cwd, sshHost?.id, initialSessionId) { mutableStateOf(initialSessionId) }
@@ -167,9 +166,9 @@ fun TerminalSheet(
     var focusedPaneIndex by rememberSaveable { mutableIntStateOf(0) }
     var zoomedPaneIndex by rememberSaveable { mutableIntStateOf(-1) }
     var broadcastInput by rememberSaveable { mutableStateOf(false) }
-    var deckExpanded by rememberSaveable { mutableStateOf(termPrefs.getBoolean("extra_deck_expanded_v3", false)) }
+    var deckExpanded by rememberSaveable { mutableStateOf(manager.extraDeckExpanded) }
     var deckSubPage by remember { mutableStateOf(ExtraKeysSubPage.SYMBOLS_NAV) }
-    var keepScreenOn by rememberSaveable { mutableStateOf(termPrefs.getBoolean("keep_screen_on", true)) }
+    var keepScreenOn by rememberSaveable { mutableStateOf(manager.keepScreenOn) }
     var showCommandBar by rememberSaveable { mutableStateOf(false) }
     var showSearchBar by rememberSaveable { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
@@ -963,7 +962,7 @@ fun TerminalSheet(
                                 icon = GaliaisIcons.Code,
                                 onClick = { showMoreMenu = false; manager.setLayoutMode(layoutMode.next()) },
                             )
-                            GaliaisMenuRow("播放视频 / 渲染媒体…", subtitle = "支持本地或网络 MP4/HLS、PDF、MD、图片与 Sixel/动图", icon = GaliaisIcons.Play, onClick = { showMoreMenu = false; showMediaUrlDialog = true })
+                            GaliaisMenuRow("播放视频 / 渲染媒体…", subtitle = "支持本地或网络 MP4/HLS、PDF、MD、图片与 Sixel/动图", icon = GaliaisIcons.Film, onClick = { showMoreMenu = false; showMediaUrlDialog = true })
                             GaliaisMenuRow("命令历史模糊检索", subtitle = "支持通配符 * / ? 与智能大小写", icon = GaliaisIcons.History, enabled = usable, onClick = { showMoreMenu = false; showHistorySheet = true })
                             if (focusedSession != null) {
                                 val recording = focusedTranscriptPath != null
@@ -1058,12 +1057,12 @@ fun TerminalSheet(
                             GaliaisMenuRow(if (deckExpanded) "收起底部扩展副栏" else "展开符号 / F1–F12 扩展副栏", icon = GaliaisIcons.Keyboard, onClick = {
                                 showMoreMenu = false
                                 deckExpanded = !deckExpanded
-                                termPrefs.edit().putBoolean("extra_deck_expanded_v3", deckExpanded).apply()
+                                manager.extraDeckExpanded = deckExpanded
                             })
                             GaliaisMenuRow(if (keepScreenOn) "关闭屏幕常亮" else "开启屏幕常亮", icon = GaliaisIcons.Sun, onClick = {
                                 showMoreMenu = false
                                 keepScreenOn = !keepScreenOn
-                                termPrefs.edit().putBoolean("keep_screen_on", keepScreenOn).apply()
+                                manager.keepScreenOn = keepScreenOn
                             })
                             if (focusedSession != null) {
                                 GaliaisMenuRow("原位重连 · ${focusedDims.first}×${focusedDims.second}", icon = GaliaisIcons.Refresh, onClick = {
@@ -1420,7 +1419,7 @@ fun TerminalSheet(
                 modifiers = stickyModifiers,
                 onToggleDeck = {
                     deckExpanded = !deckExpanded
-                    termPrefs.edit().putBoolean("extra_deck_expanded_v3", deckExpanded).apply()
+                    manager.extraDeckExpanded = deckExpanded
                 },
                 onSelectSubPage = { deckSubPage = it },
                 onDispatchKey = { key ->

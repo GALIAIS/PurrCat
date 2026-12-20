@@ -3,17 +3,12 @@ import fs from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import vm from "node:vm";
 import {randomBytes, randomUUID} from "node:crypto";
 import {spawn} from "node:child_process";
 import {createInterface} from "node:readline";
 import {fileURLToPath} from "node:url";
 import {resolveCliInstallation} from "../runtime/cli-components.mjs";
-import {agyFailureMessage, agyToolDetails} from "../runtime/tool-details.mjs";
-import {agyModelOptions} from "../runtime/agent-model-options.mjs";
-import {AcpStreamStallError, computeStallTimeoutMs, extractStepUpdateDelta, parseAgyInternalRetryLine} from "../runtime/acp-driver.mjs";
-import {createProcessStallGuard} from "../runtime/liveness-oracle.mjs";
-import {parsePlanSteps} from "../runtime/plan-progress.mjs";
+import {createAgyStreamDriverClass} from "../runtime/agy-stream-driver.mjs";
 
 // Opt-in integration suite: installed binaries, production Claude host and Agy
 // driver, deterministic local model endpoints. No external provider is needed.
@@ -206,15 +201,13 @@ async function testClaude(fixture, server) {
 }
 
 async function testAntigravity(binary, fixture, server) {
-  const source = await fs.readFile(new URL("../runtime/agent-hub.mjs", import.meta.url), "utf8");
-  const start = source.indexOf("function inferModelContextWindow(");
-  const end = source.indexOf("\nasync function queryAgyCatalog(", start);
   const settingsPath = path.join(fixture, "agy-settings.json");
   const model = "gpt-6.1-sol";
   await fs.writeFile(settingsPath, JSON.stringify({modelProvider: "gemini", model, customModelsConfig: {customModels: {[model]: {apiProvider: "gemini", modelName: model}}}}));
-  const Driver = vm.runInNewContext(source.slice(start, end) + "\nAgyStreamJsonDriver", {
-    fs, path, process, spawn, createInterface, setTimeout, clearTimeout, setInterval, clearInterval, AcpStreamStallError, computeStallTimeoutMs, createProcessStallGuard, extractStepUpdateDelta, parseAgyInternalRetryLine,
-    agyFailureMessage, agyToolDetails, agyModelOptions, parsePlanSteps, resolveAgyConcreteModel: value => value, hubDelegateTokenMap: new Map(),
+  const Driver = createAgyStreamDriverClass({
+    home: fixture,
+    resolveAgyConcreteModel: value => value,
+    hubDelegateTokenMap: new Map(),
     writeAgyCustomSettings: async () => settingsPath,
   });
   const updates = [];

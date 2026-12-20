@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -43,6 +44,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -319,20 +321,20 @@ fun FilesScreen(
     onReferenceFile: (cwd: String, file: String) -> Unit,
 ) {
     val fm = app.fileManager
-    val runtime by app.runtime.snapshot.collectAsState()
-    val rootAvailable by app.runtime.rootAvailable.collectAsState()
-    val tabs by fm.tabs.collectAsState()
-    val activeTabId by fm.activeTabId.collectAsState()
-    val clipboard by fm.clipboard.collectAsState()
-    val transfers by fm.transfers.collectAsState()
-    val sortField by fm.sortField.collectAsState()
-    val sortAsc by fm.sortAsc.collectAsState()
-    val viewMode by fm.viewMode.collectAsState()
-    val showHidden by fm.showHidden.collectAsState()
-    val rootWriteUnlocked by fm.rootWriteUnlocked.collectAsState()
-    val backupOnRootEdit by fm.backupOnRootEdit.collectAsState()
-    val pendingSharedUris by fm.pendingSharedUris.collectAsState()
-    val safTrees by fm.mountedSafTrees.collectAsState()
+    val runtime by app.runtime.snapshot.collectAsStateWithLifecycle()
+    val rootAvailable by app.runtime.rootAvailable.collectAsStateWithLifecycle()
+    val tabs by fm.tabs.collectAsStateWithLifecycle()
+    val activeTabId by fm.activeTabId.collectAsStateWithLifecycle()
+    val clipboard by fm.clipboard.collectAsStateWithLifecycle()
+    val transfers by fm.transfers.collectAsStateWithLifecycle()
+    val sortField by fm.sortField.collectAsStateWithLifecycle()
+    val sortAsc by fm.sortAsc.collectAsStateWithLifecycle()
+    val viewMode by fm.viewMode.collectAsStateWithLifecycle()
+    val showHidden by fm.showHidden.collectAsStateWithLifecycle()
+    val rootWriteUnlocked by fm.rootWriteUnlocked.collectAsStateWithLifecycle()
+    val backupOnRootEdit by fm.backupOnRootEdit.collectAsStateWithLifecycle()
+    val pendingSharedUris by fm.pendingSharedUris.collectAsStateWithLifecycle()
+    val safTrees by fm.mountedSafTrees.collectAsStateWithLifecycle()
 
     val activeTab = tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
     val activeScope = activeTab.scope
@@ -723,7 +725,7 @@ fun FilesScreen(
         SolWorkspaceFrame(Modifier.fillMaxSize(), header = {
             // ── 第 1 层：极简对齐页头（统一 56/64dp，与会话/SSH 页视觉节奏完全一致） ──
             Row(
-                modifier = Modifier.fillMaxWidth().height(52.dp).padding(start = if (selectionMode || backTarget != null) 6.dp else 16.dp, end = 6.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(start = if (selectionMode || backTarget != null) 6.dp else 16.dp, end = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
@@ -760,7 +762,7 @@ fun FilesScreen(
                     }
                     TabCounterButton(count = tabs.size, onClick = { showTabSheet = true })
                     IconButton(onClick = { showBookmarksSheet = true }, modifier = Modifier.size(38.dp)) {
-                        SolIcon(GaliaisIcons.BookOpen, contentDescription = "书签与回收站", tint = G.inkMuted, modifier = Modifier.size(19.dp))
+                        SolIcon(GaliaisIcons.Bookmark, contentDescription = "书签与回收站", tint = G.inkMuted, modifier = Modifier.size(19.dp))
                     }
                     Box {
                         IconButton(onClick = { proState.showHeaderMore = true }, modifier = Modifier.size(38.dp)) {

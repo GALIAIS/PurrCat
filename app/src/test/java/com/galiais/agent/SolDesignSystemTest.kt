@@ -611,7 +611,8 @@ class SolDesignSystemTest {
             "SubPageScaffold must not append trailing Spacer inside spacedBy Column",
             subPageBody.contains("if (scrollable) Spacer(Modifier.height(24.dp))"),
         )
-        assertTrue("InWindowPopoverHost must mount InWindowModalOverlay", componentsSrc.contains("InWindowModalOverlay("))
+        val popoverSrc = File(uiDir, "AnchoredPopover.kt").readText()
+        assertTrue("InWindowPopoverHost must mount InWindowModalOverlay", popoverSrc.contains("InWindowModalOverlay("))
 
         val primitivesSrc = File(uiDir, "UiPrimitives.kt").readText()
         assertTrue(primitivesSrc.substringAfter("fun GaliaisSheetScaffold(").contains("solVerticalScrollFade("))
@@ -843,9 +844,10 @@ class SolDesignSystemTest {
         assertTrue("GaliaisCheckbox must delegate to SolCheckboxVisual", checkSrc.contains("SolCheckboxVisual("))
         assertTrue("GaliaisRadio must delegate to SolRadioVisual", radioSrc.contains("SolRadioVisual("))
 
-        val popoverLayerSrc = componentsSrc.substringAfter("fun InWindowAnchoredPopoverLayer(").substringBefore("fun GaliaisAnchoredPopover(")
+        val popoverSrc = File(uiDir, "AnchoredPopover.kt").readText()
+        val popoverLayerSrc = popoverSrc.substringAfter("fun InWindowAnchoredPopoverLayer(").substringBefore("fun GaliaisAnchoredPopover(")
         assertFalse("InWindowAnchoredPopoverLayer must not paint a full-screen dark scrim", popoverLayerSrc.contains("scrimColor"))
-        assertTrue("GaliaisAnchoredPopoverSurface must shrink-wrap menus with IntrinsicSize.Max", componentsSrc.contains("IntrinsicSize.Max"))
+        assertTrue("GaliaisAnchoredPopoverSurface must shrink-wrap menus with IntrinsicSize.Max", popoverSrc.contains("IntrinsicSize.Max"))
         assertTrue("GaliaisDropdownMenu must use SolControlSpec.MenuMinWidth", componentsSrc.contains("SolControlSpec.MenuMinWidth"))
         assertTrue("SegmentedPillBar must use resolveSolSegmentedTokens", componentsSrc.substringAfter("fun <T> SegmentedPillBar(").substringBefore("fun <T> GaliaisScrollableTabBar(").contains("resolveSolSegmentedTokens("))
         assertTrue("GaliaisScrollableTabBar must use resolveSolSegmentedTokens", componentsSrc.substringAfter("fun <T> GaliaisScrollableTabBar(").substringBefore("fun GaliaisSwitch(").contains("resolveSolSegmentedTokens("))
@@ -862,13 +864,14 @@ class SolDesignSystemTest {
         assertTrue("GALIAIS_UI_SPEC.md must codify v2.0 concentric radius & SolControlSpec rules", specDoc.contains("设计规范 v2.0") && specDoc.contains("SolControlSpec") && specDoc.contains("resolveSolPopoverSurfaceTokens"))
 
         // 5. Regression guard against D8 >= 256 DEX register truncation crash in ChatScreen
-        val chatSrc = File(uiDir, "ChatScreen.kt").readText()
+        val chatHoldersSrc = File(uiDir, "ChatScreenStateHolders.kt").readText()
+        val chatOverlaysSrc = File(uiDir, "ChatScreenOverlays.kt").readText()
         assertTrue(
             "ChatScreen must group modal/session/draft MutableStates into @Stable state holders to stay strictly below 256 DEX registers",
-            chatSrc.contains("class ChatUiOverlayState") &&
-                chatSrc.contains("class ChatSessionUiState") &&
-                chatSrc.contains("class ChatDraftUiState") &&
-                chatSrc.contains("fun ChatScreenSecondarySheets("),
+            chatHoldersSrc.contains("class ChatUiOverlayState") &&
+                chatHoldersSrc.contains("class ChatSessionUiState") &&
+                chatHoldersSrc.contains("class ChatDraftUiState") &&
+                chatOverlaysSrc.contains("fun ChatScreenSecondarySheets("),
         )
         val verifierSrc = File(root, "tools/verify-runtime-package.cjs").readText()
         assertTrue(
@@ -1026,10 +1029,10 @@ class SolDesignSystemTest {
         }
         assertTrue("Expected UI Dialog call sites to be audited", dialogFiles.size >= 15)
 
-        val componentsSrc = File(uiDir, "Components.kt").readText()
+        val popoverSrc = File(uiDir, "AnchoredPopover.kt").readText()
         assertTrue(
             "InWindowPopoverHost must link nested modalHost to parentModalHost",
-            componentsSrc.contains("InWindowModalHostState(view, parent = parentModalHost)"),
+            popoverSrc.contains("InWindowModalHostState(view, parent = parentModalHost)"),
         )
         val sheetSrc = File(uiDir, "SolModalSheet.kt").readText()
         assertTrue(
@@ -1048,5 +1051,37 @@ class SolDesignSystemTest {
             "Recycle bin empty confirmation dialog must live inside GaliaisSheet",
             sheetOpenIdx in 0 until confirmIdx && confirmIdx < sheetCloseIdx,
         )
+    }
+
+    @Test
+    fun zeroPaddingCardsNeverDirectlyWrapSettingsToggleRows() {
+        val uiDir = File(repoRoot(), "app/src/main/java/com/galiais/agent/ui")
+        val toggleCall = Regex("""\b(?:SettingsToggleRow|SolSettingsToggle)\(""")
+        val padCall = Regex("""padding\([^)]*(?:horizontal|start|\d+\.dp)""")
+        val violations = mutableListOf<String>()
+        for (file in uiDir.walkTopDown().filter { it.isFile && it.extension == "kt" }.sortedBy { it.path }) {
+            val lines = file.readLines()
+            lines.forEachIndexed { idx, line ->
+                if (!toggleCall.containsMatchIn(line)) return@forEachIndexed
+                var depth = 0
+                for (j in idx - 1 downTo maxOf(0, idx - 24)) {
+                    val prev = lines[j]
+                    depth += prev.count { it == '}' } - prev.count { it == '{' }
+                    if (depth < 0) {
+                        val openingLine = lines[j]
+                        if (padCall.containsMatchIn(openingLine)) break
+                        val header = lines.subList(maxOf(0, j - 2), j + 1).joinToString(" ")
+                        if (header.contains("CrispCard(") && header.contains("PaddingValues(0.dp)")) {
+                            val inner = lines.subList(j, idx).joinToString(" ")
+                            if (!padCall.containsMatchIn(inner)) {
+                                violations += "${file.name}:${idx + 1} wraps SettingsToggleRow directly inside CrispCard(padding = PaddingValues(0.dp))"
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        assertTrue("Zero-padding toggle card violations:\n${violations.joinToString("\n")}", violations.isEmpty())
     }
 }

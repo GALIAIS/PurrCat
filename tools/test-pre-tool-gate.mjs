@@ -298,7 +298,9 @@ async function main() {
     const piSrc = fs.readFileSync(path.join(rootDir, "runtime/pi-rpc-driver.mjs"), "utf8");
     assert.ok(piSrc.includes("createProcessStallGuard("));
     const hubSrc = fs.readFileSync(path.join(rootDir, "runtime/agent-hub.mjs"), "utf8");
-    assert.ok(hubSrc.includes("evaluateHubPreToolUse(") && hubSrc.includes("buildPermissionDenyDecision(") && hubSrc.includes("createProcessStallGuard("));
+    assert.ok(hubSrc.includes("evaluateHubPreToolUse(") && hubSrc.includes("buildPermissionDenyDecision(") && hubSrc.includes("createProcessStallGuard"));
+    const agySrc = fs.readFileSync(path.join(rootDir, "runtime/agy-stream-driver.mjs"), "utf8");
+    assert.ok(agySrc.includes("createProcessStallGuard") && agySrc.includes("stallGuardFn("));
     const claudeSrc = fs.readFileSync(path.join(rootDir, "runtime/claude-host.mjs"), "utf8");
     assert.ok(claudeSrc.includes("evaluatePreToolUse(") && claudeSrc.includes("PreToolAction.DENY") && claudeSrc.includes("hooks:{PreToolUse:"));
   } finally {

@@ -229,7 +229,7 @@ fun inferModelContextWindow(model: String?): Long? {
         m.startsWith("gpt-4.1") -> 1_047_576L
         m.startsWith("gpt-6.2-sol") || m.startsWith("gpt-6.1-sol") || m.startsWith("gpt-6.1-terra") -> 500_000L
         m.startsWith("gpt-daybreak-red") -> 372_000L
-        m.startsWith("gpt-6") || m.startsWith("gpt-5") || m.contains("codex") || m.startsWith("gpt-daybreak") -> 272_000L
+        m.startsWith("gpt-6") || m.startsWith("gpt-5") || m.startsWith("gpt-reserve") || m.contains("codex") || m.startsWith("gpt-daybreak") -> 272_000L
         m.startsWith("o1") || m.startsWith("o3") || m.startsWith("o4") -> 200_000L
         m.startsWith("claude") || m.contains("claude-") || m in setOf("sonnet", "opus", "haiku", "fable") -> 200_000L
         m.contains("qwen3") || m.contains("qwen-3") -> 262_144L
@@ -470,7 +470,7 @@ data class EngineDiagnosticsReport(
     val rawOutput: String = "",
 )
 
-/** 通用消息队列项（Codex 原生 thread/queue 与非 Codex 本地队列共用，支持文字、图片与文档附件）。 */
+/** 通用消息队列项（Codex 原生 thread/queue 与非 Codex 本地队列共用，支持文字、图片与任意文件附件）。 */
 @androidx.compose.runtime.Immutable
 data class QueuedSubmission(
     val id: String,
@@ -479,14 +479,26 @@ data class QueuedSubmission(
     val attachments: List<ImageAttachment> = emptyList(),
     val imageCount: Int = attachments.size,
     val document: PendingClaudeDocument? = null,
+    val extraDocuments: List<PendingClaudeDocument> = emptyList(),
 ) {
+    val documents: List<PendingClaudeDocument>
+        get() = if (document == null && extraDocuments.isEmpty()) emptyList()
+        else buildList(1 + extraDocuments.size) {
+            document?.let(::add)
+            addAll(extraDocuments)
+        }
+
     val canSteerNow: Boolean
-        get() = document == null && (imageCount == 0 || attachments.isNotEmpty())
+        get() = documents.isEmpty() && (imageCount == 0 || attachments.isNotEmpty())
 
     val displayPreview: String
         get() = buildList {
             if (imageCount > 0) add("[${imageCount}张图片]")
-            document?.let { add("[文档: ${it.name}]") }
+            val docs = documents
+            when {
+                docs.size == 1 -> add("[文档: ${docs.first().name}]")
+                docs.size > 1 -> add("[${docs.size}个文件: ${docs.first().name} 等]")
+            }
             text.replace('\n', ' ').trim().takeIf { it.isNotEmpty() }?.let(::add)
         }.joinToString(" ").ifBlank { "(空消息)" }
 }
@@ -527,6 +539,15 @@ data class CodexAccountSessionItem(
     val active: Boolean = false,
     val accountId: String? = null,
     val workspaceName: String? = null,
+    val canAccessWithSession: Boolean? = null,
+    val isDeactivated: Boolean = false,
+    val isFedrampCompliantWorkspace: Boolean = false,
+)
+
+@Immutable
+data class CodexAccountSessionsSnapshot(
+    val sessions: List<CodexAccountSessionItem> = emptyList(),
+    val supportsChatgptAccountSwitching: Boolean = false,
 )
 
 /** Codex Hook / 原生插件摘要。 */

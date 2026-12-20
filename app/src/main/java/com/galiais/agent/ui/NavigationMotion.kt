@@ -15,7 +15,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -42,6 +44,11 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavGraphBuilder
 import androidx.navigation.NavHostController
@@ -247,6 +254,41 @@ internal class BackReveal(width: Int, direction: Int, progress: Float) : Shape {
     }
 }
 
+@Composable
+private fun rememberCappedPageLifecycleOwner(active: Boolean): LifecycleOwner {
+    val parentOwner = LocalLifecycleOwner.current
+    val activeState = rememberUpdatedState(active)
+    val owner = remember(parentOwner) {
+        object : LifecycleOwner {
+            val registry = LifecycleRegistry(this)
+            override val lifecycle: Lifecycle get() = registry
+            fun sync() {
+                if (registry.currentState == Lifecycle.State.DESTROYED) return
+                val parentState = parentOwner.lifecycle.currentState
+                val cap = if (activeState.value) Lifecycle.State.RESUMED else Lifecycle.State.CREATED
+                val target = if (parentState.isAtLeast(cap)) cap else parentState
+                if (target != Lifecycle.State.INITIALIZED && registry.currentState != target) {
+                    registry.currentState = target
+                }
+            }
+        }.also { it.sync() }
+    }
+    if (active) owner.sync()
+    SideEffect { owner.sync() }
+    DisposableEffect(parentOwner, owner) {
+        owner.sync()
+        val observer = LifecycleEventObserver { _, _ -> owner.sync() }
+        parentOwner.lifecycle.addObserver(observer)
+        onDispose {
+            parentOwner.lifecycle.removeObserver(observer)
+            if (owner.registry.currentState.isAtLeast(Lifecycle.State.CREATED)) {
+                owner.registry.currentState = Lifecycle.State.DESTROYED
+            }
+        }
+    }
+    return owner
+}
+
 /** Only place visible pages. Back gestures take precedence over interrupted tab motion. */
 @Composable
 internal fun <T : Any> PageLayers(
@@ -284,7 +326,15 @@ internal fun <T : Any> PageLayers(
                         !current -> Modifier.clearAndSetSemantics {}.onPreviewKeyEvent { true }
                         else -> Modifier
                     }
-                    CompositionLocalProvider(LocalPageAnimationsActive provides (parentActive && current)) {
+                    val visibleInTransition = current ||
+                        (gesture != null && page == previous) ||
+                        page == switch?.outgoing ||
+                        page == switch?.trailing?.tab
+                    val pageLifecycleOwner = rememberCappedPageLifecycleOwner(parentActive && visibleInTransition)
+                    CompositionLocalProvider(
+                        LocalPageAnimationsActive provides (parentActive && current),
+                        LocalLifecycleOwner provides pageLifecycleOwner,
+                    ) {
                         Box(layer, propagateMinConstraints = true) { content(page) }
                     }
                 }

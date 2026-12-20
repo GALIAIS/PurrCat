@@ -122,9 +122,13 @@ internal object LinuxEnvOps {
         val root = resolveEnvRoot(context, env)
         val mountsFile = writeExtraMountsFile(context, env)
         val userEnvFile = writeUserEnvFile(context, env)
+        LinuxEnvTimezone.writeEnvTimezoneMarker(context.filesDir, env.id, env.tuning)
+        val effectiveTz = resolveEffectiveLinuxTimezone(env.tuning)
         val map = linkedMapOf<String, String>()
         map["GALIAIS_ENV_ID"] = env.id
         map["GALIAIS_ENV_ROOT"] = root.absolutePath
+        map["GALIAIS_ENV_TZ"] = effectiveTz
+        map["GALIAIS_ENV_TZ_POSIX"] = formatPosixTimezoneFallback(effectiveTz)
         map["GALIAIS_EXTRA_MOUNTS_FILE"] = mountsFile.absolutePath
         map["GALIAIS_RUN_USER"] = requireLinuxLogin(env.tuning.defaultUser)
         map["GALIAIS_ENV_USER"] = env.tuning.defaultUser
@@ -264,39 +268,62 @@ internal object LinuxEnvOps {
     fun buildSafeUnmountAndDeleteScript(targetRoot: File, deleteAfterUnmount: Boolean, idleOnly: Boolean = false): String {
         require(!idleOnly || !deleteAfterUnmount)
         val abs = targetRoot.absolutePath
-        val alt = abs.replace(Regex("^/data/user/0/"), "/data/data/")
+        val alt = when {
+            abs.startsWith("/data/user/0/") -> abs.replaceFirst("/data/user/0/", "/data/data/")
+            abs.startsWith("/data/data/") -> abs.replaceFirst("/data/data/", "/data/user/0/")
+            else -> abs
+        }
         val qAbs = quote(abs)
         val qAlt = quote(alt)
         val deleteBlock = if (deleteAfterUnmount) {
             """
-            if grep -qE " (${abs.replace(".", "\\.")}|${alt.replace(".", "\\.")})(/| )" /proc/mounts 2>/dev/null; then
+            [ -r /proc/mounts ] || { echo "ABORT_MOUNT_STILL_ACTIVE" >&2; exit 42; }
+            REMAIN=${'$'}(awk -v a="${'$'}TARGET" -v b="${'$'}TARGET_ALT" '{mp=${'$'}2; gsub(/\\040/," ",mp); if (mp==a || index(mp,a"/")==1 || mp==b || index(mp,b"/")==1) print mp}' /proc/mounts)
+            if [ -n "${'$'}REMAIN" ]; then
               echo "ABORT_MOUNT_STILL_ACTIVE" >&2
               exit 42
             fi
-            rm -rf $qAbs
+            if [ -n "${'$'}TARGET_ID" ]; then
+              for p in /proc/[0-9]*; do
+                id=${'$'}(stat -L -c '%d:%i' "${'$'}p/root" 2>/dev/null || true)
+                if [ "${'$'}id" = "${'$'}TARGET_ID" ]; then echo "ABORT_PROC_STILL_ACTIVE" >&2; exit 43; fi
+              done
+            fi
+            rm -rf -- $qAbs
             """.trimIndent()
         } else ""
         return """
-            set -u
+            set -eu
             TARGET=$qAbs
             TARGET_ALT=$qAlt
+            TARGET_ID=${'$'}(stat -c '%d:%i' "${'$'}TARGET" 2>/dev/null || true)
+            match_proc() {
+              _mp_p="${'$'}1"
+              if [ -n "${'$'}TARGET_ID" ]; then
+                _mp_id=${'$'}(stat -L -c '%d:%i' "${'$'}_mp_p/root" 2>/dev/null || true)
+                [ "${'$'}_mp_id" = "${'$'}TARGET_ID" ] && return 0
+              fi
+              _mp_r=${'$'}(readlink "${'$'}_mp_p/root" 2>/dev/null || true)
+              [ "${'$'}_mp_r" = "${'$'}TARGET" ] || [ "${'$'}_mp_r" = "${'$'}TARGET_ALT" ]
+            }
             for p in /proc/[0-9]*; do
-              r=${'$'}(readlink "${'$'}p/root" 2>/dev/null || true)
-              if [ "${'$'}r" = "${'$'}TARGET" ] || [ "${'$'}r" = "${'$'}TARGET_ALT" ]; then
+              test -d "${'$'}p" || continue
+              if match_proc "${'$'}p"; then
                 ${if (idleOnly) "exit 43" else ":"}
                 kill -TERM "${'$'}{p#/proc/}" 2>/dev/null || true
               fi
             done
             sleep 0.4 2>/dev/null || sleep 1
             for p in /proc/[0-9]*; do
-              r=${'$'}(readlink "${'$'}p/root" 2>/dev/null || true)
-              if [ "${'$'}r" = "${'$'}TARGET" ] || [ "${'$'}r" = "${'$'}TARGET_ALT" ]; then
+              test -d "${'$'}p" || continue
+              if match_proc "${'$'}p"; then
                 ${if (idleOnly) "exit 43" else ":"}
                 kill -KILL "${'$'}{p#/proc/}" 2>/dev/null || true
               fi
             done
-            MOUNTS=${'$'}(awk -v a="${'$'}TARGET" -v b="${'$'}TARGET_ALT" '{mp=${'$'}2; if (mp==a || index(mp,a"/")==1 || mp==b || index(mp,b"/")==1) print length(mp), mp}' /proc/mounts 2>/dev/null | sort -rn | awk '{print ${'$'}2}')
-            for mp in ${'$'}MOUNTS; do
+            [ -r /proc/mounts ] || { echo "ABORT_MOUNT_STILL_ACTIVE" >&2; exit 42; }
+            awk -v a="${'$'}TARGET" -v b="${'$'}TARGET_ALT" '{mp=${'$'}2; gsub(/\\040/," ",mp); if (mp==a || index(mp,a"/")==1 || mp==b || index(mp,b"/")==1) print length(mp), mp}' /proc/mounts | sort -rn | cut -d' ' -f2- | while IFS= read -r mp; do
+              [ -n "${'$'}mp" ] || continue
               umount "${'$'}mp" 2>/dev/null || umount -l "${'$'}mp" 2>/dev/null || true
             done
             $deleteBlock

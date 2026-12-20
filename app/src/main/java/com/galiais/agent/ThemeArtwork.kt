@@ -20,7 +20,8 @@ internal fun yarnBadge(baseEngineId: String?): Int? = when (baseEngineId) {
     "codex" -> R.drawable.sol_yarn_agent_codex
     "claude" -> R.drawable.sol_yarn_agent_claude
     "antigravity" -> R.drawable.sol_yarn_agent_antigravity
-    "pi", "omp" -> R.drawable.sol_yarn_agent_pi
+    "pi" -> R.drawable.sol_yarn_agent_pi
+    "omp" -> R.drawable.sol_yarn_agent_omp
     "gemini" -> R.drawable.sol_yarn_agent_gemini
     "opencode", "opencode2" -> R.drawable.sol_yarn_agent_opencode
     "qwen" -> R.drawable.sol_yarn_agent_qwen

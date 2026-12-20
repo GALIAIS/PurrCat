@@ -748,7 +748,7 @@ internal fun EngineDiscoveryRow(
                 if (activeEndpoint != null && onOpenSessions != null) {
                     CompactActionButton("打开会话", primary = true, enabled = canDisconnect && busyId == null, onClick = onOpenSessions)
                 }
-                CompactActionButton(official.first, icon = GaliaisIcons.Link, tonal = true,
+                CompactActionButton(official.first, icon = GaliaisIcons.ExternalLink, tonal = true,
                     onClick = { onOpenWeb(official.second) })
                 if (engId == "codex") {
                     CompactActionButton("浏览器打开", onClick = { onOpenWebInBrowser(official.second) })

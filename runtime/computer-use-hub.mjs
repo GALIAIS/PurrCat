@@ -12,6 +12,7 @@ import dgram from "node:dgram";
 import {spawn} from "node:child_process";
 import {createHash, createHmac, randomBytes, randomUUID, timingSafeEqual} from "node:crypto";
 import {resolveSafeHomePath} from "./safe-file-io.mjs";
+import {writeJsonAtomicFsync} from "./fs-atomic.mjs";
 import {AxBaselineStore} from "./ui-tree-diff.mjs";
 import {evaluateAppTier, HmacPolicyStore, HOME_SENSITIVE_PATHS, PathDisposition, classifyPathDisposition} from "./security-policy.mjs";
 import {redactAndClip, redactDeep} from "./credential-redactor.mjs";
@@ -37,6 +38,7 @@ const SAFE_SSH_TARGET_RE = /^[A-Za-z0-9][A-Za-z0-9._@:-]{0,127}$/;
 const MCP_FORBIDDEN_HOST_ACTIONS = new Set([
   "add", "update", "remove", "set_default", "set_permission",
   "install_toolchain", "build_native", "deploy_ssh",
+  "usb_fetch_token", "usb_auto_pair", "discover_usb",
   "set_guard_policy", "upsert_guard_rule", "remove_guard_rule", "reset_guard_policy",
 ]);
 const HIGH_RISK_SHELL_RE = /\b(rm\s+-rf|rmdir\s+\/s|del\s+\/[fq]|format\s+[a-z]:|diskpart|shutdown|reboot|poweroff|halt|mkfs|dd\s+if=|reg\s+delete|bcdedit|Remove-Item\s+.*-Recurse\s+.*-Force|Stop-Computer|Restart-Computer|Clear-Disk)\b/i;
@@ -59,16 +61,7 @@ async function readJsonSafe(file, fallback) {
   }
 }
 
-async function writeJsonAtomic(file, data, mode = 0o600) {
-  await fs.mkdir(path.dirname(file), {recursive: true, mode: 0o700});
-  const tmp = `${file}.${randomUUID()}.tmp`;
-  try {
-    await fs.writeFile(tmp, JSON.stringify(data, null, 2) + "\n", {mode, flag: "wx"});
-    await fs.rename(tmp, file);
-  } finally {
-    await fs.rm(tmp, {force: true}).catch(() => {});
-  }
-}
+const writeJsonAtomic = (file, data, mode = 0o600) => writeJsonAtomicFsync(file, data, mode, {dirMode: 0o700});
 
 function redactHost(h) {
   if (!h) return null;
@@ -964,7 +957,7 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
       }
     }
 
-    if (st.emergencyStop && ["ping", "ssh_tunnel_start", "deploy_ssh", "discover_lan"].includes(act)) {
+    if (st.emergencyStop && ["ping", "ssh_tunnel_start", "deploy_ssh", "discover_lan", "discover_usb"].includes(act)) {
       await appendAudit({action: `host_${act}`, origin, blocked: "emergency_stop", ok: false});
       throw new Error("Computer Use 急停开关处于激活状态，已拦截远程连接操作。确认安全后请在 App 界面关闭急停开关。");
     }
@@ -1522,14 +1515,21 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
       if (st.emergencyStop) throw new Error("电脑操控已暂停，请在手机上恢复后重试");
       let mac = String(params.mac || "").trim();
       let broadcast = String(params.broadcast || "255.255.255.255").trim();
-      if (!mac && (params.hostId || st.defaultHostId)) {
+      let port = Number(params.port) || 9;
+      if (origin === "mcp") {
+        const host = await resolveHost(params.hostId);
+        if ((host.permissionLevel || host.permission) === "observe") throw new Error("主机处于只读观察模式，已拦截网络唤醒操作");
+        mac = String(host.mac || "").trim();
+        broadcast = String(host.broadcast || "255.255.255.255").trim();
+        port = port === 7 ? 7 : 9;
+      } else if (!mac && (params.hostId || st.defaultHostId)) {
         const host = await resolveHost(params.hostId);
         mac = host.mac;
         if (host.broadcast) broadcast = host.broadcast;
       }
       if (!mac) throw new Error("请提供电脑网卡 MAC 地址，或在主机配置中填写 mac");
-      const res = await sendWakeOnLan({mac, broadcast, port: params.port || 9, repeat: params.repeat || 3});
-      await appendAudit({action: "wake", mac, broadcast, ok: true});
+      const res = await sendWakeOnLan({mac, broadcast, port, repeat: Math.min(5, Math.max(1, Number(params.repeat) || 3))});
+      await appendAudit({action: "wake", mac, broadcast, origin, ok: true});
       return res;
     }
 
@@ -1558,7 +1558,11 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
       await appendAudit({action: toolAction, hostId: host.id, origin, blocked: "app_tier_hard_deny", reason: tierCheck.reason, params: redactParamsForAudit(params)});
       throw new Error(`${tierCheck.reason}。如需调整，请在「电脑操控 → 安全审计」中修改敏感窗口防护开关。`);
     }
-    const guardian = await reviewToolAction(`pc/${toolAction}`, params || {}, {policy: guardPolicy}).catch(() => null);
+    const guardian = await reviewToolAction(`pc/${toolAction}`, params || {}, {policy: guardPolicy}).catch(err => ({
+      verdict: "denied",
+      matchedRuleId: "guardian_fail_closed",
+      reason: `安全守护评估异常，已按 Fail-Closed 拦截：${err?.message || err}`,
+    }));
     if (guardian?.verdict === "denied") {
       await appendAudit({
         action: toolAction,

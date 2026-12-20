@@ -74,19 +74,21 @@ private const val PASTED_TEXT_DIALOG_PREVIEW_LIMIT = 24_000
 internal fun ComposerAttachmentStrip(
     images: List<ImageAttachment>,
     importingImageCount: Int,
-    document: PendingClaudeDocument?,
+    documents: List<PendingClaudeDocument>,
+    importingFileCount: Int = 0,
     pastedTexts: List<PastedTextAttachment>,
     visionUnsupported: Boolean,
     onPreviewImageAt: (Int) -> Unit,
     onAnnotateImage: (ImageAttachment) -> Unit,
     onRemoveImage: (ImageAttachment) -> Unit,
     onCompareImages: () -> Unit,
-    onRemoveDocument: () -> Unit,
+    onPreviewDocument: (PendingClaudeDocument) -> Unit,
+    onRemoveDocument: (PendingClaudeDocument) -> Unit,
     onPreviewPastedText: (PastedTextAttachment) -> Unit,
     onRemovePastedText: (PastedTextAttachment) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val hasItems = images.isNotEmpty() || importingImageCount > 0 || document != null || pastedTexts.isNotEmpty()
+    val hasItems = images.isNotEmpty() || importingImageCount > 0 || documents.isNotEmpty() || importingFileCount > 0 || pastedTexts.isNotEmpty()
     if (!hasItems) return
 
     Column(
@@ -102,7 +104,7 @@ internal fun ComposerAttachmentStrip(
                 key(att.id) {
                     ComposerImageTile(
                         attachment = att,
-                        visionUnsupported = visionUnsupported && document == null,
+                        visionUnsupported = visionUnsupported && documents.isEmpty(),
                         onPreview = { onPreviewImageAt(idx) },
                         onAnnotate = { onAnnotateImage(att) },
                         onRemove = { onRemoveImage(att) },
@@ -110,12 +112,23 @@ internal fun ComposerAttachmentStrip(
                 }
             }
             repeat(importingImageCount.coerceIn(0, 4)) { idx ->
-                key("importing-$idx") {
-                    ComposerImportingImageTile()
+                key("importing-img-$idx") {
+                    ComposerImportingTile(label = "处理图片…")
                 }
             }
-            document?.let { doc ->
-                ComposerDocumentTile(document = doc, onRemove = onRemoveDocument)
+            documents.forEachIndexed { idx, doc ->
+                key("doc-$idx-${doc.name}-${doc.mimeType}-${doc.data.length}") {
+                    ComposerDocumentTile(
+                        document = doc,
+                        onPreview = { onPreviewDocument(doc) },
+                        onRemove = { onRemoveDocument(doc) },
+                    )
+                }
+            }
+            repeat(importingFileCount.coerceIn(0, 4)) { idx ->
+                key("importing-file-$idx") {
+                    ComposerImportingTile(label = "读取文件…")
+                }
             }
             pastedTexts.forEach { pasted ->
                 key(pasted.id) {
@@ -129,19 +142,26 @@ internal fun ComposerAttachmentStrip(
         }
 
         val totalImageBytes = remember(images) { images.sumOf { it.bytes } }
+        val totalDocBytes = remember(documents) { documents.sumOf { it.byteSize } }
         val metaParts = buildList {
             if (images.isNotEmpty()) {
                 add("图片 ${images.size}/${DraftAttachmentStore.MAX_IMAGES} · ${formatAttachmentBytes(totalImageBytes)}")
             }
+            if (documents.isNotEmpty()) {
+                add("文件 ${documents.size}/${DraftAttachmentStore.MAX_FILES} · ${formatAttachmentBytes(totalDocBytes)}")
+            }
             if (importingImageCount > 0) {
-                add("正在处理 $importingImageCount 张")
+                add("正在处理 $importingImageCount 张图片")
+            }
+            if (importingFileCount > 0) {
+                add("正在读取 $importingFileCount 个文件")
             }
             if (pastedTexts.isNotEmpty()) {
                 val totalChars = pastedTexts.sumOf { it.charCount }
                 add("粘贴文本 ${pastedTexts.size} 段 · ${formatCompactCharCount(totalChars)}")
             }
-            if (document != null && images.isNotEmpty()) {
-                add("本次发送文档，图片保留供下一条发送")
+            if (visionUnsupported && documents.isNotEmpty() && images.isNotEmpty()) {
+                add("当前模型不支持图片，本次发送文件并保留图片")
             }
         }
         if (metaParts.isNotEmpty() || images.size >= 2) {
@@ -154,7 +174,7 @@ internal fun ComposerAttachmentStrip(
                     Text(
                         text = metaParts.joinToString(" · "),
                         style = SolTextRole.Metadata.style(),
-                        color = if (visionUnsupported && images.isNotEmpty() && document == null) G.warning else G.inkMuted,
+                        color = if (visionUnsupported && images.isNotEmpty() && documents.isEmpty()) G.warning else G.inkMuted,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
@@ -269,7 +289,7 @@ private fun ComposerImageTile(
 }
 
 @Composable
-private fun ComposerImportingImageTile() {
+private fun ComposerImportingTile(label: String) {
     Surface(
         modifier = Modifier.size(COMPOSER_TILE_SIZE),
         shape = D.shape(COMPOSER_TILE_RADIUS),
@@ -284,7 +304,7 @@ private fun ComposerImportingImageTile() {
             ) {
                 SolProgressArc(color = G.accent, size = 18.dp, strokeWidth = 2.dp)
                 Text(
-                    text = "处理中…",
+                    text = label,
                     style = SolTextRole.Metadata.style(),
                     color = G.inkMuted,
                     maxLines = 1,
@@ -297,14 +317,13 @@ private fun ComposerImportingImageTile() {
 @Composable
 private fun ComposerDocumentTile(
     document: PendingClaudeDocument,
+    onPreview: () -> Unit,
     onRemove: () -> Unit,
 ) {
-    val bytes = remember(document) {
-        if (document.isPdf) (document.data.length * 3 / 4 - document.data.takeLast(2).count { it == '=' }).coerceAtLeast(0)
-        else document.data.toByteArray(Charsets.UTF_8).size
-    }
-    val badgeColor = if (document.isPdf) G.danger else G.accent
-    val topBg = if (document.isPdf) G.dangerTint else G.accentContainer
+    val bytes = remember(document) { document.byteSize }
+    val category = remember(document.name, document.mimeType) { classifyFileCategory(document.name, document.mimeType) }
+    val badge = remember(document.name, document.mimeType) { fileBadgeLabel(document.name, document.mimeType) }
+    val visual = fileCategoryVisual(category)
     Surface(
         modifier = Modifier.size(COMPOSER_TILE_SIZE),
         shape = D.shape(COMPOSER_TILE_RADIUS),
@@ -312,18 +331,23 @@ private fun ComposerDocumentTile(
         border = BorderStroke(D.borderWidth, G.border),
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
-            Column(modifier = Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .semantics { contentDescription = "查看文件：${document.name}" }
+                    .clickable(role = Role.Button, onClick = onPreview),
+            ) {
                 Column(
-                    modifier = Modifier.fillMaxWidth().weight(1f).background(topBg).padding(horizontal = 6.dp),
+                    modifier = Modifier.fillMaxWidth().weight(1f).background(visual.bg).padding(horizontal = 6.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
-                    SolIcon(GaliaisIcons.FileLines, contentDescription = null, tint = badgeColor, modifier = Modifier.size(16.dp))
+                    SolIcon(visual.icon, contentDescription = null, tint = visual.fg, modifier = Modifier.size(16.dp))
                     Text(
-                        text = if (document.isPdf) "PDF · ${formatAttachmentBytes(bytes)}" else "DOC · ${formatAttachmentBytes(bytes)}",
+                        text = "$badge · ${formatAttachmentBytes(bytes)}",
                         style = SolTextRole.Metadata.style(),
                         fontWeight = FontWeight.SemiBold,
-                        color = badgeColor,
+                        color = visual.fg,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -341,7 +365,7 @@ private fun ComposerDocumentTile(
                 }
             }
             ComposerTileRemoveBadge(
-                contentDescription = "移除文档",
+                contentDescription = "移除文件",
                 onClick = onRemove,
                 modifier = Modifier.align(Alignment.TopEnd).padding(4.dp),
             )

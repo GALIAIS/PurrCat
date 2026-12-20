@@ -268,7 +268,7 @@ async function lookupAddresses(host) {
 }
 
 /** A host's addresses, all of which must be public, or a fake-IP resolver's. */
-async function publicAddresses(host, lookupImpl) {
+export async function publicAddresses(host, lookupImpl = lookupAddresses) {
   if (net.isIP(host)) {
     if (!isPublicAddress(host)) throw privateAddressError();
     return [host];

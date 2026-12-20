@@ -464,6 +464,7 @@ data class HostPluginUiSlot(
     val pluginId: String,
     val id: String,
     val slot: String, // 21 slots: nav.tab, global.overlay, *.replace, home/chat/files/ssh/terminal/settings/studio.*
+    val priority: Int = 0,
     val label: String = "",
     val description: String = "",
     val badge: String = "",
@@ -492,6 +493,7 @@ data class HostPluginUiSlot(
             pluginId = obj.optString("pluginId", fallbackPluginId),
             id = obj.optString("id"),
             slot = obj.optString("slot"),
+            priority = obj.optInt("priority", 0),
             label = obj.optString("label"),
             description = obj.optString("description"),
             badge = obj.optString("badge"),
@@ -516,6 +518,7 @@ data class HostPluginTranslator(
     val name: String,
     val description: String = "",
     val baseProtocol: String = "openai_chat",
+    val streaming: Boolean = false,
 ) {
     companion object {
         fun fromJson(obj: JSONObject, fallbackPluginId: String = "") = HostPluginTranslator(
@@ -524,6 +527,7 @@ data class HostPluginTranslator(
             name = obj.optString("name", obj.optString("id")),
             description = obj.optString("description"),
             baseProtocol = obj.optString("baseProtocol", "openai_chat"),
+            streaming = obj.optBoolean("streaming", false),
         )
     }
 }
@@ -624,9 +628,11 @@ data class HostPluginInfo(
     val entrypoint: String? = null,
     val configuredCapabilities: List<String> = grantedCapabilities,
     val unsupportedCapabilities: List<String> = emptyList(),
+    val allowedDomains: List<String> = emptyList(),
 ) {
     val isCore: Boolean get() = kind == "core"
     val isWorkerIsolated: Boolean get() = executionTier == "worker-isolated"
+    val isProcessIsolated: Boolean get() = executionTier == "process-isolated"
     val isRemovable: Boolean get() = (kind == "local" || kind == "community") && !overriddenBuiltin
 
     companion object {
@@ -655,6 +661,7 @@ data class HostPluginInfo(
                 grantedCapabilities = obj.arr("grantedCapabilities").strings(),
                 configuredCapabilities = (obj.optJSONArray("configuredCapabilities") ?: obj.arr("grantedCapabilities")).strings(),
                 unsupportedCapabilities = obj.arr("unsupportedCapabilities").strings(),
+                allowedDomains = obj.arr("allowedDomains").strings(),
                 entrypoint = obj.str("entrypoint")?.takeIf {
                     it.isNotBlank() && !it.startsWith("/") && it.split('/').none { part -> part == ".." }
                 },
@@ -737,9 +744,13 @@ data class HostPluginSnapshot(
         driver.executable && !driver.builtin && driver.botBinding?.substringBefore(':') == driver.pluginId &&
             driver.botBinding.substringAfter(':', "").matches(Regex("[0-9a-f]{64}")) &&
             AgentCatalog.find(driver.id) == null && !AgentCatalog.isClonedProfile(driver.id) &&
-            plugins.any { it.id == driver.pluginId && it.enabled && it.status == "active" &&
-                it.executionTier == "process-isolated" && (it.grantedCapabilities - hostPluginBaseGrants).toSet() ==
-                    setOf("agent.driver", "bot.driver") }
+            plugins.any {
+                val extraCaps = (it.grantedCapabilities - hostPluginBaseGrants).toSet()
+                it.id == driver.pluginId && it.enabled && it.status == "active" &&
+                    it.executionTier == "process-isolated" &&
+                    "agent.driver" in extraCaps && "bot.driver" in extraCaps &&
+                    extraCaps.all { c -> c in setOf("agent.driver", "bot.driver", "llm.invoke") }
+            }
     }
 
     companion object {

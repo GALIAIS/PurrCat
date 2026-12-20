@@ -230,7 +230,9 @@ class SubagentInspectorAllAgentsTest {
         assertFalse("DelegationSheets must not restrict native subagent inspector to Claude only", delegationSrc.contains("if (parentKey.engine == EngineKind.CLAUDE)"))
 
         val hubSrc = File(repoRoot, "runtime/agent-hub.mjs").readText()
-        assertTrue("agent-hub must expose subagents/list and subagents/messages", hubSrc.contains("\"subagents/list\"") && hubSrc.contains("\"subagents/messages\""))
+        val opsSrc = File(repoRoot, "runtime/hub-rpc-ops.mjs").readText()
+        assertTrue("agent-hub must delegate ops RPCs to hub-rpc-ops", hubSrc.contains("createOpsRpcDispatcher("))
+        assertTrue("hub-rpc-ops must expose subagents/list and subagents/messages", opsSrc.contains("\"subagents/list\"") && opsSrc.contains("\"subagents/messages\""))
         val subagentHistorySrc = File(repoRoot, "runtime/subagent-history.mjs").readText()
         assertTrue("subagent-history must read OpenCode and OMP native children", subagentHistorySrc.contains("listOpenCodeSubagents") && subagentHistorySrc.contains("listOmpSubagents"))
 

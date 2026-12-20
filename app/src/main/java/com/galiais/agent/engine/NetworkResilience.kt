@@ -47,7 +47,7 @@ private val SYNTHETIC_ASSISTANT_INTERRUPT_OR_PLACEHOLDER_RE = Regex(
 )
 
 private val SYNTHETIC_WRAPPER_OPEN_TAG_RE = Regex(
-    """^<(local-command-caveat|local-command-stdout|local-command-stderr|task-notification|system-reminder|system-note|turn_aborted|environment_context|permissions instructions|collaboration_mode|skills_instructions|subagent_notification|user_shell_command|recommended_plugins_instructions|agent_message_board_notification|internal_model_context|hook_prompt|user_instructions|multi_agent_[a-z0-9_]+)(?:\s[^>]*)?>""",
+    """^<(local-command-caveat|local-command-stdout|local-command-stderr|task-notification|system-reminder|system-note|turn_aborted|environment_context|in-app-browser-context|permissions instructions|collaboration_mode|skills_instructions|subagent_notification|user_shell_command|recommended_plugins_instructions|agent_message_board_notification|internal_model_context|hook_prompt|user_instructions|multi_agent_[a-z0-9_]+)(?:\s[^>]*)?>""",
     RegexOption.IGNORE_CASE,
 )
 

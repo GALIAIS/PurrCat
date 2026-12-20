@@ -14,13 +14,16 @@ import com.galiais.agent.engine.ComputerUseRepository
 import com.galiais.agent.engine.ConversationRepository
 import com.galiais.agent.engine.EnvSshRepository
 import com.galiais.agent.engine.ExtensionRepository
+import com.galiais.agent.engine.HostOperationsRepository
 import com.galiais.agent.engine.LinuxEnvManager
+import com.galiais.agent.engine.MemoryRepository
 import com.galiais.agent.engine.RemoteConnectionRepository
 import com.galiais.agent.engine.RuntimeClient
 import com.galiais.agent.engine.SuperAgentCoordinator
 import com.galiais.agent.engine.ThemeConfig
 import com.galiais.agent.engine.ToolchainRepository
 import com.galiais.agent.engine.UsbPcBridgeReceiver
+import com.galiais.agent.engine.browser.InAppBrowserEngine
 import com.galiais.agent.engine.debug.DebugToolboxRepository
 import com.galiais.agent.engine.fs.PasswordVault
 import com.galiais.agent.engine.fs.RemoteStorageStore
@@ -103,6 +106,8 @@ class GaliaisApplication : Application() {
     val computerUse: ComputerUseRepository by nonReentrantLazy("computerUse") { ComputerUseRepository(runtime) { conversations.notify(it) } }
     val toolchains: ToolchainRepository by nonReentrantLazy("toolchains") { ToolchainRepository(runtime, settings) { conversations.notify(it) } }
     val extensions: ExtensionRepository by nonReentrantLazy("extensions") { conversations.extensions }
+    val memory: MemoryRepository by nonReentrantLazy("memory") { extensions.memory }
+    val hostOps: HostOperationsRepository by nonReentrantLazy("hostOps") { HostOperationsRepository(this, runtime) }
     val envSsh: EnvSshRepository by nonReentrantLazy("envSsh") { conversations.envSsh }
     val remoteConnections: RemoteConnectionRepository get() = conversations.desktops
     val superAgent: SuperAgentCoordinator by nonReentrantLazy("superAgent") { conversations.superAgent }
@@ -115,16 +120,32 @@ class GaliaisApplication : Application() {
     val remoteVfs: RemoteVfsClient by nonReentrantLazy("remoteVfs") { RemoteVfsClient(envSsh, File(cacheDir, "remote-vfs")) }
     val passwordVault: PasswordVault by nonReentrantLazy("passwordVault") { PasswordVault(File(filesDir, "archive-passwords.json")) }
     val devFloatingTools: DevFloatingToolsController by nonReentrantLazy("devFloatingTools") { DevFloatingToolsController(this) }
+    private val _inAppBrowserVisible = kotlinx.coroutines.flow.MutableStateFlow(false)
+    val inAppBrowserVisible: kotlinx.coroutines.flow.StateFlow<Boolean> = _inAppBrowserVisible
+    private val inAppBrowserLazy: Lazy<InAppBrowserEngine> = nonReentrantLazy("inAppBrowser") {
+        InAppBrowserEngine(this) { vis -> _inAppBrowserVisible.value = vis }
+    }
+    val inAppBrowser: InAppBrowserEngine by inAppBrowserLazy
+    internal fun inAppBrowserIfInitialized(): InAppBrowserEngine? =
+        if (inAppBrowserLazy.isInitialized()) inAppBrowser else null
+    fun openInAppBrowser(port: Int? = null, url: String? = null) {
+        when {
+            port != null -> inAppBrowser.openWithPort(port)
+            !url.isNullOrBlank() -> inAppBrowser.openWithUrl(url)
+            else -> inAppBrowser.setVisible(true)
+        }
+    }
     private val ceInitialized = AtomicBoolean(false)
     internal val yarnIconsEnabled: Boolean
         get() {
             val theme = if (ceInitialized.get()) settings.state.value.theme else ThemeConfig.DEFAULT
             return theme.illustrationStyle == ThemeConfig.YARN_CAT
         }
-    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    internal val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     override fun onCreate() {
         super.onCreate()
+        installLocalCrashAndExitTelemetry()
         fun isUnlocked() = runCatching { getSystemService(UserManager::class.java)?.isUserUnlocked == true }.getOrDefault(false)
         if (isUnlocked()) {
             initializeCredentialEncryptedComponents()
@@ -224,7 +245,49 @@ class GaliaisApplication : Application() {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (level >= TRIM_MEMORY_UI_HIDDEN) {
-            com.galiais.agent.ui.ArtifactWebViewPool.clear()
+            val aggressive = level >= TRIM_MEMORY_BACKGROUND
+            runCatching { com.galiais.agent.ui.ArtifactWebViewPool.clear() }
+            runCatching { com.galiais.agent.ui.clearThemeBackdropCache() }
+            runCatching { com.galiais.agent.ui.trimMessageBitmapCache(aggressive) }
+            runCatching { com.galiais.agent.ui.files.trimFileThumbnailCache(aggressive) }
+            runCatching { com.galiais.agent.ui.clearMarkdownDocCache() }
+            runCatching { com.galiais.agent.ui.trimUsageScreenCache() }
+            runCatching { com.galiais.agent.ui.ChatTimelinePrepCache.trimMemory(aggressive) }
+        }
+    }
+
+    private fun installLocalCrashAndExitTelemetry() {
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching {
+                val dir = File(filesDir, "crash-reports").apply { mkdirs() }
+                val ts = System.currentTimeMillis()
+                val report = buildString {
+                    appendLine("ts=$ts thread=${thread.name} pid=${android.os.Process.myPid()} version=${BuildConfig.VERSION_NAME}(${BuildConfig.VERSION_CODE})")
+                    appendLine(Log.getStackTraceString(throwable).take(32_768))
+                }
+                File(dir, "crash-$ts.log").writeText(report)
+                dir.listFiles { f -> f.isFile && f.name.startsWith("crash-") }
+                    ?.sortedByDescending { it.lastModified() }
+                    ?.drop(10)
+                    ?.forEach { runCatching { it.delete() } }
+            }
+            prev?.uncaughtException(thread, throwable)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            kotlin.concurrent.thread(start = true, isDaemon = true, name = "galiais-exit-info") {
+                runCatching {
+                    val am = getSystemService(android.app.ActivityManager::class.java) ?: return@runCatching
+                    val exits = am.getHistoricalProcessExitReasons(packageName, 0, 8)
+                    if (exits.isNotEmpty()) {
+                        val dir = File(filesDir, "crash-reports").apply { mkdirs() }
+                        val summary = exits.joinToString("\n") { info ->
+                            "ts=${info.timestamp} pid=${info.pid} reason=${info.reason} status=${info.status} pssKb=${info.pss} rssKb=${info.rss} desc=${info.description.orEmpty().take(240)}"
+                        }
+                        File(dir, "exit-reasons.log").writeText(summary)
+                    }
+                }
+            }
         }
     }
 

@@ -739,6 +739,13 @@ internal class BotCoordinator(
                 waiting.pass == 1
             val options = waiting.options(task.workspacePolicy)
             val priorBinding = if (canReuse) room.memberThreads[waiting.bot] else null
+            if (priorBinding != null && priorBinding.engineId == engine.id && priorBinding.workspace == task.workspacePolicy &&
+                priorBinding.approval == waiting.approval && priorBinding.cwd == effectiveCwd &&
+                priorBinding.providerId == waiting.route.providerId.orEmpty() && priorBinding.model == waiting.route.model &&
+                host.state(priorBinding.key)?.loaded != true
+            ) {
+                runCatching { host.ensureLoaded(priorBinding.key) }
+            }
             val reusableKey = priorBinding?.takeIf { b ->
                 b.engineId == engine.id && b.workspace == task.workspacePolicy && b.approval == waiting.approval &&
                     host.matchesBotPolicy(b.key, options) &&

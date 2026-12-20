@@ -352,6 +352,8 @@ internal val HOOK_EVENT_SPECS = listOf(
     "PostToolUseFailure" to "工具执行失败后触发，适合告警与记录",
     "PermissionRequest" to "触发权限确认前执行，支持自定义审批逻辑",
     "PermissionDenied" to "权限被拒绝后触发审计与记录",
+    "PreSkillShellCommand" to "Claude Skill 内联 Shell 命令执行前触发，可审计或拦截",
+    "Interrupt" to "用户中断、权限被拒或回退中止当前轮次时触发",
     "UserPromptSubmit" to "用户提交消息前触发，可注入上下文或校验",
     "PreInvocation" to "Antigravity 模型调用前触发",
     "PostInvocation" to "Antigravity 模型调用后触发",
@@ -363,6 +365,27 @@ internal val HOOK_EVENT_SPECS = listOf(
     "SessionStart" to "新会话启动时触发，用于环境初始化",
     "SessionEnd" to "会话结束时触发清理与收尾",
     "Notification" to "产生待确认或通知事件时触发",
+)
+
+internal val HOOK_EVENT_TARGETS: Map<String, Set<String>> = mapOf(
+    "PreToolUse" to setOf("codex", "claude", "antigravity"),
+    "PostToolUse" to setOf("codex", "claude", "antigravity"),
+    "PostToolUseFailure" to setOf("claude"),
+    "PermissionRequest" to setOf("codex", "claude"),
+    "PermissionDenied" to setOf("claude"),
+    "PreSkillShellCommand" to setOf("claude"),
+    "Interrupt" to setOf("codex", "claude"),
+    "UserPromptSubmit" to setOf("codex", "claude"),
+    "PreInvocation" to setOf("antigravity"),
+    "PostInvocation" to setOf("antigravity"),
+    "PreCompact" to setOf("codex", "claude"),
+    "PostCompact" to setOf("codex", "claude"),
+    "Stop" to setOf("codex", "claude", "antigravity"),
+    "SubagentStart" to setOf("codex", "claude"),
+    "SubagentStop" to setOf("codex", "claude"),
+    "SessionStart" to setOf("codex", "claude", "antigravity"),
+    "SessionEnd" to setOf("codex", "claude"),
+    "Notification" to setOf("claude"),
 )
 
 @Composable
@@ -480,21 +503,30 @@ internal fun HookEditorSheet(
         Text("触发事件", style = SolTheme.typography.labelMedium, color = G.inkMuted)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             HOOK_EVENT_SPECS.forEach { (ev, _) ->
-                SelectableChip(ev, selected = event == ev, onClick = { event = ev })
+                SelectableChip(ev, selected = event == ev, onClick = {
+                    event = ev
+                    if (initial == null) {
+                        val supported = HOOK_EVENT_TARGETS[ev]
+                        if (supported != null && supported.size < HOOK_AGENT_TARGETS.size) {
+                            targetAll = false
+                            selectedTargets = supported
+                        }
+                    }
+                })
             }
         }
         HOOK_EVENT_SPECS.firstOrNull { it.first == event }?.second?.let { hint ->
-            Text(hint, style = SolTheme.typography.labelSmall, color = G.inkSubtle)
+            val engineHint = HOOK_EVENT_TARGETS[event]?.let { supported ->
+                val labels = HOOK_AGENT_TARGETS.filter { it.first in supported }.map { it.second }
+                if (labels.isNotEmpty()) "（支持：${labels.joinToString(" / ")}）" else ""
+            }.orEmpty()
+            Text("$hint$engineHint", style = SolTheme.typography.labelSmall, color = G.inkSubtle)
         }
         Text("工具匹配规则", style = SolTheme.typography.labelMedium, color = G.inkMuted)
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            listOf("*", "Bash", "Edit|Write", "Read", "mcp__*").forEach { preset ->
-                SelectableChip(preset, selected = matcher == preset, onClick = { matcher = preset })
-            }
-        }
         GaliaisTextField(
             value = matcher, onValueChange = { matcher = it.trim() },
-            label = { Text("自定义匹配规则，支持正则表达式") }, singleLine = true,
+            label = { Text("自定义匹配规则，支持正则表达式") },
+            placeholder = { Text("如 *、Bash、Edit|Write、mcp__*") }, singleLine = true,
             shape = D.fieldShape, colors = galiaisTextFieldColors(),
             textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
         )

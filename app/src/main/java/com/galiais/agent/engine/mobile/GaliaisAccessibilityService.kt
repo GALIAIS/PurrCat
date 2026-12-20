@@ -64,12 +64,28 @@ class GaliaisAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val pkg = event?.packageName?.toString()?.trim()
         if (!pkg.isNullOrEmpty()) lastWindowPackage = pkg
+        if (event != null) {
+            val scope = when (event.eventType) {
+                AccessibilityEvent.TYPE_VIEW_CLICKED,
+                AccessibilityEvent.TYPE_VIEW_LONG_CLICKED,
+                AccessibilityEvent.TYPE_TOUCH_INTERACTION_START -> SkydiveInputGuard.Scope.POINTER
+                AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED,
+                AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED -> SkydiveInputGuard.Scope.KEYBOARD
+                AccessibilityEvent.TYPE_VIEW_SCROLLED -> SkydiveInputGuard.Scope.SCROLL
+                AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> SkydiveInputGuard.Scope.WINDOW
+                else -> null
+            }
+            if (scope != null) {
+                SkydiveInputGuard.recordPhysicalUserEvent(scope, pkg.orEmpty())
+            }
+        }
     }
 
     override fun onInterrupt() = Unit
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
         stopOverlay.hide()
+        SkydiveDrawingOverlay.releaseAll()
         if (instance === this) instance = null
         connectedFlow.value = false
         return super.onUnbind(intent)
@@ -77,6 +93,7 @@ class GaliaisAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         stopOverlay.hide()
+        SkydiveDrawingOverlay.releaseAll()
         if (instance === this) instance = null
         connectedFlow.value = false
         super.onDestroy()

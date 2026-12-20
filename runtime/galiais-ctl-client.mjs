@@ -10,7 +10,7 @@ import {randomBytes} from "node:crypto";
 import {legacyName} from "./agent-migration.mjs";
 import {validateSocketSecurity} from "./security-policy.mjs";
 
-export const MAX_CONTROL_FRAME_BYTES = 10 * 1024 * 1024;
+export const MAX_CONTROL_FRAME_BYTES = 32 * 1024 * 1024;
 
 // Android can wait 120 s for approval, then run the command for up to 90 s.
 export const MOBILE_HOST_REPLY_MS = 120_000 + 90_000 + 10_000;
@@ -19,6 +19,7 @@ export const ACTION_TIMEOUT_MS = Object.freeze({
   hostHealth: 10_000,
   translateRequest: 15_000,
   translateResponse: 15_000,
+  translateChunk: 15_000,
   listTranslators: 10_000,
   list: 20_000,
   read: 20_000,
@@ -28,6 +29,7 @@ export const ACTION_TIMEOUT_MS = Object.freeze({
   validate: 45_000,
   scaffold: 45_000,
   apply: 90_000,
+  patch: 90_000,
   reload: 45_000,
   test: 45_000,
   testSdui: 45_000,
@@ -75,6 +77,18 @@ export const ACTION_TIMEOUT_MS = Object.freeze({
   pcClipboard: 30_000,
   pcBrowser: 60_000,
   pcWake: 20_000,
+  browserTabs: 30_000,
+  browserNavigate: 60_000,
+  browserObserve: 60_000,
+  browserAct: 45_000,
+  browserEval: 45_000,
+  skydiveStatus: 20_000,
+  skydiveConfig: 30_000,
+  skydiveGuide: 20_000,
+  skydiveConfirm: 70_000,
+  skydiveDecide: 45_000,
+  skydiveRun: 360_000,
+  skydiveTask: 20_000,
   toolchains: 600_000,
   deps: 300_000,
   compile: 600_000,
@@ -139,7 +153,6 @@ export const IDEMPOTENT_READ_ACTIONS = new Set([
   "fileRead",
   "fileSearch",
   "mobileStatus",
-  "pcHosts",
   "delegateStatus",
   "delegateList",
   "sessionList",
@@ -166,9 +179,18 @@ export const IDEMPOTENT_READ_ACTIONS = new Set([
 export const LOCAL_ONLY_ACTIONS = new Set([
   "selfBuild",
   "selfBuildRequestRollback",
+  "scaffold",
   "apply",
+  "patch",
+  "reload",
+  "installDeps",
   "rollback",
   "studioOverride",
+  "fileRead",
+  "fileEdit",
+  "fileCreate",
+  "fileSearch",
+  "fileRevert",
   "mobileStatus",
   "mobileObserve",
   "mobileBatch",
@@ -202,6 +224,11 @@ export const LOCAL_ONLY_ACTIONS = new Set([
   "pcClipboard",
   "pcBrowser",
   "pcWake",
+  "browserTabs",
+  "browserNavigate",
+  "browserObserve",
+  "browserAct",
+  "browserEval",
 ]);
 
 export function localOnlyTarget(action, params) {
@@ -375,7 +402,7 @@ export async function callHostControl(action, params = {}, options = {}) {
       try {
         const saved = saveScreenshotArtifact(reply.data._mcpImageBase64, {
           mimeType: reply.data._mcpMimeType || "image/jpeg",
-          prefix: action === "pcScreenshot" ? "pc" : "mobile",
+          prefix: action === "pcScreenshot" ? "pc" : action === "browserObserve" ? "browser" : "mobile",
           home: resolved.home,
         });
         if (saved) {

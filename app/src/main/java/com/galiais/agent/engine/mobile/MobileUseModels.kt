@@ -17,6 +17,151 @@ const val MOBILE_SAFETY_STRICT = "strict"
 const val MOBILE_SAFETY_UNRESTRICTED = "unrestricted"
 val MOBILE_SAFETY_OPTIONS = setOf(MOBILE_SAFETY_BALANCED, MOBILE_SAFETY_STRICT, MOBILE_SAFETY_UNRESTRICTED)
 
+const val SKYDIVE_MODE_ACT = "act"
+const val SKYDIVE_MODE_GUIDE = "guide"
+const val SKYDIVE_MODE_HYBRID = "hybrid"
+val SKYDIVE_MODE_OPTIONS = setOf(SKYDIVE_MODE_ACT, SKYDIVE_MODE_GUIDE, SKYDIVE_MODE_HYBRID)
+
+const val SKYDIVE_BACKEND_AUTO = "auto"
+const val SKYDIVE_BACKEND_GATEWAY = "gateway_llm"
+const val SKYDIVE_BACKEND_OPENAI = "openai_compatible"
+const val SKYDIVE_BACKEND_CUSTOM = "custom_protocol"
+val SKYDIVE_BACKEND_OPTIONS = setOf(SKYDIVE_BACKEND_AUTO, SKYDIVE_BACKEND_GATEWAY, SKYDIVE_BACKEND_OPENAI, SKYDIVE_BACKEND_CUSTOM)
+
+const val SKYDIVE_ROLE_BOTH = "planner_and_guardian"
+const val SKYDIVE_ROLE_PLANNER = "planner_only"
+const val SKYDIVE_ROLE_GUARDIAN = "guardian_only"
+val SKYDIVE_ROLE_OPTIONS = setOf(SKYDIVE_ROLE_BOTH, SKYDIVE_ROLE_PLANNER, SKYDIVE_ROLE_GUARDIAN)
+
+val SKYDIVE_EFFORT_OPTIONS = setOf("xlow", "low", "medium", "high", "xhigh")
+
+/** Skydive 决策模型绑定配置：支持绑定 PurrCat 统一网关服务商、OpenAI 兼容端点或用户自定义协议接口，支持快慢双脑协同。 */
+@Immutable
+data class SkydiveDecisionModelConfig(
+    val enabled: Boolean = false,
+    val backend: String = SKYDIVE_BACKEND_AUTO,
+    val role: String = SKYDIVE_ROLE_BOTH,
+    val providerId: String = "",
+    val customProtocolId: String = "",
+    val model: String = "",
+    val endpointUrl: String = "",
+    val apiKey: String = "",
+    val reasoningEffort: String = "medium",
+    val sendScreenshot: Boolean = true,
+    val confidenceThreshold: Double = 0.72,
+    val useJsonSchema: Boolean = true,
+    val fallbackProviderId: String = "",
+    val fallbackModel: String = "",
+) {
+    fun validated(): SkydiveDecisionModelConfig = copy(
+        backend = backend.trim().lowercase().takeIf { it in SKYDIVE_BACKEND_OPTIONS } ?: SKYDIVE_BACKEND_AUTO,
+        role = role.trim().lowercase().takeIf { it in SKYDIVE_ROLE_OPTIONS } ?: SKYDIVE_ROLE_BOTH,
+        providerId = providerId.trim().take(128),
+        customProtocolId = customProtocolId.trim().take(128),
+        model = model.trim().take(160),
+        endpointUrl = endpointUrl.trim().trimEnd('/').take(512),
+        apiKey = apiKey.trim().take(512),
+        reasoningEffort = reasoningEffort.trim().lowercase().takeIf { it in SKYDIVE_EFFORT_OPTIONS } ?: "medium",
+        confidenceThreshold = confidenceThreshold.coerceIn(0.35, 0.99),
+        fallbackProviderId = fallbackProviderId.trim().take(128),
+        fallbackModel = fallbackModel.trim().take(160),
+    )
+
+    fun toJson(redactSecret: Boolean = false): JSONObject = JSONObject()
+        .put("enabled", enabled)
+        .put("backend", backend)
+        .put("role", role)
+        .put("providerId", providerId)
+        .put("customProtocolId", customProtocolId)
+        .put("model", model)
+        .put("endpointUrl", endpointUrl)
+        .put("apiKey", if (redactSecret && apiKey.isNotBlank()) "***" else apiKey)
+        .put("hasApiKey", apiKey.isNotBlank())
+        .put("reasoningEffort", reasoningEffort)
+        .put("sendScreenshot", sendScreenshot)
+        .put("confidenceThreshold", confidenceThreshold)
+        .put("useJsonSchema", useJsonSchema)
+        .put("fallbackProviderId", fallbackProviderId)
+        .put("fallbackModel", fallbackModel)
+
+    companion object {
+        fun fromJson(obj: JSONObject?): SkydiveDecisionModelConfig {
+            if (obj == null) return SkydiveDecisionModelConfig()
+            return SkydiveDecisionModelConfig(
+                enabled = obj.optBoolean("enabled", false),
+                backend = obj.optString("backend", SKYDIVE_BACKEND_AUTO),
+                role = obj.optString("role", SKYDIVE_ROLE_BOTH),
+                providerId = obj.optString("providerId", ""),
+                customProtocolId = obj.optString("customProtocolId", ""),
+                model = obj.optString("model", ""),
+                endpointUrl = obj.optString("endpointUrl", ""),
+                apiKey = obj.optString("apiKey", ""),
+                reasoningEffort = obj.optString("reasoningEffort", "medium"),
+                sendScreenshot = obj.optBoolean("sendScreenshot", true),
+                confidenceThreshold = obj.optDouble("confidenceThreshold", 0.72),
+                useJsonSchema = obj.optBoolean("useJsonSchema", true),
+                fallbackProviderId = obj.optString("fallbackProviderId", ""),
+                fallbackModel = obj.optString("fallbackModel", ""),
+            ).validated()
+        }
+    }
+}
+
+/** 吸收 Codex Skydive 的核心视觉交互、防抢占、9 阶段 UI 树裁剪、ClickPacing 与决策模型配置（默认关闭，需手动开启）。 */
+@Immutable
+data class SkydiveConfig(
+    val enabled: Boolean = false,
+    val defaultMode: String = SKYDIVE_MODE_ACT,
+    val showVirtualCursor: Boolean = true,
+    val enableGuideOverlay: Boolean = true,
+    val pauseOnUserTouch: Boolean = true,
+    val clickPacingConfirm: Boolean = true,
+    val clickPacingTimeoutMs: Int = 12_000,
+    val pruneUiTree: Boolean = true,
+    val detectPrivateScreens: Boolean = true,
+    val maxAutonomousSteps: Int = 16,
+    val decisionModel: SkydiveDecisionModelConfig = SkydiveDecisionModelConfig(),
+) {
+    fun validated(): SkydiveConfig = copy(
+        defaultMode = defaultMode.trim().lowercase().takeIf { it in SKYDIVE_MODE_OPTIONS } ?: SKYDIVE_MODE_ACT,
+        clickPacingTimeoutMs = clickPacingTimeoutMs.coerceIn(3_000, 60_000),
+        maxAutonomousSteps = maxAutonomousSteps.coerceIn(1, 64),
+        decisionModel = decisionModel.validated(),
+    )
+
+    fun toJson(redactSecret: Boolean = false): JSONObject = JSONObject()
+        .put("enabled", enabled)
+        .put("defaultMode", defaultMode)
+        .put("showVirtualCursor", showVirtualCursor)
+        .put("enableGuideOverlay", enableGuideOverlay)
+        .put("pauseOnUserTouch", pauseOnUserTouch)
+        .put("clickPacingConfirm", clickPacingConfirm)
+        .put("clickPacingTimeoutMs", clickPacingTimeoutMs)
+        .put("pruneUiTree", pruneUiTree)
+        .put("detectPrivateScreens", detectPrivateScreens)
+        .put("maxAutonomousSteps", maxAutonomousSteps)
+        .put("decisionModel", decisionModel.toJson(redactSecret))
+
+    companion object {
+        fun fromJson(obj: JSONObject?): SkydiveConfig {
+            if (obj == null) return SkydiveConfig()
+            return SkydiveConfig(
+                enabled = obj.optBoolean("enabled", false),
+                defaultMode = obj.optString("defaultMode", SKYDIVE_MODE_ACT),
+                showVirtualCursor = obj.optBoolean("showVirtualCursor", true),
+                enableGuideOverlay = obj.optBoolean("enableGuideOverlay", true),
+                pauseOnUserTouch = obj.optBoolean("pauseOnUserTouch", true),
+                clickPacingConfirm = obj.optBoolean("clickPacingConfirm", true),
+                clickPacingTimeoutMs = obj.optInt("clickPacingTimeoutMs", 12_000),
+                pruneUiTree = obj.optBoolean("pruneUiTree", true),
+                detectPrivateScreens = obj.optBoolean("detectPrivateScreens", true),
+                maxAutonomousSteps = obj.optInt("maxAutonomousSteps", 16),
+                decisionModel = SkydiveDecisionModelConfig.fromJson(obj.optJSONObject("decisionModel")),
+            ).validated()
+        }
+    }
+}
+
 enum class MobileBackendKind(val id: String, val label: String) {
     ROOT("root", "Root 原生驱动"),
     SHIZUKU("shizuku", "Shizuku"),
@@ -65,6 +210,8 @@ data class MobileUseConfig(
     val allowedSmsRecipients: List<String> = emptyList(),
     /** 用户自定义完全禁止访问的应用包名黑名单（与内置密码管理器/锁屏硬拒绝合并，任何模式均不可绕过）。 */
     val blockedPackages: List<String> = emptyList(),
+    /** 吸收 Codex Skydive 的屏幕引导、虚拟指针、防物理输入抢占、9 阶段 UI 树裁剪与决策模型配置。 */
+    val skydive: SkydiveConfig = SkydiveConfig(),
 ) {
     fun validated(): MobileUseConfig {
         require(preferredBackend in MOBILE_BACKEND_OPTIONS) { "请选择有效的手机操控驱动模式" }
@@ -91,6 +238,7 @@ data class MobileUseConfig(
             customSensitivePackages = cleanPkgs,
             blockedPackages = cleanBlocked,
             allowedSmsRecipients = cleanRecipients,
+            skydive = skydive.validated(),
         )
     }
 
@@ -119,6 +267,7 @@ data class MobileUseConfig(
         .put("bypassBuiltinGuards", bypassBuiltinGuards)
         .put("allowedSmsRecipients", JSONArray(allowedSmsRecipients))
         .put("blockedPackages", JSONArray(blockedPackages))
+        .put("skydive", skydive.toJson())
 
     companion object {
         private fun readStringList(obj: JSONObject, key: String): List<String> = buildList {
@@ -163,6 +312,7 @@ data class MobileUseConfig(
                         List(numbers.length()) { numbers.getString(it).trim() }
                     } else emptyList(),
                     blockedPackages = readStringList(obj, "blockedPackages"),
+                    skydive = SkydiveConfig.fromJson(obj.optJSONObject("skydive")),
                 )
             } catch (_: Exception) {
                 MobileUseConfig()

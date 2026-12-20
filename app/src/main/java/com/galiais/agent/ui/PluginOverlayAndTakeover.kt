@@ -40,6 +40,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.UiComposable
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.input.pointer.pointerInput
@@ -72,6 +73,7 @@ private fun parseOverlayAlignment(name: String): Alignment = when (name.trim()) 
  * 无插件挂载时直接 return（零节点、零触摸拦截）；挂载后可在任意页面任意位置渲染可拖动胶囊、FAB 或迷你 SDUI 浮窗。
  */
 @Composable
+@androidx.compose.ui.UiComposable
 fun PluginGlobalOverlayLayer(
     app: GaliaisApplication,
     currentRoute: String,
@@ -99,15 +101,21 @@ fun PluginGlobalOverlayLayer(
         ) {
             val containerW = constraints.maxWidth.toFloat()
             val containerH = constraints.maxHeight.toFloat()
+            val alignCounts = mutableMapOf<String, Int>()
             overlaySlots.forEach { slot ->
                 val owner = hostPlugins.pluginSurfaceKey(runtime, slot.pluginId, "", cwd, slot.id)
                 if (owner.unavailable != null) return@forEach
+                val stackIdx = alignCounts[slot.alignment] ?: 0
+                alignCounts[slot.alignment] = stackIdx + 1
                 key(slot.pluginId, slot.id) {
                     val slotKey = "${slot.pluginId}:${slot.id}"
-                    var dragX by remember(slotKey) { mutableFloatStateOf(0f) }
-                    var dragY by remember(slotKey) { mutableFloatStateOf(0f) }
+                    var dragX by remember(slotKey) { mutableFloatStateOf(app.hostOps.readOverlayFloat("x:$slotKey", 0f)) }
+                    var dragY by remember(slotKey) { mutableFloatStateOf(app.hostOps.readOverlayFloat("y:$slotKey", 0f)) }
                     var itemSize by remember(slotKey) { mutableStateOf(IntSize.Zero) }
-                    var collapsed by remember(slotKey) { mutableStateOf(false) }
+                    var collapsed by remember(slotKey) { mutableStateOf(app.hostOps.readOverlayBoolean("c:$slotKey", false)) }
+                    fun persistOverlayState(x: Float = dragX, y: Float = dragY, c: Boolean = collapsed) {
+                        app.hostOps.writeOverlayState(slotKey, x, y, c)
+                    }
                 var cardRefreshSeq by remember(owner) { mutableIntStateOf(0) }
                 val isCardMode = slot.displayMode == "card" || (slot.displayMode.isBlank() && slot.hasRender)
                 val cardPayload = if (isCardMode && slot.hasRender) {
@@ -120,12 +128,13 @@ fun PluginGlobalOverlayLayer(
                 )
                 fun triggerOverlay() {
                     val action = slot.launchAction(fullScreen = slot.displayMode == "fab")
-                    if (action != null) dispatch(action) else collapsed = !collapsed
+                    if (action != null) dispatch(action) else { collapsed = !collapsed; persistOverlayState(c = collapsed) }
                 }
 
                 val align = parseOverlayAlignment(slot.alignment)
+                val staggerDp = if (stackIdx > 0) (if (slot.alignment.startsWith("top")) stackIdx * 56 else -stackIdx * 56) else 0
                 val baseOffsetX = with(density) { slot.offsetX.dp.toPx() }
-                val baseOffsetY = with(density) { slot.offsetY.dp.toPx() }
+                val baseOffsetY = with(density) { (slot.offsetY + staggerDp).dp.toPx() }
                 val itemW = itemSize.width.toFloat().coerceAtLeast(1f)
                 val itemH = itemSize.height.toFloat().coerceAtLeast(1f)
                 val availW = (containerW - itemW).coerceAtLeast(0f)
@@ -154,6 +163,7 @@ fun PluginGlobalOverlayLayer(
                                     val snap = if (cur - minX < maxX - cur) minX else maxX
                                     dragX = snap - baseOffsetX
                                 }
+                                persistOverlayState(dragX, dragY, collapsed)
                             },
                         ) { change, dragAmount ->
                             change.consume()
@@ -163,16 +173,17 @@ fun PluginGlobalOverlayLayer(
                     }
                 } else Modifier
 
+                val liveCard = cardPayload
+                val expandedCard = isCardMode && liveCard != null && !collapsed
                 Box(
                     modifier = Modifier
                         .align(align)
                         .offset { IntOffset(clampedX.roundToInt(), clampedY.roundToInt()) }
                         .onSizeChanged { itemSize = it }
-                        .then(dragMod),
+                        .then(if (expandedCard) Modifier else dragMod),
                 ) {
-                    val liveCard = cardPayload
                     when {
-                        isCardMode && liveCard != null && !collapsed -> {
+                        expandedCard -> {
                             Surface(
                                 modifier = Modifier.widthIn(min = 180.dp, max = 280.dp),
                                 shape = D.shape(16.dp),
@@ -181,7 +192,11 @@ fun PluginGlobalOverlayLayer(
                                 shadowElevation = 0.dp,
                             ) {
                                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().then(dragMod),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
                                         SolIcon(GaliaisIcons.Sparkles, contentDescription = null, tint = G.accent, modifier = Modifier.size(13.dp))
                                         Text(
                                             liveCard.title.ifBlank { slot.label },
@@ -192,7 +207,7 @@ fun PluginGlobalOverlayLayer(
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f),
                                         )
-                                        CompactActionButton(text = "收起", onClick = { collapsed = true })
+                                        CompactActionButton(text = "收起", onClick = { collapsed = true; persistOverlayState(c = true) })
                                     }
                                     PluginSduiBannerCard(
                                         app = app,
@@ -229,7 +244,7 @@ fun PluginGlobalOverlayLayer(
                         }
                         else -> {
                             Surface(
-                                onClick = { if (isCardMode && collapsed) collapsed = false else triggerOverlay() },
+                                onClick = { if (isCardMode && collapsed) { collapsed = false; persistOverlayState(c = false) } else triggerOverlay() },
                                 shape = CircleShape,
                                 color = G.surfaceElevated.copy(alpha = 0.98f),
                                 border = BorderStroke(0.9.dp, G.accent.copy(alpha = 0.45f)),
@@ -270,6 +285,7 @@ fun PluginGlobalOverlayLayer(
 
 /** 方案 A 配套：无限层级全屏原生插件路由页（`plugin://<pluginId>/<surfaceId>`）。 */
 @Composable
+@UiComposable
 fun PluginFullPageRouteScreen(
     app: GaliaisApplication,
     pluginId: String,
@@ -373,6 +389,7 @@ fun PluginFullPageRouteScreen(
  * 无插件接管时直接透传 `originalContent()` 零开销；有插件接管时自带顶部安全条，随时 1 键切换原版/插件版，永不锁死界面。
  */
 @Composable
+@androidx.compose.ui.UiComposable
 fun PluginPageTakeoverHost(
     app: GaliaisApplication,
     replaceSlotName: String,
@@ -383,25 +400,36 @@ fun PluginPageTakeoverHost(
 ) {
     val runtime by app.runtime.snapshot.collectAsState()
     val hostPlugins by app.extensions.hostPlugins.collectAsState()
-    val activeSlot = remember(hostPlugins, replaceSlotName) {
-        app.extensions.activePluginUiSlots(replaceSlotName).firstOrNull()
+    val activeSlots = remember(hostPlugins, replaceSlotName) {
+        app.extensions.activePluginUiSlots(replaceSlotName)
     }
-    if (!runtime.ready || activeSlot == null) {
+    if (!runtime.ready || activeSlots.isEmpty()) {
         originalContent()
         return
     }
-    var bypassTakeover by remember(activeSlot.pluginId, activeSlot.id) { mutableStateOf(false) }
-    val bottomChrome = LocalBottomChromeInset.current
+    var selectedSlotKey by remember(replaceSlotName) {
+        mutableStateOf(app.hostOps.readOverlayString("takeover_pick:$replaceSlotName"))
+    }
+    val activeSlot = remember(activeSlots, selectedSlotKey) {
+        activeSlots.firstOrNull { "${it.pluginId}:${it.id}" == selectedSlotKey } ?: activeSlots.first()
+    }
+    var bypassTakeover by remember(replaceSlotName) {
+        mutableStateOf(app.hostOps.readOverlayBoolean("takeover_bypass:$replaceSlotName", false))
+    }
+    val bottomChrome = maxOf(LocalBottomChromeInset.current, LocalFloatingNavBottomInset.current)
 
     if (bypassTakeover) {
         Box(Modifier.fillMaxSize()) {
             originalContent()
             Surface(
-                onClick = { bypassTakeover = false },
+                onClick = {
+                    bypassTakeover = false
+                    app.hostOps.writeOverlayBoolean("takeover_bypass:$replaceSlotName", false)
+                },
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
+                    .align(Alignment.BottomEnd)
                     .navigationBarsPadding()
-                    .padding(bottom = bottomChrome + 10.dp),
+                    .padding(end = 14.dp, bottom = bottomChrome + 10.dp),
                 shape = CircleShape,
                 color = G.accentContainer,
                 border = BorderStroke(D.borderWidth, G.accent.copy(alpha = 0.5f)),
@@ -422,15 +450,26 @@ fun PluginPageTakeoverHost(
     Column(
         modifier
             .fillMaxSize()
-            .let { if (onBack != null) it.windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars)) else it },
+            .let { if (onBack != null) it.galiaisCanvasBackground().windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars)) else it },
     ) {
         GaliaisTopBar(
             title = activeSlot.label.ifBlank { activeSlot.pluginId },
-            subtitle = "由插件接管本页",
+            subtitle = if (activeSlots.size > 1) "由插件接管本页 · ${activeSlots.indexOf(activeSlot) + 1}/${activeSlots.size}" else "由插件接管本页",
             onBack = onBack,
             applyStatusBarPadding = onBack != null,
             actions = {
-                CompactActionButton(text = "切回原版", onClick = { bypassTakeover = true })
+                if (activeSlots.size > 1) {
+                    CompactActionButton(text = "切换插件", tonal = true, onClick = {
+                        val nextIdx = (activeSlots.indexOf(activeSlot) + 1) % activeSlots.size
+                        val nextKey = "${activeSlots[nextIdx].pluginId}:${activeSlots[nextIdx].id}"
+                        selectedSlotKey = nextKey
+                        app.hostOps.writeOverlayString("takeover_pick:$replaceSlotName", nextKey)
+                    })
+                }
+                CompactActionButton(text = "切回原版", onClick = {
+                    bypassTakeover = true
+                    app.hostOps.writeOverlayBoolean("takeover_bypass:$replaceSlotName", true)
+                })
             },
         )
         PluginFullTabScreen(

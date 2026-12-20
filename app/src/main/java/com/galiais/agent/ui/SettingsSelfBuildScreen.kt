@@ -107,7 +107,7 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
         scope.launch {
             if (!silent) busyLabel = "正在检测本机编译工具链…"
             try {
-                val result = app.runtime.hubRequest("selfBuild/status", params, timeoutMs = 25_000)
+                val result = app.hostOps.selfBuildRequest("status", params, timeoutMs = 25_000)
                 if (ticket == statusRequest) statusJson = result
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -268,7 +268,7 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                     Hairline()
                     Text("构建变体", style = SolTheme.typography.labelMedium, color = G.ink)
                     SegmentedPillBar(
-                        options = listOf("debug" to "Debug 调试版", "release" to "Release 发布版"),
+                        options = listOf("release" to "Release 发布版", "debug" to "Debug 调试版"),
                         selected = saved.variant,
                         onSelect = { persistAndSync(saved.copy(variant = it)) },
                     )
@@ -731,8 +731,8 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                                 busyLabel = "正在编译，校验通过后将提交安装请求…"
                                 try {
                                     syncForBuild()
-                                    val res = app.runtime.hubRequest(
-                                        "selfBuild/buildAndApply",
+                                    val res = app.hostOps.selfBuildRequest(
+                                        "buildAndApply",
                                         jsonOf("repoDir" to saved.repoDir, "variant" to saved.variant, "abis" to saved.targetAbis,
                                                 "target" to if (panelOnly) "panel" else "app"),
                                         timeoutMs = 920_000,
@@ -763,8 +763,8 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                                     busyLabel = "正在手机端本地执行 Gradle 编译…"
                                     try {
                                         syncForBuild()
-                                        val res = app.runtime.hubRequest(
-                                            "selfBuild/build",
+                                        val res = app.hostOps.selfBuildRequest(
+                                            "build",
                                             jsonOf("repoDir" to saved.repoDir, "variant" to saved.variant, "abis" to saved.targetAbis,
                                                 "target" to if (panelOnly) "panel" else "app"),
                                             timeoutMs = 920_000,
@@ -795,7 +795,7 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                                     statusRequest++
                                     try {
                                         syncForBuild()
-                                        val res = app.runtime.hubRequest("selfBuild/bootstrap", toolchainParams(), timeoutMs = 480_000)
+                                        val res = app.hostOps.selfBuildRequest("bootstrap", toolchainParams(), timeoutMs = 480_000)
                                         statusJson = res
                                         lastOutputTail = res.optString("outputTail").takeIf { it.isNotBlank() }
                                         app.conversations.notify("工具链初始化完成")
@@ -864,7 +864,7 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                 scope.launch {
                     busyLabel = if (isProot) "正在打开 Android 系统安装器…" else "正在提交 APK 安装请求…"
                     try {
-                        val res = app.runtime.hubRequest("selfBuild/apply", jsonOf("apkPath" to apk, "confirmInstall" to true,
+                        val res = app.hostOps.selfBuildRequest("apply", jsonOf("apkPath" to apk, "confirmInstall" to true,
                             "target" to if (lastPanel) "panel" else "app", "expectedSha256" to lastDigest), timeoutMs = 30_000)
                         val mode = res.optString("mode")
                         app.conversations.notify(
@@ -918,7 +918,6 @@ internal fun EmergencySelfBuildRollbackDialog(
     onBusyChange: (String?) -> Unit = {},
     onDismiss: () -> Unit,
 ) {
-    val scope = rememberCoroutineScope()
     val verText = if (backupVersionCode > 0L) " v$backupVersionCode" else ""
     GaliaisConfirmDialog(
         title = "确认回滚到上一稳定版本？",
@@ -927,7 +926,7 @@ internal fun EmergencySelfBuildRollbackDialog(
         danger = true,
         onConfirm = {
             onDismiss()
-            scope.launch {
+            app.appScope.launch {
                 onBusyChange("正在触发回滚安装…")
                 try {
                     app.mobileUse.rollbackSelfBuildApk(requireConfirmation = false, emergencyFromHostUi = true)

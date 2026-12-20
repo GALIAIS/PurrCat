@@ -284,11 +284,7 @@ internal object MobileUseIntentOps {
             }
             candidate
         } else {
-            val candidate = File(linuxCanon, rawPath.removePrefix("/")).canonicalFile
-            require(candidate.path == linuxCanon.path || candidate.path.startsWith(linuxCanon.path + File.separator)) {
-                "拒绝访问容器目录之外的文件：$rawPath"
-            }
-            candidate
+            MobileUseExtraOps.resolveSafeGuestPath(activeLinuxRootDir, rawPath)
         }
         require(src.isFile && src.canRead()) { "未找到要分享/打开的文件：$rawPath" }
         val stageDir = File(app.cacheDir, "exports").apply { mkdirs() }

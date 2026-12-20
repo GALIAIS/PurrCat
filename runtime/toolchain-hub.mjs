@@ -8,6 +8,7 @@ import {promisify} from "node:util";
 import {createHash, randomUUID} from "node:crypto";
 import {downloadEnvironment, downloadCurlArgs, downloadCandidateUrls, downloadText, aptDownloadArgs, githubDownloadUrl, readDownloadNetwork, saveDownloadNetwork, redactNetworkText} from "./download-network.mjs";
 import {assertSafeVersion, fetchAvailableVersions, resolveVersionDownload, resolveAndroidPackages} from "./toolchain-versions.mjs";
+import {writeJsonAtomicFsync} from "./fs-atomic.mjs";
 
 const execFileAsync = promisify(execFile);
 const BUNDLED_NODE_DIR = "/opt/galiais-codex/usr/lib/chatgpt/resources";
@@ -170,12 +171,7 @@ async function readJsonSafe(file, fallback) {
   try { return JSON.parse(await fs.readFile(file, "utf8")); } catch { return fallback; }
 }
 
-async function writeJsonAtomic(file, obj) {
-  await fs.mkdir(path.dirname(file), {recursive: true, mode: 0o700});
-  const tmp = `${file}.${randomUUID()}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(obj, null, 2) + "\n", {mode: 0o600});
-  await fs.rename(tmp, file);
-}
+const writeJsonAtomic = (file, obj) => writeJsonAtomicFsync(file, obj, 0o600, {dirMode: 0o700});
 
 function shaFile(file, algo = "sha256") {
   return new Promise((resolve, reject) => {

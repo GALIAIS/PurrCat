@@ -172,7 +172,7 @@ fun RuntimeSettingsScreen(
             onStart = app.runtime::start,
             onStop = { requestChange(RuntimeChange.STOP) },
             installed = env.isInstalledFor(activeMode),
-            onRestart = { requestChange(RuntimeChange.RESTART) },
+            onRestart = { if (runtime.state == "error") app.runtime.restart() else requestChange(RuntimeChange.RESTART) },
             onExitStandby = app.runtime::exitStandby,
             onRollback = if (runtime.state == "error" && hostWatchdog?.optBoolean("hasBackup") == true) ({ showEmergencyRollback = true }) else null,
         )
@@ -563,7 +563,7 @@ fun RuntimeSettingsScreen(
                                         }
                                         if (hubOk && !cliStates["antigravity"]?.currentVersion.isNullOrBlank()) {
                                             val agyProbe = runCatching {
-                                                app.runtime.hubRequest("agents/status", jsonOf("agentId" to "antigravity"), timeoutMs = 15_000)
+                                                app.hostOps.probeAgentStatus("antigravity")
                                             }
                                             agyProbe.onSuccess { res ->
                                                 val st = res.arr("statuses").optJSONObject(0)
@@ -1233,26 +1233,13 @@ fun DownloadAccelerationCard(app: GaliaisApplication, wrapInCard: Boolean = true
                             value = manualProxy,
                             onValueChange = { manualProxy = it },
                             label = { Text("HTTP 或 SOCKS5 代理地址") },
-                            placeholder = { Text("http://127.0.0.1:7890") },
+                            placeholder = { Text("如 http://127.0.0.1:7890 或 socks5h://127.0.0.1:10808") },
                             singleLine = true,
                             shape = D.fieldShape,
                             colors = galiaisTextFieldColors(),
                             textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono),
                             modifier = Modifier.fillMaxWidth(),
                         )
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf(
-                                "Clash 7890" to "http://127.0.0.1:7890",
-                                "v2ray 10809" to "http://127.0.0.1:10809",
-                                "SOCKS5 10808" to "socks5h://127.0.0.1:10808",
-                            ).forEach { (label, url) ->
-                                SelectableChip(
-                                    text = label,
-                                    selected = manualProxy.trim() == url,
-                                    onClick = { manualProxy = url },
-                                )
-                            }
-                        }
                     }
                     else -> Text(
                         "禁用代理环境变量，仍受系统 VPN 影响。",

@@ -325,12 +325,17 @@ async function testShellScriptFixes() {
   assert.ok(fnStart >= 0 && fnEnd > fnStart);
   const wdRun = spawnSync("bash", ["-eu", "-c", wdSrc.slice(fnStart, fnEnd) + `
     PKG=mock
+    user_id=0
     TX_ID=tx-1
     TARGET_VERSION=14
     HEARTBEAT_FILE="$PWD/hb.json"
     TIMEOUT_SEC=5
+    RUNTIME_TIMEOUT_SEC=5
+    REQUIRE_RUNTIME_HEALTH=0
     LOG_FILE="$PWD/wd.log"
     ACTIVITY=mock
+    log_line() { :; }
+    write_status() { :; }
     pidof() { echo $$; }
     expected_start=$(cut -d ' ' -f22 /proc/$$/stat)
     tick=0

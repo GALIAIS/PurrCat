@@ -358,7 +358,7 @@ fun SessionInfoSheet(
                         MetaRow("审批策略", codexPermissionModeLabel(state?.approvalPolicy ?: settings.approvalPolicy, state?.approvalsReviewer ?: settings.approvalsReviewer, state?.codexSandboxMode))
                         state?.collaborationMode?.takeIf { it.isNotBlank() }?.let { MetaRow("协作模式", it) }
                     } else if (key.engine.isAntigravityFamily) {
-                        MetaRow("执行模式", antigravityPermissionModeLabel(state?.permissionMode))
+                        MetaRow("执行模式", antigravityPermissionModeLabel(com.galiais.agent.engine.resolveAntigravityPermissionMode(key.engine, state?.permissionMode, state?.bypassPermissions == true, settings.antigravityPermissionMode)))
                     }
                     if (state != null && state.additionalDirectories.isNotEmpty()) {
                         MetaRow("附加目录", state.additionalDirectories.joinToString(", "))
@@ -1012,10 +1012,12 @@ fun FileMentionSheet(files: WorkspaceFiles, cwd: String, onSelect: (String) -> U
         if (query.isBlank()) {
             matches = try {
                 files.list(cwd).map { FuzzyMatch(it.name + if (it.directory) "/" else "", it.name) }
-            } catch (_: Exception) { emptyList() }
+            } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel } catch (_: Exception) { emptyList() }
         } else {
             delay(180)
-            matches = try { files.fuzzySearch(query.trim(), cwd) } catch (_: Exception) { emptyList() }
+            matches = try {
+                files.fuzzySearch(query.trim(), cwd)
+            } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel } catch (_: Exception) { emptyList() }
         }
         loading = false
     }
@@ -1146,7 +1148,10 @@ fun builtInSlashCommands(engine: EngineKind): List<SlashCommand> = buildList {
     }
     add(SlashCommand("review", "审查代码改动", localAction = "review"))
     add(SlashCommand("diff", "查看本轮文件改动总览", localAction = "diff"))
-    add(SlashCommand("preview", "预览本地 Web 服务", localAction = "preview"))
+    if (!engine.isAntigravityFamily) {
+        add(SlashCommand("browser", "打开内置浏览器（批注 / 样式微调 / WebMCP）", localAction = "preview"))
+    }
+    add(SlashCommand("preview", "内置浏览器与本地 Web 预览", localAction = "preview"))
     add(SlashCommand("export", "复制会话 Markdown", localAction = "export"))
 
     // 仅保留各 Agent 真正独占的原生能力
@@ -1185,11 +1190,11 @@ fun slashCommandIcon(cmd: SlashCommand): ImageVector = when {
     cmd.localAction == "fork" -> GaliaisIcons.GitBranch
     cmd.localAction == "queue" || cmd.localAction == "tasks" -> GaliaisIcons.Terminal
     cmd.localAction == "goal" -> GaliaisIcons.Refresh
-    cmd.localAction == "memory" -> GaliaisIcons.Sparkles
-    cmd.localAction == "agents" -> GaliaisIcons.Layers
+    cmd.localAction == "memory" -> GaliaisIcons.Brain
+    cmd.localAction == "agents" -> GaliaisIcons.Users
     cmd.localAction == "reload" || cmd.localAction == "reload-tools" -> GaliaisIcons.Refresh
     cmd.localAction == "add-dir" -> GaliaisIcons.Folder
-    cmd.localAction == "doctor" -> GaliaisIcons.ShieldCheck
+    cmd.localAction == "doctor" -> GaliaisIcons.Bug
     cmd.localAction == "tui" -> GaliaisIcons.Terminal
     cmd.localAction == "plan" -> GaliaisIcons.ListCheck
     cmd.localAction == "archive" -> GaliaisIcons.Archive
@@ -1458,7 +1463,7 @@ fun ModelPickerSheet(
                                 "auto" to "自动审批",
                                 "plan" to "计划模式",
                                 "bypass" to "完全访问",
-                            )
+                            ).filter { (id, _) -> id != "auto" || supportsAutoMode || permissionMode == "auto" }
                         }
                         ModelOptionGroup(if (engine.isClaudeFamily) "权限模式" else "执行权限模式", GaliaisIcons.ShieldCheck) {
                             SolChoiceGrid(modes, isSelected = { it == permissionMode }, onSelect = onSelectPermissionMode)

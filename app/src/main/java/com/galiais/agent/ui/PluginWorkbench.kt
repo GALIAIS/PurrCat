@@ -110,7 +110,7 @@ private class Workbench(
     }
 
     private suspend fun request(method: String, payload: JSONObject, timeout: Long = 25_000) =
-        withContext(Dispatchers.Default) { app.runtime.hubRequest("plugins/$method", payload, timeout) }
+        app.hostOps.pluginWorkbenchRequest(method, payload, timeout)
 
     private suspend fun read(keepEdits: Boolean) {
         val generation = host.generationId
@@ -239,12 +239,15 @@ private class Workbench(
             check(!host.safeMode && active.grantedCapabilities == plugin.grantedCapabilities) { "插件权限已变化" }
             val params = kind.request(active, generation, cwd, name, args)
             val surface = kind == PluginTestKind.SURFACE
+            val slot = kind == PluginTestKind.SLOT
             val response = request(if (surface) "testSdui" else "test", params)
             val ok = response.optBoolean("ok")
+            val slotResultObj = if (slot) response.optJSONObject("result") else null
             val output = withContext(Dispatchers.Default) {
                 when {
                     !ok -> response.cleanStr("error") ?: "未收到测试结果"
                     surface -> "${response.optInt("nodeCount")} 个节点"
+                    slot && slotResultObj != null -> "${slotResultObj.optJSONArray("nodes")?.length() ?: 0} 个节点"
                     else -> response.opt("result").pretty(16_000)
                 }
             }
@@ -254,8 +257,13 @@ private class Workbench(
             }) { "插件状态已变化" }
             val status = if (ok) "通过" else "失败"
             if (session !== consoleSession) return@launch
+            val previewPayload = when {
+                ok && surface -> HostPluginSduiPayload.fromJson(response)
+                ok && slot && slotResultObj != null -> HostPluginSduiPayload.fromJson(slotResultObj)
+                else -> null
+            }
             console = ConsoleResult(generation, "$name · $status · ${response.optLong("durationMs")} ms", output,
-                if (ok && surface) HostPluginSduiPayload.fromJson(response) else null, response.workbenchLogs(), !ok)
+                previewPayload, response.workbenchLogs(), !ok)
         }
 }
 
@@ -559,7 +567,11 @@ private fun WorkbenchConsole(
                     }
                 }
                 if (kind != PluginTestKind.PANEL) SolTextInput(args, { args = it },
-                    placeholder = if (kind == PluginTestKind.COMMAND) "命令参数" else "JSON 参数，可留空",
+                    placeholder = when (kind) {
+                        PluginTestKind.COMMAND -> "命令参数"
+                        PluginTestKind.HOOK -> "测试文本或 JSON，如 {\"text\":\"hello\"}"
+                        else -> "JSON 参数，可留空"
+                    },
                     singleLine = false, maxLines = 6, monospace = true)
                 Hint("测试会运行已安装的插件代码，可能更改工作区或插件数据。草稿不会执行。")
                 if (!cwd.isNullOrBlank()) Hint(cwd)
@@ -573,7 +585,7 @@ private fun WorkbenchConsole(
 }
 
 private suspend fun pluginMetrics(app: GaliaisApplication, id: String, generation: String): PluginMetrics {
-    val result = app.runtime.hubRequest("plugins/metrics", jsonOf("pluginId" to id, "expectedGenerationId" to generation), 10_000)
+    val result = app.hostOps.pluginWorkbenchRequest("metrics", jsonOf("pluginId" to id, "expectedGenerationId" to generation), 10_000)
     return PluginMetrics(id, generation, result)
 }
 

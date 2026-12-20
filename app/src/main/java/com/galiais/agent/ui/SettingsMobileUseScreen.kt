@@ -157,8 +157,18 @@ fun MobileUseSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
 
     fun updateCfg(next: MobileUseConfig, toast: String? = null) {
         runCatching {
-            app.settings.setMobileUseConfig(next.validated())
+            val validated = next.validated()
+            app.settings.setMobileUseConfig(validated)
             app.mobileUse.refreshStatus()
+            scope.launch {
+                runCatching {
+                    app.runtime.hubRequest(
+                        "skydive/setConfig",
+                        JSONObject().put("config", validated.skydive.toJson(redactSecret = false)),
+                        timeoutMs = 8_000L,
+                    )
+                }
+            }
             if (!toast.isNullOrBlank()) app.conversations.notify(toast)
         }.onFailure {
             app.conversations.notify("保存失败：${it.message}")
@@ -778,6 +788,12 @@ fun MobileUseSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                 }
             }
         }
+        SkydiveSettingsSection(
+            app = app,
+            cfg = cfg,
+            providers = settings.providers,
+            onUpdateConfig = { next, toast -> updateCfg(next, toast) },
+        )
     }, third = {
         SectionLabel("连接检查", Modifier.settingsAnchor(SettingsTarget.CHECK))
         CrispCard {

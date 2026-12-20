@@ -32,6 +32,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.galiais.bridge.PanelProtocol as Wire
+import com.galiais.sol.SolTokens
 import org.json.JSONObject
 
 class PanelActivity : ComponentActivity(), ServiceConnection {
@@ -47,6 +48,15 @@ class PanelActivity : ComponentActivity(), ServiceConnection {
     private var pending by mutableStateOf(false)
     private var draft by mutableStateOf("")
     private var notice by mutableStateOf("")
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var reconnectAttempts = 0
+    private val pendingTimeoutRunnable = Runnable {
+        if (pending) {
+            pending = false
+            notice = "发送超时，请核对会话状态后重试"
+        }
+    }
+    private val reconnectRunnable = Runnable { if (bound) connect() }
     private val replies = Messenger(Handler(Looper.getMainLooper()) { message ->
         if (host != null && coreUid >= 0 && message.sendingUid == coreUid &&
             message.arg1 == Wire.VERSION && message.data.getString("route") == route &&
@@ -59,6 +69,7 @@ class PanelActivity : ComponentActivity(), ServiceConnection {
                     token = ticket
                 }
                 Wire.RECEIPT -> if (pending && ticket == token) {
+                    mainHandler.removeCallbacks(pendingTimeoutRunnable)
                     pending = false
                     getPreferences(MODE_PRIVATE).edit().remove("sending:$route").apply()
                     if (payload.isEmpty()) {
@@ -133,11 +144,24 @@ class PanelActivity : ComponentActivity(), ServiceConnection {
         if (!bound || name.packageName != core || !Wire.trusted(packageManager, packageName, core)) return
         coreUid = runCatching { packageManager.getApplicationInfo(core, 0).uid }.getOrDefault(-1)
         if (coreUid < 0) { disconnect(); return }
+        reconnectAttempts = 0
+        mainHandler.removeCallbacks(reconnectRunnable)
         host = Messenger(service)
         request(Wire.SUBSCRIBE)
     }
     override fun onServiceDisconnected(name: ComponentName) = disconnect()
-    override fun onBindingDied(name: ComponentName) { if (bound) connect() }
+    override fun onBindingDied(name: ComponentName) {
+        if (!bound) return
+        disconnect()
+        if (reconnectAttempts < 6) {
+            val delayMs = (500L shl reconnectAttempts.coerceAtMost(4)).coerceAtMost(8_000L)
+            reconnectAttempts++
+            mainHandler.removeCallbacks(reconnectRunnable)
+            mainHandler.postDelayed(reconnectRunnable, delayMs)
+        } else {
+            status = "连接已断开，请点击重新连接"
+        }
+    }
     override fun onNullBinding(name: ComponentName) = disconnect()
 
     private fun request(what: Int) {
@@ -146,6 +170,8 @@ class PanelActivity : ComponentActivity(), ServiceConnection {
         if (what == Wire.SEND) {
             if (token.isBlank() || pending || draft.isBlank()) return
             pending = true
+            mainHandler.removeCallbacks(pendingTimeoutRunnable)
+            mainHandler.postDelayed(pendingTimeoutRunnable, 15_000L)
             getPreferences(MODE_PRIVATE).edit().putString("draft:$route", draft).putBoolean("sending:$route", true).apply()
             notice = ""
         }
@@ -200,11 +226,11 @@ class PanelActivity : ComponentActivity(), ServiceConnection {
 
     @Composable private fun Panel() {
         val dark = isSystemInDarkTheme()
-        val paper = if (dark) Color(0xFF121A19) else Color(0xFFF5F7F4)
-        val card = if (dark) Color(0xFF202B29) else Color.White
-        val ink = if (dark) Color(0xFFE3EFEB) else Color(0xFF1A2926)
-        val green = if (dark) Color(0xFF96DBBF) else Color(0xFF146750)
-        val muted = ink.copy(alpha = 0.7f)
+        val paper = Color(if (dark) SolTokens.DARK_BG else SolTokens.LIGHT_BG)
+        val card = Color(if (dark) SolTokens.DARK_CARD else SolTokens.LIGHT_CARD)
+        val ink = Color(if (dark) SolTokens.DARK_INK else SolTokens.LIGHT_INK)
+        val green = Color(if (dark) SolTokens.DARK_OK else SolTokens.LIGHT_OK)
+        val muted = Color(if (dark) SolTokens.DARK_MUTED else SolTokens.LIGHT_MUTED)
         val data = snapshot
         val detail = route.isNotEmpty()
         val rows = data?.optJSONArray("rows")

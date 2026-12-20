@@ -24,8 +24,8 @@ internal class ChatDraftSession(val route: String, val handle: String = java.uti
     var editBodyMissing by mutableStateOf(false)
     var images: SnapshotStateList<ImageAttachment>? = null
     var stashedImages by mutableStateOf<List<ImageAttachment>>(emptyList())
-    var stashedDocument by mutableStateOf<PendingClaudeDocument?>(null)
-    var document by mutableStateOf<PendingClaudeDocument?>(null)
+    var stashedDocuments by mutableStateOf<List<PendingClaudeDocument>>(emptyList())
+    val documents = mutableStateListOf<PendingClaudeDocument>()
     val pastedTexts = mutableStateListOf<PastedTextAttachment>()
     var stashedPastedTexts by mutableStateOf<List<PastedTextAttachment>>(emptyList())
     var missingImages by mutableStateOf(0)
@@ -367,5 +367,17 @@ fun findTurnSearchMatches(blocks: List<TurnBlock>, query: String): List<ChatSear
             field.substring(start, end).replace(Regex("\\s+"), " ").trim() +
             (if (end < field.length) "…" else "")
         ChatSearchMatch(index, block.id, snippet, itemId)
+    }
+}
+
+/** 匹配用户手动输入的宿主插件斜杠命令（如 `/hello arg`），防止绕过补全点击时直接泄漏给模型。 */
+internal fun matchTypedHostPluginSlashCommand(
+    cmdName: String,
+    pluginCommands: List<com.galiais.agent.engine.SlashCommand>,
+): com.galiais.agent.engine.SlashCommand? {
+    val clean = cmdName.trim()
+    if (clean.isEmpty()) return null
+    return pluginCommands.firstOrNull {
+        it.localAction?.startsWith("hostplugin:") == true && it.name.equals(clean, ignoreCase = true)
     }
 }

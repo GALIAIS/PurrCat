@@ -137,6 +137,7 @@ export function runWorkerRuntime(init, parentPort = workerPort, loadEntry = url 
           spec: {id, title: String(spec.title || id), description: String(spec.description || ""), hasRender: typeof spec.render === "function"},
         });
       };
+      uiApi.invalidateSurface = (surfaceId = "") => callHost("ui.invalidateSurface", {surfaceId: String(surfaceId || "")});
     }
     if (granted.has("ui.slot")) {
       uiApi.registerSlot = (spec = {}) => {
@@ -149,6 +150,7 @@ export function runWorkerRuntime(init, parentPort = workerPort, loadEntry = url 
           spec: {
             id,
             slot: String(spec.slot || ""),
+            priority: Number.isFinite(Number(spec.priority)) ? Number(spec.priority) : 0,
             label: String(spec.label || ""),
             description: String(spec.description || ""),
             badge: String(spec.badge || ""),
@@ -167,6 +169,31 @@ export function runWorkerRuntime(init, parentPort = workerPort, loadEntry = url 
       };
     }
     ctx.ui = Object.freeze(uiApi);
+  }
+
+  if (granted.has("secrets.local")) {
+    ctx.secrets = Object.freeze({
+      get: key => callHost("secrets.get", {key}),
+      has: key => callHost("secrets.has", {key}),
+      set: (key, value) => callHost("secrets.set", {key, value}),
+      delete: key => callHost("secrets.delete", {key}),
+      listKeys: () => callHost("secrets.listKeys", {}),
+    });
+  }
+
+  if (granted.has("net.http")) {
+    ctx.net = Object.freeze({
+      fetch: (url, options = {}) => callHost("net.fetch", {url: String(url || ""), options: options && typeof options === "object" ? options : {}}),
+    });
+  }
+
+  if (granted.has("llm.invoke")) {
+    ctx.llm = Object.freeze({
+      complete: (req = {}) => {
+        const {signal: _sig, ...plain} = req && typeof req === "object" ? req : {};
+        return callHost("llm.complete", plain);
+      },
+    });
   }
 
   if (granted.has("rpc")) {
@@ -260,7 +287,15 @@ export function runWorkerRuntime(init, parentPort = workerPort, loadEntry = url 
           },
         });
       },
-      list: () => [...drivers.keys()],
+      list: () => [...drivers.entries()].map(([id, spec]) => ({
+        pluginId,
+        id,
+        name: String(spec.name || id),
+        protocol: String(spec.protocol || "plugin-driver"),
+        builtin: false,
+        description: String(spec.description || ""),
+        executable: typeof spec.execute === "function",
+      })),
     });
   }
 
@@ -275,7 +310,9 @@ export function runWorkerRuntime(init, parentPort = workerPort, loadEntry = url 
           spec: {
             id, name: String(spec.name || id), description: String(spec.description || ""),
             baseProtocol: String(spec.baseProtocol || "openai_chat"),
-            hasRequest: typeof spec.toUpstream === "function", hasResponse: typeof spec.fromUpstream === "function",
+            hasRequest: typeof spec.toUpstream === "function",
+            hasResponse: typeof spec.fromUpstream === "function",
+            hasChunk: typeof spec.fromUpstreamChunk === "function",
           },
         });
       },
@@ -392,6 +429,10 @@ export function runWorkerRuntime(init, parentPort = workerPort, loadEntry = url 
         const tr = translators.get(payload.translatorId);
         if (!tr || typeof tr.fromUpstream !== "function") throw new Error(`Worker 未注册协议响应转换器：${payload.translatorId}`);
         data = await Promise.resolve(tr.fromUpstream(payload.response, payload.context || {}));
+      } else if (op === "translateChunk") {
+        const tr = translators.get(payload.translatorId);
+        if (!tr || typeof tr.fromUpstreamChunk !== "function") data = payload.chunk;
+        else data = await Promise.resolve(tr.fromUpstreamChunk(payload.chunk, payload.context || {}));
       } else if (op === "dispatchEvent") {
         const fn = observers.get(payload.observerId);
         if (typeof fn === "function") {
@@ -431,6 +472,12 @@ const REGISTER_CAPABILITY = {
 const CALL_CAPABILITY = {
   "storage.get": "storage.local", "storage.set": "storage.local",
   "storage.delete": "storage.local", "storage.list": "storage.local",
+  "secrets.get": "secrets.local", "secrets.has": "secrets.local",
+  "secrets.set": "secrets.local", "secrets.delete": "secrets.local",
+  "secrets.listKeys": "secrets.local",
+  "net.fetch": "net.http",
+  "llm.complete": "llm.invoke",
+  "ui.invalidateSurface": "ui.sdui",
   "workspace.readDir": "workspace.read", "workspace.readText": "workspace.read",
   "workspace.writeText": "workspace.write", "bridge.call": "bridge.call",
   "events.publish": "events.publish",
@@ -443,8 +490,13 @@ export function spawnIsolatedPluginWorker({pluginId, entryUrl, pluginRoot, execu
   const isolated = executionTier === "process-isolated";
   if (!isolated && executionTier !== "worker-isolated") throw new Error("未知插件隔离方式");
   const label = isolated ? "隔离进程" : "隔离线程";
+  const safeWorkerEnv = {};
+  for (const k of ["HOME", "PATH", "LANG", "LC_ALL", "TZ", "TMPDIR", "NODE_ENV"]) {
+    if (process.env[k] !== undefined) safeWorkerEnv[k] = process.env[k];
+  }
   const worker = isolated ? spawnSandbox(init, pluginRoot, onSourceDigest) : new Worker(new URL(import.meta.url), {
     workerData: init,
+    env: safeWorkerEnv,
     resourceLimits: {
       maxOldGenerationSizeMb: 128,
       maxYoungGenerationSizeMb: 32,
@@ -522,8 +574,18 @@ export function spawnIsolatedPluginWorker({pluginId, entryUrl, pluginRoot, execu
           if (!msg.payload || typeof msg.payload !== "object" || Array.isArray(msg.payload)) throw new Error("调用参数无效");
           return onHostCall(msg.op, msg.payload);
         })
-        .then(data => { if (!dead) worker.postMessage({type: "hostReply", id: msg.id, ok: true, data}); })
-        .catch(err => { if (!dead) worker.postMessage({type: "hostReply", id: msg.id, ok: false, error: errorText(err)}); })
+        .then(data => {
+          if (!dead) {
+            try { worker.postMessage({type: "hostReply", id: msg.id, ok: true, data}); }
+            catch (postErr) { failAll(`插件${label}响应写入失败：${errorText(postErr)}`); }
+          }
+        })
+        .catch(err => {
+          if (!dead) {
+            try { worker.postMessage({type: "hostReply", id: msg.id, ok: false, error: errorText(err)}); }
+            catch (postErr) { failAll(`插件${label}错误回写失败：${errorText(postErr)}`); }
+          }
+        })
         .finally(() => { hostCalls--; });
     } else if (msg?.type === "invokeReply") {
       const waiter = pending.get(msg.id);
@@ -563,9 +625,16 @@ export function spawnIsolatedPluginWorker({pluginId, entryUrl, pluginRoot, execu
         onAbort = () => {
           const call = pending.get(id);
           if (!call) return;
-          // Keep the existing hard deadline until the aborted driver exits. Suppress late output.
           call.onEvent = null;
           try { if (!dead) worker.postMessage({type: "cancel", callId: id, reason: "用户中断了会话"}); } catch {}
+          clearTimeout(call.timer);
+          call.timer = setTimeout(() => {
+            if (!pending.has(id)) return;
+            pending.delete(id);
+            cleanup();
+            void stopWorker();
+            failAll(`插件 ${pluginId} 在取消后 3000 毫秒仍未退出，已强制终止${label}`);
+          }, Math.min(3_000, timeoutMs));
           resolve({text: "", stopReason: "cancelled"});
         };
         signal.addEventListener("abort", onAbort, {once: true});

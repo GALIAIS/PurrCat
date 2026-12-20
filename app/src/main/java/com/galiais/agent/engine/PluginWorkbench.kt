@@ -119,7 +119,7 @@ internal class CheckedPluginSource(val revision: PluginSourceDraft, response: JS
     private val policyChanged = if (ok && PLUGIN_MANIFEST in revision.changed) {
         val before = JSONObject(revision.base.getValue(PLUGIN_MANIFEST))
         val after = JSONObject(revision.documents.getValue(PLUGIN_MANIFEST))
-        listOf("bridgeTargets", "bridgeClients", "flows", "dependencies").any {
+        listOf("bridgeTargets", "bridgeClients", "flows", "dependencies", "allowedDomains", "workspaceScopes").any {
             before.opt(it)?.toString() != after.opt(it)?.toString()
         }
     } else false
@@ -159,12 +159,19 @@ internal class PluginApplyReport(response: JSONObject) {
 }
 
 internal enum class PluginTestKind(val label: String, val wire: String) {
-    SURFACE("原生页", "surface"), COMMAND("命令", "command"), PANEL("面板", "panel"), RPC("RPC", "rpc");
+    SURFACE("原生页", "surface"),
+    SLOT("槽位", "slot"),
+    COMMAND("命令", "command"),
+    PANEL("面板", "panel"),
+    HOOK("钩子", "hook"),
+    RPC("RPC", "rpc");
 
     fun targets(plugin: HostPluginInfo): List<String> = when (this) {
         SURFACE -> plugin.surfaces.map { it.id }
+        SLOT -> plugin.uiSlots.filter { it.hasRender }.map { it.id }
         COMMAND -> plugin.commands.map { it.name }
         PANEL -> plugin.panels.map { it.id }
+        HOOK -> if ("hooks.prompt" in plugin.grantedCapabilities) listOf("beforePrompt", "afterResponse") else emptyList()
         RPC -> emptyList()
     }
 
@@ -177,7 +184,12 @@ internal enum class PluginTestKind(val label: String, val wire: String) {
         } else require(target in targets(plugin)) { "请选择可测试的目标" }
         if (this == SURFACE) payload.put("surfaceId", target) else payload.put("kind", wire).put("target", target)
         if (this == COMMAND) payload.put("args", args)
-        if (this == SURFACE || this == RPC) payload.put("params", sourceObject(args.ifBlank { "{}" }, "参数"))
+        if (this == SURFACE || this == SLOT || this == RPC) payload.put("params", sourceObject(args.ifBlank { "{}" }, "参数"))
+        if (this == HOOK) {
+            val trimmed = args.trim()
+            val hookParams = if (trimmed.startsWith("{")) sourceObject(trimmed, "参数") else jsonOf("text" to trimmed)
+            payload.put("params", hookParams)
+        }
         return payload
     }
 }

@@ -149,8 +149,8 @@ android {
         resValue("string", "mobile_control_label", "$appName 手机操控")
         resValue("string", "notification_listener_label", "$appName 通知读取与回复")
         buildConfigField("boolean", "DESIGN_TOOLS", "false")
-        versionCode = 19
-        versionName = "1.0.9"
+        versionCode = 20
+        versionName = "1.1.0"
         testInstrumentationRunner = "com.galiais.agent.acceptance.DeviceAcceptanceRunner"
         val engines = componentConfig["engines"] as Map<*, *>
         for (id in listOf("codex", "claude", "antigravity")) {
@@ -158,7 +158,6 @@ android {
             buildConfigField("String", "BUNDLED_${id.uppercase()}_VERSION", groovy.json.JsonOutput.toJson(version))
         }
     }
-    sourceSets.getByName("main").kotlin.directories.add("../panel/protocol")
     splits {
         abi {
             isEnable = true
@@ -222,7 +221,7 @@ android {
     }
     lint {
         // 本机自构建开启 AOT/R8 时会设置 isDebuggable=false，关闭自动 lintVital 避免本地打包额外耗时 1~2 分钟；
-        // 发布/CI 仍可显式执行 ./gradlew :app:lintVitalRelease 或 :app:lint。
+        // 发布/CI 仍可显式执行 ./gradlew :app:lintRelease 或 :app:lint。
         checkReleaseBuilds = false
     }
     // Also cover the default debug keystore and locally configured self-builds.
@@ -231,9 +230,9 @@ android {
         enableV2Signing = true
         enableV3Signing = true
     }
-    // Debug 与正式 Release 签名解耦：
-    // - Debug 继续使用 signing.properties（与现有开发测试环境非破坏兼容）；
-    // - Release 强制要求独立高强度正式证书（release-signing.properties / GALIAIS_RELEASE_SIGNING_PROPERTIES），严禁使用 androiddebugkey 或默认密码 android。
+    // 默认统一使用正式发布签名证书（release-signing.properties / GALIAIS_RELEASE_SIGNING_PROPERTIES）：
+    // - Debug 优先复用正式发布签名（无正式签名时再回退 signing.properties / self-build-signing.properties）；
+    // - Release 强制要求独立高强度正式证书，严禁使用 androiddebugkey 或默认密码 android。
     fun loadSigningSpec(signingFile: File, rejectDebugKey: Boolean): Map<String, Any> {
         val values = Properties().apply { signingFile.reader(Charsets.UTF_8).use { load(it) } }
         fun requiredValue(name: String): String = values.getProperty(name)?.takeIf { it.isNotBlank() }
@@ -259,15 +258,19 @@ android {
         return mapOf("storeFile" to keyFile, "storePassword" to storePass, "keyAlias" to alias, "keyPassword" to keyPass)
     }
 
+    val userHome = providers.systemProperty("user.home").orNull
     val explicitSigningProp = providers.gradleProperty("galiaisSigningProperties").orNull?.takeIf { it.isNotBlank() }
     val resolvedDebugSigningFile: File? = when {
         explicitSigningProp != null -> rootProject.file(explicitSigningProp).also {
             require(it.isFile) { "未找到自构建签名配置文件：$explicitSigningProp" }
         }
         else -> listOfNotNull(
-            System.getenv("GALIAIS_SIGNING_PROPERTIES")?.takeIf { it.isNotBlank() }?.let(::File),
+            providers.environmentVariable("GALIAIS_SIGNING_PROPERTIES").orNull?.takeIf { it.isNotBlank() }?.let(::File),
+            providers.environmentVariable("GALIAIS_RELEASE_SIGNING_PROPERTIES").orNull?.takeIf { it.isNotBlank() }?.let(::File),
+            rootProject.file("release-signing.properties"),
+            userHome?.let { File(it, ".galiais/release-signing.properties") },
             rootProject.file("signing.properties"),
-            File(System.getProperty("user.home"), ".galiais/self-build-signing.properties"),
+            userHome?.let { File(it, ".galiais/self-build-signing.properties") },
         ).firstOrNull { it.isFile }
     }
     resolvedDebugSigningFile?.let { signingFile ->
@@ -287,9 +290,9 @@ android {
             require(it.isFile) { "未找到正式发布签名配置文件：$explicitReleaseProp" }
         }
         else -> listOfNotNull(
-            System.getenv("GALIAIS_RELEASE_SIGNING_PROPERTIES")?.takeIf { it.isNotBlank() }?.let(::File),
+            providers.environmentVariable("GALIAIS_RELEASE_SIGNING_PROPERTIES").orNull?.takeIf { it.isNotBlank() }?.let(::File),
             rootProject.file("release-signing.properties"),
-            File(System.getProperty("user.home"), ".galiais/release-signing.properties"),
+            userHome?.let { File(it, ".galiais/release-signing.properties") },
         ).firstOrNull { it.isFile }
     }
     val buildingRelease = gradle.startParameter.taskNames.any { it.contains("Release", ignoreCase = true) }
@@ -328,17 +331,9 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
     maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 2)
     inputs.files(
         rootProject.file("app/build.gradle.kts"),
-        rootProject.file("runtime/components.json"),
-        rootProject.file("runtime/claude-host.mjs"),
-        rootProject.file("runtime/chroot-keepalive.sh"),
-        rootProject.file("runtime/run-linux.sh"),
-        rootProject.file("runtime/run-proot.sh"),
-        rootProject.file("runtime/self-build-apk.sh"),
-        rootProject.file("runtime/self-update-watchdog.sh"),
         rootProject.file("tools/verify-runtime-package.cjs"),
-        rootProject.file("docs/design/component-registry.json"),
-        rootProject.file("docs/design/GALIAIS_UI_SPEC.md"),
-        rootProject.file("docs/design/UI_ECOSYSTEM_BENCHMARK.md"),
+        fileTree(rootProject.file("runtime")),
+        fileTree(rootProject.file("docs/design")),
         fileTree("src") {
             include("main/java/**/*.kt", "androidTest/java/**/*.kt")
             include("main/AndroidManifest.xml", "main/assets/themes/*.jpg")
@@ -364,6 +359,7 @@ androidComponents.onVariants { variant ->
 
 dependencies {
     implementation(project(":sol-core"))
+    implementation(project(":panel-protocol"))
     val composeBom = platform("androidx.compose:compose-bom:2026.06.01")
     implementation(composeBom)
     implementation("androidx.compose.ui:ui")

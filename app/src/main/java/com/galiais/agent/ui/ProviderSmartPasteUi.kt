@@ -6,7 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -269,7 +269,7 @@ internal fun ProviderMatrixProbeDialog(
             modifier = Modifier.fillMaxWidth().heightIn(max = 380.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            items(rowList, key = { it.optString("model") }) { row ->
+            itemsIndexed(rowList, key = { idx, it -> "$idx:${it.optString("model")}" }) { _, row ->
                 val model = row.optString("model")
                 val resObj = row.optJSONObject("results")
                 val rec = row.optString("recommended")

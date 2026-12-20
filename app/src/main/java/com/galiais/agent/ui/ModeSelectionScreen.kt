@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -122,7 +123,7 @@ internal fun ModeSelectionContent(app: GaliaisApplication) {
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        "系统与内置 Agent 可离线安装，在线模型需联网。",
+                        "基础 Linux 运行环境内置于安装包，离线即可就绪；Agent CLI 与在线模型需联网获取。",
                         style = SolTheme.typography.bodyMedium,
                         color = G.inkMuted,
                     )
@@ -182,9 +183,6 @@ internal fun ModeSelectionContent(app: GaliaisApplication) {
                         selected = RUNTIME_MODE_ROOT
                         userPicked = true
                         rootDeniedHint = false
-                        if (rootAvailable != true && !requestingRoot) {
-                            scope.launch { rootDeniedHint = !app.runtime.requestRoot() }
-                        }
                     },
                 )
 
@@ -248,7 +246,7 @@ internal fun ModeSelectionContent(app: GaliaisApplication) {
                             enterWithMode(selected)
                         }
                     },
-                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
                 )
             }
         }

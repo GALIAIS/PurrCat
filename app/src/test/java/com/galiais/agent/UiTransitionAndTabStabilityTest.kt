@@ -228,6 +228,16 @@ class UiTransitionAndTabStabilityTest {
             "GaliaisBottomBar must use computeSlidingIndicatorBoundsPx",
             bottomBarSection.contains("computeSlidingIndicatorBoundsPx"),
         )
+        val floatingSection = galiaisApp.substring(barEnd)
+        assertFalse(
+            "FloatingDockTrack must never use fillMaxHeight() inside unbounded Box parent",
+            floatingSection.contains("fillMaxHeight()"),
+        )
+        val chatScreen = uiFile("ChatScreen.kt")
+        assertTrue(
+            "ChatScreen root Scaffold must paint galiaisCanvasBackground() so swipe-back and nav transitions never render transparent",
+            Regex("""Scaffold\(\s*containerColor\s*=\s*Color\.Transparent,\s*contentWindowInsets\s*=\s*WindowInsets\(0,\s*0,\s*0,\s*0\),\s*modifier\s*=\s*Modifier\.fillMaxSize\(\)\.galiaisCanvasBackground\(\)""").containsMatchIn(chatScreen),
+        )
     }
 
     @Test

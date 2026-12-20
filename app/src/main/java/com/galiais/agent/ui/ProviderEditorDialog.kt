@@ -70,6 +70,7 @@ import com.galiais.agent.engine.ProviderBalanceConfig
 import com.galiais.agent.engine.ProviderBalanceSnapshot
 import com.galiais.agent.engine.ProviderKeyMeta
 import com.galiais.agent.engine.ProviderProtocol
+import com.galiais.agent.engine.saveCustomProtocol
 import com.galiais.agent.engine.inferModelCapability
 import com.galiais.agent.engine.inferModelCatalogMetadata
 import com.galiais.agent.engine.isNonChatNoiseModel
@@ -116,10 +117,10 @@ internal fun validateProviderForm(
         error.message ?: "请输入有效的服务商地址"
     }
     val translatorId = customProtocolId.trim()
-    // Custom translators currently use plugin:<id>; the enum only has built-in protocols.
     val missingTranslator = (protocol.name == "CUSTOM" && translatorId.isEmpty()) ||
         (customProtocolId.isNotEmpty() && translatorId.isEmpty()) ||
-        (translatorId.startsWith("plugin:") && translatorId.removePrefix("plugin:").isBlank())
+        (translatorId.startsWith("plugin:") && translatorId.removePrefix("plugin:").isBlank()) ||
+        (translatorId.startsWith(com.galiais.agent.engine.CUSTOM_PROTOCOL_PREFIX) && translatorId.removePrefix(com.galiais.agent.engine.CUSTOM_PROTOCOL_PREFIX).isBlank())
     val priceRate = priceRateText.trim().toDoubleOrNull()
     val invalidPriceRate = billingKind !in setOf("plan", "free") &&
         (priceRate == null || !priceRate.isFinite() || priceRate < 0.0)
@@ -190,8 +191,11 @@ fun ProviderEditorDialog(
 ) {
     val context = LocalContext.current
     val runtime by app.runtime.snapshot.collectAsState()
+    val settingsState by app.settings.state.collectAsState()
+    val customProtocols = settingsState.customProtocols
     val hostPlugins by app.extensions.hostPlugins.collectAsState()
     val pluginTranslators = remember(hostPlugins) { if (hostPlugins.safeMode) emptyList() else hostPlugins.translators }
+    var showInlineProtocolEditor by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val id = remember(initial) { initial?.id ?: newProviderId() }
     var name by remember(initial) { mutableStateOf(initial?.name ?: "") }
@@ -289,7 +293,7 @@ fun ProviderEditorDialog(
     var managingSelectedModels by remember { mutableStateOf(false) }
     var detectedSetup by remember(initial) { mutableStateOf<Triple<String, CustomProvider, org.json.JSONObject>?>(null) }
     val suggestedProtocol = remember(baseUrl, protocol, customProtocolId, autoDetectProtocol) {
-        if (customProtocolId.startsWith("plugin:") || autoDetectProtocol) null
+        if (customProtocolId.startsWith("plugin:") || customProtocolId.startsWith(com.galiais.agent.engine.CUSTOM_PROTOCOL_PREFIX) || autoDetectProtocol) null
         else suggestProtocolForUrl(baseUrl)?.takeIf { it != protocol }
     }
     var saveAttempted by remember(initial) { mutableStateOf(false) }
@@ -422,7 +426,11 @@ fun ProviderEditorDialog(
     }
 
     fun parseModelProtocols(text: String): Map<String, String> =
-        parseModelMap(text).filterValues { v -> ProviderProtocol.entries.any { it.id == v } }
+        parseModelMap(text).filterValues { v ->
+            ProviderProtocol.entries.any { it.id == v } ||
+                v.startsWith(com.galiais.agent.engine.CUSTOM_PROTOCOL_PREFIX) ||
+                v.startsWith("plugin:")
+        }
 
     fun draftProvider(): CustomProvider {
         val effectiveRate = if (billingKind in setOf("plan", "free")) 0.0
@@ -449,6 +457,7 @@ fun ProviderEditorDialog(
             responsesUrl = if (protocol == ProviderProtocol.OPENAI_RESPONSES) "" else responsesUrl.trim(),
             anthropicUrl = if (protocol == ProviderProtocol.ANTHROPIC_MESSAGES) "" else anthropicUrl.trim(),
             geminiUrl = if (protocol == ProviderProtocol.GOOGLE_GEMINI) "" else geminiUrl.trim(),
+            customProtocolEndpoints = initial?.customProtocolEndpoints.orEmpty(),
             extraBodyJson = cleanExtra,
             requestOptions = requestOptions.build(),
             billingKind = billingKind,
@@ -599,9 +608,13 @@ fun ProviderEditorDialog(
                 // 协议选择器
                 Box {
                     val activeTranslator = pluginTranslators.firstOrNull { "plugin:${it.id}" == customProtocolId }
-                    val protoLabel = if (customProtocolId.startsWith("plugin:")) {
-                        "插件协议：${activeTranslator?.name ?: customProtocolId.removePrefix("plugin:")}"
-                    } else if (autoDetectProtocol) "自动识别" else protocol.label
+                    val activeCustomProto = customProtocols.firstOrNull { it.wireId == customProtocolId }
+                    val protoLabel = when {
+                        customProtocolId.startsWith("plugin:") -> "插件协议：${activeTranslator?.name ?: customProtocolId.removePrefix("plugin:")}"
+                        customProtocolId.startsWith(com.galiais.agent.engine.CUSTOM_PROTOCOL_PREFIX) -> "自定义协议：${activeCustomProto?.name ?: customProtocolId.removePrefix(com.galiais.agent.engine.CUSTOM_PROTOCOL_PREFIX)}"
+                        autoDetectProtocol -> "自动识别"
+                        else -> protocol.label
+                    }
                     PickerField(
                         label = "接口协议",
                         value = protoLabel,
@@ -637,6 +650,30 @@ fun ProviderEditorDialog(
                                     },
                                 )
                             }
+                            MenuDivider()
+                            customProtocols.forEach { cp ->
+                                GaliaisMenuRow(
+                                    title = "自定义：${cp.name} · ${cp.wireId}",
+                                    subtitle = cp.previewEndpoint(baseUrl),
+                                    selected = customProtocolId == cp.wireId,
+                                    onClick = {
+                                        customProtocolEdited = true
+                                        customProtocolId = cp.wireId
+                                        autoDetectProtocol = false
+                                        authMode = cp.defaultAuth
+                                        protocolMenu = false
+                                    },
+                                )
+                            }
+                            GaliaisMenuRow(
+                                title = "+ 新建自定义协议接口…",
+                                subtitle = "自定义端点路径、鉴权头、模板与子端点映射",
+                                selected = false,
+                                onClick = {
+                                    protocolMenu = false
+                                    showInlineProtocolEditor = true
+                                },
+                            )
                             if (pluginTranslators.isNotEmpty()) {
                                 MenuDivider()
                                 pluginTranslators.forEach { tr ->
@@ -663,9 +700,17 @@ fun ProviderEditorDialog(
                 val activePluginTranslator = remember(pluginTranslators, customProtocolId) {
                     pluginTranslators.firstOrNull { "plugin:${it.id}" == customProtocolId }
                 }
+                val activeCustomProtocolSpec = remember(customProtocols, customProtocolId) {
+                    customProtocols.firstOrNull { it.wireId == customProtocolId }
+                }
                 Text(
-                    if (customProtocolId.startsWith("plugin:")) "由 $customProtocolId 插件转换协议"
-                    else if (autoDetectProtocol) "填写地址与 API Key 后自动匹配协议。" else protocol.hint,
+                    when {
+                        customProtocolId.startsWith("plugin:") -> "由 $customProtocolId 插件转换协议"
+                        activeCustomProtocolSpec != null -> "${activeCustomProtocolSpec.previewEndpoint(baseUrl)}${if (activeCustomProtocolSpec.description.isNotBlank()) " · ${activeCustomProtocolSpec.description}" else ""}"
+                        customProtocolId.startsWith(com.galiais.agent.engine.CUSTOM_PROTOCOL_PREFIX) -> "自定义协议 $customProtocolId"
+                        autoDetectProtocol -> "填写地址与 API Key 后自动匹配协议。"
+                        else -> protocol.hint
+                    },
                     style = SolTheme.typography.bodySmall,
                     color = G.inkSubtle,
                 )
@@ -678,6 +723,22 @@ fun ProviderEditorDialog(
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
                         )
                     }
+                }
+                if (showInlineProtocolEditor) {
+                    CustomProtocolEditorDialog(
+                        initial = null,
+                        existingIds = customProtocols.map { it.id }.toSet(),
+                        onDismiss = { showInlineProtocolEditor = false },
+                        onSave = { saved ->
+                            app.settings.saveCustomProtocol(saved)
+                            scope.launch { runCatching { app.conversations.syncProvidersNow(force = true) } }
+                            customProtocolEdited = true
+                            customProtocolId = saved.wireId
+                            autoDetectProtocol = false
+                            authMode = saved.defaultAuth
+                            showInlineProtocolEditor = false
+                        },
+                    )
                 }
 
                 GaliaisTextField(

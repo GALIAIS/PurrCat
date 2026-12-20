@@ -21,7 +21,7 @@ struct program { unsigned short length; const struct insn *instructions; };
 struct limit { unsigned long current, maximum; };
 extern long syscall(long, ...);
 extern int prctl(int, ...);
-extern u32 getuid(void), geteuid(void), getgid(void), getegid(void);
+extern u32 getuid(void), geteuid(void), getgid(void), getegid(void), getppid(void);
 extern int setgroups(unsigned long, const u32 *);
 extern int setresuid(u32, u32, u32), setresgid(u32, u32, u32);
 extern int getrlimit(int, struct limit *), setrlimit(int, const struct limit *);
@@ -107,8 +107,9 @@ static const char *install(void) {
     if (syscall(NR(91, 126), header, empty)) return "capset";
     if (prctl(4, 0UL, 0UL, 0UL, 0UL)) return "PR_SET_DUMPABLE";
     if (prctl(1, 9UL, 0UL, 0UL, 0UL)) return "PR_SET_PDEATHSIG";
-    if (cap_limit(4, 0) || cap_limit(7, 64) || cap_limit(9, 1536UL << 20))
-        return "RLIMIT_CORE/NOFILE/AS";
+    if (getppid() <= 1) return "parent exited";
+    if (cap_limit(0, 120) || cap_limit(4, 0) || cap_limit(7, 64) || cap_limit(9, 1536UL << 20))
+        return "RLIMIT_CPU/CORE/NOFILE/AS";
     const struct program prog = {sizeof(filter) / sizeof(filter[0]), filter};
     /* TSYNC can return a *positive* thread id on failure. Never continue then. */
     if (syscall(NR(277, 317), 1, 1, &prog) != 0) return "seccomp TSYNC";

@@ -1,7 +1,7 @@
 package com.galiais.agent.ui
 
 
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
@@ -265,10 +265,7 @@ fun AgentConfigurationEntry(app: GaliaisApplication, agentId: String) {
     LaunchedEffect(agentId, runtimeReady, navSettled, openControl) {
         if (!runtimeReady || !navSettled || openControl) return@LaunchedEffect
         val latest = runCatching {
-            app.runtime.hubRequest(
-                "agentControl/read",
-                jsonOf("agentId" to agentId, "lightweight" to true),
-            ).optBoolean("enabled", false)
+            app.hostOps.readAgentControl(agentId, lightweight = true).optBoolean("enabled", false)
         }.getOrNull() ?: return@LaunchedEffect
         AgentControlBadgeCache.put(agentId, latest)
         if (controlEnabled != latest) controlEnabled = latest
@@ -379,7 +376,7 @@ private fun AgentConfigurationEditor(app: GaliaisApplication, agentId: String, o
     }
     fun openFile(name: String) = change {
         run {
-            val result = app.runtime.hubRequest("agentConfig/read", params().put("file", name))
+            val result = app.hostOps.agentConfigRequest("read", params().put("file", name))
             file = name; fileDraft = name; accept(result)
         }
     }
@@ -389,7 +386,7 @@ private fun AgentConfigurationEditor(app: GaliaisApplication, agentId: String, o
         if (!runtime.ready) return@LaunchedEffect
         busy = true; error = ""
         try {
-            val result = app.runtime.hubRequest("agentConfig/list", params())
+            val result = app.hostOps.agentConfigRequest("list", params())
             files = result.arr("files").objects()
             directories = result.arr("directories").strings().joinToString("、")
             if (loadedLocation != "$scope:$cwd") {
@@ -425,7 +422,7 @@ private fun AgentConfigurationEditor(app: GaliaisApplication, agentId: String, o
                 }
                 SectionLabel("配置文件")
                 LazyColumn(Modifier.fillMaxWidth().heightIn(max = 220.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items(files, key = { it.optString("file") }, contentType = { "config-file" }) { entry ->
+                    itemsIndexed(files, key = { idx, it -> "$idx:${it.optString("file")}" }, contentType = { _, _ -> "config-file" }) { _, entry ->
                         val name = entry.optString("file")
                         SecondaryPillButton((if (name == file) "✓ " else "") + name + if (entry.optBoolean("exists")) "" else " · 新建",
                             enabled = !busy, onClick = { openFile(name) }, modifier = Modifier.fillMaxWidth())
@@ -451,7 +448,7 @@ private fun AgentConfigurationEditor(app: GaliaisApplication, agentId: String, o
                 if (doc.optString("format") != "text") {
                     AgentOptionChips("编辑方式", listOf("source" to "源码", "visual" to "可视化"), if (visual) "visual" else "source") { mode ->
                         if (mode == "visual") run {
-                            val result = app.runtime.hubRequest("agentConfig/validate", params())
+                            val result = app.hostOps.agentConfigRequest("validate", params())
                             fields = result.arr("fields").objects(); visual = true
                         } else visual = false
                     }
@@ -459,7 +456,7 @@ private fun AgentConfigurationEditor(app: GaliaisApplication, agentId: String, o
                 if (visual && doc.optString("format") != "text") {
                     Text("表单修改会重排格式；保留注释请在源码模式编辑。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
                     LazyColumn(Modifier.fillMaxWidth().heightIn(max = 420.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(fields, key = { it.optString("pointer") }, contentType = { "config-field" }) { field ->
+                        itemsIndexed(fields, key = { idx, it -> "$idx:${it.optString("pointer")}" }, contentType = { _, _ -> "config-field" }) { _, field ->
                             CrispCard(onClick = { if (!busy) fieldEditor = field }) {
                                 Text(field.optString("pointer"), style = SolTheme.typography.labelMedium, color = G.ink)
                                 val sensitive = SENSITIVE_CONFIG_KEY_RE.containsMatchIn(field.optString("pointer"))
@@ -487,7 +484,7 @@ private fun AgentConfigurationEditor(app: GaliaisApplication, agentId: String, o
                         solid = true,
                         enabled = !busy && (dirty || !doc.optBoolean("exists")),
                         onClick = {
-                            run { accept(app.runtime.hubRequest("agentConfig/write", params())); message = "已保存并备份旧版。" }
+                            run { accept(app.hostOps.agentConfigRequest("write", params())); message = "已保存并备份旧版。" }
                         },
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -496,7 +493,7 @@ private fun AgentConfigurationEditor(app: GaliaisApplication, agentId: String, o
                             text = "校验",
                             enabled = !busy,
                             onClick = {
-                                run { app.runtime.hubRequest("agentConfig/validate", params()); message = "格式校验通过。" }
+                                run { app.hostOps.agentConfigRequest("validate", params()); message = "格式校验通过。" }
                             },
                             variant = SolButtonVariant.Tonal,
                             tone = SolTone.Neutral,
@@ -550,7 +547,7 @@ private fun AgentConfigurationEditor(app: GaliaisApplication, agentId: String, o
             confirmText = "恢复",
             onConfirm = {
                 restorePrompt = false
-                run { accept(app.runtime.hubRequest("agentConfig/restore", params())); message = "已恢复上一个版本" }
+                run { accept(app.hostOps.agentConfigRequest("restore", params())); message = "已恢复上一个版本" }
             },
             onDismiss = { restorePrompt = false },
         )
@@ -558,7 +555,7 @@ private fun AgentConfigurationEditor(app: GaliaisApplication, agentId: String, o
     fieldEditor?.let { field ->
         ConfigFieldDialog(field, busy, error, onDismiss = { fieldEditor = null }) { pointer, kind, value, remove ->
             run {
-                val result = app.runtime.hubRequest("agentConfig/editField", params().put("pointer", pointer).put("kind", kind).put("value", value).put("remove", remove))
+                val result = app.hostOps.agentConfigRequest("editField", params().put("pointer", pointer).put("kind", kind).put("value", value).put("remove", remove))
                 draft = result.optString("content"); fields = result.arr("fields").objects(); fieldEditor = null
             }
         }

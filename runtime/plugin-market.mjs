@@ -5,12 +5,19 @@ import {
 } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import {MANIFEST_FILENAME, negotiateCapabilities, validatePluginManifest} from "./plugin-kernel.mjs";
+import {writeJsonAtomicFsync} from "./fs-atomic.mjs";
+import {MANIFEST_FILENAME, negotiateCapabilities, validatePluginManifest} from "./plugin-validator.mjs";
 
 const MAX_BYTES = 7 * 1024 * 1024;
 const MAX_CATALOGS = 12;
 const MAX_PACKAGES = 128;
+const MAX_REVOKED = 64;
 const FORMAT = "purrcat-market-v1";
+const FORMAT_V2 = "purrcat-market-v2";
+const CATALOG_V2_KEYS = new Set([
+  "format", "id", "name", "sequence", "packages", "signature",
+  "expiresAt", "revoked", "nextPublicKey",
+]);
 const ID = /^[a-z0-9][a-z0-9._-]{1,63}$/;
 const HASH = /^[0-9a-f]{64}$/;
 const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -189,9 +196,76 @@ export function signPluginBundle(key, raw) {
   return parse(signed(key, "plugin", bundle));
 }
 
-export function signPluginCatalog(key, {id, name, sequence, packages}) {
-  const catalog = signed(key, "catalog", {format: FORMAT, id, name, sequence, packages});
-  readCatalog(catalog, "");
+function parseNextPublicKey(encoded) {
+  check(typeof encoded === "string" && encoded.length === 60, "轮换公钥格式无效");
+  let key;
+  try {
+    key = createPublicKey({key: Buffer.from(encoded, "base64"), format: "der", type: "spki"});
+  } catch {
+    throw new Error("轮换公钥无效");
+  }
+  check(
+    key.asymmetricKeyType === "ed25519" &&
+      key.export({type: "spki", format: "der"}).toString("base64") === encoded,
+    "轮换公钥必须为 Ed25519 SPKI",
+  );
+  return {publicKey: encoded, fingerprint: publisherFingerprint(key)};
+}
+
+function parseExpiresAt(raw) {
+  if (raw === undefined || raw === null || raw === "") return 0;
+  let ms = NaN;
+  if (typeof raw === "number") ms = raw;
+  else if (typeof raw === "string" && raw.length <= 64) ms = Date.parse(raw);
+  check(Number.isFinite(ms) && ms > 0, "目录过期时间格式无效");
+  return ms;
+}
+
+function parseRevokedList(raw) {
+  if (raw === undefined || raw === null) return [];
+  check(Array.isArray(raw) && raw.length <= MAX_REVOKED, "撤回清单必须为最多 64 项数组");
+  return raw.map(entry => {
+    check(object(entry), "撤回项必须为对象");
+    const id = checkId(entry.id);
+    const version = entry.version !== undefined && entry.version !== "" ? (semver(entry.version), entry.version) : "";
+    const reason = typeof entry.reason === "string" ? entry.reason.trim().slice(0, 200) : "";
+    const revokedAt = typeof entry.revokedAt === "string" ? entry.revokedAt.trim().slice(0, 64) : "";
+    return {id, version, reason, revokedAt};
+  });
+}
+
+function findRevocation(revoked, id, version = "") {
+  if (!Array.isArray(revoked) || !revoked.length) return null;
+  return revoked.find(entry => entry.id === id && (!entry.version || (version && entry.version === version))) || null;
+}
+
+export function signPluginCatalog(key, {id, name, sequence, packages, format, expiresAt, revoked, nextPublicKey}) {
+  const useV2 = format === FORMAT_V2 || expiresAt !== undefined ||
+    (Array.isArray(revoked) && revoked.length > 0) || nextPublicKey !== undefined;
+  const payload = {format: useV2 ? FORMAT_V2 : FORMAT, id, name, sequence, packages};
+  if (useV2) {
+    if (expiresAt !== undefined && expiresAt !== null && expiresAt !== "") {
+      parseExpiresAt(expiresAt);
+      payload.expiresAt = typeof expiresAt === "number" ? new Date(expiresAt).toISOString() : expiresAt;
+    }
+    if (Array.isArray(revoked) && revoked.length > 0) {
+      payload.revoked = parseRevokedList(revoked).map(item => ({
+        id: item.id,
+        ...(item.version ? {version: item.version} : {}),
+        ...(item.reason ? {reason: item.reason} : {}),
+        ...(item.revokedAt ? {revokedAt: item.revokedAt} : {}),
+      }));
+    }
+    if (nextPublicKey !== undefined && nextPublicKey !== null && nextPublicKey !== "") {
+      const encoded = typeof nextPublicKey === "string"
+        ? nextPublicKey
+        : createPublicKey(nextPublicKey).export({type: "spki", format: "der"}).toString("base64");
+      parseNextPublicKey(encoded);
+      payload.nextPublicKey = encoded;
+    }
+  }
+  const catalog = signed(key, "catalog", payload);
+  readCatalog(catalog, "", {allowExpired: true});
   return catalog;
 }
 
@@ -202,15 +276,34 @@ function sourceURL(value) {
   return url.href;
 }
 
-function readCatalog(raw, url) {
+function readCatalog(raw, url, {allowExpired = false} = {}) {
   const input = parse(raw);
   const catalog = input.payload ?? input;
   check(object(catalog), "目录格式错误");
   const single = Object.hasOwn(catalog, "manifest");
+  let expiresAtMs = 0;
+  let revoked = [];
+  let nextFingerprint = "";
   if (!single) {
-    check(catalog.format === FORMAT && Array.isArray(catalog.packages) && catalog.packages.length > 0 &&
-      catalog.packages.length <= MAX_PACKAGES && Object.keys(catalog).length === 6, "签名目录格式错误");
+    const isV1 = catalog.format === FORMAT;
+    const isV2 = catalog.format === FORMAT_V2;
+    check(
+      (isV1 || isV2) && Array.isArray(catalog.packages) && catalog.packages.length > 0 &&
+        catalog.packages.length <= MAX_PACKAGES &&
+        (isV1 ? Object.keys(catalog).length === 6 : Object.keys(catalog).every(k => CATALOG_V2_KEYS.has(k))),
+      "签名目录格式错误",
+    );
     check(Number.isSafeInteger(catalog.sequence) && catalog.sequence >= 1, "目录序号必须为正整数");
+    if (isV2) {
+      expiresAtMs = parseExpiresAt(catalog.expiresAt);
+      if (expiresAtMs && !allowExpired && Date.now() > expiresAtMs) {
+        throw new Error("签名目录已过期，请刷新或联系发布者");
+      }
+      revoked = parseRevokedList(catalog.revoked);
+      if (catalog.nextPublicKey !== undefined) {
+        nextFingerprint = parseNextPublicKey(catalog.nextPublicKey).fingerprint;
+      }
+    }
   }
   const fingerprint = checkSignature(single ? "plugin" : "catalog", catalog);
   const {id, name} = single ? catalog.manifest : catalog;
@@ -229,8 +322,15 @@ function readCatalog(raw, url) {
   }
   for (const versions of groups.values()) versions.sort((a, b) => compareVersions(b.manifest.version, a.manifest.version));
   const sourceFingerprint = digest({id, fingerprint, url});
-  const info = {id, name, url, fingerprint, sourceFingerprint, sequence: single ? 0 : catalog.sequence, count: groups.size};
-  return {info, catalog, groups, releases, hash: digest(catalog)};
+  const expired = Boolean(expiresAtMs && Date.now() > expiresAtMs);
+  const info = {
+    id, name, url, fingerprint, sourceFingerprint,
+    sequence: single ? 0 : catalog.sequence, count: groups.size,
+    ...(expiresAtMs ? {expiresAt: new Date(expiresAtMs).toISOString(), expired} : {}),
+    ...(revoked.length ? {revokedCount: revoked.length} : {}),
+    ...(nextFingerprint ? {nextFingerprint} : {}),
+  };
+  return {info, catalog, groups, releases, revoked, expiresAtMs, expired, hash: digest(catalog)};
 }
 
 export function inspectPluginCatalog(catalog, url = "") {
@@ -265,16 +365,7 @@ async function getCatalog({url, catalog}) {
   return readCatalog(address ? await download(address) : catalog, address);
 }
 
-async function atomicJson(file, value) {
-  await fs.mkdir(path.dirname(file), {recursive: true, mode: 0o700});
-  const tmp = file + "." + randomUUID() + ".tmp";
-  try {
-    await fs.writeFile(tmp, JSON.stringify(value), {mode: 0o600, flag: "wx"});
-    await fs.rename(tmp, file);
-  } finally {
-    await fs.rm(tmp, {force: true});
-  }
-}
+const atomicJson = (file, value) => writeJsonAtomicFsync(file, value, 0o600, {compact: true, dirMode: 0o700});
 
 function selectSource(state, id) {
   checkId(id);
@@ -284,8 +375,19 @@ function selectSource(state, id) {
 }
 
 function matchSource(current, next) {
-  check(current.sourceFingerprint === next.sourceFingerprint && current.fingerprint === next.fingerprint &&
-    current.id === next.id && current.url === next.url, "来源地址或公钥已变更，请重新核对指纹");
+  const exact = current.sourceFingerprint === next.sourceFingerprint &&
+    current.fingerprint === next.fingerprint &&
+    current.id === next.id &&
+    current.url === next.url;
+  if (exact) return {rolledOver: false};
+  const rollover = Boolean(
+    current.nextFingerprint &&
+    next.fingerprint === current.nextFingerprint &&
+    current.id === next.id &&
+    current.url === next.url,
+  );
+  check(rollover, "来源地址或公钥已变更，请重新核对指纹");
+  return {rolledOver: true};
 }
 
 function remember(state, record) {
@@ -327,6 +429,14 @@ function autoBlock(snapshot, current, receipt, source, next, local, deps) {
     if (canonical(local.manifest[field] ?? []) !== canonical(next.bundle.manifest[field] ?? [])) {
       return "跨插件调用或流程已变化，请手动确认";
     }
+  }
+  for (const field of ["allowedDomains", "workspaceScopes"]) {
+    if (canonical(local.manifest[field] ?? []) !== canonical(next.bundle.manifest[field] ?? [])) {
+      return "插件权限边界或域名白名单已变化，请手动确认";
+    }
+  }
+  if (Object.keys(next.bundle.manifest.dependencies || {}).some(k => !Object.hasOwn(local.manifest.dependencies || {}, k))) {
+    return "新增外部插件依赖，请手动确认";
   }
   const existing = new Set([...current.capabilities.required, ...current.capabilities.optional]);
   const {required, optional} = next.manifest.capabilities;
@@ -417,22 +527,56 @@ export function createPluginMarket({home, kernel, canAutoUpdate = () => true}) {
     };
   }
 
-  async function cached(source) {
+  async function cached(source, {allowExpired = true} = {}) {
     const file = cacheFile(source.hash);
     check((await fs.stat(file)).size <= MAX_BYTES, "缓存目录过大");
-    const record = readCatalog(await fs.readFile(file, "utf8"), source.url);
+    const record = readCatalog(await fs.readFile(file, "utf8"), source.url, {allowExpired});
     matchSource(source, record.info);
     check(record.hash === source.hash && source.sequence === record.info.sequence, "目录缓存校验失败");
     return record;
   }
 
+  async function enforceRevocations(state, source, record) {
+    if (!Array.isArray(record.revoked) || !record.revoked.length) return;
+    const installed = installedMap(kernel.snapshot());
+    let dirty = false;
+    for (const rec of state.receipts) {
+      if (rec.sourceFingerprint !== source.sourceFingerprint) continue;
+      const cur = installed.get(rec.id);
+      const hit = findRevocation(record.revoked, rec.id, cur?.version || rec.version);
+      if (!hit) continue;
+      if (rec.autoUpdate) {
+        rec.autoUpdate = false;
+        dirty = true;
+      }
+      if (cur?.enabled && typeof kernel.togglePlugin === "function") {
+        await kernel.togglePlugin(rec.id, false).catch(() => {});
+      }
+    }
+    if (dirty) await save(state);
+  }
+
   async function store(state, record, current) {
     const {info, catalog, hash} = record;
-    if (current) matchSource(current, info);
+    let rolledOver = false;
+    if (current) ({rolledOver} = matchSource(current, info));
     else check(state.sources.length < MAX_CATALOGS, "订阅来源已达上限");
     const oldHash = current?.hash;
+    const oldSourceFingerprint = current?.sourceFingerprint || "";
     // Keep the old index and high-water marks intact if either cache or index persistence fails.
-    const draft = {...state, history: state.history.map(item => ({...item}))};
+    const draft = {
+      ...state,
+      history: state.history.map(item => (
+        rolledOver && item.sourceFingerprint === oldSourceFingerprint
+          ? {...item, sourceFingerprint: info.sourceFingerprint}
+          : {...item}
+      )),
+      receipts: state.receipts.map(item => (
+        rolledOver && item.sourceFingerprint === oldSourceFingerprint
+          ? {...item, fingerprint: info.fingerprint, sourceFingerprint: info.sourceFingerprint}
+          : {...item}
+      )),
+    };
     remember(draft, record);
     const source = {...info, hash, updatedAt: Date.now(), error: ""};
     draft.sources = current ? state.sources.map(s => s === current ? source : s) : [...state.sources, source];
@@ -440,9 +584,15 @@ export function createPluginMarket({home, kernel, canAutoUpdate = () => true}) {
     await atomicJson(cacheFile(hash), catalog);
     await save(draft);
     state.history = draft.history;
-    if (current) Object.assign(current, source);
-    else state.sources.push(source);
+    state.receipts = draft.receipts;
+    if (current) {
+      for (const k of Object.keys(current)) {
+        if (!Object.hasOwn(source, k)) delete current[k];
+      }
+      Object.assign(current, source);
+    } else state.sources.push(source);
     if (oldHash && !state.sources.some(s => s.hash === oldHash)) await fs.rm(cacheFile(oldHash), {force: true}).catch(() => {});
+    await enforceRevocations(state, current || source, record);
   }
 
   async function refreshSources(state, sources, {catalog, strict = false} = {}) {
@@ -483,7 +633,10 @@ export function createPluginMarket({home, kernel, canAutoUpdate = () => true}) {
         const rec = receiptFor(state, id);
         const owns = current && rec?.sourceFingerprint === source.sourceFingerprint;
         const local = owns ? await disk(id).catch(() => null) : null;
-        let blockedReason = autoBlock(snapshot, current, rec, source, next, local, deps) ||
+        const revoked = findRevocation(record.revoked, id, version);
+        let blockedReason = (revoked ? ("此版本已被发布者撤回" + (revoked.reason ? "：" + revoked.reason : "")) : "") ||
+          (record.expired ? "签名目录已过期，请刷新来源" : "") ||
+          autoBlock(snapshot, current, rec, source, next, local, deps) ||
           dependencyProblem(id, version, deps, state, installed);
         let updateAvailable = false;
         if (current) {
@@ -572,10 +725,12 @@ export function createPluginMarket({home, kernel, canAutoUpdate = () => true}) {
   async function resolveBundle(state, params) {
     if (params.sourceId && !params.manifest && !params.payload) {
       const source = selectSource(state, params.sourceId);
-      const record = await cached(source);
+      const record = await cached(source, {allowExpired: false});
       const choices = record.groups.get(checkId(params.pluginId));
       const chosen = params.version ? choices?.find(v => v.manifest.version === params.version) : choices?.[0];
       check(chosen, "来源未提供此插件版本");
+      const revoked = findRevocation(record.revoked, chosen.manifest.id, chosen.manifest.version);
+      check(!revoked, "此版本已被发布者撤回" + (revoked?.reason ? "：" + revoked.reason : ""));
       return {bundle: chosen.bundle, source, fingerprint: source.fingerprint};
     }
     check(!Object.hasOwn(params, "payload") || !Object.hasOwn(params, "signature"), "签名必须放在插件包内");
@@ -716,14 +871,17 @@ export function createPluginMarket({home, kernel, canAutoUpdate = () => true}) {
       let catalog;
       try {
         check(!source.error, source.error);
-        catalog = await cached(source);
+        catalog = await cached(source, {allowExpired: false});
       } catch (error) {
         for (const {id} of receipts) results.push({id, status: "failed", error: problem(error)});
         continue;
       }
+      await enforceRevocations(state, source, catalog);
       for (const rec of receipts) {
         const next = catalog.groups.get(rec.id)?.[0];
-        if (next) targets.set(rec.id, {rec, source, next});
+        const revoked = next ? findRevocation(catalog.revoked, rec.id, next.manifest.version) : null;
+        if (revoked) results.push({id: rec.id, status: "revoked", error: "此版本已被发布者撤回" + (revoked.reason ? "：" + revoked.reason : "")});
+        else if (next) targets.set(rec.id, {rec, source, next});
         else results.push({id: rec.id, status: "failed", error: "来源已下架此插件"});
       }
     }
@@ -767,11 +925,27 @@ export function createPluginMarket({home, kernel, canAutoUpdate = () => true}) {
     return {...await list(state), results};
   }
 
+  async function syncAfterRollback(state, params) {
+    const id = typeof params === "string" ? params : params?.pluginId;
+    if (!id || !ID.test(id)) return {ok: false};
+    const rec = receiptFor(state, id);
+    if (!rec) return {ok: true, changed: false};
+    const local = await disk(id).catch(() => null);
+    const localHash = local ? digest(local) : "";
+    if (!local || localHash !== rec.hash) {
+      rec.autoUpdate = false;
+      await save(state);
+      return {ok: true, changed: true, autoUpdateDisabled: true};
+    }
+    return {ok: true, changed: false};
+  }
+
   return {
     inspect: async params => (await getCatalog(params)).info,
     list: serialized(list), subscribe: serialized(subscribe), refresh: serialized(refresh),
     remove: serialized(remove), removeInstalled: serialized(removeInstalled), updatePolicy: serialized(updatePolicy),
     preview: serialized(async (state, params) => (await prepare(state, params)).review),
     install: serialized(install), autoUpdate: serialized(autoUpdate), exportBundle: serialized(exportBundle),
+    syncAfterRollback: serialized(syncAfterRollback),
   };
 }

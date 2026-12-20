@@ -13,11 +13,13 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -260,11 +262,13 @@ fun GaliaisApp(app: GaliaisApplication) {
         app.selectDirectoryAsProject(cwd)
         tab = 0
     }
+    val chatBrowserBridge = remember { ChatBrowserBridge() }
     CompositionLocalProvider(
         LocalExternalTrees provides externalTrees,
         LocalRenderPrefs provides settings,
         LocalPluginNavigator provides openPluginFullPage,
         LocalBottomChromeInset provides bottomChromeInset,
+        LocalChatBrowserBridge provides chatBrowserBridge,
     ) {
     InWindowPopoverHost(Modifier.fillMaxSize().background(G.canvas)) {
         SolNavHost(
@@ -273,146 +277,20 @@ fun GaliaisApp(app: GaliaisApplication) {
             modifier = Modifier.fillMaxSize().background(G.canvas),
         ) {
             composable("home") {
-                // 主标签共用整屏背景。状态栏和底栏的留白只作用于标签内容。
+                // 主标签共用整屏背景与单一 KeepAliveTabHost，切换底栏风格不重建任何标签状态。
                 val tabCanvas = Modifier.fillMaxSize().galiaisCanvasBackground()
                 val isFloatingNav = D.navBarStyle !in setOf("tonal_bar", "editorial_bar")
                 val density = LocalDensity.current
-                var floatingBarHeightDp by remember { mutableStateOf(82.dp) }
-                if (isFloatingNav) {
-                    // 悬浮式底栏：去除外围不透明裁切，让主内容区铺满整屏并穿透滚动至半透明悬浮底栏下方
-                    Box(modifier = tabCanvas) {
-                        CompositionLocalProvider(LocalFloatingNavBottomInset provides floatingBarHeightDp) {
-                            val modifier = Modifier.fillMaxSize().statusBarsPadding()
-                            KeepAliveTabHost(
-                                activeTab = tab,
-                                tabCount = 4 + navTabSlots.size,
-                                onBackToHome = { tab = 0 },
-                                modifier = Modifier.fillMaxSize(),
-                            ) { currentTab ->
-                                tabStateHolder.SaveableStateProvider(currentTab) {
-                                    when (currentTab) {
-                                        0 -> PluginPageTakeoverHost(app = app, replaceSlotName = "home.replace", cwd = settings.defaultCwd, modifier = modifier) {
-                                            ConversationListScreen(
-                                                app = app,
-                                                modifier = modifier,
-                                                open = openConversation,
-                                                onOpenBots = { safeNavigate("settings/bots") },
-                                                pendingCreate = pendingCreate,
-                                                onConsumePendingCreate = { pendingCreate = null },
-                                                pendingAddProject = pendingAddProject,
-                                                onConsumePendingAddProject = { pendingAddProject = false },
-                                                onOpenDesktops = { safeNavigate("settings/remote") },
-                                                onOpenAgents = { safeNavigate("settings/agents") },
-                                                onOpenDirectory = { dir -> pendingBrowseDir = dir; tab = 2 },
-                                                onOpenSuperAgentSettings = { safeNavigate("settings/superagent") },
-                                            )
-                                        }
-                                        1 -> PluginPageTakeoverHost(app = app, replaceSlotName = "ssh.replace", cwd = settings.defaultCwd, modifier = modifier) {
-                                            SshScreen(
-                                                app = app,
-                                                modifier = modifier,
-                                                onOpenEnvironmentHub = { safeNavigate("settings/env") },
-                                                onOpenTerminal = { dir, host -> openTerminal(dir, host, null, null) },
-                                                onOpenTerminalSession = { sid -> openTerminal(settings.defaultCwd, null, sid, null) },
-                                                onNavigateAgent = { id -> safeNavigate("agent/${java.net.URLEncoder.encode(id, "UTF-8").replace("+", "%20")}") },
-                                                onOpenConversation = openConversation,
-                                                onOpenComputerUse = { safeNavigate("settings/computeruse") },
-                                            )
-                                        }
-                                        2 -> PluginPageTakeoverHost(app = app, replaceSlotName = "files.replace", cwd = settings.defaultCwd, modifier = modifier) {
-                                            FilesScreen(
-                                                app = app,
-                                                modifier = modifier,
-                                                requestedPath = pendingBrowseDir,
-                                                requestedFile = pendingFileReveal,
-                                                onConsumeRequestedFile = { pendingFileReveal = null },
-                                                onConsumeRequestedPath = { pendingBrowseDir = null },
-                                                onOpenSsh = { tab = 1 },
-                                                onOpenTerminal = { dir, onClosed -> openTerminal(dir, null, null, onClosed) },
-                                                onUseDirectory = useDirectory,
-                                                onReferenceFile = { cwd, file ->
-                                                    app.settings.addProject(cwd)
-                                                    app.settings.setDefaultCwd(cwd)
-                                                    pendingCreate = PendingCreate(cwd, file)
-                                                    tab = 0
-                                                },
-                                            )
-                                        }
-                                        3 -> PluginPageTakeoverHost(app = app, replaceSlotName = "settings.replace", cwd = settings.defaultCwd, modifier = modifier) {
-                                            SettingsScreen(
-                                                app = app,
-                                                modifier = modifier,
-                                                onNavigate = ::safeNavigate,
-                                                onOpenSsh = { tab = 1 },
-                                            )
-                                        }
-                                        else -> {
-                                            val dynSlot = navTabSlots.getOrNull(currentTab - 4)
-                                            if (dynSlot != null) {
-                                                PluginFullTabScreen(
-                                                    app = app,
-                                                    slot = dynSlot,
-                                                    cwd = settings.defaultCwd,
-                                                    modifier = modifier,
-                                                )
-                                            } else {
-                                                SettingsScreen(
-                                                    app = app,
-                                                    modifier = modifier,
-                                                    onNavigate = ::safeNavigate,
-                                                    onOpenSsh = { tab = 1 },
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                var bottomBarHeightDp by remember { mutableStateOf(82.dp) }
+                Box(modifier = tabCanvas) {
+                    CompositionLocalProvider(
+                        LocalFloatingNavBottomInset provides if (isFloatingNav) bottomBarHeightDp else 0.dp,
+                    ) {
+                        val modifier = if (isFloatingNav) {
+                            Modifier.fillMaxSize().statusBarsPadding()
+                        } else {
+                            Modifier.fillMaxSize().statusBarsPadding().padding(bottom = bottomBarHeightDp)
                         }
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .padding(bottom = floatingBarHeightDp + 6.dp),
-                        ) {
-                            GaliaisSnackbarHost(snackbar)
-                        }
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .fillMaxWidth()
-                                .onSizeChanged { size ->
-                                    val measured = with(density) { size.height.toDp() }
-                                    if (measured > 0.dp && measured != floatingBarHeightDp) floatingBarHeightDp = measured
-                                },
-                        ) {
-                            GaliaisBottomBar(
-                                selectedIndex = tab,
-                                onSelect = { tab = it },
-                                onQuickCreate = {
-                                    pendingAddProject = true
-                                    tab = 0
-                                },
-                                extraTabLabels = extraNavLabels,
-                            )
-                        }
-                    }
-                } else {
-                    Scaffold(
-                        containerColor = Color.Transparent,
-                        modifier = tabCanvas,
-                        snackbarHost = { GaliaisSnackbarHost(snackbar) },
-                        bottomBar = {
-                            GaliaisBottomBar(
-                                selectedIndex = tab,
-                                onSelect = { tab = it },
-                                onQuickCreate = {
-                                    pendingAddProject = true
-                                    tab = 0
-                                },
-                                extraTabLabels = extraNavLabels,
-                            )
-                        },
-                    ) { padding ->
-                        val modifier = Modifier.padding(padding)
                         KeepAliveTabHost(
                             activeTab = tab,
                             tabCount = 4 + navTabSlots.size,
@@ -497,6 +375,32 @@ fun GaliaisApp(app: GaliaisApplication) {
                                 }
                             }
                         }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = bottomBarHeightDp + 6.dp),
+                    ) {
+                        GaliaisSnackbarHost(snackbar)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .onSizeChanged { size ->
+                                val measured = with(density) { size.height.toDp() }
+                                if (measured > 0.dp && measured != bottomBarHeightDp) bottomBarHeightDp = measured
+                            },
+                    ) {
+                        GaliaisBottomBar(
+                            selectedIndex = tab,
+                            onSelect = { tab = it },
+                            onQuickCreate = {
+                                pendingAddProject = true
+                                tab = 0
+                            },
+                            extraTabLabels = extraNavLabels,
+                        )
                     }
                 }
             }
@@ -613,6 +517,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                     onBack = ::safePopBack,
                     onOpenProviders = { safeNavigate("settings/providers") },
                     onOpenExtensions = { openRelated("settings/extensions") },
+                    onOpenComputerUse = { openRelated("settings/computeruse") },
                 )
             }
             composable("settings/claude") {
@@ -711,7 +616,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                     app = app,
                     replaceSlotName = "chat.replace",
                     cwd = app.conversations.state(key)?.summary?.cwd ?: settings.defaultCwd,
-                    modifier = Modifier.fillMaxSize().galiaisCanvasBackground(),
+                    modifier = Modifier.fillMaxSize(),
                     onBack = ::safePopBack,
                 ) {
                     ChatScreen(
@@ -760,6 +665,16 @@ fun GaliaisApp(app: GaliaisApplication) {
             currentRoute = currentLogicalRoute,
             cwd = settings.defaultCwd,
         )
+        val globalBrowserVisible by app.inAppBrowserVisible.collectAsState()
+        if (globalBrowserVisible) {
+            val chatCallbacks = if (currentLogicalRoute == "chat") chatBrowserBridge.active else null
+            LivePreviewSheet(
+                app = app,
+                onInsertToComposer = chatCallbacks?.onInsertToComposer,
+                onSendToChat = chatCallbacks?.onSendToChat,
+                onDismiss = { app.inAppBrowserIfInitialized()?.setVisible(false) },
+            )
+        }
         val pendingSelfBuild by app.mobileUse.pendingSelfBuildInstall.collectAsState()
         pendingSelfBuild?.takeIf {
             it.phase == com.galiais.agent.engine.mobile.DeferredInstallPhase.WAITING_FOR_IDLE ||
@@ -1025,7 +940,7 @@ fun GaliaisBottomBar(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(52.dp)
+                            .height(IntrinsicSize.Min)
                             .drawBehind {
                                 val divW = 1.dp.toPx()
                                 val (start, slotW) = computeSlidingIndicatorBoundsPx(size.width, allTabs.size, divW, animatedIndexState.value)
@@ -1055,7 +970,7 @@ fun GaliaisBottomBar(
                             Column(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .fillMaxHeight()
+                                    .heightIn(min = 52.dp)
                                     .semantics { selected = active }
                                     .clickable(interactionSource = interaction, indication = null, role = Role.Tab) {
                                         if (!active) haptics.segmentTick()
@@ -1127,7 +1042,8 @@ fun GaliaisBottomBar(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(if (allTabs.size >= 5) 56.dp else 52.dp)
+                            .height(IntrinsicSize.Min)
+                            .heightIn(min = if (allTabs.size >= 5) 56.dp else 52.dp)
                             .padding(horizontal = 10.dp, vertical = 6.dp)
                             .drawBehind {
                                 val (start, slotW) = computeSlidingIndicatorBoundsPx(size.width, allTabs.size, 0f, animatedIndexState.value)
@@ -1248,7 +1164,6 @@ private fun FloatingDockTrack(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(4.dp)
-                .height(48.dp)
                 .drawBehind {
                     val (start, slotW) = computeSlidingIndicatorBoundsPx(size.width, tabItems.size, 0f, animatedIndexState.value)
                     val slotX = tabSlotLeft(start, slotW, size.width, layoutDirection)
@@ -1270,14 +1185,14 @@ private fun FloatingDockTrack(
                 Column(
                     modifier = Modifier
                         .weight(1f)
-                        .fillMaxHeight()
+                        .heightIn(min = 48.dp)
                         .clip(innerShape)
                         .semantics { selected = active }
                         .clickable(interactionSource = interaction, indication = null, role = Role.Tab) {
                             if (!active) haptics.segmentTick()
                             onSelect(index)
                         }
-                        .padding(horizontal = 3.dp),
+                        .padding(horizontal = 3.dp, vertical = 4.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
                 ) {

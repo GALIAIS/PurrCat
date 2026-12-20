@@ -6,8 +6,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -84,6 +87,40 @@ class ExtensionRepository(
 
     val hostPlugins: StateFlow<HostPluginSnapshot> = pluginSession.state
     internal fun disconnectHostPlugins() = pluginSession.disconnected()
+
+    private val surfaceInvalidationsFlow = MutableSharedFlow<PluginSurfaceInvalidation>(extraBufferCapacity = 32)
+    val surfaceInvalidations: SharedFlow<PluginSurfaceInvalidation> = surfaceInvalidationsFlow.asSharedFlow()
+
+    internal val pluginTurnInterceptor = PluginTurnInterceptor(
+        runtime = runtime,
+        snapshotProvider = { hostPlugins.value },
+        scope = scope,
+        onNotify = onNotify,
+    )
+
+    init {
+        scope.launch {
+            runtime.hubEvents.collect { packet ->
+                if (packet.optString("method") == "plugins/surfaceInvalidated") {
+                    val p = packet.optJSONObject("params") ?: return@collect
+                    surfaceInvalidationsFlow.tryEmit(
+                        PluginSurfaceInvalidation(
+                            pluginId = p.optString("pluginId"),
+                            surfaceId = p.optString("surfaceId"),
+                            generationId = p.optString("generationId"),
+                            timestampMs = p.optLong("ts", System.currentTimeMillis()),
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    suspend fun interceptBeforePrompt(key: ConversationKey, text: String, cwd: String): String =
+        pluginTurnInterceptor.interceptBeforePrompt(key, text, cwd)
+
+    fun observeTurnTransition(key: ConversationKey, before: ConversationState, after: ConversationState) =
+        pluginTurnInterceptor.observeTurnTransition(key, before, after)
 
     private val hookTestsFlow = MutableStateFlow<Map<String, HookTestResult>>(emptyMap())
     val hookTests: StateFlow<Map<String, HookTestResult>> = hookTestsFlow.asStateFlow()
@@ -527,7 +564,7 @@ class ExtensionRepository(
             .distinctBy { "${it.pluginId}:${it.id}" }
     }
 
-    /** 按原生槽位名过滤已激活插件的 UI 挂载项（安全模式下隐藏）。 */
+    /** 按原生槽位名过滤已激活插件的 UI 挂载项（确定性优先级排序，安全模式下隐藏）。 */
     fun activePluginUiSlots(slotName: String): List<HostPluginUiSlot> {
         val snap = hostPlugins.value
         if (snap.safeMode) return emptyList()
@@ -536,6 +573,7 @@ class ExtensionRepository(
             .flatMap { it.uiSlots }
             .filter { it.slot == slotName }
             .distinctBy { "${it.pluginId}:${it.id}" }
+            .sortedWith(compareByDescending<HostPluginUiSlot> { it.priority }.thenBy { it.pluginId }.thenBy { it.id })
     }
 
     // ── Galiais Host 插件微内核管理（Generation / 安全模式 / Schema 设置 / WebView 面板） ──
@@ -698,12 +736,35 @@ class ExtensionRepository(
         id: String,
         name: String,
         description: String,
-        executionTier: String = "worker-isolated",
+        executionTier: String = "process-isolated",
         template: String = "basic",
     ): HostPluginSnapshot = hostPluginRequest("createLocal", jsonOf(
         "id" to id.trim(), "name" to name.trim(), "description" to description.trim(),
         "executionTier" to executionTier, "template" to template,
     )).also { onNotify(it.pluginOutcome(id.trim(), "已创建")) }
+
+    suspend fun patchHostPluginFile(
+        pluginId: String,
+        filePath: String,
+        content: String,
+        generation: String = hostPlugins.value.generationId,
+        note: String = "工作台单文件补丁",
+    ): JSONObject {
+        check(runtime.hubAvailable) { "运行环境未就绪" }
+        val res = runtime.hubRequest(
+            "plugins/patchFile",
+            jsonOf(
+                "pluginId" to pluginId,
+                "filePath" to filePath,
+                "content" to content,
+                "expectedGenerationId" to generation,
+                "note" to note,
+            ),
+            timeoutMs = 30_000,
+        )
+        refreshHostPlugins()
+        return res
+    }
 
     suspend fun removeLocalHostPlugin(pluginId: String): HostPluginSnapshot =
         hostPluginRequest("removeLocal", jsonOf("pluginId" to pluginId)).also { onNotify("已卸载本地插件") }
@@ -984,50 +1045,22 @@ class ExtensionRepository(
         }
     }
 
-    // ── 待审技能结晶 / 长期经验 / 离线 Dreaming RPC ──────────────────────────
+    // ── 待审技能结晶 / 长期经验 / 离线 Dreaming（委派至独立 MemoryRepository） ──
 
-    suspend fun listPendingSkills(): List<PendingSkillCandidate> {
-        if (!runtime.hubAvailable) return emptyList()
-        val raw = runtime.hubRequest("skills/pendingList", JSONObject(), timeoutMs = 10_000)
-        return PendingSkillCandidate.fromJsonList(raw.optJSONArray("candidates"))
-    }
+    val memory: MemoryRepository = MemoryRepository(runtime)
 
-    suspend fun approvePendingSkill(slug: String, expectedSha256: String? = null): Boolean {
-        check(runtime.hubAvailable) { "请先启动本地运行环境" }
-        val payload = jsonOf("slug" to slug.trim())
-        if (!expectedSha256.isNullOrBlank()) payload.put("expectedSha256", expectedSha256)
-        val raw = runtime.hubRequest("skills/pendingApprove", payload, timeoutMs = 15_000)
-        requireRpcOk(raw, "批准技能失败")
-        return true
-    }
+    suspend fun listPendingSkills(): List<PendingSkillCandidate> = memory.listPendingSkills()
 
-    suspend fun dismissPendingSkill(slug: String): Boolean {
-        check(runtime.hubAvailable) { "请先启动本地运行环境" }
-        val raw = runtime.hubRequest("skills/pendingDismiss", jsonOf("slug" to slug.trim()), timeoutMs = 10_000)
-        requireRpcOk(raw, "忽略待审技能失败", allowNestedOkObject = true)
-        return true
-    }
+    suspend fun approvePendingSkill(slug: String, expectedSha256: String? = null): Boolean =
+        memory.approvePendingSkill(slug, expectedSha256)
 
-    suspend fun listSkillVersions(slug: String): List<SkillVersionSnapshot> {
-        if (!runtime.hubAvailable) return emptyList()
-        val raw = runtime.hubRequest("skills/versions", jsonOf("slug" to slug.trim()), timeoutMs = 10_000)
-        return SkillVersionSnapshot.fromRpcResponse(raw)
-    }
+    suspend fun dismissPendingSkill(slug: String): Boolean = memory.dismissPendingSkill(slug)
 
-    suspend fun rollbackSkillVersion(slug: String, version: Int): Boolean {
-        check(runtime.hubAvailable) { "请先启动本地运行环境" }
-        val raw = runtime.hubRequest("skills/rollback", jsonOf("slug" to slug.trim(), "version" to version), timeoutMs = 15_000)
-        requireRpcOk(raw, "回滚技能版本失败")
-        return true
-    }
+    suspend fun listSkillVersions(slug: String): List<SkillVersionSnapshot> = memory.listSkillVersions(slug)
 
-    suspend fun listLessons(projectDir: String? = null): List<LessonItem> {
-        if (!runtime.hubAvailable) return emptyList()
-        val payload = JSONObject()
-        if (!projectDir.isNullOrBlank()) payload.put("projectDir", projectDir)
-        val raw = runtime.hubRequest("lessons/list", payload, timeoutMs = 10_000)
-        return LessonItem.fromJsonList(raw.optJSONArray("lessons"))
-    }
+    suspend fun rollbackSkillVersion(slug: String, version: Int): Boolean = memory.rollbackSkillVersion(slug, version)
+
+    suspend fun listLessons(projectDir: String? = null): List<LessonItem> = memory.listLessons(projectDir)
 
     suspend fun addLesson(
         rule: String,
@@ -1035,46 +1068,15 @@ class ExtensionRepository(
         category: String = "knowledge",
         applies: String = "on_topic",
         repoScope: String? = null,
-    ): LessonItem {
-        check(runtime.hubAvailable) { "请先启动本地运行环境" }
-        val payload = jsonOf("rule" to rule, "category" to category, "applies" to applies, "source" to "user_explicit")
-        if (!negative.isNullOrBlank()) payload.put("negative", negative)
-        if (!repoScope.isNullOrBlank()) payload.put("repoScope", repoScope)
-        val raw = runtime.hubRequest("lessons/add", payload, timeoutMs = 10_000)
-        requireRpcOk(raw, "保存经验失败")
-        return LessonItem.fromJson(raw.optJSONObject("lesson") ?: raw)
-    }
+    ): LessonItem = memory.addLesson(rule, negative, category, applies, repoScope)
 
-    suspend fun removeLesson(id: String): Boolean {
-        check(runtime.hubAvailable) { "请先启动本地运行环境" }
-        val raw = runtime.hubRequest("lessons/remove", jsonOf("id" to id.trim()), timeoutMs = 10_000)
-        requireRpcOk(raw, "删除经验失败")
-        return true
-    }
+    suspend fun removeLesson(id: String): Boolean = memory.removeLesson(id)
 
-    suspend fun listDreamProposals(status: String = "pending"): List<MemoryDreamProposal> {
-        if (!runtime.hubAvailable) return emptyList()
-        val raw = runtime.hubRequest("memory/dreamList", jsonOf("status" to status), timeoutMs = 10_000)
-        return MemoryDreamProposal.fromJsonList(raw.optJSONArray("proposals"))
-    }
+    suspend fun listDreamProposals(status: String = "pending"): List<MemoryDreamProposal> = memory.listDreamProposals(status)
 
-    suspend fun runMemoryDream(force: Boolean = true): MemoryDreamRunResult {
-        check(runtime.hubAvailable) { "请先启动本地运行环境" }
-        val raw = runtime.hubRequest("memory/dreamRun", jsonOf("force" to force), timeoutMs = 30_000)
-        return MemoryDreamRunResult.fromJson(raw)
-    }
+    suspend fun runMemoryDream(force: Boolean = true): MemoryDreamRunResult = memory.runMemoryDream(force)
 
-    suspend fun approveDreamProposal(proposalId: String): Boolean {
-        check(runtime.hubAvailable) { "请先启动本地运行环境" }
-        val raw = runtime.hubRequest("memory/dreamApprove", jsonOf("id" to proposalId.trim()), timeoutMs = 15_000)
-        requireRpcOk(raw, "批准整理提案失败")
-        return true
-    }
+    suspend fun approveDreamProposal(proposalId: String): Boolean = memory.approveDreamProposal(proposalId)
 
-    suspend fun dismissDreamProposal(proposalId: String): Boolean {
-        check(runtime.hubAvailable) { "请先启动本地运行环境" }
-        val raw = runtime.hubRequest("memory/dreamDismiss", jsonOf("id" to proposalId.trim()), timeoutMs = 10_000)
-        requireRpcOk(raw, "忽略整理提案失败")
-        return true
-    }
+    suspend fun dismissDreamProposal(proposalId: String): Boolean = memory.dismissDreamProposal(proposalId)
 }

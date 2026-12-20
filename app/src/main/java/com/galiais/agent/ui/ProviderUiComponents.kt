@@ -74,6 +74,7 @@ internal fun ProviderBrandAvatar(
     val (accent, tint, glyph) = when {
         isRoutingGroup -> Triple(G.accent, G.accentContainer, GaliaisIcons.SwapHoriz)
         customProtocolId.startsWith("plugin:") -> Triple(G.artifact, G.artifactTint, GaliaisIcons.Plug)
+        customProtocolId.startsWith(com.galiais.agent.engine.CUSTOM_PROTOCOL_PREFIX) -> Triple(G.accent, G.accentContainer, GaliaisIcons.Plug)
         protocol == ProviderProtocol.ANTHROPIC_MESSAGES -> Triple(G.claude, G.claudeTint, GaliaisIcons.Sparkles)
         protocol == ProviderProtocol.GOOGLE_GEMINI -> Triple(G.accent, G.accentContainer, GaliaisIcons.Globe)
         protocol == ProviderProtocol.OPENAI_RESPONSES -> Triple(G.codex, G.codexTint, GaliaisIcons.Cpu)

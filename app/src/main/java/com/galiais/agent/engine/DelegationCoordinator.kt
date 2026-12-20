@@ -181,7 +181,7 @@ internal fun isParentInFullAccessMode(
 ): Boolean = parentState != null && when (AgentCatalog.baseEngineOf(from.id)) {
     "codex" -> (parentState.approvalPolicy ?: settings.approvalPolicy) == "never"
     "claude" -> parentState.permissionMode == "bypassPermissions"
-    "antigravity" -> parentState.permissionMode == "bypass"
+    "antigravity" -> parentState.permissionMode == "bypass" || parentState.bypassPermissions
     else -> parentState.bypassPermissions || parentState.permissionMode == "bypass"
 }
 
@@ -242,8 +242,8 @@ internal fun resolveDelegationProviderId(
 }
 
 internal fun CustomProvider.supportsDelegationAgent(agentId: String): Boolean = when (val base = AgentCatalog.baseEngineOf(agentId)) {
-    "codex" -> protocol in setOf(ProviderProtocol.OPENAI_RESPONSES, ProviderProtocol.OPENAI_CHAT)
-    "claude" -> protocol in setOf(ProviderProtocol.ANTHROPIC_MESSAGES, ProviderProtocol.OPENAI_CHAT, ProviderProtocol.OPENAI_RESPONSES)
+    "codex" -> protocol in setOf(ProviderProtocol.OPENAI_RESPONSES, ProviderProtocol.OPENAI_CHAT, ProviderProtocol.GOOGLE_GEMINI) || customProtocolId.trim().startsWith("plugin:") || customProtocolId.trim().startsWith(CUSTOM_PROTOCOL_PREFIX)
+    "claude" -> protocol in ProviderProtocol.entries || customProtocolId.trim().startsWith("plugin:") || customProtocolId.trim().startsWith(CUSTOM_PROTOCOL_PREFIX)
     else -> AgentCatalog.find(base)?.providerBridge != null
 }
 

@@ -191,7 +191,7 @@ class LanWebManagerServer(
     private val readOnlyState = MutableStateFlow(false)
     val readOnly = readOnlyState.asStateFlow()
     private var customPin: String? = null
-    @Volatile private var bindLanMode = true
+    @Volatile private var bindLanMode = false
     @Volatile private var address = "127.0.0.1"
 
     private fun currentHostAddress(): String {
@@ -199,7 +199,7 @@ class LanWebManagerServer(
         return runCatching { lanAddress() }.getOrNull()?.takeIf { it.isNotBlank() } ?: address
     }
 
-    @Synchronized fun start(port: Int = 18766, bindLan: Boolean = true): Int {
+    @Synchronized fun start(port: Int = 18766, bindLan: Boolean = false): Int {
         if (this.port != 0) return this.port
         bindLanMode = bindLan
         refreshPairingCode(customPin)
@@ -255,7 +255,31 @@ class LanWebManagerServer(
     @Synchronized fun clearDroppedItems() {
         dropped.value = emptyList()
     }
+    private fun validateSameOriginIfPresent(req: Request) {
+        if (req.method !in setOf("POST", "PUT", "DELETE", "PATCH")) return
+        val origin = req.headers["origin"]?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        if (origin.equals("null", ignoreCase = true)) {
+            throw HttpError(403, "Cross-origin request rejected")
+        }
+        val hostHeader = req.headers["host"]?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        val matches = runCatching {
+            val u = java.net.URI(origin)
+            val scheme = u.scheme?.lowercase() ?: return@runCatching false
+            val defaultPort = if (scheme == "https") 443 else 80
+            val originHost = u.host?.lowercase() ?: return@runCatching false
+            val originPort = if (u.port > 0) u.port else defaultPort
+            val parsedHost = java.net.URI("$scheme://$hostHeader")
+            val reqHost = parsedHost.host?.lowercase() ?: return@runCatching false
+            val reqPort = if (parsedHost.port > 0) parsedHost.port else defaultPort
+            originHost == reqHost && originPort == reqPort
+        }.getOrDefault(false)
+        if (!matches) {
+            throw HttpError(403, "Cross-origin request rejected")
+        }
+    }
+
     private fun route(req: Request): Reply {
+        validateSameOriginIfPresent(req)
         if (req.path == "/" && req.method == "GET") return bytesReply(assetLoader("web-workbench/index.html"), "text/html; charset=utf-8")
         if ((req.path.startsWith("/share/") || req.path.startsWith("/s/") || req.path.startsWith("/drop/")) && req.method == "GET") {
             val html = runCatching { assetLoader("web-workbench/share.html") }.getOrElse { fallbackSharePageHtml() }
@@ -713,7 +737,22 @@ class LanWebManagerServer(
         }
         val providedCode = (req.headers["x-share-code"] ?: req.query["code"])?.trim()
         if (!providedCode.isNullOrEmpty()) {
-            return MessageDigest.isEqual(digest(providedCode).hex().toByteArray(), codeHash.toByteArray())
+            val rateKey = "${req.remoteIp}:${share.item.token}"
+            synchronized(this) {
+                shareAttempts.entries.removeIf { it.value.first + 60_000 <= now }
+                if (shareAttempts.size >= 4096 && !shareAttempts.containsKey(rateKey)) shareAttempts.clear()
+                val (_, count) = shareAttempts[rateKey] ?: (now to 0)
+                if (count >= 8) throw HttpError(429, "尝试次数过多，请稍后再试")
+            }
+            val matched = MessageDigest.isEqual(digest(providedCode).hex().toByteArray(), codeHash.toByteArray())
+            synchronized(this) {
+                if (matched) shareAttempts.remove(rateKey)
+                else {
+                    val (start, count) = shareAttempts[rateKey] ?: (now to 0)
+                    shareAttempts[rateKey] = start to count + 1
+                }
+            }
+            return matched
         }
         return false
     }
@@ -726,6 +765,7 @@ class LanWebManagerServer(
         val now = System.currentTimeMillis()
         synchronized(this) {
             shareAttempts.entries.removeIf { it.value.first + 60_000 <= now }
+            if (shareAttempts.size >= 4096 && !shareAttempts.containsKey(key)) shareAttempts.clear()
             val (_, count) = shareAttempts[key] ?: (now to 0)
             if (count >= 8) throw HttpError(429, "尝试次数过多，请稍后再试")
         }

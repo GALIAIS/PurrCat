@@ -234,3 +234,121 @@ internal fun isProtectedMuxStatus(status: MuxReloadProbeStatus, upgrading: Boole
     MuxReloadProbeStatus.REPLAY_ONLY -> !upgrading
     MuxReloadProbeStatus.UNKNOWN, MuxReloadProbeStatus.CLIENT_ONLY, MuxReloadProbeStatus.ACTIVE_WORK -> true
 }
+
+internal fun canonicalMuxChannelName(fileStem: String): String =
+    if (fileStem.startsWith("codex-") || fileStem.startsWith("claude-")) fileStem.replaceFirst('-', ':') else fileStem
+
+internal fun muxUpgradeRetryLimit(status: MuxReloadProbeStatus): Int = when (status) {
+    MuxReloadProbeStatus.CLIENT_ONLY -> 8
+    MuxReloadProbeStatus.ACTIVE_WORK -> 5
+    MuxReloadProbeStatus.UNKNOWN -> 3
+    else -> 0
+}
+
+internal fun isMuxPermissionError(error: Throwable): Boolean {
+    if (error is ErrnoException) {
+        return error.errno == OsConstants.EACCES || error.errno == OsConstants.EPERM
+    }
+    val msg = error.message.orEmpty()
+    return msg.contains("EACCES", ignoreCase = true) ||
+        msg.contains("EPERM", ignoreCase = true) ||
+        msg.contains("Permission denied", ignoreCase = true)
+}
+
+/**
+ * 通过 `.pid` 与 `/proc/<pid>/cmdline` 核验残留 `.sock` 对应的 `guest-mux --daemon` 是否确实存活：
+ * - 返回 `false`：PID 已退出或已被无关进程复用（明确为陈旧死套接字，可直接按 `UNAVAILABLE` 清理恢复，避免升级永久卡死）；
+ * - 返回 `true`：确认为存活的对应通道守护进程；
+ * - 返回 `null`：无法读取或权限受限，保持保守判断。
+ */
+internal fun isMuxPidAlive(
+    pidFile: File,
+    expectedChannel: String,
+    procRoot: File = File("/proc"),
+): Boolean? {
+    if (Files.isSymbolicLink(pidFile.toPath()) || !pidFile.isFile || pidFile.length() > 64L) return null
+    val pid = runCatching { pidFile.readText(Charsets.US_ASCII).trim().toIntOrNull() }.getOrNull() ?: return null
+    if (pid <= 1) return false
+    val procDir = File(procRoot, pid.toString())
+    if (!procDir.exists()) return false
+    val cmdlineFile = File(procDir, "cmdline")
+    if (!cmdlineFile.exists()) return false
+    val raw = runCatching { cmdlineFile.readBytes() }.getOrNull() ?: return null
+    if (raw.isEmpty()) return null
+    val argv = String(raw, Charsets.UTF_8).split('\u0000').filter { it.isNotEmpty() }
+    if (argv.isEmpty()) return null
+    val hasScript = argv.any { it.endsWith("/guest-mux.mjs") || it == "guest-mux.mjs" }
+    val daemonIdx = argv.indexOf("--daemon")
+    val matchesChannel = daemonIdx >= 0 && daemonIdx + 1 < argv.size && argv[daemonIdx + 1] == expectedChannel
+    return hasScript && matchesChannel
+}
+
+internal fun parsePrivilegedMuxProbeStatus(stdout: String, expectedChannel: String): MuxReloadProbeStatus {
+    val jsonLine = stdout.lineSequence().map { it.trim() }.lastOrNull { it.startsWith("{") && it.endsWith("}") }
+        ?: return MuxReloadProbeStatus.UNKNOWN
+    val obj = runCatching { JSONObject(jsonLine) }.getOrNull() ?: return MuxReloadProbeStatus.UNKNOWN
+    val ch = obj.optString("channel", "")
+    if (ch.isNotEmpty() && ch != expectedChannel) return MuxReloadProbeStatus.UNKNOWN
+    return when (obj.optString("status", "")) {
+        "unavailable" -> MuxReloadProbeStatus.UNAVAILABLE
+        "idle" -> MuxReloadProbeStatus.IDLE
+        "replay_only" -> MuxReloadProbeStatus.REPLAY_ONLY
+        "client_only" -> MuxReloadProbeStatus.CLIENT_ONLY
+        "active_work" -> MuxReloadProbeStatus.ACTIVE_WORK
+        else -> MuxReloadProbeStatus.UNKNOWN
+    }
+}
+
+internal fun formatMuxChannelLabel(channel: String): String = when {
+    channel == "agent-hub" -> "Agent 服务"
+    channel == "gateway" -> "协议网关"
+    channel == "codex" -> "Codex"
+    channel == "claude" -> "Claude Code"
+    channel.startsWith("codex:") || channel.startsWith("codex-") -> "Codex 实例"
+    channel.startsWith("claude:") || channel.startsWith("claude-") -> "Claude 实例"
+    else -> channel
+}
+
+internal data class MuxChannelIssue(
+    val channel: String,
+    val status: MuxReloadProbeStatus,
+)
+
+internal data class ProtectedWorkReport(
+    val issues: List<MuxChannelIssue>,
+) {
+    val blocked: Boolean get() = issues.isNotEmpty()
+
+    fun formatUpgradeBlockedMessage(): String {
+        val labels = issues.map { formatMuxChannelLabel(it.channel) }.distinct().joinToString("、")
+        val target = if (labels.isNotEmpty()) "（$labels）" else ""
+        return when {
+            issues.any { it.status == MuxReloadProbeStatus.ACTIVE_WORK } ->
+                "旧版引擎${target}仍有未结束任务，可等待完成后重试，或点击「强制重启」立即升级"
+            issues.any { it.status == MuxReloadProbeStatus.CLIENT_ONLY } ->
+                "旧版引擎${target}仍有连接未断开，点击「强制重启」可立即切换新版"
+            else ->
+                "旧版引擎${target}状态异常或无响应，点击「强制重启」可立即恢复"
+        }
+    }
+}
+
+internal fun isUpgradeBlockedRuntimeError(message: String): Boolean {
+    if (message.isBlank()) return false
+    return listOf(
+        "旧版引擎",
+        "强制重启",
+        "仍有后台任务",
+        "后台引擎仍有任务",
+        "运行组件版本未能自动切换",
+        "未能停止后台引擎",
+    ).any { message.contains(it) }
+}
+
+internal fun shouldStopModeOnRestart(
+    linuxReady: Boolean,
+    vmProvisioned: Boolean,
+    daemonPresent: Boolean,
+    hasArtifacts: Boolean,
+    forceStop: Boolean,
+): Boolean = linuxReady && vmProvisioned && (forceStop || daemonPresent || hasArtifacts)

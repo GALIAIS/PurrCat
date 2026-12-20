@@ -247,6 +247,12 @@ try {
   const optedOut = buildCodexLaunchArgs(baseArgs, {enabled: true, injections: {codexFeatures: {step_model_switching: false}}});
   assert.ok(optedOut.includes("features.step_model_switching=false"));
   assert.ok(!optedOut.includes("features.step_model_switching=true"));
+  const appsReenabled = buildCodexLaunchArgs(
+    ["-c", "features.apps=false", "app-server", "--listen", "stdio://"],
+    {enabled: true, injections: {codexFeatures: {apps: true}}},
+  );
+  assert.ok(appsReenabled.lastIndexOf("features.apps=true") > appsReenabled.indexOf("features.apps=false"));
+  assert.ok(appsReenabled.lastIndexOf("features.apps=true") < appsReenabled.indexOf("app-server"));
   assert.ok(builtArgs.includes('sandbox_mode="workspace-write"'));
   assert.ok(builtArgs.includes("include_permissions_instructions=false"));
   assert.ok(builtArgs.includes("model_context_window=512000"));

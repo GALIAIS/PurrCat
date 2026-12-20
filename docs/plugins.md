@@ -35,7 +35,19 @@
 | --- | --- |
 | `process-isolated` 受限进程 | 每个插件使用独立 Linux 进程。系统限制生效后才发送源码。禁止直接打开文件、联网、创建子进程或执行系统命令。隔离失败时停止加载 |
 | `worker-isolated` 独立线程 | 有独立 JavaScript 执行环境，仍共享宿主进程的系统权限。只运行可信代码 |
-| `trusted-in-process` 主线程 | 直接运行在宿主主线程，可访问同进程服务。耗时同步任务会阻塞宿主。省略运行方式时使用此模式 |
+| `trusted-in-process` 主线程 | 直接运行在宿主主线程，可访问同进程服务。耗时同步任务会阻塞宿主 |
+
+新建或导入本地/社区插件时，若未声明 `executionTier`，宿主默认以 `process-isolated` 启动。
+
+受限进程可通过宿主受控 Broker 申请三类高级能力（均默认关闭、需在清单声明并经用户明确授权）：
+- `net.http`（须在清单声明 `allowedDomains` 域名白名单）：仅允许 HTTPS、校验每跳 DNS 为公网 IP 防 SSRF、强制流式响应上限。
+- `secrets.local`：将 Token 等敏感配置独立加密/隔离存于插件专属密钥库，不出现在诊断快照或普通 `settings` 中。
+- `llm.invoke`：允许受限进程内的 `agent.driver` / `bot.driver` 经本地 Provider Gateway 调用宿主已配置模型。
+- 声明 `workspaceScopes` 可将 `workspace.read`/`workspace.write` 限定在工作区子目录，同时永久拦截 `.git`、`.env`、`.ssh`、`.galiais` 与宿主运行脚本写入。
+
+协议转换器除 `toUpstream`/`fromUpstream` 外，现支持 `fromUpstreamChunk` 实现逐帧 SSE 零缓冲透传，自动保留请求 `body` 与思考链/缓存 Token 用量。
+
+规范 TypeScript 类型与 JSON Schema 单一事实来源位于 [sdk/plugin-sdk](../sdk/plugin-sdk/package.json)，三份官方示范插件位于 [plugins/official](../plugins/official/github-pulse/galiais-plugin.json)。
 
 受限进程使用插件目录内的 `.mjs` 或 `.js` 模块，通过相对路径导入。可加载源码合计最多 2 MiB。不能直接导入 Node.js 内置模块、npm 包或符号链接。隔离组件支持 Linux arm64 和 x64。独立线程和受限进程均不能通过 `services.provide`、`services.consume` 传递同进程对象，可使用下文的 JSON 服务。
 
@@ -129,14 +141,15 @@ Bot 驱动须在受限进程中运行，除三项基础权限外，只能获授 
 
 ```sh
 node tools/plugin-publish.mjs keygen "$HOME/purrcat-publisher.pem"
+node tools/plugin-publish.mjs pack plugins/official/github-pulse github-pulse.signed.json --sign "$HOME/purrcat-publisher.pem"
 node tools/plugin-publish.mjs sign "$HOME/purrcat-publisher.pem" service.json service.signed.json
 node tools/plugin-publish.mjs sign "$HOME/purrcat-publisher.pem" flow.json flow.signed.json
-node tools/plugin-publish.mjs catalog "$HOME/purrcat-publisher.pem" demo.source "示例插件" 1 catalog.json service.signed.json flow.signed.json
+node tools/plugin-publish.mjs catalog "$HOME/purrcat-publisher.pem" demo.source "示例插件" 1 catalog.json service.signed.json flow.signed.json --expires-days 30
 node tools/plugin-publish.mjs verify catalog.json
 node tools/plugin-publish.mjs verify catalog.json https://example.org/plugins/catalog.json
 ```
 
-- `sign` 使用 Ed25519 签名，生成包含 `manifest`、`files` 和 `signature` 的社区插件。`catalog` 使用同一密钥签署 `purrcat-market-v1` 目录。工具会校验每个包的签名，不覆盖已有输出文件。
+- `pack` 直接打包插件目录（支持 `--sign` 一步签名）。`sign` 使用 Ed25519 签名，生成包含 `manifest`、`files` 和 `signature` 的社区插件。`catalog` 兼容 `purrcat-market-v1` 与 `purrcat-market-v2`（支持 `--expires-days` 目录过期防冻结、`--revoked` 紧急撤回熔断与 `--next-key` 无缝密钥轮换）。工具会校验每个包的签名，不覆盖已有输出文件。
 - `verify` 校验本地文件。最后一行的 HTTPS 地址用于计算在线来源指纹，不会上传或下载。将地址换成最终直链，发布 `catalog.json`，通过独立渠道公布 `fingerprint` 的完整值。目录内已包含签名插件包。HTTPS 地址不能带用户名、密码或片段，服务器应直接返回 JSON。
 - 每次发布提高目录序号，为变更过的插件设置新版本。要提供历史版本，把新旧签名包一同传给 `catalog`。保留相同的来源 ID、公钥与线上地址。
 - 每个插件包最多 32 个 UTF-8 文本文件，单文件最多 256 KiB。插件包和整个签名目录分别限 7 MiB，单个目录最多收录 128 个版本。每个环境最多订阅 12 个来源，合计最多 256 个插件条目。

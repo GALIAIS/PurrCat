@@ -460,7 +460,7 @@ heartbeat_instance() {
         case " $live_pids " in *" $pid "*) ;; *) return 1 ;; esac
     else
         # 仅当 pidof 不可用或返回空时回退校验 /proc/$pid/cmdline
-        cmd_name=$(tr '\000' '\n' < "/proc/$pid/cmdline" 2>/dev/null | head -n 1 || true)
+        cmd_name=$(dd if="/proc/$pid/cmdline" bs=4096 count=1 2>/dev/null | tr '\000' '\n' | head -n 1 || true)
         [ "$cmd_name" = "$PKG" ] || return 1
     fi
     stat_line=$(cat "/proc/$pid/stat" 2>/dev/null) || return 1
@@ -664,9 +664,12 @@ check_free_space_for_update() {
     _cand_sz=$(stat -c %s "$_cand_path" 2>/dev/null || wc -c < "$_cand_path" 2>/dev/null || echo 0)
     case "$_cand_sz" in ''|*[!0-9]*) _cand_sz=0 ;; esac
     _avail_mb=$(free_disk_mb "$WORK_DIR")
-    [ "$_avail_mb" -gt 0 ] || return 0
-    # 备份旧包 + 暂存候选包 + 64MB 安全余量
-    _req_mb=$(( (_cand_sz * 2) / 1048576 + 64 ))
+    if [ "$_avail_mb" -le 0 ]; then
+        LAST_ERR="无法确认剩余存储空间或空间已耗尽"
+        return 1
+    fi
+    # 备份旧包 + 暂存候选包 + 66MB 安全余量（先除后乘防 32 位 mksh 溢出）
+    _req_mb=$(( (_cand_sz / 1048576) * 2 + 66 ))
     if [ "$_avail_mb" -lt "$_req_mb" ]; then
         LAST_ERR="存储空间不足，可用 ${_avail_mb} MB，至少需要 ${_req_mb} MB"
         return 1

@@ -8,6 +8,8 @@ function viewer() {
   const classes = {toggle() {}, add() {}, remove() {}};
   const stage = {
     classList: classes,
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
     set innerHTML(html) { writes.push(html); },
     get innerHTML() { return writes.at(-1); },
   };

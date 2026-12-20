@@ -23,6 +23,9 @@ import com.galiais.agent.ui.CompactActionButton
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
+import android.util.LruCache
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
@@ -106,14 +109,26 @@ internal fun iconAndColorForNode(node: FileNode): Triple<ImageVector, Color, Col
     if (node.isDirectory) return Triple(GaliaisIcons.Folder, G.codex, G.codexTint)
     val ext = node.extension
     return when {
+        ext == "pdf" ->
+            Triple(GaliaisIcons.FilePdf, G.danger, G.dangerTint)
         ext in setOf("png", "jpg", "jpeg", "webp", "gif", "bmp", "heic", "avif", "svg", "ico") ->
             Triple(GaliaisIcons.Image, G.success, G.successTint)
-        ext in setOf("mp4", "mkv", "webm", "mov", "3gp", "mp3", "aac", "m4a", "flac", "ogg", "opus", "wav") ->
-            Triple(GaliaisIcons.Play, G.artifact, G.artifactTint)
-        ext in setOf("zip", "tar", "gz", "tgz", "xz", "7z", "apk", "jar", "aar") ->
-            Triple(GaliaisIcons.Archive, G.warning, G.warningTint)
-        ext in setOf("kt", "kts", "java", "js", "mjs", "ts", "tsx", "py", "rs", "go", "c", "cpp", "h", "sh", "json", "yaml", "yml", "toml", "xml", "html", "css", "sql", "md") ->
-            Triple(GaliaisIcons.Code, G.accent, G.accentContainer)
+        ext in setOf("mp3", "aac", "m4a", "flac", "ogg", "opus", "wav") ->
+            Triple(GaliaisIcons.Music, G.artifact, G.artifactTint)
+        ext in setOf("mp4", "mkv", "webm", "mov", "3gp", "avi", "m4v") ->
+            Triple(GaliaisIcons.Film, G.artifact, G.artifactTint)
+        ext in setOf("csv", "tsv", "xls", "xlsx", "ods") ->
+            Triple(GaliaisIcons.FileSpreadsheet, G.success, G.successTint)
+        ext in setOf("doc", "docx", "odt", "rtf") ->
+            Triple(GaliaisIcons.FileWord, G.accent, G.accentContainer)
+        ext in setOf("zip", "tar", "gz", "tgz", "xz", "7z", "rar", "apk", "jar", "aar") ->
+            Triple(GaliaisIcons.FileZipper, G.warning, G.warningTint)
+        ext in setOf("db", "sqlite", "sqlite3", "parquet") ->
+            Triple(GaliaisIcons.Database, G.ink, G.surfaceSubtle)
+        ext in setOf("kt", "kts", "java", "js", "mjs", "ts", "tsx", "py", "rs", "go", "c", "cpp", "h", "sh", "json", "yaml", "yml", "toml", "xml", "html", "css", "sql") ->
+            Triple(GaliaisIcons.FileCode, G.accent, G.accentContainer)
+        ext in setOf("md", "markdown", "txt", "log") ->
+            Triple(GaliaisIcons.FileLines, G.accent, G.accentContainer)
         else -> Triple(GaliaisIcons.File, G.inkMuted, G.surfaceSubtle)
     }
 }
@@ -867,6 +882,20 @@ internal fun FileListRow(
 
 /** 缩略图网格卡片（异步生成图片/视频缩略图，零主线程卡顿）。 */
 @OptIn(ExperimentalFoundationApi::class)
+private val FILE_IMAGE_THUMB_EXTS = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp", "heic")
+private val FILE_VIDEO_THUMB_EXTS = setOf("mp4", "mkv", "webm", "mov", "3gp")
+private const val FILE_THUMB_CACHE_BYTES = 16 * 1024 * 1024
+private val fileThumbnailSemaphore = Semaphore(2)
+private val fileThumbnailCache by lazy {
+    object : LruCache<String, Bitmap>(FILE_THUMB_CACHE_BYTES) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount.coerceAtLeast(1024)
+    }
+}
+
+internal fun trimFileThumbnailCache(aggressive: Boolean) {
+    fileThumbnailCache.trimToSize(if (aggressive) 0 else FILE_THUMB_CACHE_BYTES / 4)
+}
+
 @Composable
 internal fun MediaGridTile(
     app: GaliaisApplication,
@@ -879,31 +908,41 @@ internal fun MediaGridTile(
     onOpenActions: () -> Unit,
 ) {
     val (icon, iconTint, iconBg) = iconAndColorForNode(node)
-    val isImg = node.extension in setOf("png", "jpg", "jpeg", "webp", "gif", "bmp", "heic")
-    val isVid = node.extension in setOf("mp4", "mkv", "webm", "mov", "3gp")
-    var thumb by remember(node.ref, node.lastModifiedMs) { mutableStateOf<Bitmap?>(null) }
+    val isImg = node.extension in FILE_IMAGE_THUMB_EXTS
+    val isVid = node.extension in FILE_VIDEO_THUMB_EXTS
+    val cacheKey = "${node.ref}:${node.lastModifiedMs}:${node.size}"
+    var thumb by remember(cacheKey) { mutableStateOf(fileThumbnailCache.get(cacheKey)) }
 
-    LaunchedEffect(node.ref, node.lastModifiedMs, isImg, isVid) {
-        if (node.isDirectory || (!isImg && !isVid)) return@LaunchedEffect
+    LaunchedEffect(cacheKey, isImg, isVid) {
+        if (node.isDirectory || (!isImg && !isVid) || thumb != null) return@LaunchedEffect
         thumb = withContext(Dispatchers.IO) {
-            runCatching {
-                val f = app.fileManager.stageReadableFile(node.ref, maxBytes = if (isImg) 8L * 1024 * 1024 else -1L)
-                if (isImg) {
-                    val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    BitmapFactory.decodeFile(f.absolutePath, opts)
-                    var sample = 1
-                    while (opts.outWidth / sample > 280 || opts.outHeight / sample > 280) sample *= 2
-                    BitmapFactory.decodeFile(f.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })
-                } else {
-                    val r = MediaMetadataRetriever()
-                    try {
-                        r.setDataSource(f.absolutePath)
-                        r.getScaledFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 280, 280)
-                    } finally {
-                        r.release()
+            fileThumbnailCache.get(cacheKey)?.let { return@withContext it }
+            fileThumbnailSemaphore.withPermit {
+                fileThumbnailCache.get(cacheKey)?.let { return@withPermit it }
+                runCatching {
+                    val f = app.fileManager.stageReadableFile(node.ref, maxBytes = if (isImg) 8L * 1024 * 1024 else 64L * 1024 * 1024)
+                    val decoded = if (isImg) {
+                        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        BitmapFactory.decodeFile(f.absolutePath, opts)
+                        var sample = 1
+                        while (opts.outWidth / sample > 280 || opts.outHeight / sample > 280) sample *= 2
+                        BitmapFactory.decodeFile(f.absolutePath, BitmapFactory.Options().apply {
+                            inSampleSize = sample
+                            inPreferredConfig = Bitmap.Config.RGB_565
+                        })
+                    } else {
+                        val r = MediaMetadataRetriever()
+                        try {
+                            r.setDataSource(f.absolutePath)
+                            r.getScaledFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 280, 280)
+                        } finally {
+                            r.release()
+                        }
                     }
-                }
-            }.getOrNull()
+                    if (decoded != null) fileThumbnailCache.put(cacheKey, decoded)
+                    decoded
+                }.getOrNull()
+            }
         }
     }
 

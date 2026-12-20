@@ -452,4 +452,46 @@ class MobileServerAndMcpTest {
         } finally { server.stop() }
         assertEquals(0, server.port)
     }
+
+    @Test fun securityDefaultsProtectLoopbackLinuxRootsAndSubpathDeny() {
+        val defaultMcp = McpServerConfig()
+        assertFalse("MCP server must default to loopback-only (bindLan=false)", defaultMcp.bindLan)
+        val acl = store()
+        acl.addRule(PathAclRule("root-rw", "/", PathAccessMode.READ_WRITE))
+        val protectedRoots = listOf("linux", "linux-proot", "lx", "vm-runtime")
+        for (dirName in protectedRoots) {
+            val target = "/data/data/com.galiais.agent/files/$dirName/etc/shadow"
+            assertFalse("Protected runtime dir $dirName must not be readable via MCP", acl.evaluatePath(target, false).allowed)
+        }
+        assertTrue(
+            "Hidden credential dir inside Linux home must remain protected",
+            com.galiais.agent.engine.server.isProtected(File("/data/user/0/com.galiais.agent/files/linux/home/agent/.galiais/config.json")),
+        )
+        assertFalse(
+            "Physical Android workspace path must remain accessible to LAN Web & MCP",
+            com.galiais.agent.engine.server.isProtected(File("/data/user/0/com.galiais.agent/files/linux/home/agent/workspace/PurrCat/README.md")),
+        )
+        assertFalse(
+            "Physical PRoot workspace path must remain accessible",
+            com.galiais.agent.engine.server.isProtected(File("/data/user/0/com.galiais.agent/files/linux-proot/home/agent/workspace/demo.txt")),
+        )
+        assertFalse(
+            "Physical isolated lx env workspace path must remain accessible",
+            com.galiais.agent.engine.server.isProtected(File("/data/user/0/com.galiais.agent/files/lx/lx1a2b3c/home/agent/workspace/demo.txt")),
+        )
+        val secretSubdir = File(home, "private-secrets").apply { mkdirs() }
+        val secretFile = File(secretSubdir, "key.pem").apply { writeText("secret") }
+        val roSubdir = File(home, "readonly-docs").apply { mkdirs() }
+        val roFile = File(roSubdir, "spec.md").apply { writeText("spec") }
+        acl.saveConfig(acl.config.copy(
+            rules = listOf(
+                PathAclRule("deny-secrets", secretSubdir.canonicalPath, PathAccessMode.DENY),
+                PathAclRule("ro-docs", roSubdir.canonicalPath, PathAccessMode.READ_ONLY),
+            ),
+        ))
+        assertFalse("Explicit subpath DENY inside homeDir must block reads", acl.evaluatePath(secretFile.path, false).allowed)
+        assertFalse("Explicit subpath DENY inside homeDir must block writes", acl.evaluatePath(secretFile.path, true).allowed)
+        assertTrue("Explicit subpath READ_ONLY inside homeDir must allow reads", acl.evaluatePath(roFile.path, false).allowed)
+        assertFalse("Explicit subpath READ_ONLY inside homeDir must block writes", acl.evaluatePath(roFile.path, true).allowed)
+    }
 }

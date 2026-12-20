@@ -111,3 +111,49 @@ export async function interruptClaudeTurn(session, {closeSession, onClosed, ackn
   }
   return {interrupted: true, ...(stillQueued.length ? {stillQueued} : {})};
 }
+
+const CLAUDE_HOST_PERMISSION_MODES = new Set(["default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"]);
+
+/**
+ * 统一处理 Claude Code 2.1.x 实时权限切换：
+ * - 归一化 `manual` -> `default`；
+ * - 同步更新 `session.configFingerprint`，避免后续重连/复接误判配置变更而重启或报错；
+ * - 若旧会话未带 `--allow-dangerously-skip-permissions` 且当前空闲，自动释放旧会话并在下轮以完全访问冷启恢复；
+ * - 将 `disableBypassPermissionsMode` / 受限策略错误翻译为明确可读提示，并回传 `downgraded` 供客户端告警。
+ */
+export async function applyClaudePermissionMode(session, rawMode, {closeSession} = {}) {
+  const mode = rawMode === "manual" ? "default" : rawMode;
+  if (!CLAUDE_HOST_PERMISSION_MODES.has(mode)) throw new Error("Unsupported Claude Code permission mode: " + rawMode);
+  if (session.readOnly && mode === "bypassPermissions") throw new Error("只读会话禁止启用全自动放行模式");
+  const syncFingerprint = nextMode => {
+    session.permissionMode = nextMode;
+    if (typeof session.buildFingerprint === "function") {
+      session.configFingerprint = session.buildFingerprint(session.webSearch, nextMode);
+    }
+  };
+  if (!session.query) {
+    syncFingerprint(mode);
+    return {mode, requestedMode: mode, downgraded: false};
+  }
+  let res;
+  try {
+    res = await session.query.setPermissionMode(mode);
+  } catch (err) {
+    const msg = String(err?.message || err || "");
+    if (mode === "bypassPermissions" && /not launched with --dangerously-skip-permissions|bypass_not_launched/i.test(msg)) {
+      if (!session.busy && !session.isRemote && typeof closeSession === "function") {
+        closeSession(session);
+        return {mode, requestedMode: mode, downgraded: false, reopenedOnNextTurn: true};
+      }
+      throw new Error("当前 Claude 会话未以允许跳过审批参数启动，请等待本轮结束后重新切换为完全访问");
+    }
+    if (mode === "bypassPermissions" && /disabled by settings|bypass_disabled|on hold|restricted mode|bypass_restricted/i.test(msg)) {
+      throw new Error("Claude Code 当前配置或受管策略禁用了完全访问模式，请检查 ~/.claude/settings.json 或项目 .claude/settings.json 中的 disableBypassPermissionsMode");
+    }
+    throw err;
+  }
+  const rawEffective = (typeof res?.mode === "string" && res.mode) ? res.mode : mode;
+  const effectiveMode = rawEffective === "manual" ? "default" : rawEffective;
+  syncFingerprint(effectiveMode);
+  return {mode: effectiveMode, requestedMode: mode, downgraded: effectiveMode !== mode};
+}

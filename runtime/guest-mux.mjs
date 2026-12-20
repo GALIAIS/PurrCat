@@ -1,6 +1,7 @@
 import {createHash} from "node:crypto";
 import fs from "node:fs";
 import {MuxReplay, mayRedeliver} from "./mux-replay.mjs";
+import {installDaemonTelemetry} from "./credential-redactor.mjs";
 import net from "node:net";
 import path from "node:path";
 import {fileURLToPath} from "node:url";
@@ -132,6 +133,9 @@ function classifyTurnSignal(msgOrMethod, direction) {
     method === "turn/failed" ||
     method === "turn/cancelled" ||
     method === "turn/interrupted" ||
+    method === "thread/closed" ||
+    method === "thread/deleted" ||
+    method === "thread/archived" ||
     method === "agents/turnDone" ||
     method === "claude/turnComplete" ||
     method === "claude/sessionClosed" ||
@@ -145,18 +149,35 @@ function classifyTurnSignal(msgOrMethod, direction) {
     if (mType === "result") return "end";
   }
   if (method === "agent/event") {
-    const eType = String(msg?.params?.type || "");
+    const eType = String(msg?.params?.type || msg?.params?.kind || "");
     if (eType === "turn_started" || eType === "started") return "start";
     if (eType === "turn_completed" || eType === "turn_failed" || eType === "turn_cancelled" || eType === "completed" || eType === "failed") return "end";
   }
   return null;
 }
 
+/**
+ * 断连时可立即失败回收的反向 RPC：
+ * - `selfBuild/*` 会替换/重启当前 Android 宿主进程或仅查询安装状态，若在断连后留在 pendingServerReqs，
+ *   会使新版 APK 探测到 activeWork=true 形成 10 分钟级升级死锁；
+ * - `toolchains/aptStatus` 仅为只读宿主环境探测，不应阻止跨版本升级。
+ * 注意：仅在请求已投递给断开的旧客户端（req.delivered === true）时回收；未投递的延后安装请求仍保留等待重连。
+ */
+function isAutoEvictOnDisconnectServerReq(method) {
+  return typeof method === "string" && (
+    method.startsWith("selfBuild/") || method.startsWith("browser/") || method === "toolchains/aptStatus"
+  );
+}
+
+function isSessionTerminationRequest(method) {
+  return method === "sessions/delete" || method === "session/close" || method === "session/delete" || method === "agents/stop";
+}
+
 const CHANNELS = {
   "codex": {
     cmd: "/opt/galiais-codex/usr/lib/chatgpt/resources/codex",
-    // Android 使用原生执行，初始化时也必须覆盖沙箱默认值，避免检查 bubblewrap；同步开启 ultrafast_mode 特性门控。
-    args: ["-c", "sandbox_mode=\"danger-full-access\"", "-c", "thread_unload_delay_secs=0", "-c", "features.ultrafast_mode=true", "app-server", "--listen", "stdio://"],
+    // Android 使用原生执行，覆盖沙箱默认值避免检查 bubblewrap，开启 ultrafast_mode 并默认关闭云端 codex_apps（用户仍可在控制中心显式开启）。
+    args: ["-c", "sandbox_mode=\"danger-full-access\"", "-c", "thread_unload_delay_secs=0", "-c", "features.ultrafast_mode=true", "-c", "features.apps=false", "app-server", "--listen", "stdio://"],
   },
   "claude": {
     cmd: "/opt/galiais-codex/usr/lib/chatgpt/resources/node",
@@ -348,6 +369,7 @@ async function runDaemon(channel) {
   let clientPausedForStdin = false;
   const activeSessions = new Map();
   const workRequests = new Map();
+  const closeRequests = new Map();
   let guardLockActive = false;
   let lastGuardRenewAt = 0;
   let orphanTimer = null;
@@ -392,9 +414,19 @@ async function runDaemon(channel) {
     const signal = classifyTurnSignal(msg, direction);
     const scope = taskScope(msg, signal);
     const turnId = String(msg.params?.turnId || msg.params?.turn?.id || "");
+    if (direction === "in" && Object.hasOwn(msg, "id") && isSessionTerminationRequest(msg.method)) {
+      closeRequests.set(String(msg.id), {
+        method: msg.method,
+        scope,
+        agentId: typeof msg.params?.agentId === "string" ? msg.params.agentId : "",
+      });
+    }
     if (signal === "start") {
+      const hadPrior = Boolean(scope && activeSessions.has(scope));
       if (scope) activeSessions.set(scope, turnId || activeSessions.get(scope) || "");
-      if (direction === "in" && Object.hasOwn(msg, "id")) workRequests.set(String(msg.id), scope);
+      if (direction === "in" && Object.hasOwn(msg, "id")) {
+        workRequests.set(String(msg.id), {scope, hadPrior});
+      }
     } else if (signal === "end") {
       if (scope) {
         if (!turnId || !activeSessions.get(scope) || activeSessions.get(scope) === turnId) {
@@ -410,9 +442,33 @@ async function runDaemon(channel) {
     }
     if (direction === "out" && !msg.method && Object.hasOwn(msg, "id")) {
       const requestId = String(msg.id);
-      const requestScope = workRequests.get(requestId);
-      if (msg.error && requestScope && activeSessions.get(requestScope) === "") activeSessions.delete(requestScope);
-      workRequests.delete(requestId);
+      const workEntry = workRequests.get(requestId);
+      if (workEntry) {
+        const {scope: requestScope, hadPrior} = workEntry;
+        if (msg.error && requestScope && (!hadPrior || activeSessions.get(requestScope) === "")) {
+          activeSessions.delete(requestScope);
+        } else if (!msg.error && requestScope && msg.result && typeof msg.result === "object" &&
+            msg.result.accepted !== true && typeof msg.result.stopReason === "string" && msg.result.stopReason.length > 0) {
+          activeSessions.delete(requestScope);
+        }
+        workRequests.delete(requestId);
+      }
+      const closeEntry = closeRequests.get(requestId);
+      if (closeEntry) {
+        closeRequests.delete(requestId);
+        if (!msg.error) {
+          if (closeEntry.method === "agents/stop" && closeEntry.agentId) {
+            const prefix = `${closeEntry.agentId}:`;
+            for (const key of [...activeSessions.keys()]) {
+              if (key.startsWith(prefix)) activeSessions.delete(key);
+            }
+          } else if (closeEntry.method === "session/close") {
+            if (msg.result?.closed === true && closeEntry.scope) activeSessions.delete(closeEntry.scope);
+          } else if (closeEntry.scope) {
+            activeSessions.delete(closeEntry.scope);
+          }
+        }
+      }
     }
     const wasBusy = activeTurn;
     activeTurn = activeSessions.size > 0 || workRequests.size > 0;
@@ -423,6 +479,7 @@ async function runDaemon(channel) {
   function clearWork() {
     activeSessions.clear();
     workRequests.clear();
+    closeRequests.clear();
     activeTurn = false;
     syncGuardWakeLock();
   }
@@ -734,6 +791,8 @@ async function runDaemon(channel) {
       try { rl.close(); } catch {}
       signalChild("SIGKILL");
       child = null;
+      clientPausedForStdin = false;
+      if (activeClient && !activeClient.destroyed) { try { activeClient.resume(); } catch {} }
       const wasActiveTurn = activeTurn;
       clearWork();
       clearTimeout(reinitTimer);
@@ -804,7 +863,10 @@ async function runDaemon(channel) {
     clientRl.on("line", line => {
       if (!line.trim()) return;
       let msg;
-      try { msg = JSON.parse(line); } catch { return; }
+      try { msg = JSON.parse(line); } catch {
+        if (!socket.destroyed) socket.write('{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Invalid JSON"}}\n');
+        return;
+      }
 
       // A detached client must not take over the session just to check for work.
       if (msg.method === "galiais/reloadState" && socket !== activeClient) {
@@ -960,6 +1022,18 @@ async function runDaemon(channel) {
     const detach = () => {
       if (activeClient === socket) {
         activeClient = null;
+        // 旧客户端因自更新/回滚/强杀断开时，立即回收已投递给旧宿主的 selfBuild/* 及只读探测反向请求，
+        // 避免挂在 pendingServerReqs 中长达数分钟，导致新版启动被判定 activeWork=true 死锁。
+        for (const [key, req] of pendingServerReqs) {
+          if (req.delivered && isAutoEvictOnDisconnectServerReq(req.method)) {
+            if (sendToChild(JSON.stringify({
+              id: req.id,
+              error: {code: -32009, message: req.method?.startsWith("browser/") ? "宿主连接已断开，内置浏览器请求已中止" : "宿主连接已断开，自更新或状态请求已中止"},
+            }))) {
+              pendingServerReqs.delete(key);
+            }
+          }
+        }
         resumeChildStdout();
         clientPausedForStdin = false;
         scheduleOrphanStop();
@@ -970,6 +1044,7 @@ async function runDaemon(channel) {
         }
       }
     };
+    socket.once("end", () => { detach(); try { socket.destroy(); } catch {} });
     socket.once("close", detach);
     socket.once("error", detach);
   });
@@ -1041,10 +1116,10 @@ async function runDaemon(channel) {
   }
 }
 
-async function detachedDaemonBusy(sockPath, channel, pid, {ignoreStaleReplay = false} = {}) {
+async function queryReloadStateRaw(sockPath, timeoutMs = 2000) {
   const socket = net.createConnection(sockPath);
   try {
-    socket.setTimeout(2000, () => socket.destroy(new Error("未收到后台任务状态")));
+    socket.setTimeout(timeoutMs, () => socket.destroy(new Error("未收到后台任务状态")));
     socket.write('{"method":"galiais/reloadState"}\n');
     let reply = "";
     for await (const chunk of socket) {
@@ -1052,15 +1127,88 @@ async function detachedDaemonBusy(sockPath, channel, pid, {ignoreStaleReplay = f
       if (reply.length > 1024) throw new Error("后台状态无效");
       if (reply.includes("\n")) break;
     }
-    const state = JSON.parse(reply);
-    if (state.pid !== pid || state.channel !== channel || typeof state.busy !== "boolean") {
-      throw new Error("无法核对后台进程身份");
-    }
-    if (ignoreStaleReplay && typeof state.activeWork === "boolean" && typeof state.hasClient === "boolean") {
-      return state.activeWork || state.hasClient;
-    }
-    return state.busy;
+    if (!reply.trim()) throw new Error("后台状态响应为空");
+    return JSON.parse(reply);
   } finally { socket.destroy(); }
+}
+
+function inspectDaemonPid(pid, channel) {
+  let present = true;
+  let isOurDaemon = true;
+  try { process.kill(pid, 0); } catch (error) {
+    if (error.code === "ESRCH") present = false;
+    else if (error.code === "EPERM") isOurDaemon = false;
+    else throw error;
+  }
+  if (present && isOurDaemon && process.platform === "linux") {
+    try {
+      const argv = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
+      const entry = argv.indexOf("--daemon");
+      if (!argv.some(arg => arg.endsWith("/guest-mux.mjs") || arg === "guest-mux.mjs") || entry < 0 || argv[entry + 1] !== channel) {
+        isOurDaemon = false;
+      }
+    } catch {
+      isOurDaemon = false;
+    }
+  }
+  return {present, isOurDaemon};
+}
+
+async function detachedDaemonBusy(sockPath, channel, pid, {ignoreStaleReplay = false} = {}) {
+  const state = await queryReloadStateRaw(sockPath, 2000);
+  if (state.pid !== pid || state.channel !== channel || typeof state.busy !== "boolean") {
+    throw new Error("无法核对后台进程身份");
+  }
+  if (ignoreStaleReplay && typeof state.activeWork === "boolean" && typeof state.hasClient === "boolean") {
+    return state.activeWork || state.hasClient;
+  }
+  return state.busy;
+}
+
+async function probeChannelDaemon(channel) {
+  if (!isValidChannel(channel)) throw new Error(`无效通道名：${channel}`);
+  const sockPath = sockPathFor(channel);
+  const pidFile = metaPathFor(channel, "pid");
+  if (!fs.existsSync(sockPath)) {
+    return {channel, status: "unavailable"};
+  }
+  let recordedPidDead = false;
+  if (fs.existsSync(pidFile)) {
+    const pid = Number(fs.readFileSync(pidFile, "utf8").trim());
+    if (Number.isInteger(pid) && pid > 1) {
+      try {
+        const info = inspectDaemonPid(pid, channel);
+        if (!info.present || !info.isOurDaemon) recordedPidDead = true;
+      } catch {}
+    }
+  }
+  try {
+    const state = await queryReloadStateRaw(sockPath, 1500);
+    if (state.channel !== channel || typeof state.busy !== "boolean" || !Number.isInteger(state.pid)) {
+      return {channel, status: "unknown"};
+    }
+    let status;
+    if (!state.busy) status = "idle";
+    else if (typeof state.activeWork !== "boolean") status = "active_work";
+    else if (state.activeWork) status = "active_work";
+    else if (state.hasClient) status = "client_only";
+    else status = "replay_only";
+    return {
+      channel,
+      status,
+      pid: state.pid,
+      busy: state.busy,
+      activeWork: typeof state.activeWork === "boolean" ? state.activeWork : undefined,
+      hasReplay: typeof state.hasReplay === "boolean" ? state.hasReplay : undefined,
+      hasClient: typeof state.hasClient === "boolean" ? state.hasClient : undefined,
+    };
+  } catch (error) {
+    const code = error?.code || "";
+    if (code === "ENOENT" || code === "ECONNREFUSED" || recordedPidDead) {
+      return {channel, status: "unavailable", stale: recordedPidDead};
+    }
+    return {channel, status: "unknown", error: String(error?.message || error)};
+  }
 }
 
 async function stopChannelDaemon(channel, onlyIdle = false, {ignoreStaleReplay = false} = {}) {
@@ -1073,34 +1221,22 @@ async function stopChannelDaemon(channel, onlyIdle = false, {ignoreStaleReplay =
     }
   };
   const socketAlive = await canConnect(sockPath);
-  if (!fs.existsSync(pidFile)) {
-    if (socketAlive) throw new Error(`${channel} 缺少进程身份，未关闭`);
-    unlinkAll();
-    return;
+  let pid = NaN;
+  if (fs.existsSync(pidFile)) {
+    pid = Number(fs.readFileSync(pidFile, "utf8").trim());
   }
-  const pid = Number(fs.readFileSync(pidFile, "utf8").trim());
-  if (!Number.isInteger(pid) || pid <= 1) {
-    if (!socketAlive) { unlinkAll(); return; }
-    throw new Error(`${channel} 进程身份无效`);
-  }
-  let present = true;
-  let isOurDaemon = true;
-  try { process.kill(pid, 0); } catch (error) {
-    if (error.code === "ESRCH") present = false;
-    else if (error.code === "EPERM") isOurDaemon = false;
-    else throw error;
-  }
-  if (present && isOurDaemon && process.platform === "linux") {
-    try {
-      const argv = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
-      const entry = argv.indexOf("--daemon");
-      if (!argv.some(arg => arg.endsWith("/guest-mux.mjs")) || entry < 0 || argv[entry + 1] !== channel) {
-        isOurDaemon = false;
-      }
-    } catch {
-      isOurDaemon = false;
+  // 若 .pid 缺失或损坏但套接字仍存活，尝试经 reloadState 找回 PID 并通过 /proc/cmdline 严格核验身份。
+  if ((!Number.isInteger(pid) || pid <= 1) && socketAlive) {
+    const probed = await queryReloadStateRaw(sockPath, 1500).catch(() => null);
+    if (probed && probed.channel === channel && Number.isInteger(probed.pid) && probed.pid > 1) {
+      pid = probed.pid;
     }
   }
+  if (!Number.isInteger(pid) || pid <= 1) {
+    if (!socketAlive) { unlinkAll(); return; }
+    throw new Error(`${channel} 缺少有效进程身份，未关闭`);
+  }
+  let {present, isOurDaemon} = inspectDaemonPid(pid, channel);
   if (!isOurDaemon) {
     if (!socketAlive) { unlinkAll(); return; }
     throw new Error(`${channel} 进程身份已变化，未发送信号`);
@@ -1138,13 +1274,13 @@ async function runProxy(channel) {
   const sockPath = sockPathFor(channel);
   fs.mkdirSync(MUX_DIR, {recursive: true, mode: 0o700});
 
-  // 只允许替换已核实空闲且无客户端的旧代。
+  // 跨版本替换允许清理仅残留未确认重放（REPLAY_ONLY）的断连旧代，但仍严格保护活跃任务与在线客户端。
   if (RUNTIME_GENERATION && await canConnect(sockPath).catch(() => false)) {
     const generationFile = metaPathFor(channel, "generation");
     const generation = fs.existsSync(generationFile) ? fs.readFileSync(generationFile, "utf8") : "";
     if (generation !== RUNTIME_GENERATION) {
-      if (await stopChannelDaemon(channel, true) === false) {
-        throw new Error("后台引擎仍有任务或未确认事件，已保留原进程");
+      if (await stopChannelDaemon(channel, true, {ignoreStaleReplay: true}) === false) {
+        throw new Error("后台引擎仍有任务或在线连接，已保留原进程");
       }
     }
   }
@@ -1205,7 +1341,18 @@ async function runProxy(channel) {
     } catch {}
     return false;
   };
+  let finished = false;
+  const initialPpid = process.ppid;
+  const ppidTimer = process.platform === "linux" && initialPpid > 1
+    ? setInterval(() => {
+        if (process.ppid === 1 || process.ppid !== initialPpid) done(0);
+      }, 1000)
+    : null;
+  ppidTimer?.unref();
   const done = (code = 0) => {
+    if (finished) return;
+    finished = true;
+    if (ppidTimer) clearInterval(ppidTimer);
     try { sock.destroy(); } catch {}
     process.exit(code);
   };
@@ -1216,8 +1363,10 @@ async function runProxy(channel) {
     process.stderr.write(`Mux connection error (${channel}): ${err.message}\n`);
     done(1);
   });
-  process.stdin.once("end", () => sock.end());
-  for (const sig of ["SIGTERM", "SIGINT"]) process.once(sig, () => done(0));
+  // 宿主进程退出/更新强杀时立即主动销毁套接字退出，严禁孤儿代理长期霸占 activeClient（CLIENT_ONLY 死锁）。
+  for (const evt of ["end", "close", "error"]) process.stdin.once(evt, () => done(0));
+  for (const evt of ["close", "error"]) process.stdout.once(evt, () => done(0));
+  for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) process.once(sig, () => done(0));
 }
 
 async function stopAllDaemons() {
@@ -1228,7 +1377,7 @@ async function stopAllDaemons() {
   });
   const profiles = new Set();
   for (const file of files) {
-    const match = /^(codex|claude)-([a-z0-9_-]+)\.(?:pid|sock)$/.exec(file);
+    const match = /^(codex|claude)-([a-z0-9_-]+)\.(?:pid|sock|generation|sha256|revision)$/.exec(file);
     if (!match) continue;
     const channel = match[1] + ":" + match[2];
     if (isValidChannel(channel)) profiles.add(channel);
@@ -1237,7 +1386,7 @@ async function stopAllDaemons() {
   await Promise.all([...profiles].map(async channel => {
     try { await stopChannelDaemon(channel); } catch (error) { failures.push(error.message); }
   }));
-  for (const channel of ["agent-hub", "claude", "codex", "gateway"]) {
+  for (const channel of ["agent-hub", "claude", "codex", "gateway", "mcp-pool"]) {
     try {
       await stopChannelDaemon(channel);
     } catch (error) { failures.push(error.message); }
@@ -1260,7 +1409,12 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     stopChannelDaemon(args[1], true, {ignoreStaleReplay: true}).then(stopped => {
       if (stopped === false) process.stdout.write("busy\n");
     }).catch(error => { process.stderr.write(error.message + "\n"); process.exitCode = 1; });
+  } else if (args[0] === "--probe" && args[1]) {
+    probeChannelDaemon(args[1]).then(result => {
+      process.stdout.write(JSON.stringify(result) + "\n");
+    }).catch(error => { process.stderr.write(error.message + "\n"); process.exitCode = 1; });
   } else if (args[0] === "--daemon") {
+    installDaemonTelemetry("guest-mux");
     runDaemon(args[1]).catch(err => {
       process.stderr.write((err?.message || String(err)) + "\n");
       process.exit(1);

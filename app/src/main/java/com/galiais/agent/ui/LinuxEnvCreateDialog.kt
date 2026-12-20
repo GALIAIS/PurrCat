@@ -98,7 +98,7 @@ fun LinuxEnvCreateDialog(
 
     GaliaisSheetScaffold(
         title = "新建 Linux 环境",
-        subtitle = "设备架构 · ${LinuxEnvOps.hostArch()}",
+        subtitle = "设备架构 · ${LinuxEnvOps.hostArch()} · 默认对齐本机时区",
         onDismiss = { if (!busy) onDismiss() },
         footer = {
             SecondaryPillButton("取消", enabled = !busy, onClick = onDismiss)

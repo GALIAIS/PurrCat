@@ -757,7 +757,7 @@ private fun LocalHostPluginCreateSheet(
     var id by remember { mutableStateOf("local.my-tool") }
     var name by remember { mutableStateOf("我的本地插件") }
     var description by remember { mutableStateOf("本地 $APP_NAME 扩展插件") }
-    var executionTier by remember { mutableStateOf("worker-isolated") }
+    var executionTier by remember { mutableStateOf("process-isolated") }
     var template by remember { mutableStateOf("basic") }
     var error by remember { mutableStateOf<String?>(null) }
 
@@ -808,17 +808,19 @@ private fun LocalHostPluginCreateSheet(
                 "translator" to "协议转换",
                 "flow" to "事件流程",
                 "bot" to "Bot 驱动",
+                "driver" to "AI 驱动",
             ).forEach { (key, label) ->
                 SelectableChip(label, selected = template == key, onClick = {
                     if (!saving) {
                         template = key
-                        if (key == "bot") executionTier = "process-isolated"
+                        if (key == "bot" || key == "driver") executionTier = "process-isolated"
                     }
                 })
             }
         }
         when (template) {
-            "bot" -> PluginNote("在受限进程中统计文本或提取待办。创建后可在 Bot 编辑器选择此驱动。")
+            "bot" -> PluginNote("在受限进程中统计文本、提取待办或通过 llm.invoke 生成回复。创建后可在 Bot 编辑器选择此驱动。")
+            "driver" -> PluginNote("在受限进程中通过宿主网关 llm.invoke 提供自定义 Agent 驱动。")
             "flow" -> PluginNote("订阅会话完成事件，调用本地计数服务。执行插件命令可查看本次启动后的回合数。")
         }
         GaliaisTextField(

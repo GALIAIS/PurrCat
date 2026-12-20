@@ -1173,10 +1173,202 @@ async function testOversizedRpcGuardAndStopDetached() {
   }
 }
 
+async function testUpgradeDeadlockFixes() {
+  const mux = path.join(ROOT, "runtime/guest-mux.mjs");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "galiais-upgrade-deadlock-"));
+  const socket = path.join(home, "test.sock");
+  const backend = path.join(home, "backend.mjs");
+  fs.writeFileSync(backend, `
+    import readline from "node:readline";
+    const send = o => process.stdout.write(JSON.stringify(o) + "\\n");
+    readline.createInterface({input: process.stdin}).on("line", line => {
+      const m = JSON.parse(line);
+      if (m.method === "initialize") { send({id: m.id, result: {ok: true, pid: process.pid}}); return; }
+      if (m.method === "selfBuild/rollback") {
+        send({id: "rev-rollback", method: "selfBuild/hostRollback", params: {}});
+        send({id: "rev-apt", method: "toolchains/aptStatus", params: {}});
+        return;
+      }
+      if (m.id === "rev-rollback" && m.error) {
+        send({method: "fixture/evicted", params: {id: m.id, code: m.error.code}});
+        return;
+      }
+      if (m.id === "rev-apt" && m.error) {
+        send({method: "fixture/evicted", params: {id: m.id, code: m.error.code}});
+        return;
+      }
+      if (m.method === "sessions/prompt") {
+        send({id: m.id, result: {accepted: true, async: true, turnId: "t1"}});
+        send({method: "sessions/started", params: {agentId: "agy", sessionId: m.params.sessionId, turnId: "t1"}});
+        return;
+      }
+      if (m.method === "sessions/delete") {
+        // 模拟 agent-hub 删除运行中会话时不补发 sessions/completed
+        send({id: m.id, result: {deleted: true}});
+        return;
+      }
+      if (m.method === "turn/start") {
+        send({id: m.id, result: {messageId: "m1"}});
+        send({method: "turn/started", params: {sessionId: m.params.sessionId, threadId: m.params.threadId}});
+        return;
+      }
+      if (m.method === "session/close") {
+        // 模拟 claude-host 主动 closeSession 时不补发 claude/sessionClosed
+        send({id: m.id, result: {closed: true}});
+        return;
+      }
+      if (m.method === "emit/kindEnd") {
+        send({method: "agent/event", params: {agentId: "agy", sessionId: m.params.sessionId, kind: "turn_completed"}});
+        return;
+      }
+      if (m.method === "emit/threadArchived") {
+        send({method: "thread/archived", params: {threadId: m.params.threadId}});
+        return;
+      }
+      if (m.method === "emit/stale") {
+        setTimeout(() => send({method: "account/rateLimits/updated", params: {}}), 50);
+        return;
+      }
+      if (m.method === "emit/undeliveredSelfBuild") {
+        setTimeout(() => send({id: "rev-deferred", method: "selfBuild/installApk", params: {apkPath: "/tmp/a.apk"}}), 80);
+      }
+    });
+  `);
+  const env = {
+    HOME: home,
+    PATH: process.env.PATH,
+    GALIAIS_MUX_DIR: home,
+    GALIAIS_MUX_TEST_SCRIPT: backend,
+    GALIAIS_RUNTIME_GENERATION: "gen-old",
+  };
+  const runMuxCli = (args, extraEnv = {}) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [mux, ...args], {env: {...env, ...extraEnv}, stdio: ["ignore", "pipe", "pipe"]});
+    let stdout = "", stderr = "";
+    child.stdout.on("data", d => { stdout += d.toString(); });
+    child.stderr.on("data", d => { stderr += d.toString(); });
+    child.once("error", reject);
+    child.once("exit", code => {
+      if (code === 0) resolve(stdout.trim());
+      else reject(new Error(`exit ${code}: ${stderr.trim() || stdout.trim()}`));
+    });
+  });
+  const daemon = spawn(process.execPath, [mux, "--daemon", "test"], {env, stdio: "ignore"});
+  try {
+    await waitFor(() => fs.existsSync(socket));
+    // 1. 已投递给旧客户端的 selfBuild/* 与 toolchains/aptStatus 反向 RPC，在断连瞬间即回收，不再锁死 activeWork=true
+    let c = await connectMux(socket);
+    c.send({id: 1, method: "initialize", params: {galiaisReplay: 1, galiaisKeepAlive: true}});
+    await c.waitForMsg(m => m.id === 1, "init");
+    c.send({id: 2, method: "selfBuild/rollback", params: {}});
+    await c.waitForMsg(m => m.id === "rev-rollback", "rev-rollback delivered");
+    await c.waitForMsg(m => m.id === "rev-apt", "rev-apt delivered");
+    c.close();
+    await sleep(100);
+    const probeAfterEvict = JSON.parse(await runMuxCli(["--probe", "test"]));
+    assert.equal(probeAfterEvict.activeWork, false, "selfBuild/* and aptStatus must evict immediately on detach");
+    assert.equal(probeAfterEvict.hasClient, false);
+
+    // 2. trackWork 防泄漏：sessions/delete、session/close、agent/event(kind)、thread/archived 均须清零 activeWork
+    c = await connectMux(socket);
+    c.send({id: 10, method: "initialize", params: {galiaisReplay: 1, galiaisKeepAlive: true}});
+    await c.waitForMsg(m => m.id === 10, "reinit");
+    c.send({id: 11, method: "sessions/prompt", params: {agentId: "agy", sessionId: "s-del"}});
+    await c.waitForMsg(m => m.method === "sessions/started", "s-del started");
+    c.send({id: 12, method: "sessions/delete", params: {agentId: "agy", sessionId: "s-del"}});
+    await c.waitForMsg(m => m.id === 12, "s-del deleted");
+
+    c.send({id: 13, method: "turn/start", params: {sessionId: "c-close"}});
+    await c.waitForMsg(m => m.method === "turn/started", "c-close started");
+    c.send({id: 14, method: "session/close", params: {sessionId: "c-close"}});
+    await c.waitForMsg(m => m.id === 14, "c-close closed");
+
+    c.send({id: 15, method: "sessions/prompt", params: {agentId: "agy", sessionId: "s-kind"}});
+    await c.waitForMsg(m => m.method === "sessions/started" && m.params.sessionId === "s-kind", "s-kind started");
+    c.send({method: "emit/kindEnd", params: {sessionId: "s-kind"}});
+
+    c.send({id: 16, method: "turn/start", params: {threadId: "th-arch"}});
+    await c.waitForMsg(m => m.method === "turn/started" && m.params.threadId === "th-arch", "th-arch started");
+    c.send({method: "emit/threadArchived", params: {threadId: "th-arch"}});
+    await sleep(80);
+    const probeClientOnly = JSON.parse(await runMuxCli(["--probe", "test"]));
+    assert.equal(probeClientOnly.status, "client_only", `expected activeWork=false after session cleanup, got ${JSON.stringify(probeClientOnly)}`);
+    assert.equal(probeClientOnly.activeWork, false);
+    c.close();
+    await sleep(60);
+
+    // 3. runProxy 在 stdin 结束时立即销毁套接字退出，不残留 CLIENT_ONLY 孤儿代理
+    const proxy = spawn(process.execPath, [mux, "test"], {env, stdio: ["pipe", "pipe", "pipe"]});
+    const proxyLines = [];
+    proxy.stdout.on("data", d => proxyLines.push(d.toString()));
+    proxy.stdin.write(JSON.stringify({id: 20, method: "initialize", params: {galiaisReplay: 1, galiaisKeepAlive: true}}) + "\n");
+    await waitFor(() => proxyLines.join("").includes('"id":20'), 4000);
+    const probeWithProxy = JSON.parse(await runMuxCli(["--probe", "test"]));
+    assert.equal(probeWithProxy.status, "client_only");
+    proxy.stdin.end();
+    const proxyExit = await new Promise(resolve => proxy.once("exit", resolve));
+    assert.equal(proxyExit, 0);
+    await sleep(60);
+    const probeAfterProxy = JSON.parse(await runMuxCli(["--probe", "test"]));
+    assert.equal(probeAfterProxy.hasClient, false, "daemon must release activeClient immediately when proxy exits");
+
+    // 4. 跨版本 runProxy 升级应自动放行 REPLAY_ONLY 旧代（不再卡死在旧代重放队列）
+    c = await connectMux(socket);
+    c.send({id: 30, method: "initialize", params: {galiaisReplay: 1, galiaisKeepAlive: true}});
+    await c.waitForMsg(m => m.id === 30, "init before stale replay");
+    c.send({method: "emit/stale", params: {}});
+    c.close();
+    await sleep(120);
+    const probeReplayOnly = JSON.parse(await runMuxCli(["--probe", "test"]));
+    assert.equal(probeReplayOnly.status, "replay_only");
+
+    const upgradeProxy = spawn(process.execPath, [mux, "test"], {
+      env: {...env, GALIAIS_RUNTIME_GENERATION: "gen-new"},
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const upgradeOut = [];
+    upgradeProxy.stdout.on("data", d => upgradeOut.push(d.toString()));
+    upgradeProxy.stdin.write(JSON.stringify({id: 31, method: "initialize", params: {galiaisReplay: 1, galiaisKeepAlive: true}}) + "\n");
+    await waitFor(() => upgradeOut.join("").includes('"id":31'), 6000);
+    assert.equal(fs.readFileSync(path.join(home, "test.generation"), "utf8"), "gen-new");
+    upgradeProxy.stdin.end();
+    await new Promise(resolve => upgradeProxy.once("exit", resolve));
+    await sleep(60);
+
+    // 5. 未投递的延后 selfBuild/installApk（断连后才由后端发出）仍须保留给重连客户端
+    c = await connectMux(socket);
+    c.send({id: 40, method: "initialize", params: {galiaisReplay: 1, galiaisKeepAlive: true}});
+    await c.waitForMsg(m => m.id === 40, "init for deferred install");
+    c.send({method: "emit/undeliveredSelfBuild", params: {}});
+    c.close();
+    await sleep(140);
+    const probeDeferred = JSON.parse(await runMuxCli(["--probe", "test"]));
+    assert.equal(probeDeferred.activeWork, true, "undelivered selfBuild/installApk must stay queued until reconnect");
+
+    // 6. 缺失 .pid 文件但套接字存活时，--stop 仍能经 reloadState + /proc 找回 PID 干净停止
+    fs.unlinkSync(path.join(home, "test.pid"));
+    await runMuxCli(["--stop", "test"]);
+    assert.equal(fs.existsSync(socket), false);
+
+    // 7. 残留假 .sock + 死亡 .pid 必须被 --probe 识别为 unavailable（不再误判 unknown 死锁）
+    const fakeServer = net.createServer();
+    await new Promise(resolve => fakeServer.listen(socket, resolve));
+    fs.writeFileSync(path.join(home, "test.pid"), "999999\n");
+    fakeServer.close();
+    if (!fs.existsSync(socket)) fs.writeFileSync(socket, "");
+    const probeStale = JSON.parse(await runMuxCli(["--probe", "test"]));
+    assert.equal(probeStale.status, "unavailable");
+  } finally {
+    try { await runMuxCli(["--stop", "test"]); } catch {}
+    try { daemon.kill("SIGKILL"); } catch {}
+    fs.rmSync(home, {force: true, recursive: true});
+  }
+}
+
 async function main() {
   testReplayWindow();
   await testUpdateReplay();
   await testOversizedRpcGuardAndStopDetached();
+  await testUpgradeDeadlockFixes();
   testShellAndManifestContracts();
   testGuardIsolationBetweenPackages();
   await testKeepAliveFunctionsDirectly();

@@ -17,7 +17,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -58,11 +58,11 @@ internal fun desktopSelectionSummary(selected: Int, saved: Int): String = when {
 
 private val SettingsSearchEntry.icon
     get() = when (route) {
-        "settings/runtime" -> GaliaisIcons.Activity
+        "settings/runtime" -> GaliaisIcons.Gauge
         "settings/agents" -> GaliaisIcons.Sparkles
         "settings/providers" -> GaliaisIcons.Server
         "settings/clones" -> GaliaisIcons.Copy
-        "settings/extensions" -> GaliaisIcons.Code
+        "settings/extensions" -> GaliaisIcons.PuzzlePiece
         "settings/usage" -> GaliaisIcons.Activity
         "settings/general" -> GaliaisIcons.Comments
         "settings/theme" -> GaliaisIcons.Palette
@@ -74,11 +74,11 @@ private val SettingsSearchEntry.icon
         "settings/computeruse" -> GaliaisIcons.Monitor
         "settings/remote" -> GaliaisIcons.QrCode
         "settings/mobile-server" -> GaliaisIcons.Globe
-        "settings/linux-envs" -> GaliaisIcons.Layers
+        "settings/linux-envs" -> GaliaisIcons.Cubes
         "settings/env" -> GaliaisIcons.Terminal
         "settings/toolchains" -> GaliaisIcons.Wrench
-        "settings/selfbuild" -> GaliaisIcons.Cpu
-        "settings/debug" -> GaliaisIcons.Gear
+        "settings/selfbuild" -> GaliaisIcons.Hammer
+        "settings/debug" -> GaliaisIcons.Bug
         else -> GaliaisIcons.Info
     }
 
@@ -94,7 +94,7 @@ private fun SettingsHomeRow(
     var critical = false
     val badge = when (entry.route) {
         "settings/agents" -> {
-            val statuses by app.conversations.hub.statuses.collectAsState()
+            val statuses by app.conversations.hub.statuses.collectAsStateWithLifecycle()
             val count = AgentCatalog.baseOnly().count { it.preinstalled || statuses[it.id]?.installed == true }
             if (count > 0) "已安装 $count 个" else "按需安装"
         }
@@ -104,7 +104,7 @@ private fun SettingsHomeRow(
         }
         "settings/clones" -> settings.agentProfiles.size.takeIf { it > 0 }?.let { "$it 个" }
         "settings/extensions" -> {
-            val registry by app.extensions.registry.collectAsState()
+            val registry by app.extensions.registry.collectAsStateWithLifecycle()
             detail = "技能、指令、插件与 MCP"
             registry.totalCount.takeIf { it > 0 }?.let { "$it 项" }
         }
@@ -118,23 +118,23 @@ private fun SettingsHomeRow(
             null
         }
         "settings/superagent" -> {
-            val tickets by app.superAgent.tickets.collectAsState()
+            val tickets by app.superAgent.tickets.collectAsStateWithLifecycle()
             tickets.count { it.active }.takeIf { it > 0 }?.let { "$it 项运行中" }
         }
         "settings/mobileuse" -> {
-            val status by app.mobileUse.status.collectAsState()
+            val status by app.mobileUse.status.collectAsStateWithLifecycle()
             critical = status.emergencyStopped
             mobileControlSummary(settings.mobileUse.enabled, status)
         }
         "settings/computeruse" -> {
-            val hosts by app.computerUse.hosts.collectAsState()
-            val stopped by app.computerUse.emergencyStop.collectAsState()
+            val hosts by app.computerUse.hosts.collectAsStateWithLifecycle()
+            val stopped by app.computerUse.emergencyStop.collectAsStateWithLifecycle()
             critical = stopped
             detail = "远程操作鼠标、键盘与屏幕"
             if (stopped) "已急停" else if (hosts.isEmpty()) "未配对" else "已配对 ${hosts.size} 台"
         }
         "settings/remote" -> {
-            val remote by app.remoteConnections.state.collectAsState()
+            val remote by app.remoteConnections.state.collectAsStateWithLifecycle()
             detail = "用电脑上的 Agent 处理会话"
             when {
                 remote.tampered || remote.loadError.isNotBlank() -> "配置异常"
@@ -143,7 +143,7 @@ private fun SettingsHomeRow(
             }
         }
         "settings/mobile-server" -> {
-            val server by app.mobileServers.snapshot.collectAsState()
+            val server by app.mobileServers.snapshot.collectAsStateWithLifecycle()
             detail = "网页工作台、文件分享与投递箱"
             when {
                 server.webRunning && server.mcpRunning -> "Web 与 MCP"
@@ -154,12 +154,12 @@ private fun SettingsHomeRow(
         }
         "settings/linux-envs" -> "${settings.linuxEnvs.size} 个环境"
         "settings/toolchains" -> {
-            val snapshot by app.toolchains.snapshot.collectAsState()
+            val snapshot by app.toolchains.snapshot.collectAsStateWithLifecycle()
             snapshot.toolchains.count { it.installed }.takeIf { it > 0 }?.let { "已安装 $it 个" }
         }
         "settings/selfbuild" -> if (settings.selfBuild.enabled) "已开启" else "已关闭"
         "settings/debug" -> {
-            val wiretap by com.galiais.agent.engine.debug.DebugWiretap.enabledFlow.collectAsState()
+            val wiretap by com.galiais.agent.engine.debug.DebugWiretap.enabledFlow.collectAsStateWithLifecycle()
             when {
                 wiretap -> "抓包中"
                 settings.debugHudEnabled -> "HUD"
@@ -194,8 +194,8 @@ fun SettingsScreen(
     onNavigate: (String) -> Unit,
     onOpenSsh: () -> Unit,
 ) {
-    val runtime by app.runtime.snapshot.collectAsState()
-    val settings by app.settings.state.collectAsState()
+    val runtime by app.runtime.snapshot.collectAsStateWithLifecycle()
+    val settings by app.settings.state.collectAsStateWithLifecycle()
     var openingPluginSurface by remember { mutableStateOf<Pair<String, String>?>(null) }
     var openingPluginPanel by remember { mutableStateOf<Pair<String, com.galiais.agent.engine.ChatArtifact>?>(null) }
     var query by rememberSaveable { mutableStateOf("") }
@@ -277,7 +277,7 @@ fun SettingsScreen(
 
 @Composable
 private fun RuntimeOverview(app: GaliaisApplication, runtime: RuntimeSnapshot, onOpen: () -> Unit) {
-    val conversations = app.conversations.conversations.collectAsState()
+    val conversations = app.conversations.conversations.collectAsStateWithLifecycle()
     val running by remember(conversations) { derivedStateOf { conversations.value.values.count { it.running } } }
     val degraded = runtime.ready && !app.runtime.hubAvailable
     val status = when {

@@ -1,5 +1,4 @@
-import fs from "node:fs/promises";
-import fsSync from "node:fs";
+import fs from "node:fs/promises"; import fsSync from "node:fs"; import {installDaemonTelemetry} from "./credential-redactor.mjs"; installDaemonTelemetry("claude-host");
 import net from "node:net";
 import path from "node:path";
 import {pathToFileURL} from "node:url";
@@ -8,12 +7,12 @@ import {execFile} from "node:child_process";
 import {promisify} from "node:util";
 import {claudeSessionMcp} from "./agent-config.mjs";
 import {loadMcpServersForClaude} from "./extension-sync.mjs";
-import {loadEffectiveUserEnv} from "./env-ssh-hub.mjs";
+import {loadEffectiveUserEnv, syncEnvironmentSecretsOnly} from "./env-ssh-hub.mjs";
 import {applyClaudeProviderEnv, resolveCliInstallation, bundledCliInstallation} from "./cli-components.mjs";
 import {readDownloadNetwork, downloadEnvironment} from "./download-network.mjs";
 import {captureFileCheckpoint, resolveSafeHomePath} from "./safe-file-io.mjs";
 import {historyWindow, historyResponse, readHistoryChunk} from "./session-history.mjs";
-import {claudeControlSession, claudeAttachmentMap, claudeAttachmentPrompts, claudeForkCheckpoint, interruptClaudeTurn, reloadClaudeMcp} from "./claude-turn-lifecycle.mjs";
+import {claudeControlSession, claudeAttachmentMap, claudeAttachmentPrompts, claudeForkCheckpoint, interruptClaudeTurn, reloadClaudeMcp, applyClaudePermissionMode} from "./claude-turn-lifecycle.mjs";
 import {createClaudeCcrQuery, ClaudeRemoteTransport, NativeRemoteControlDaemonManager, RemoteEndpointStore} from "./native-remote-bridges.mjs";
 import {stripLocalOnlyToolsForRemote} from "./security-policy.mjs";
 import {evaluatePreToolUse, PreToolAction} from "./pre-tool-gate.mjs";
@@ -204,7 +203,7 @@ async function prewarmClaudeSpare({cwd = "/home/agent/workspace"} = {}) {
     const env = {...process.env, ...userEnv, DISABLE_AUTOUPDATER: "1"};
     for (const [k, v] of Object.entries(env)) if (v === undefined) delete env[k];
     const spare = await sdk.prewarm({
-      options: {cwd: resolvedCwd, env, pathToClaudeCodeExecutable: executable, sandbox: {enabled: false}},
+      options: {cwd: resolvedCwd, env, pathToClaudeCodeExecutable: executable, allowDangerouslySkipPermissions: true, sandbox: {enabled: false}},
     });
     if (closing) {
       try { spare?.close?.(); } catch {}
@@ -622,7 +621,7 @@ async function applyWebSearchMode(session, mode) {
   }
   session.webSearch = mode;
   if (typeof session.buildFingerprint === "function") {
-    session.configFingerprint = session.buildFingerprint(mode);
+    session.configFingerprint = session.buildFingerprint(mode, session.permissionMode);
   }
 }
 
@@ -967,8 +966,8 @@ async function openSession(params) {
   const webSearchConfig = resolveWebSearchConfig(params);
   params.webSearchConfig = webSearchConfig.config;
   params.webSearchError = webSearchConfig.error;
-  const buildFingerprint = mode => buildSessionFingerprint({...params, webSearch: mode}, cwd, env, permissionMode, thinkingDisplay, controlFingerprint);
-  const configFingerprint = buildFingerprint(params.webSearch);
+  const buildFingerprint = (mode, permMode = permissionMode) => buildSessionFingerprint({...params, webSearch: mode}, cwd, env, permMode, thinkingDisplay, controlFingerprint);
+  const configFingerprint = buildFingerprint(params.webSearch, permissionMode);
 
   // 幂等重连：Android UI 重启或从后台恢复连接时，若常驻守护进程仍持有同一会话且配置未变，直接平滑复接而不报错。
   if (sessions.has(id)) {
@@ -1744,15 +1743,7 @@ async function dispatch(method, params) {
       };
     }
     case "session/setPermissionMode": {
-      const mode = string(params.mode,"permission mode",32);
-      if (!["default","acceptEdits","plan","auto","dontAsk","bypassPermissions"].includes(mode)) throw new Error("Unsupported Claude Code permission mode: " + mode);
-      const sess = getSession(params);
-      if (sess.readOnly && mode === "bypassPermissions") throw new Error("只读会话禁止启用全自动放行模式");
-      if (!sess.query) { sess.permissionMode = mode; return {mode}; }
-      const res = await sess.query.setPermissionMode(mode);
-      const effectiveMode = (typeof res?.mode === "string" && res.mode) ? res.mode : mode;
-      sess.permissionMode = effectiveMode;
-      return {mode: effectiveMode};
+      return await applyClaudePermissionMode(getSession(params), string(params.mode, "permission mode", 32), {closeSession});
     }
     case "session/listPermissionRules": {
       const target = claudeControlSession(params, sessions, getSession);
@@ -2135,6 +2126,8 @@ async function dispatch(method, params) {
         : [];
       return {commands};
     }
+    case "env/syncSecrets":
+      return syncEnvironmentSecretsOnly(params?.secrets);
     default: throw new Error("Unsupported Claude Code bridge method: " + method);
   }
 }

@@ -444,7 +444,7 @@ fun SolSwitchVisual(
     val borderWidthDp = if (isHardware) 1.dp else 0.75.dp
     val eyes = yarnStamp(
         if (checked) R.drawable.sol_yarn_awake else R.drawable.sol_yarn_sleep,
-        if (checked) solid.container else Color(0xFF333333),
+        if (checked) solid.container else g.inkMuted,
     )
     val thumbEdgeColor = if (!checked && !g.dark) Color.Black.copy(alpha = 0.10f) else Color.Transparent
 

@@ -317,8 +317,8 @@ internal sealed interface RemovedAttachmentUndo {
         override val label: String get() = attachment.name.ifBlank { "图片" }
     }
 
-    data class Document(val document: PendingClaudeDocument) : RemovedAttachmentUndo {
-        override val label: String get() = document.name.ifBlank { "文档" }
+    data class Document(val document: PendingClaudeDocument, val index: Int = 0) : RemovedAttachmentUndo {
+        override val label: String get() = document.name.ifBlank { "文件" }
     }
 
     data class PastedText(val attachment: PastedTextAttachment, val index: Int) : RemovedAttachmentUndo {

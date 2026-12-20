@@ -253,15 +253,10 @@ internal fun UserMessageBubble(
     val clipboard = LocalClipboard.current
     val haptics = rememberGaliaisHaptics()
     val scope = rememberCoroutineScope()
+    val cleanUserText = remember(item.text) { com.galiais.agent.engine.browser.InAppBrowserPromptFormatter.stripAmbientContext(item.text) }
     var showActions by remember(item.id) { mutableStateOf(false) }
     var copied by remember(item.id) { mutableStateOf(false) }
-    val copyMessage: () -> Unit = {
-        haptics.confirm()
-        scope.launch {
-            clipboard.setClipEntry(ClipData.newPlainText("user", item.text).toClipEntry())
-            copied = true
-        }
-    }
+    val copyMessage: () -> Unit = { haptics.confirm(); scope.launch { clipboard.setClipEntry(ClipData.newPlainText("user", cleanUserText).toClipEntry()); copied = true } }
     LaunchedEffect(copied) { if (copied) { delay(1400); copied = false } }
 
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
@@ -290,7 +285,7 @@ internal fun UserMessageBubble(
                             showActions = !showActions
                             true
                         })
-                        if (item.text.isNotBlank()) add(CustomAccessibilityAction("复制消息") {
+                        if (cleanUserText.isNotBlank()) add(CustomAccessibilityAction("复制消息") {
                             copyMessage()
                             true
                         })
@@ -339,10 +334,13 @@ internal fun UserMessageBubble(
                 if (item.images.isNotEmpty() || item.imageCount > 0) {
                     MessageImages(item.images, item.imageCount, onLongClick = { showActions = !showActions })
                 }
-                if (item.text.isNotEmpty()) {
-                    val sessionRefs = remember(item.text) { ConversationKey.extractSessionLinks(item.text) }
-                    val displayText = remember(item.text, sessionRefs) {
-                        if (sessionRefs.isEmpty()) item.text else ConversationKey.stripSessionLinksForDisplay(item.text)
+                if (item.documents.isNotEmpty()) {
+                    MessageDocumentChips(item.id, item.documents, onLongClick = { showActions = !showActions })
+                }
+                if (cleanUserText.isNotEmpty() && !shouldHideLegacyDocumentPlaceholder(cleanUserText, item.documents)) {
+                    val sessionRefs = remember(cleanUserText) { ConversationKey.extractSessionLinks(cleanUserText) }
+                    val displayText = remember(cleanUserText, sessionRefs) {
+                        if (sessionRefs.isEmpty()) cleanUserText else ConversationKey.stripSessionLinksForDisplay(cleanUserText)
                     }
                     if (displayText.isNotEmpty()) {
                         val prefs = RPrefs
@@ -450,7 +448,7 @@ internal fun UserMessageBubble(
                         Text("重试", style = SolTheme.typography.labelSmall, color = G.ink, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
                     }
                 }
-                if (item.text.isNotBlank()) {
+                if (cleanUserText.isNotBlank()) {
                     Row(
                         modifier = Modifier.clip(D.shape(7.dp)).clickable(role = Role.Button, onClick = copyMessage)
                             .padding(horizontal = 7.dp, vertical = 5.dp),
@@ -461,11 +459,11 @@ internal fun UserMessageBubble(
                         Text(if (copied) "已复制" else "复制", style = SolTheme.typography.labelSmall, color = if (copied) G.success else G.inkSubtle, maxLines = 1, softWrap = false)
                     }
                 }
-                if (onQuote != null && item.text.isNotBlank()) {
+                if (onQuote != null && cleanUserText.isNotBlank()) {
                     Row(
                         modifier = Modifier.clip(D.shape(7.dp)).clickable {
                             haptics.clockTick()
-                            val snippet = item.text.lineSequence().firstOrNull { it.isNotBlank() }?.take(120) ?: item.text.take(120)
+                            val snippet = cleanUserText.lineSequence().firstOrNull { it.isNotBlank() }?.take(120) ?: cleanUserText.take(120)
                             onQuote("> $snippet\n\n")
                             showActions = false
                         }.padding(horizontal = 7.dp, vertical = 5.dp),

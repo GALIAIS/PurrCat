@@ -2,17 +2,13 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import vm from "node:vm";
 import {spawn} from "node:child_process";
 import {createInterface} from "node:readline";
 import {fileURLToPath} from "node:url";
 import {setTimeout as delay} from "node:timers/promises";
-import {AcpDriver, AcpStreamStallError, computeStallTimeoutMs, extractStepUpdateDelta, parseAgyInternalRetryLine} from "../runtime/acp-driver.mjs";
-import {createProcessStallGuard} from "../runtime/liveness-oracle.mjs";
+import {AcpDriver, AcpStreamStallError} from "../runtime/acp-driver.mjs";
+import {createAgyStreamDriverClass} from "../runtime/agy-stream-driver.mjs";
 import {CliBridgeDriver} from "../runtime/cli-bridge-driver.mjs";
-import {agyFailureMessage, agyToolDetails} from "../runtime/tool-details.mjs";
-import {agyModelOptions} from "../runtime/agent-model-options.mjs";
-import {parsePlanSteps} from "../runtime/plan-progress.mjs";
 
 const hubFile = fileURLToPath(new URL("../runtime/agent-hub.mjs", import.meta.url));
 const agentId = "long-turn-fixture";
@@ -452,18 +448,13 @@ async function testCliTimeouts(fixtureHome) {
 }
 
 async function testAgyTimeouts(fixtureHome) {
-  // Exercise the actual private driver against a real CLI, as in test-stream-completion.mjs.
-  const source = await fs.readFile(hubFile, "utf8");
-  const start = source.indexOf("function inferModelContextWindow(");
-  const end = source.indexOf("\nasync function queryAgyCatalog(", start);
-  assert.ok(start >= 0 && end > start);
   const timers = [];
-  const Driver = vm.runInNewContext(source.slice(start, end) + "\nAgyStreamJsonDriver", {
-    fs, path, process, HOME: fixtureHome, spawn, createInterface, clearTimeout, setInterval, clearInterval,
+  const Driver = createAgyStreamDriverClass({
+    home: fixtureHome,
     // Accelerate a regressed 20-minute wall timer without changing stream or stall timing.
     setTimeout: (fn, ms, ...args) => { timers.push(ms); return setTimeout(fn, ms >= 20 * 60 * 1000 ? 160 : ms, ...args); },
-    AcpStreamStallError, computeStallTimeoutMs, createProcessStallGuard, extractStepUpdateDelta, parseAgyInternalRetryLine, agyFailureMessage, agyToolDetails, agyModelOptions, parsePlanSteps,
-    resolveAgyConcreteModel: model => model, hubDelegateTokenMap: new Map(),
+    resolveAgyConcreteModel: model => model,
+    hubDelegateTokenMap: new Map(),
   });
   const binary = path.join(fixtureHome, "agy-long-turn");
   await fs.writeFile(binary, `#!${process.execPath}\n` + String.raw`

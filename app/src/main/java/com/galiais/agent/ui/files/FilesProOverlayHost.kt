@@ -42,7 +42,6 @@ import com.galiais.agent.ui.GaliaisIcons
 import com.galiais.agent.ui.GaliaisMenuRow
 import com.galiais.agent.ui.GaliaisTextField
 import com.galiais.agent.ui.GitOverviewSheet
-import com.galiais.agent.ui.LivePreviewSheet
 import com.galiais.agent.ui.QrScannerDialog
 import com.galiais.agent.ui.QuickTransferQrDialog
 import com.galiais.agent.ui.galiaisTextFieldColors
@@ -112,8 +111,11 @@ internal fun FilesProOverlayHost(
     if (state.showGit) {
         GitOverviewSheet(files = legacyFiles, cwd = currentPath, onNotify = app.conversations::notify, onDismiss = { state.showGit = false; onReload() })
     }
-    if (state.showPreview) {
-        LivePreviewSheet(app = app, onDismiss = { state.showPreview = false })
+    LaunchedEffect(state.showPreview) {
+        if (state.showPreview) {
+            state.showPreview = false
+            app.openInAppBrowser()
+        }
     }
     if (state.creatingFile) {
         CreateFileDialog(
@@ -414,7 +416,7 @@ private fun ProSingleInputDialog(
         onDismissRequest = onDismiss,
         title = title,
         text = {
-            GaliaisTextField(value = value, onValueChange = { value = it }, label = { Text(label) }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.fillMaxWidth().imePadding())
+            GaliaisTextField(value = value, onValueChange = { value = it }, label = { Text(label) }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.fillMaxWidth())
         },
         confirmButton = { CompactActionButton(text = confirmLabel, primary = true, enabled = value.isNotBlank(), onClick = { val v = value.trim(); onDismiss(); onConfirm(v) }) },
         dismissButton = { CompactActionButton(text = "取消", ghost = true, onClick = onDismiss) },

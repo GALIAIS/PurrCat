@@ -333,7 +333,7 @@ internal object MobileUseSecurityPolicy {
             } else null
             "app" -> when (op) {
                 "launch" -> if (!cfg.allowAutoLaunch) "请在「设置 → 手机操控」中开启「自动启动应用与浏览器」" else null
-                "install", "uninstall", "stop", "clear_data", "clear_cache", "freeze", "unfreeze", "grant", "revoke", "appops", "battery_whitelist", "standby_bucket" ->
+                "install", "uninstall", "extract_apk", "stop", "clear_data", "clear_cache", "freeze", "unfreeze", "grant", "revoke", "appops", "battery_whitelist", "standby_bucket" ->
                     if (!cfg.allowAppManagement) "请在「设置 → 手机操控」中开启「应用生命周期管理」" else null
                 else -> null
             }
@@ -366,7 +366,7 @@ internal object MobileUseSecurityPolicy {
         if (!isHighRiskAction(action, operation, isMutating)) return false
         val act = action.trim().lowercase()
         // 外发通信（发短信/直拨电话/接听挂断）与破坏性应用/文件/通讯录/数据写入操作优先遵守 requireConfirmHighRisk
-        if (cfg.requireConfirmHighRisk && act in setOf("sms", "phone", "files", "app", "data", "contacts")) return true
+        if (cfg.requireConfirmHighRisk && act in setOf("sms", "phone", "files", "app", "data", "contacts", "device", "intent")) return true
         return cfg.safetyMode != MOBILE_SAFETY_UNRESTRICTED
     }
 
@@ -517,37 +517,29 @@ class MobileUseEngine(
 ) {
     private val driverStop = MobileDriverStop()
     private val opMutex = driverStop.operation
-    private val selfUpdateMutex = Mutex()
-    private val stagedLeases = StagedApkLeases()
     private val selfBuildScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    @Volatile private var watchdogMonitorJob: Job? = null
-    private val startupWatchdogChecked = AtomicBoolean(false)
-    private val selfBuildCoordinator = SelfBuildInstallCoordinator(
-        scope = selfBuildScope, agentBusyFlow = agentBusyFlow, settleDelayMs = 2_000L,
-        executeInstall = { p -> executeVerifiedStagedApk(File(p.stagedApkPath), p.guestApkPath, p.requireConfirmation, p.details, expectedDigest = p.candidateSha256) },
-        onCleanupStaged = { stagedLeases.discard(File(it)) }, onNotify = onNotify,
+    private val selfBuildApkHost = SelfBuildApkHost(
+        app = app,
+        runtime = runtime,
+        settings = settings,
+        fileManager = fileManager,
+        agentBusyFlow = agentBusyFlow,
+        scope = selfBuildScope,
+        runtimeModeProvider = { runtimeMode },
+        activeLinuxRootDirProvider = { activeLinuxRootDir() },
+        wrapAndroidHostCommand = { cmd -> androidHostCommand(cmd) },
+        requestApproval = { approval, timeoutMs -> opMutex.withLock { requestUserConfirmation(approval, timeoutMs = timeoutMs) } },
+        onNotify = onNotify,
     )
-    private val selfBuildRecovery = SelfBuildRecoveryHost(
-        app = app, runtime = runtime, scope = selfBuildScope,
-        canProbeRootWatchdog = { runtimeMode != RUNTIME_MODE_PROOT || runtime.rootAvailable.value == true },
-        fetchHostStatus = { selfBuildHostStatus() },
-    )
-    val pendingSelfBuildInstall: StateFlow<PendingSelfBuildInstall?> = selfBuildCoordinator.pendingInstall
-    val selfBuildHostStatusFlow: StateFlow<JSONObject?> = selfBuildRecovery.status
-    val selfBuildHostStatusErrorFlow: StateFlow<String?> = selfBuildRecovery.error
-    val selfBuildHostStatusLoadingFlow: StateFlow<Boolean> = selfBuildRecovery.loading
-    suspend fun refreshSelfBuildHostStatus(silent: Boolean = false): JSONObject? = selfBuildRecovery.refresh(silent)
+    val pendingSelfBuildInstall: StateFlow<PendingSelfBuildInstall?> = selfBuildApkHost.pendingInstall
+    val selfBuildHostStatusFlow: StateFlow<JSONObject?> = selfBuildApkHost.hostStatusFlow
+    val selfBuildHostStatusErrorFlow: StateFlow<String?> = selfBuildApkHost.hostStatusErrorFlow
+    val selfBuildHostStatusLoadingFlow: StateFlow<Boolean> = selfBuildApkHost.hostStatusLoadingFlow
+    suspend fun refreshSelfBuildHostStatus(silent: Boolean = false): JSONObject? = selfBuildApkHost.refreshHostStatus(silent)
     fun observePostUpdateHealth(txId: String?, renderedFrame: Boolean, interactive: Boolean, verifyRuntime: Boolean, runtimeInstalled: Boolean) =
-        selfBuildRecovery.observePostUpdateHealth(txId, renderedFrame, interactive, verifyRuntime, runtimeInstalled)
-
-    private fun coreBusy() = agentBusyFlow.value ||
-        (app as? com.galiais.agent.GaliaisApplication)?.conversations?.updateBlocked() == true
-
-    fun triggerPendingSelfBuildInstallNow(id: String? = null): Boolean =
-        !coreBusy() && selfBuildCoordinator.installNow(id)
-
-    fun cancelPendingSelfBuildInstall(reason: String? = null, id: String? = null): Boolean =
-        selfBuildCoordinator.cancel(reason = reason, id = id)
+        selfBuildApkHost.observePostUpdateHealth(txId, renderedFrame, interactive, verifyRuntime, runtimeInstalled)
+    fun triggerPendingSelfBuildInstallNow(id: String? = null): Boolean = selfBuildApkHost.triggerPendingInstallNow(id)
+    fun cancelPendingSelfBuildInstall(reason: String? = null, id: String? = null): Boolean = selfBuildApkHost.cancelPendingInstall(reason, id)
     val stopping = driverStop.stopping
     @Volatile private var activeRoot: CommandHandle? = null
     private val emergencyStoppedFlag = AtomicBoolean(false)
@@ -1018,6 +1010,7 @@ class MobileUseEngine(
         shizuku.cancelCurrent()
         activeJob?.cancel(CancellationException("用户已紧急停止手机操控"))
         approvalDecision?.complete(false)
+        SkydiveDrawingOverlay.releaseAll()
         refreshStatus()
         selfBuildScope.launch {
             driverStop.awaitExit {
@@ -1142,9 +1135,8 @@ class MobileUseEngine(
             throw IllegalStateException("手机操控已紧急停止，请在「设置 → 手机操控」中恢复")
         }
 
-        if (act == "batch") {
-            return@withContext stopGeneration.run(generation) { doBatch(params, generation) }
-        }
+        if (act == "batch") return@withContext stopGeneration.run(generation) { doBatch(params, generation) }
+        if (act == "skydive") return@withContext stopGeneration.run(generation) { SkydiveMobileOps.execute(app, cfg, params) }
 
         // 剪贴板、设备遥测/硬件、Intent、通知、文件与部分应用操作可由 Android 原生 API 零依赖执行
         val opLower = params.optString("operation", "").trim().lowercase()
@@ -1154,14 +1146,11 @@ class MobileUseEngine(
             throw IllegalStateException(denyReason)
         }
         val isMutating = act in setOf("tap", "swipe", "type", "key", "intent") ||
-            (act == "app" && opLower !in setOf("", "list", "foreground", "info", "extract_apk", "permissions", "running", "default_apps", "components", "usage_stats", "memory")) ||
-            (act == "clipboard" && opLower in setOf("write", "clear")) ||
+            (act == "app" && opLower !in setOf("", "list", "foreground", "info", "permissions", "running", "default_apps", "components", "usage_stats", "memory")) ||
+            (act == "clipboard" && opLower in setOf("write", "clear")) || (act == "files" && opLower in setOf("pull", "push", "delete", "mkdir")) ||
             (act == "device" && opLower !in setOf("", "telemetry", "info", "network_info", "battery_stats", "sensors_thermal", "wifi_list", "bluetooth_devices", "get_location")) ||
-            (act == "notification" && opLower in setOf("reply", "action", "dismiss", "auto_grant", "post")) ||
-            (act == "files" && opLower in setOf("push", "delete", "mkdir")) ||
-            (act == "sms" && opLower in setOf("send", "delete", "draft", "mark_read")) ||
-            (act == "contacts" && opLower in setOf("add", "delete")) ||
-            (act == "phone" && opLower in setOf("dial", "call", "answer", "end_call")) ||
+            (act == "notification" && opLower in setOf("reply", "action", "dismiss", "auto_grant", "post")) || (act == "sms" && opLower in setOf("send", "delete", "draft", "mark_read")) ||
+            (act == "contacts" && opLower in setOf("add", "delete")) || (act == "phone" && opLower in setOf("dial", "call", "answer", "end_call")) ||
             (act == "data" && opLower in setOf("calendar_add", "calendar_delete", "content_insert", "content_update", "content_delete")) ||
             (act == "host" && (opLower in setOf("shell", "settings_put", "setprop") || (opLower == "logcat" && params.optBoolean("clear"))))
 
@@ -1239,8 +1228,11 @@ class MobileUseEngine(
                 if (act == "intent") {
                     val explicitIntentPkg = params.optString("packageName").trim()
                     val compPkg = params.optString("component").trim().substringBefore('/', "")
+                    val urlPkgs = params.optString("url").trim().takeIf { it.isNotEmpty() && opLower in setOf("open_url", "deep_link", "browser") }?.let { raw ->
+                        runCatching { app.packageManager.queryIntentActivities(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(raw)), 0).mapNotNull { it.activityInfo?.packageName } }.getOrDefault(emptyList())
+                    }.orEmpty()
                     MobileUseSecurityPolicy.assertNotHardDenied(
-                        explicitIntentPkg, compPkg,
+                        *(listOf(explicitIntentPkg, compPkg) + urlPkgs).toTypedArray(),
                         context = "跨应用直达",
                         userBlockedPackages = liveConfig.blockedPackages,
                         bypassBuiltinGuards = liveConfig.bypassBuiltinGuards,
@@ -1384,15 +1376,16 @@ class MobileUseEngine(
                     }
                 }
                 verifyReadForeground()
+                SkydiveMobileOps.guardFreshnessBeforeMutation(liveConfig, act, params)?.let { return@withActiveDriver it }
                 val out = try {
                     when (act) {
                     "screenshot" -> doScreenshot(backend, liveConfig, params)
                     "ui_tree" -> doUiTree(backend, liveConfig, params)
                     "observe" -> doObserve(backend, liveConfig, params)
-                    "tap" -> doTap(backend, params)
-                    "swipe" -> doSwipe(backend, params)
-                    "type" -> doType(backend, params)
-                    "key" -> doKey(backend, params)
+                    "tap" -> SkydiveMobileOps.runInjectedGesture(app, liveConfig, act, params) { doTap(backend, params) }
+                    "swipe" -> SkydiveMobileOps.runInjectedGesture(app, liveConfig, act, params) { doSwipe(backend, params) }
+                    "type" -> SkydiveMobileOps.runInjectedGesture(app, liveConfig, act, params) { doType(backend, params) }
+                    "key" -> SkydiveMobileOps.runInjectedGesture(app, liveConfig, act, params) { doKey(backend, params) }
                     "app" -> doApp(backend, params)
                     "clipboard" -> {
                         if (isMutating && operationForeground) ensureMutationAllowed(backend)
@@ -1951,27 +1944,21 @@ class MobileUseEngine(
         }
 
         var daemonFastShot: DaemonScreenshotResult? = null
-        val (decodedBitmap, origW, origH) = if (!operationForeground) {
-            val bmp = requireNotNull(privateDisplay).screenshot()
-            Triple(bmp, bmp.width, bmp.height)
-        } else when (backend) {
-            MobileBackendKind.ACCESSIBILITY -> {
-                val svc = GaliaisAccessibilityService.instance ?: throw IllegalStateException("无障碍服务未连接")
-                val bmp = svc.captureScreenshotBitmap()
-                Triple(bmp, bmp.width, bmp.height)
-            }
-            MobileBackendKind.ROOT, MobileBackendKind.SHIZUKU -> {
-                val direct = if (ensureControlDaemon(backend)) {
-                    controlDaemon.screenshot(maxWidth = maxWidth, quality = quality, crop = cropArr)
-                } else null
-                if (direct != null) {
-                    daemonFastShot = direct
-                    Triple(direct.bitmap, direct.screenWidth, direct.screenHeight)
-                } else {
-                    captureScreenshotBitmapViaPriv(backend, targetMaxWidth = if (cropArr == null) maxWidth else 0)
+        val (decodedBitmap, origW, origH) = SkydiveMobileOps.withOverlayHidden {
+            if (!operationForeground) {
+                val bmp = requireNotNull(privateDisplay).screenshot(); Triple(bmp, bmp.width, bmp.height)
+            } else when (backend) {
+                MobileBackendKind.ACCESSIBILITY -> {
+                    val bmp = (GaliaisAccessibilityService.instance ?: throw IllegalStateException("无障碍服务未连接")).captureScreenshotBitmap()
+                    Triple(bmp, bmp.width, bmp.height)
                 }
+                MobileBackendKind.ROOT, MobileBackendKind.SHIZUKU -> {
+                    val direct = if (ensureControlDaemon(backend)) controlDaemon.screenshot(maxWidth = maxWidth, quality = quality, crop = cropArr) else null
+                    if (direct != null) { daemonFastShot = direct; Triple(direct.bitmap, direct.screenWidth, direct.screenHeight) }
+                    else captureScreenshotBitmapViaPriv(backend, targetMaxWidth = if (cropArr == null) maxWidth else 0)
+                }
+                MobileBackendKind.NONE -> throw IllegalStateException("手机操控驱动未就绪")
             }
-            MobileBackendKind.NONE -> throw IllegalStateException("手机操控驱动未就绪")
         }
         var currentBitmap: Bitmap = decodedBitmap
 
@@ -2273,20 +2260,12 @@ class MobileUseEngine(
             val scope = "$displayId:$expected:$allWindows:$packages"
             uiTreeDiff.diffOrFull(scope, nodes, forceFull = params.optBoolean("forceFull", false))
         } else null
-        return JSONObject()
-            .put("ok", waitMatched)
-            .put("backend", backend.id)
-            .put("packageName", pkg)
-            .put("allWindows", allWindows)
-            .put("screenWidth", sw)
-            .put("screenHeight", sh)
-            .put("nodeCount", nodes.size)
-            .put("elapsedMs", System.currentTimeMillis() - startMs)
-            .apply {
-                if (waitFor != null || waitGone != null) put("waitMatched", waitMatched)
-                if (diffPayload != null) put("uiTreeDiff", diffPayload)
-            }
+        val res = JSONObject().put("ok", waitMatched).put("backend", backend.id).put("packageName", pkg).put("allWindows", allWindows)
+            .put("screenWidth", sw).put("screenHeight", sh).put("nodeCount", nodes.size).put("elapsedMs", System.currentTimeMillis() - startMs)
+            .apply { if (waitFor != null || waitGone != null) put("waitMatched", waitMatched); if (diffPayload != null) put("uiTreeDiff", diffPayload) }
             .put("nodes", if (diffPayload?.optString("mode") == "diff") JSONArray() else arr)
+        SkydiveMobileOps.applyUiTreePruningAndMeta(cfg, params, pkg, nodes, res)
+        return res
     }
 
     private suspend fun doBatch(params: JSONObject, generation: Int): JSONObject {
@@ -2385,13 +2364,14 @@ class MobileUseEngine(
             .put("screenWidth", sw)
             .put("screenHeight", sh)
         if (includeTree) {
-            val treeParams = JSONObject()
-                .put("maxNodes", maxNodes)
-                .put("diff", useDiff)
-                .put("forceFull", params.optBoolean("forceFull", false))
-                .put("allWindows", params.optBoolean("allWindows", false))
+            val treeParams = JSONObject().put("maxNodes", maxNodes).put("diff", useDiff).put("forceFull", params.optBoolean("forceFull", false))
+                .put("allWindows", params.optBoolean("allWindows", false)).put("prune", params.optBoolean("prune", cfg.skydive.enabled && cfg.skydive.pruneUiTree))
             val tree = doUiTree(backend, cfg, treeParams)
-            out.put("uiTree", tree)
+            out.put("uiTree", tree).put("observationRevision", tree.optLong("observationRevision", 0L))
+                .put("userInputRevision", tree.optLong("userInputRevision", 0L))
+                .put("privateContextDetected", tree.optBoolean("privateContextDetected", false))
+        } else {
+            out.put("observationRevision", SkydiveInputGuard.markObservation(fgPkg))
         }
         if (includeShot) {
             val shotParams = JSONObject()
@@ -2692,7 +2672,8 @@ class MobileUseEngine(
         // 支持在单次 mobile_type 中直接指定目标输入框（坐标 / nodeIndex / targetText / hint / contentDesc / resourceId）先点击聚焦再输入
         focusTypeTargetIfSpecified(backend, params)
         val isPureSafeAscii = text.all { it.code in 0x20..0x7E && it != '\'' && it != '"' && it != '\\' && it != '$' && it != '`' }
-        if (!config.bypassBuiltinGuards && lastUiNodes.any { it.focused && it.isPassword }) {
+        val livePwdFocus = runCatching { GaliaisAccessibilityService.instance?.rootInActiveWindow?.findFocus(android.view.accessibility.AccessibilityNodeInfo.FOCUS_INPUT)?.isPassword == true }.getOrDefault(false)
+        if (!config.bypassBuiltinGuards && (livePwdFocus || lastUiNodes.any { it.focused && it.isPassword })) {
             throw SecurityException("当前焦点位于密码输入框，已阻止自动输入")
         }
 
@@ -2985,7 +2966,7 @@ class MobileUseEngine(
                 if (!hasPriv) throw IllegalStateException("清理应用缓存需要 Root 或 Shizuku 驱动")
                 val pkg = params.optString("packageName").trim()
                 val cmd = if (pkg.isNotEmpty()) {
-                    require(Regex("^[a-zA-Z0-9._]+$").matches(pkg)) { "非法包名：$pkg" }
+                    require(Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+$").matches(pkg) && pkg != app.packageName && pkg != PanelProtocol.panelPackage(app.packageName)) { "非法或受保护包名：$pkg" }
                     if (backend == MobileBackendKind.ROOT) {
                         "rm -rf /data/user/0/${shQuote(pkg)}/cache/* /data/data/${shQuote(pkg)}/cache/* 2>/dev/null; echo OK"
                     } else {
@@ -3070,8 +3051,7 @@ class MobileUseEngine(
                 val src = File(pm.getApplicationInfo(pkg, 0).sourceDir)
                 require(src.isFile && src.canRead()) { "无法读取应用安装包：${src.absolutePath}" }
                 val guestRel = params.optString("destPath").trim().ifEmpty { "/home/agent/workspace/extracted-$pkg.apk" }
-                require(guestRel.startsWith("/") && !guestRel.contains("..")) { "目标路径无效：$guestRel" }
-                val dst = File(activeLinuxRootDir(), guestRel.removePrefix("/")).apply { parentFile?.mkdirs() }
+                val dst = MobileUseExtraOps.resolveSafeGuestPath(activeLinuxRootDir(), guestRel).apply { parentFile?.mkdirs() }
                 src.copyTo(dst, overwrite = true)
                 dst.setReadable(true, false)
                 return JSONObject().put("ok", true).put("packageName", pkg).put("guestPath", guestRel).put("bytes", dst.length())
@@ -3106,14 +3086,13 @@ class MobileUseEngine(
                 }
                 val hasPriv = backend == MobileBackendKind.ROOT || backend == MobileBackendKind.SHIZUKU
                 if (hasPriv && params.optBoolean("silent", true)) {
-                    val tmpApk = "/data/local/tmp/galiais-inst-${System.currentTimeMillis()}.apk"
-                    val staged = File(File(app.cacheDir, "self-build-apks").apply { mkdirs() }, "inst-${System.currentTimeMillis()}.apk")
+                    val staged = File(File(app.cacheDir, "self-build-apks").apply { mkdirs() }, "inst-${UUID.randomUUID()}.apk")
                     src.copyTo(staged, overwrite = true)
                     try {
                         checkExternalTarget(staged)
                         staged.setReadable(true, false)
                         val grantFlag = if (params.optBoolean("grantPermissions", false) && (config.bypassBuiltinGuards || config.allowAutoGrantPermissions)) " -g" else ""
-                        val cmd = "cp -f ${shQuote(staged.absolutePath)} ${shQuote(tmpApk)} && pm install -r$grantFlag ${shQuote(tmpApk)}; __rc=\$?; rm -f ${shQuote(tmpApk)}; (exit \$__rc)"
+                        val cmd = "cat ${shQuote(staged.absolutePath)} | pm install -r$grantFlag -S ${staged.length()} -"
                         val res = privilegedExec(backend, cmd, timeoutSec = 90, mutating = true)
                         if (res == null || res.exitCode != 0 || !res.stdout.contains("Success", ignoreCase = true)) {
                             throw IllegalStateException("静默安装失败：${res?.stdout}")
@@ -3143,7 +3122,7 @@ class MobileUseEngine(
             }
             "uninstall" -> {
                 val pkg = params.optString("packageName").trim()
-                require(pkg.isNotEmpty() && pkg != app.packageName) { "请填写有效的 packageName，不能卸载 $APP_NAME" }
+                require(pkg.isNotEmpty() && pkg != app.packageName && pkg != PanelProtocol.panelPackage(app.packageName)) { "请填写有效的 packageName，不能卸载 $APP_NAME 或会话界面" }
                 val hasPriv = backend == MobileBackendKind.ROOT || backend == MobileBackendKind.SHIZUKU
                 if (hasPriv && params.optBoolean("silent", true)) {
                     val res = privilegedExec(backend, "pm uninstall ${shQuote(pkg)}", timeoutSec = 30, mutating = true)
@@ -3158,8 +3137,8 @@ class MobileUseEngine(
             "stop", "clear_data", "freeze", "unfreeze", "grant", "revoke", "appops" -> {
                 val pkg = params.optString("packageName").trim()
                 require(pkg.isNotEmpty()) { "请提供目标 packageName" }
-                if (pkg == app.packageName && op in setOf("stop", "clear_data", "freeze")) {
-                    throw IllegalStateException("禁止对 $APP_NAME 自身执行 $op")
+                if ((pkg == app.packageName || pkg == PanelProtocol.panelPackage(app.packageName)) && op in setOf("stop", "clear_data", "freeze", "revoke", "appops")) {
+                    throw IllegalStateException("禁止对 $APP_NAME 或会话界面执行 $op")
                 }
                 val hasPriv = backend == MobileBackendKind.ROOT || backend == MobileBackendKind.SHIZUKU
                 if (!hasPriv) {
@@ -3252,103 +3231,17 @@ class MobileUseEngine(
         cm.setPrimaryClip(ClipData.newPlainText("$APP_NAME Mobile-Use", text))
     }
 
-    private fun execWatchdogWithRecoveryFallback(args: List<String>, retryOnDisconnect: Boolean): RootFsDaemon.ExecOutput {
-        val primary = runCatching {
-            fileManager.rootDaemon.exec(RuntimeKeepAliveManager.trustedHostScriptCommand(app, "self-update-watchdog.sh", args), retryOnDisconnect = retryOnDisconnect)
-        }.getOrNull()
-        if (primary != null && primary.exitCode == 0) return primary
-        val fallback = runCatching {
-            fileManager.rootDaemon.exec(RuntimeKeepAliveManager.emergencyWatchdogCommand(app, args), retryOnDisconnect = false)
-        }.getOrNull()
-        if (fallback != null && fallback.exitCode == 0) return fallback
-        return primary ?: fallback ?: RootFsDaemon.ExecOutput(1, "无法执行更新服务脚本")
-    }
+    suspend fun selfBuildHostStatus(): JSONObject = selfBuildApkHost.selfBuildHostStatus()
 
-    suspend fun selfBuildHostStatus(): JSONObject = withContext(Dispatchers.IO) {
-        if (runtimeMode == RUNTIME_MODE_PROOT && runtime.rootAvailable.value != true) return@withContext JSONObject().put("hasBackup", false)
-        val result = execWatchdogWithRecoveryFallback(listOf("--status"), retryOnDisconnect = true)
-        check(result.exitCode == 0) { "无法读取自更新状态：${result.stdout.take(300)}" }
-        parseSelfBuildHostStatus(result.stdout).also { selfBuildRecovery.updateCachedStatus(it) }
-    }
+    suspend fun cleanupSelfBuildWatchdog(): JSONObject = selfBuildApkHost.cleanupSelfBuildWatchdog()
 
-    suspend fun cleanupSelfBuildWatchdog(): JSONObject = withContext(Dispatchers.IO) {
-        check(runtimeMode != RUNTIME_MODE_PROOT || runtime.rootAvailable.value == true) { "清理更新记录需要 Root 权限" }
-        val result = execWatchdogWithRecoveryFallback(listOf("--cleanup"), retryOnDisconnect = false)
-        check(result.exitCode == 0) { "清理更新缓存失败 · ${result.stdout.take(300)}" }
-        val resp = extractLastJsonObject(result.stdout) ?: JSONObject().put("ok", true).put("cleaned", true)
-        runCatching { selfBuildHostStatus() }
-        resp
-    }
-
-    /** 应用冷启首帧后检查一次看门狗最近状态：缓存回滚点信息，若刚发生自动回滚或回滚失败则立即向用户提示。 */
-    fun checkRecentWatchdogOutcomeOnce() {
-        if (!startupWatchdogChecked.compareAndSet(false, true)) return
-        if (runtimeMode == RUNTIME_MODE_PROOT && runtime.rootAvailable.value != true) return
-        selfBuildScope.launch {
-            runCatching {
-                val host = selfBuildHostStatus()
-                val wd = host.optJSONObject("watchdogStatus") ?: return@launch
-                val notice = formatWatchdogOutcomeNotice(wd, expectedTxId = null) ?: return@launch
-                val txKey = "${wd.optString("txId")}:${wd.optString("phase")}:${wd.optLong("ts")}"
-                val prefs = app.galiaisPreferences("galiais_watchdog_ui")
-                if (prefs.getString("last_noticed_tx", null) == txKey) return@launch
-                prefs.edit().putString("last_noticed_tx", txKey).apply()
-                onNotify(notice)
-            }
-        }
-    }
-
-    private fun startPostHandoffWatchdogMonitor(txId: String, timeoutSec: Int) {
-        if (txId.isBlank() || (runtimeMode == RUNTIME_MODE_PROOT && runtime.rootAvailable.value != true)) return
-        watchdogMonitorJob?.cancel()
-        watchdogMonitorJob = selfBuildScope.launch {
-            val deadlineMs = System.currentTimeMillis() + (timeoutSec.coerceIn(10, 300) + 45L) * 1000L
-            while (System.currentTimeMillis() < deadlineMs) {
-                delay(1_500L)
-                val wd = runCatching { selfBuildHostStatus() }.getOrNull()?.optJSONObject("watchdogStatus") ?: continue
-                val phase = wd.optString("phase").trim()
-                if (wd.optString("txId").trim() != txId) continue
-                val notice = formatWatchdogOutcomeNotice(wd, expectedTxId = txId)
-                if (notice != null) {
-                    runCatching { app.galiaisPreferences("galiais_watchdog_ui").edit().putString("last_noticed_tx", "$txId:$phase:${wd.optLong("ts")}").apply() }
-                    onNotify(notice)
-                    return@launch
-                }
-                if (isWatchdogTerminalPhase(phase)) return@launch
-            }
-        }
-    }
+    fun checkRecentWatchdogOutcomeOnce() = selfBuildApkHost.checkRecentWatchdogOutcomeOnce()
 
     suspend fun rollbackSelfBuildApk(
         requireConfirmation: Boolean = false,
         emergencyFromHostUi: Boolean = false,
-    ): JSONObject = withContext(Dispatchers.IO) {
-        val runtimeLive = runtime.snapshot.value.ready && runtime.hubAvailable
-        if (!emergencyFromHostUi || runtimeLive) check(!coreBusy()) { "任务结束后才能回滚主程序" }
-        selfBuildCoordinator.cancel()
-        selfUpdateMutex.withLock {
-            if (!emergencyFromHostUi) check(settings.state.value.selfBuild.enabled) { "本机 APK 自构建已关闭" }
-            check(runtimeMode != RUNTIME_MODE_PROOT || runtime.rootAvailable.value == true) { "版本回滚需要 Root 权限" }
-            if (requireConfirmation) {
-                opMutex.withLock {
-                    requestUserConfirmation(Approval(UUID.randomUUID().toString(), "回滚应用", app.packageName,
-                        "安装上一版本并重启应用，当前任务将中断。", returnToApp = false))
-                }
-            }
-            if (!emergencyFromHostUi || (runtime.snapshot.value.ready && runtime.hubAvailable)) {
-                check(!coreBusy()) { "任务结束后才能回滚主程序" }
-            }
-            val result = execWatchdogWithRecoveryFallback(listOf("--spawn-rollback"), retryOnDisconnect = false)
-            check(result.exitCode == 0) { "启动版本回滚失败：${result.stdout.take(300)}" }
-            val resp = extractLastJsonObject(result.stdout)
-                ?: throw IllegalStateException("回滚服务返回格式异常 · ${result.stdout.take(300)}")
-            val txId = resp.optString("txId").trim()
-            if (txId.isNotEmpty()) startPostHandoffWatchdogMonitor(txId, settings.state.value.selfBuild.watchdogTimeoutSec)
-            resp
-        }
-    }
+    ): JSONObject = selfBuildApkHost.rollbackSelfBuildApk(requireConfirmation, emergencyFromHostUi)
 
-    /** 在宿主校验包名与签名后，按策略立即或等待全部 Agent 回复结束后交给 Root 看门狗或系统安装器。 */
     suspend fun installSelfBuildApk(
         guestApkPath: String,
         requireConfirmation: Boolean = false,
@@ -3356,216 +3249,7 @@ class MobileUseEngine(
         deferUntilIdle: Boolean = false,
         target: String = "app",
         expectedSha256: String = "",
-    ): JSONObject = withContext(Dispatchers.IO) {
-        val cfg = settings.state.value.selfBuild
-        check(cfg.enabled) { "本机 APK 自构建已关闭" }
-        val clean = guestApkPath.trim()
-        require(clean.startsWith("/") && clean.endsWith(".apk") && !clean.contains("..")) { "无效的 APK 路径：$clean" }
-        val root = activeLinuxRootDir().canonicalFile
-        val src = File(root, clean.removePrefix("/")).canonicalFile
-        check(src.path.startsWith(root.path + File.separator) && src.isFile) { "未在本地运行环境中找到 APK 文件：$clean" }
-        val stageDir = File(app.cacheDir, "self-build-apks").apply { mkdirs() }
-        stagedLeases.prune(stageDir)
-        val staged = File(stageDir, "galiais-${UUID.randomUUID()}.apk")
-        val stagedDm = File(stageDir, staged.name.removeSuffix(".apk") + ".dm")
-        stagedLeases.acquire(staged)
-        try {
-            val stagedSha256 = copyFileWithSha256Hex(src, staged)
-            val verified = verifyStagedSelfBuildApk(staged, precomputedSha256 = stagedSha256)
-            verified.target.verifySelection(target, expectedSha256, verified.candidateSha256)
-            if (verified.target == UpdateTarget.PANEL) {
-                return@withContext executeVerifiedStagedApk(staged, clean, requireConfirmation,
-                    "仅更新独立会话界面，主程序和任务继续运行。", verified)
-            }
-            if (hasCompatibleBaselineProfile(staged, Build.VERSION.SDK_INT)) {
-                runCatching { buildBaselineDexMetadata(staged, stagedDm) }
-            }
-            val resolvedDetails = details?.takeIf { it.isNotBlank() } ?: buildDefaultSelfBuildDetails(clean, src.length(), cfg)
-            if (!coreBusy() && !deferUntilIdle) {
-                selfBuildCoordinator.cancel()
-                try {
-                    return@withContext executeVerifiedStagedApk(staged, clean, requireConfirmation, resolvedDetails, verified)
-                } catch (_: CoreBecameBusy) {
-                    // Work started while the user was confirming. Keep the same verified candidate.
-                }
-            }
-            val pending = PendingSelfBuildInstall(
-                id = UUID.randomUUID().toString(),
-                guestApkPath = clean,
-                stagedApkPath = staged.absolutePath,
-                fileName = File(clean).name,
-                requireConfirmation = requireConfirmation,
-                details = resolvedDetails,
-                phase = DeferredInstallPhase.WAITING_FOR_IDLE,
-                candidateSha256 = verified.candidateSha256,
-            )
-            selfBuildCoordinator.schedule(pending)
-            return@withContext JSONObject()
-                .put("ok", true)
-                .put("deferred", true)
-                .put("deferredUntilTurnIdle", true)
-                .put("requireConfirmation", requireConfirmation)
-                .put("apkPath", clean)
-                .put("stagedPath", staged.absolutePath)
-                .put(
-                    "message",
-                    if (requireConfirmation) {
-                        "主程序已通过校验，任务结束后将请求确认安装。"
-                    } else {
-                        "主程序已通过校验，任务结束后将自动安装。"
-                    },
-                )
-        } catch (error: Exception) {
-            stagedLeases.discard(staged)
-            throw error
-        }
-    }
-
-    private data class VerifiedSelfBuildApk(
-        val target: UpdateTarget,
-        val candidateVersionCode: Long,
-        val installedVersionCode: Long,
-        val candidateSha256: String,
+    ): JSONObject = selfBuildApkHost.installSelfBuildApk(
+        guestApkPath, requireConfirmation, details, deferUntilIdle, target, expectedSha256,
     )
-
-    private fun verifyStagedSelfBuildApk(staged: File, precomputedSha256: String? = null): VerifiedSelfBuildApk {
-        val pm = app.packageManager
-        val candidate = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            pm.getPackageArchiveInfo(staged.absolutePath, PackageManager.PackageInfoFlags.of((PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_META_DATA).toLong()))
-        } else {
-            @Suppress("DEPRECATION")
-            pm.getPackageArchiveInfo(staged.absolutePath, PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_META_DATA)
-        } ?: error("无法解析候选 APK，请重新构建")
-        val installed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            pm.getPackageInfo(app.packageName, PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong()))
-        } else {
-            @Suppress("DEPRECATION")
-            pm.getPackageInfo(app.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
-        }
-        val installedSigners = installed.signingInfo?.apkContentsSigners?.map { it.toCharsString() }?.toSet().orEmpty()
-        val candidateSigners = candidate.signingInfo?.apkContentsSigners?.map { it.toCharsString() }?.toSet().orEmpty()
-        val target = verifiedTarget(app.packageName, candidate.packageName,
-            candidate.applicationInfo?.metaData?.getInt(PanelProtocol.METADATA) ?: 0, installedSigners, candidateSigners)
-        return VerifiedSelfBuildApk(
-            target = target,
-            candidateVersionCode = candidate.longVersionCode,
-            installedVersionCode = installed.longVersionCode,
-            candidateSha256 = precomputedSha256?.takeIf { it.isNotEmpty() } ?: computeFileSha256Hex(staged),
-        )
-    }
-
-    private fun buildDefaultSelfBuildDetails(guestApkPath: String, byteSize: Long, cfg: com.galiais.agent.engine.SelfBuildConfig): String = buildString {
-        append(File(guestApkPath).name)
-        val mb = byteSize / (1024.0 * 1024.0)
-        append(" · %.1f MB".format(mb))
-        append('\n')
-        if (cfg.watchdogEnabled) {
-            append(if (cfg.watchdogVerifyRuntime) "已启用启动检查，首帧或运行环境异常将自动回滚。" else "已启用启动检查，${cfg.watchdogTimeoutSec} 秒内未显示首帧将自动回滚。")
-        } else {
-            append("启动保护已关闭，安装后应用将重启。")
-        }
-    }
-
-    private suspend fun executeVerifiedStagedApk(
-        staged: File,
-        guestApkPath: String,
-        requireConfirmation: Boolean,
-        details: String?,
-        initial: VerifiedSelfBuildApk? = null,
-        expectedDigest: String = initial?.candidateSha256.orEmpty(),
-    ): JSONObject = withContext(Dispatchers.IO) {
-        selfUpdateMutex.withLock {
-            val cfg = settings.state.value.selfBuild
-            check(cfg.enabled) { "本机 APK 自构建已关闭" }
-            check(staged.isFile) { "待安装 APK 暂存文件已失效，请重新触发安装" }
-            var handedOff = false
-            try {
-                val panel = initial?.target == UpdateTarget.PANEL
-                if (requireConfirmation) {
-                    val resolvedDetails = details?.takeIf { it.isNotBlank() } ?: buildDefaultSelfBuildDetails(guestApkPath, staged.length(), cfg)
-                    opMutex.withLock {
-                        requestUserConfirmation(
-                            Approval(
-                                id = UUID.randomUUID().toString(),
-                                action = if (panel) PANEL_INSTALL_APPROVAL_ACTION else SELF_BUILD_INSTALL_APPROVAL_ACTION,
-                                packageName = if (panel) PanelProtocol.panelPackage(app.packageName) else app.packageName,
-                                details = resolvedDetails,
-                                returnToApp = false,
-                            ),
-                            timeoutMs = 180_000L,
-                        )
-                    }
-                }
-                val verified = if (initial == null || requireConfirmation) verifyStagedSelfBuildApk(staged) else initial
-                check((verified.target == UpdateTarget.PANEL) == panel &&
-                    expectedDigest.isNotEmpty() && expectedDigest == verified.candidateSha256) { "安装包已发生变化，请重新校验" }
-                if (panel && runtimeMode != RUNTIME_MODE_PROOT) {
-                    val peer = PanelProtocol.panelPackage(app.packageName)
-                    val uid = app.applicationInfo.uid
-                    val command = "cat ${shQuote(staged.absolutePath)} | pm install --user ${uid / 100000} -r -t -S ${staged.length()} -"
-                    val output = fileManager.rootDaemon.exec(androidHostCommand(command), retryOnDisconnect = false, timeoutMs = 90_000L)
-                    check(output.exitCode == 0 && output.stdout.lineSequence().any { it.trim() == "Success" }) {
-                        "会话界面安装结果未确认，请检查系统安装记录"
-                    }
-                    check(PanelProtocol.trusted(app.packageManager, app.packageName, peer)) { "会话界面身份校验失败" }
-                    stagedLeases.discard(staged)
-                    return@withLock JSONObject().put("ok", true).put("mode", "panel").put("packageName", peer)
-                        .put("message", "会话界面已安装，主程序继续运行")
-                }
-                if (runtimeMode != RUNTIME_MODE_PROOT) {
-                    val snap = runtime.snapshot.value
-                    val linux = com.galiais.agent.LinuxRuntime(app, runtimeMode)
-                    val extraEnv = buildWatchdogApplyEnv(
-                        candidateVersionCode = verified.candidateVersionCode,
-                        installedVersionCode = verified.installedVersionCode,
-                        candidateSha256 = verified.candidateSha256,
-                        cfg = cfg,
-                        sourceDir = app.applicationInfo.sourceDir,
-                        splitSourceDirs = app.applicationInfo.splitSourceDirs,
-                        runtimeInstalled = linux.ready && linux.vmProvisioned,
-                        currentRuntimeHealthy = snap.ready && runtime.hubAvailable && !snap.message.contains("安全模式"),
-                    )
-                    val command = RuntimeKeepAliveManager.trustedHostScriptCommand(app, "self-update-watchdog.sh", listOf("--spawn", staged.absolutePath), extraEnv)
-                    if (coreBusy()) throw CoreBecameBusy()
-                    stagedLeases.handOff(staged)
-                    handedOff = true
-                    val result = fileManager.rootDaemon.exec(command, retryOnDisconnect = false)
-                    if (result.exitCode != 0) {
-                        stagedLeases.releaseFailedHandoff(staged)
-                        error("启动自更新失败：${result.stdout.take(300)}")
-                    }
-                    val resp = extractLastJsonObject(result.stdout)
-                        ?: throw IllegalStateException("更新服务返回格式异常 · ${result.stdout.take(300)}")
-                    val txId = resp.optString("txId").trim()
-                    if (txId.isNotEmpty()) {
-                        val totalWait = if (resp.optBoolean("verifyRuntime", false)) cfg.watchdogTimeoutSec + resp.optInt("runtimeTimeoutSec", 90) else cfg.watchdogTimeoutSec
-                        startPostHandoffWatchdogMonitor(txId, totalWait.coerceAtMost(300))
-                    }
-                    return@withLock resp
-                }
-                val uri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", staged)
-                val intent = Intent(Intent.ACTION_VIEW).apply {
-                    setDataAndType(uri, "application/vnd.android.package-archive")
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
-                withContext(Dispatchers.Main) {
-                    if (!panel && coreBusy()) throw CoreBecameBusy()
-                    stagedLeases.handOff(staged)
-                    try {
-                        app.startActivity(intent)
-                    } catch (failure: Exception) {
-                        stagedLeases.releaseFailedHandoff(staged)
-                        throw failure
-                    }
-                    handedOff = true
-                }
-                JSONObject().put("ok", true).put("mode", "android_system_installer")
-                    .put("apkPath", guestApkPath).put("stagedPath", staged.absolutePath)
-                    .put("message", "已调起系统安装器，请确认更新")
-            } catch (error: Exception) {
-                if (!handedOff && error !is CoreBecameBusy) stagedLeases.discard(staged)
-                throw error
-            }
-        }
-    }
 }

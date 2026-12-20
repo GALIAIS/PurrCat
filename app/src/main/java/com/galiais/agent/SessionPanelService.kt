@@ -109,27 +109,52 @@ class SessionPanelService : Service() {
                     delay(150)
                 }
             }
-        } else if (message.what == Wire.SEND && client == sender && subscriptionKey == subscriptionId && route == target && route.isNotEmpty()) {
-            val token = message.data.getString("token") ?: return
-            if (token.isBlank() || token != grant) return
+        } else if (message.what == Wire.SEND) {
+            val token = message.data.getString("token").orEmpty()
+            if (client != sender || subscriptionKey != subscriptionId || route != target || route.isEmpty() || token.isBlank() || token != grant) {
+                runCatching {
+                    sender.send(Message.obtain(null, Wire.RECEIPT).apply {
+                        arg1 = Wire.VERSION
+                        data = Bundle().apply {
+                            putString("route", target)
+                            putString("subscription", subscriptionKey)
+                            putString("token", token)
+                            putString("payload", "会话状态已刷新，请核对后重试")
+                        }
+                    })
+                }
+                return
+            }
             val text = message.data.getString("text").orEmpty()
             val state = selected()
             val key = state?.summary?.key
             if (key == null || !state.loaded || state.blocksAgentReload() || !repository.canSubmitFromPanel(key) ||
                 repository.requests.value.any { it.conversation == key } || !app.runtime.snapshot.value.ready ||
                 text.isBlank() || text.length > Wire.MAX_MESSAGE) {
-                reply(Wire.RECEIPT, "会话状态已变化，请核对后再发送")
+                reply(Wire.RECEIPT, "会话状态已变化，请核对后再发送", token)
                 return
             }
             // Consume the single-use grant before dispatch. A rebind gets a fresh grant.
             grant = UUID.randomUUID().toString()
-            repository.send(key, text)
-            // Acceptance into the repository is independent of the panel's lifetime. On a
-            // later submit failure the repository owns the unsent draft.
-
+            val sendErr = runCatching { repository.send(key, text) }.exceptionOrNull()
+            if (sendErr != null) {
+                reply(Wire.RECEIPT, sendErr.message ?: "发送失败，请重试", token)
+                return
+            }
             reply(Wire.RECEIPT, "", token)
-            val nextState = repository.state(key) ?: state
-            reply(Wire.SNAPSHOT, panelSnapshot(listOf(nextState), route, true, emptySet(), canSubmit = repository.canSubmitFromPanel(key)))
+            scope.launch {
+                val nextState = repository.state(key) ?: state
+                val snap = withContext(Dispatchers.Default) {
+                    panelSnapshot(
+                        listOf(nextState),
+                        route,
+                        app.runtime.snapshot.value.ready,
+                        repository.requests.value.mapNotNull { it.conversation }.toSet(),
+                        canSubmit = repository.canSubmitFromPanel(key),
+                    )
+                }
+                reply(Wire.SNAPSHOT, snap)
+            }
         }
     }
 }
@@ -171,7 +196,7 @@ internal fun panelSnapshot(
                 .put("focus", state.focusText.orEmpty().take(180))
             for (item in state.items.asReversed().take(120)) {
                 val (name, text) = when (item) {
-                    is TimelineItem.UserMessage -> "我" to item.text.ifBlank { "附件" }
+                    is TimelineItem.UserMessage -> "我" to com.galiais.agent.engine.browser.InAppBrowserPromptFormatter.stripAmbientContext(item.text).ifBlank { "附件" }
                     is TimelineItem.AgentMessage -> key.engine.label to item.text
                     is TimelineItem.CommandRun -> "命令" to (item.actionSummary ?: item.command)
                     is TimelineItem.ToolCall -> "工具" to item.name

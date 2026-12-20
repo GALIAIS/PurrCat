@@ -8,7 +8,7 @@ import {createInterface} from "node:readline";
 import {fileURLToPath} from "node:url";
 
 const gateway = fileURLToPath(new URL("../runtime/provider-gateway.mjs", import.meta.url));
-const home = fs.mkdtempSync(path.join(os.tmpdir(), "solbraid-catalog-"));
+const home = fs.mkdtempSync(path.join(os.tmpdir(), "purrcat-catalog-"));
 
 const upstream = http.createServer((req, res) => {
   const url = new URL(req.url, "http://localhost");

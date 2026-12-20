@@ -32,6 +32,7 @@
     } catch {}
   }
 
+  let currentPalette = null;
   function setTheme(dark, inlineMode, viewportMode, palette) {
     document.documentElement.classList.toggle("dark", Boolean(dark));
     document.body.classList.toggle("dark", Boolean(dark));
@@ -39,6 +40,7 @@
     stage.classList.remove("vp-mobile", "vp-desktop");
     if (!inlineMode && viewportMode === "mobile") stage.classList.add("vp-mobile");
     else if (!inlineMode && viewportMode === "desktop") stage.classList.add("vp-desktop");
+    if (palette && typeof palette === "object") currentPalette = palette;
     if (!inlineMode && palette && typeof palette === "object") {
       const rootStyle = document.documentElement.style;
       if (palette.bg) rootStyle.setProperty("--bg", String(palette.bg));
@@ -48,6 +50,10 @@
       if (palette.muted) rootStyle.setProperty("--muted", String(palette.muted));
       if (palette.border) rootStyle.setProperty("--border", String(palette.border));
       if (palette.accent) rootStyle.setProperty("--accent", String(palette.accent));
+    }
+    const iframe = stage.querySelector("iframe.sandbox-frame");
+    if (iframe && iframe.contentWindow) {
+      try { iframe.contentWindow.postMessage({type: "galiais:theme", dark: Boolean(dark), palette: currentPalette || null}, "*"); } catch {}
     }
   }
 
@@ -187,7 +193,20 @@
         var run=r.querySelector("#__sb_run"),inp=r.querySelector("#__sb_eval");
         if(run&&inp){var exec=function(){var code=inp.value.trim();if(!code)return;try{console.log("> "+code,eval(code));}catch(e){console.error(String(e));}inp.value="";};run.onclick=exec;inp.onkeydown=function(ev){if(ev.key==="Enter")exec();};}
       }
-      window.addEventListener("message",function(ev){if(ev&&ev.data&&ev.data.type==="galiais:devtools_toggle"){_dtOpen=typeof ev.data.open==="boolean"?ev.data.open:!_dtOpen;_dtRender();}});
+      window.addEventListener("message",function(ev){
+        var d=ev&&ev.data;
+        if(!d)return;
+        if(d.type==="galiais:devtools_toggle"){_dtOpen=typeof d.open==="boolean"?d.open:!_dtOpen;_dtRender();}
+        else if(d.type==="galiais:theme"){
+          var root=document.documentElement;
+          root.classList.toggle("dark",!!d.dark);
+          root.style.colorScheme=d.dark?"dark":"light";
+          var p=d.palette;
+          if(p&&typeof p==="object"){
+            ["bg","paper","surface","ink","muted","border","accent"].forEach(function(k){if(p[k])root.style.setProperty("--"+k,String(p[k]));});
+          }
+        }
+      });
       window.addEventListener("error",function(e){var m=(e.message||"Runtime Error")+(e.lineno?" (line "+e.lineno+")":"");post({type:"galiais:console",level:"error",message:m});_dtLog("error",m);});
       window.addEventListener("unhandledrejection",function(e){var m="Promise rejection: "+(e.reason&&e.reason.message?e.reason.message:String(e.reason));post({type:"galiais:console",level:"error",message:m});_dtLog("error",m);});
       window.addEventListener("load",function(){sendH();setTimeout(sendH,120);});
@@ -212,9 +231,14 @@
 
   function renderHtml(content, dark, inlineMode, pluginId) {
     stage.className = stage.className.replace(/\bpad\b/g, "").trim();
-    const themeVars = dark
-      ? '<style>:root{--bg:#11141c;--surface:#191e2b;--ink:#eceff4;--muted:#94a3b8;--border:#2b3245;--accent:#60a5fa;}html{color-scheme:dark;}</style>'
-      : '<style>:root{--bg:#ffffff;--surface:#f7f8fa;--ink:#14171f;--muted:#64748b;--border:#dfe3eb;--accent:#2563eb;}</style>';
+    const p = currentPalette || {};
+    const bg = p.bg || (dark ? "#11141c" : "#ffffff");
+    const surface = p.surface || (dark ? "#191e2b" : "#f7f8fa");
+    const ink = p.ink || (dark ? "#eceff4" : "#14171f");
+    const muted = p.muted || (dark ? "#94a3b8" : "#64748b");
+    const border = p.border || (dark ? "#2b3245" : "#dfe3eb");
+    const accent = p.accent || (dark ? "#60a5fa" : "#2563eb");
+    const themeVars = `<style>:root{--bg:${bg};--surface:${surface};--ink:${ink};--muted:${muted};--border:${border};--accent:${accent};}html{color-scheme:${dark ? "dark" : "light"};}</style>`;
     const bridge = sandboxBridgeScript(pluginId);
     let html;
     if (/<html[\s>]/i.test(content)) {

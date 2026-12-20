@@ -269,24 +269,6 @@ internal fun McpEditorSheet(
             })
         },
     ) {
-        if (initial == null) {
-            Text("快捷模板", style = SolTheme.typography.labelMedium, color = G.inkMuted)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                CompactActionButton(text = "npx Stdio", tonal = true, onClick = {
-                    transport = "stdio"; command = "npx"; argsText = "-y @modelcontextprotocol/server-filesystem /home/agent/workspace"
-                    if (name.isBlank()) name = "Filesystem MCP"
-                })
-                CompactActionButton(text = "uvx Python", tonal = true, onClick = {
-                    transport = "stdio"; command = "uvx"; argsText = "mcp-server-fetch"
-                    if (name.isBlank()) name = "Fetch MCP"
-                })
-                CompactActionButton(text = "HTTP Bearer", tonal = true, onClick = {
-                    transport = "http"; url = "https://mcp.example.com/mcp"
-                    if (secretRows.none { it.key == "Authorization" }) secretRows.add(SecretDraftRow(key = "Authorization"))
-                    if (name.isBlank()) name = "Remote HTTP MCP"
-                })
-            }
-        }
         SegmentedPillBar(
             options = listOf("stdio" to "Stdio 本地进程", "http" to "Streamable HTTP"),
             selected = transport,

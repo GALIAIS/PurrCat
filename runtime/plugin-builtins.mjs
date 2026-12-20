@@ -34,8 +34,11 @@ export function bindHostAutomation(service, activation) {
     return result;
   };
   const bound = {};
-  for (const method of ["mobileHost", "mobileNotification", "httpGet", "sshExec"]) {
-    if (typeof service[method] === "function") bound[method] = bind(method, method === "sshExec" ? 2 : 1);
+  for (const method of ["mobileHost", "mobileNotification", "httpGet", "sshExec", "colabCli", "colabAuth"]) {
+    if (typeof service[method] === "function") {
+      const argc = ["sshExec", "colabCli", "colabAuth"].includes(method) ? 2 : 1;
+      bound[method] = bind(method, argc);
+    }
   }
   return Object.freeze(bound);
 }
@@ -101,7 +104,7 @@ export function registerBuiltinHostPlugins(kernel, coreRefs) {
     {
       id: "galiais.core.host-automation",
       name: "宿主自动化桥接",
-      description: "向受信任插件提供受控的 Android 宿主桥接、HTTPS 健康探测与 SSH 巡检服务。",
+      description: "向受信任插件提供受控的 Colab CLI、Android 宿主桥接、HTTPS 健康探测与 SSH 巡检服务。",
       serviceName: "hostAutomation",
       impl: coreRefs.hostAutomation || {},
     },

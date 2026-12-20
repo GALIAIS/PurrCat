@@ -1,3 +1,6 @@
+import fsSync from "node:fs";
+import path from "node:path";
+
 // PurrCat 统一凭据脱敏引擎（零第三方依赖）：
 // - 单次快速门控 mightContainCredential() 保证严格超集不变式（门控返回 false 时 redactCredentials 绝不修改文本）；
 // - 仅遮罩凭据值以保持 JSON / HTTP / URI / 日志可解析；
@@ -398,4 +401,44 @@ export function redactDeep(value, opts = {}) {
   }
 
   return walk(value);
+}
+
+const DAEMON_LOG_MAX_BYTES = 512 * 1024;
+const installedDaemons = new Set();
+
+/** 向 `~/.galiais/logs/<daemon>.log` 追加脱敏轮转日志（512 KB 自动轮转，0600 权限）。 */
+export function appendDaemonLog(daemonName, level, message, opts = {}) {
+  try {
+    const safeName = String(daemonName || "daemon").replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 48);
+    const home = opts.home || process.env.HOME || "/home/agent";
+    const dir = path.join(home, ".galiais", "logs");
+    fsSync.mkdirSync(dir, {recursive: true, mode: 0o700});
+    const file = path.join(dir, `${safeName}.log`);
+    try {
+      const st = fsSync.statSync(file);
+      if (st.size >= DAEMON_LOG_MAX_BYTES) fsSync.renameSync(file, `${file}.1`);
+    } catch {}
+    const safeMsg = redactAndClip(String(message ?? ""), 2000).replace(/[\r\n]+/g, " \\n ");
+    fsSync.appendFileSync(file, `${new Date().toISOString()} [${String(level || "info").toUpperCase()}] pid=${process.pid} ${safeMsg}\n`, {mode: 0o600});
+  } catch {}
+}
+
+/** 为核心常驻 Node 守护进程安装脱敏异常兜底与轮转日志，避免静默崩盘无痕。 */
+export function installDaemonTelemetry(daemonName, opts = {}) {
+  const safeName = String(daemonName || "daemon").replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 48);
+  if (installedDaemons.has(safeName)) return;
+  installedDaemons.add(safeName);
+  appendDaemonLog(safeName, "info", `daemon started (node ${process.version})`, opts);
+  process.on("unhandledRejection", reason => {
+    const detail = reason instanceof Error ? (reason.stack || reason.message) : String(reason);
+    appendDaemonLog(safeName, "error", `unhandledRejection: ${detail}`, opts);
+  });
+  process.on("uncaughtException", err => {
+    const detail = err instanceof Error ? (err.stack || err.message) : String(err);
+    appendDaemonLog(safeName, "fatal", `uncaughtException: ${detail}`, opts);
+    if (opts.exitOnUncaught !== false) {
+      try { process.stderr.write(`[${safeName}] fatal uncaughtException\n`); } catch {}
+      process.exit(1);
+    }
+  });
 }

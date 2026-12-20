@@ -15,8 +15,8 @@ const ENV_KEYS = [
 ];
 const previousEnv = Object.fromEntries(ENV_KEYS.map(key => [key, process.env[key]]));
 
-const home = fs.mkdtempSync(path.join(os.tmpdir(), "solbraid-resource-home-"));
-const project = fs.mkdtempSync(path.join(os.tmpdir(), "solbraid-resource-project-"));
+const home = fs.mkdtempSync(path.join(os.tmpdir(), "purrcat-resource-home-"));
+const project = fs.mkdtempSync(path.join(os.tmpdir(), "purrcat-resource-project-"));
 const skillDir = path.join(home, "skills-src", "review");
 fs.mkdirSync(skillDir, {recursive: true});
 fs.writeFileSync(path.join(skillDir, "SKILL.md"), "---\nname: review\ndescription: 资源投影测试\n---\n\n# Review\n", "utf8");

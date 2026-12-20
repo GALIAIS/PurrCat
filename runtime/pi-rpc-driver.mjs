@@ -667,7 +667,7 @@ export class PiRpcDriver {
       if (typeof evt.name === "string" && evt.name.trim()) {
         this.onEvent?.({
           kind: "acp-update",
-          update: {sessionUpdate: "session_title_update", title: evt.name.trim()},
+          update: {sessionUpdate: "session_title_update", title: evt.name.trim(), explicit: true},
         });
       }
       return;
@@ -757,8 +757,8 @@ export class PiRpcDriver {
       }
       return;
     }
-    if (method === "setTitle" && req.title) {
-      this.onEvent?.({kind: "acp-update", update: {sessionUpdate: "session_title_update", title: String(req.title)}});
+    if (method === "setTitle") {
+      // Extension UI `setTitle` only controls the transient terminal window title and must not overwrite the session title.
       return;
     }
     if (method === "setWidget") {

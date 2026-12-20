@@ -310,6 +310,26 @@ internal class DebugAndroidCollector(private val app: GaliaisApplication) {
                 // 回退本进程 logcat
                 DebugParsers.parseLogcat(execLocalCommand(listOf("logcat", "-d", "-v", "threadtime", "-t", "$safeLines")))
             }
+            "crash_reports" -> {
+                val dir = File(app.filesDir, "crash-reports")
+                if (!dir.isDirectory) return@withContext emptyList()
+                val text = buildString {
+                    val exitFile = File(dir, "exit-reasons.log")
+                    if (exitFile.isFile) {
+                        appendLine("=== 系统进程退出记录 (ApplicationExitInfo) ===")
+                        appendLine(runCatching { exitFile.readText() }.getOrDefault(""))
+                    }
+                    dir.listFiles { f -> f.isFile && f.name.startsWith("crash-") }
+                        .orEmpty()
+                        .sortedByDescending { it.lastModified() }
+                        .take(5)
+                        .forEach { file ->
+                            appendLine("=== ${file.name} ===")
+                            appendLine(runCatching { file.readText() }.getOrDefault(""))
+                        }
+                }
+                if (text.isBlank()) emptyList() else DebugParsers.parseGenericLogs(text.lines().takeLast(safeLines).joinToString("\n"), defaultTag = "crash")
+            }
             "crash_logcat" -> {
                 val res = app.mobileUse.runDebugPrivilegedCommand("logcat -b crash -d -v threadtime -t $safeLines", timeoutSec = 10)
                 val text = res?.stdout?.takeIf { it.isNotBlank() }

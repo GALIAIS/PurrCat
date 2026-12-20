@@ -47,6 +47,13 @@ internal class SuperAgentStore(context: Context) : SQLiteOpenHelper(context, "su
         addLinkMaintenance(db)
     }
 
+    override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        for (table in listOf("tickets", "goals", "runs", "operations", "limits", "link_audit", "issue_cursor", "link_inbox")) {
+            db.execSQL("DROP TABLE IF EXISTS $table")
+        }
+        onCreate(db)
+    }
+
     private suspend fun <T> transaction(block: SQLiteDatabase.() -> T): T = withContext(Dispatchers.IO) {
         val db = writableDatabase
         db.beginTransaction()

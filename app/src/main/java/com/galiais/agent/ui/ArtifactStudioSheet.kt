@@ -700,9 +700,11 @@ fun ArtifactStudioSheet(
                                                 val name = uri.lastPathSegment?.takeIf { it in setOf("artifact-viewer.html", "artifact-latex.js", "artifact-mermaid.js", "artifact-renderer.js") }
                                                     ?: return WebResourceResponse("text/plain", "utf-8", 404, "Not Found", emptyMap(), "".byteInputStream())
                                                 val mime = if (name.endsWith(".html")) "text/html" else "application/javascript"
+                                                val securityHeaders = studioViewerSecurityHeaders()
                                                 if (!app.extensions.hostPlugins.value.safeMode) {
                                                     val overrideStream = runCatching {
-                                                        val rootDir = LinuxRuntime(ctx, app.settings.state.value.runtimeMode ?: com.galiais.agent.engine.RUNTIME_MODE_ROOT).root
+                                                        val mode = app.settings.state.value.effectiveRuntimeMode.ifBlank { com.galiais.agent.engine.RUNTIME_MODE_ROOT }
+                                                        val rootDir = LinuxRuntime(ctx, mode).root
                                                         val overrideDir = java.io.File(rootDir, "home/agent/.galiais/studio-overrides").canonicalFile
                                                         val candidate = java.io.File(overrideDir, name).canonicalFile
                                                         if (candidate.path.startsWith(overrideDir.path + java.io.File.separator) &&
@@ -713,13 +715,13 @@ fun ArtifactStudioSheet(
                                                         } else null
                                                     }.getOrNull()
                                                     if (overrideStream != null) {
-                                                        return WebResourceResponse(mime, "utf-8", overrideStream)
+                                                        return WebResourceResponse(mime, "utf-8", 200, "OK", securityHeaders, overrideStream)
                                                     }
                                                 }
                                                 return runCatching {
-                                                    WebResourceResponse(mime, "utf-8", ctx.assets.open("galiais/runtime/$name"))
+                                                    WebResourceResponse(mime, "utf-8", 200, "OK", securityHeaders, ctx.assets.open("galiais/runtime/$name"))
                                                 }.getOrElse {
-                                                    WebResourceResponse("text/plain", "utf-8", 404, "Missing Asset", emptyMap(), "".byteInputStream())
+                                                    WebResourceResponse("text/plain", "utf-8", 404, "Missing Asset", securityHeaders, "".byteInputStream())
                                                 }
                                             }
 
@@ -866,7 +868,7 @@ fun ArtifactStudioSheet(
                     if (tab == 0) {
                         CompactActionButton(
                             text = "导出 PDF",
-                            icon = GaliaisIcons.FileLines,
+                            icon = GaliaisIcons.FilePdf,
                             onClick = {
                                 val wv = webViewHolder.view
                                 if (wv == null) {
@@ -1339,3 +1341,9 @@ fun ConversationArtifactsSheet(
         }
     }
 }
+
+internal fun studioViewerSecurityHeaders(): Map<String, String> = mapOf(
+    "Content-Security-Policy" to "default-src 'none'; base-uri 'none'; object-src 'none'; form-action 'none'; connect-src 'none'; media-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; frame-src 'self'; child-src 'self';",
+    "X-Content-Type-Options" to "nosniff",
+    "Cache-Control" to "no-store",
+)

@@ -181,6 +181,10 @@ data class LinuxRuntimeTuning(
     val prootNoSeccomp: Boolean = false,
     val prootExtraArgs: List<String> = emptyList(),
     val envPassthroughWhitelist: List<String> = emptyList(),
+    /** 时区策略："host"（默认对齐本机时间）| "custom"（自定义 IANA 时区） */
+    val timezoneMode: String = LINUX_TIMEZONE_MODE_HOST,
+    /** 自定义 IANA 时区标识，例如 Asia/Shanghai、UTC、America/New_York */
+    val timezone: String = "",
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("defaultUser", requireLinuxLogin(defaultUser))
@@ -205,6 +209,8 @@ data class LinuxRuntimeTuning(
         put("prootNoSeccomp", prootNoSeccomp)
         put("prootExtraArgs", JSONArray().apply { prootExtraArgs.forEach { put(it) } })
         put("envPassthroughWhitelist", JSONArray().apply { envPassthroughWhitelist.forEach { put(it) } })
+        put("timezoneMode", if (timezoneMode == LINUX_TIMEZONE_MODE_CUSTOM) LINUX_TIMEZONE_MODE_CUSTOM else LINUX_TIMEZONE_MODE_HOST)
+        put("timezone", canonicalizeLinuxTimezoneId(timezone).takeIf(::isValidLinuxTimezoneId).orEmpty())
     }
 
     companion object {
@@ -237,6 +243,10 @@ data class LinuxRuntimeTuning(
                 prootNoSeccomp = obj.optBoolean("prootNoSeccomp", false),
                 prootExtraArgs = strList("prootExtraArgs"),
                 envPassthroughWhitelist = strList("envPassthroughWhitelist"),
+                timezoneMode = obj.optString("timezoneMode", LINUX_TIMEZONE_MODE_HOST)
+                    .takeIf { it == LINUX_TIMEZONE_MODE_CUSTOM && isKnownLinuxTimezoneId(obj.optString("timezone")) }
+                    ?: LINUX_TIMEZONE_MODE_HOST,
+                timezone = canonicalizeLinuxTimezoneId(obj.optString("timezone")).takeIf(::isKnownLinuxTimezoneId).orEmpty(),
             )
         }
     }
@@ -405,6 +415,11 @@ data class LinuxEnvConfig(
         val cleanId = requireEnvId(id)
         val cleanDistro = distroId.trim().lowercase().ifEmpty { "ubuntu" }
         val musl = isMusl || cleanDistro == "alpine"
+        val cleanTzMode = if (tuning.timezoneMode == LINUX_TIMEZONE_MODE_CUSTOM) LINUX_TIMEZONE_MODE_CUSTOM else LINUX_TIMEZONE_MODE_HOST
+        val cleanTz = canonicalizeLinuxTimezoneId(tuning.timezone)
+        if (cleanTzMode == LINUX_TIMEZONE_MODE_CUSTOM) {
+            require(isKnownLinuxTimezoneId(cleanTz)) { "时区无效，请使用标准 IANA 时区（如 Asia/Shanghai 或 UTC）" }
+        }
         return copy(
             id = cleanId,
             name = name.trim().ifEmpty { distroLabel.ifBlank { "Linux 环境" } }.take(48),
@@ -415,6 +430,10 @@ data class LinuxEnvConfig(
             sourceKind = sourceKind.takeIf { it in setOf("builtin", "oci", "tar", "clone") } ?: "builtin",
             isMusl = musl,
             idleSleepMinutes = idleSleepMinutes.coerceIn(0, 1440),
+            tuning = tuning.copy(
+                timezoneMode = cleanTzMode,
+                timezone = if (cleanTzMode == LINUX_TIMEZONE_MODE_CUSTOM) cleanTz else cleanTz.takeIf(::isValidLinuxTimezoneId).orEmpty(),
+            ),
         )
     }
 
@@ -452,8 +471,18 @@ data class LinuxEnvConfig(
         devices = LinuxDevicePassthrough(),
         network = LinuxNetworkConfig(),
         backup = LinuxBackupPolicy(),
-        tuning = LinuxRuntimeTuning(shmSizeMb = tuning.shmSizeMb, cpuQuotaPercent = tuning.cpuQuotaPercent,
-            memoryMaxMb = tuning.memoryMaxMb, ulimitNoFile = tuning.ulimitNoFile),
+        tuning = LinuxRuntimeTuning(
+            shmSizeMb = tuning.shmSizeMb,
+            cpuQuotaPercent = tuning.cpuQuotaPercent,
+            memoryMaxMb = tuning.memoryMaxMb,
+            ulimitNoFile = tuning.ulimitNoFile,
+            timezoneMode = if (tuning.timezoneMode == LINUX_TIMEZONE_MODE_CUSTOM && isKnownLinuxTimezoneId(tuning.timezone)) {
+                LINUX_TIMEZONE_MODE_CUSTOM
+            } else {
+                LINUX_TIMEZONE_MODE_HOST
+            },
+            timezone = canonicalizeLinuxTimezoneId(tuning.timezone).takeIf(::isKnownLinuxTimezoneId).orEmpty(),
+        ),
         distroOps = LinuxDistroOpsConfig(
             mirrorPreset = distroOps.mirrorPreset.takeIf { it in setOf("official", "tuna", "ustc", "aliyun") } ?: "official",
             envVars = distroOps.envVars.filter { (key, value) ->

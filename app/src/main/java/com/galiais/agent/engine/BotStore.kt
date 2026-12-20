@@ -376,6 +376,13 @@ internal class BotDatabase(context: Context) : SQLiteOpenHelper(context, "bot-ro
         }
     }
 
+    override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        for (table in listOf("records", "bot_profiles", "bot_rooms", "bot_rounds", "bot_routines", "bot_known_sessions")) {
+            db.execSQL("DROP TABLE IF EXISTS $table")
+        }
+        createV2Tables(db)
+    }
+
     override suspend fun load(env: String): BotSpace = withContext(Dispatchers.IO) {
         val db = readableDatabase
         fun <T> readTable(table: String, decode: (JSONObject) -> T): List<T> = db.rawQuery(

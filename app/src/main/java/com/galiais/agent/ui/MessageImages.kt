@@ -94,7 +94,12 @@ private val messageBitmapCache by lazy {
 private fun bitmapCacheOverhead(key: String) = 512 + 2 * key.length
 
 private fun isImmutableImageSource(source: String): Boolean =
-    source.startsWith("data:image/", true) || source.startsWith("attachment:")
+    source.startsWith("data:image/", true) || source.startsWith("attachment:") ||
+        source.startsWith("https://", true) || source.startsWith("http://", true)
+
+internal fun trimMessageBitmapCache(aggressive: Boolean) {
+    messageBitmapCache.trimToSize(if (aggressive) 0 else BITMAP_CACHE_BYTES / 4)
+}
 
 internal fun messageBitmapCacheKey(source: String, maxDimension: Int): String {
     // Digest UTF-16 code units in chunks, without duplicating the entire Data URI.

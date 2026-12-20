@@ -240,4 +240,77 @@ assert.ok(pipeFinding, "Expected PIPE_TO_SHELL finding");
 assert.ok(!pipeFinding.detail.includes("s3cr3tPass"), "Finding snippet must redact embedded credentials");
 assert.ok(pipeFinding.detail.includes(DIRECT), "Finding snippet must include redaction tag");
 
+// 12. Wave 2-3 runtime guardrails: daemon telemetry log redaction, MuxReplay compaction, ThoughtSig persistence, batch usage ledger
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {appendDaemonLog} from "../runtime/credential-redactor.mjs";
+import {MuxReplay} from "../runtime/mux-replay.mjs";
+import {createThoughtSignatureCache} from "../runtime/provider-connection.mjs";
+import {recordUsageEventsBatch, readAllUsageRecords} from "../runtime/usage-ledger.mjs";
+
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "purrcat-wave4-"));
+try {
+  // 12a. Daemon log writes redacted entries with 0600 permissions
+  appendDaemonLog("test-daemon", "ERROR", `crash with ${fakeNpm}`, {home: tmpRoot});
+  const logFile = path.join(tmpRoot, ".galiais", "logs", "test-daemon.log");
+  assert.ok(fs.existsSync(logFile), "appendDaemonLog must create log file");
+  const logContent = fs.readFileSync(logFile, "utf8");
+  assert.ok(!logContent.includes("npm_AbCdEf"), "daemon log must redact credentials");
+  assert.ok(logContent.includes(DIRECT), "daemon log must include redaction marker");
+  assert.equal(fs.statSync(logFile).mode & 0o777, 0o600, "daemon log must be mode 0600");
+
+  // 12b. MuxReplay compaction preserves live entries and shrinks offset
+  const replay = new MuxReplay(tmpRoot);
+  assert.equal(replay.append(JSON.stringify({method: "m1"})), true);
+  assert.equal(replay.append(JSON.stringify({method: "m2"})), true);
+  const delivered = [];
+  replay.pump(frame => { delivered.push(JSON.parse(frame)); return true; });
+  assert.equal(delivered.length, 2);
+  replay.ack({epoch: replay.epoch, seq: 1});
+  const beforeOffset = replay.offset;
+  replay.compact();
+  assert.ok(replay.offset < beforeOffset && replay.size === 1, "compact() must reclaim acked spool bytes");
+  replay.reconnect(16);
+  const replayed = [];
+  replay.pump(frame => { replayed.push(JSON.parse(frame)); return true; });
+  assert.equal(replayed.length, 1);
+  assert.equal(replayed[0].method, "m2");
+  assert.equal(replayed[0].galiaisReplayed, true);
+  replay.close();
+
+  // 12c. ThoughtSignatureCache persists across reload
+  const sigPath = path.join(tmpRoot, "thought-sigs.json");
+  const store1 = createThoughtSignatureCache(sigPath);
+  store1.setGemini("call_1", {sig: "sig_abc", providerId: "p1"});
+  store1.setAnthropic("k1", {blocks: [{type: "thinking", signature: "anth_sig"}], rawSig: "anth_sig", providerId: "p2"});
+  store1.flush();
+  const store2 = createThoughtSignatureCache(sigPath);
+  assert.equal(store2.getGemini("call_1")?.sig, "sig_abc");
+  assert.equal(store2.getAnthropic("k1")?.rawSig, "anth_sig");
+
+  // 12d. recordUsageEventsBatch writes multiple records under single lock and prefix bucket replaces cleanly
+  await recordUsageEventsBatch([
+    {agent: "codex", providerId: "official_codex", model: "gpt-5.4", in: 100, out: 20, dedupeKey: "live:s1:1"},
+    {agent: "codex", providerId: "official_codex", model: "gpt-5.4", in: 150, out: 30, dedupeKey: "live:s1:2"},
+  ]);
+  await recordUsageEventsBatch([
+    {agent: "codex", providerId: "official_codex", model: "gpt-5.4", in: 400, out: 80, dedupeKey: "final:s1:1", replacesPrefix: "live:s1:"},
+  ]);
+  await recordUsageEventsBatch([
+    {agent: "codex", providerId: "official_codex", model: "gpt-5.4", in: 120, out: 25, dedupeKey: "live:s1:3"},
+  ]);
+  await recordUsageEventsBatch([
+    {agent: "codex", providerId: "official_codex", model: "gpt-5.4", in: 400, out: 80, dedupeKey: "final:s1:1", replacesPrefix: "live:s1:"},
+    {agent: "codex", providerId: "official_codex", model: "gpt-5.4", in: 220, out: 45, dedupeKey: "final:s1:2"},
+  ]);
+  const allRecs = await readAllUsageRecords(0);
+  const s1Recs = allRecs.filter(r => r.dedupeKey?.includes(":s1:"));
+  assert.equal(s1Recs.length, 2, "replacesPrefix carried forward past already-deduped step must still supersede prior live records");
+  assert.equal(s1Recs[0].dedupeKey, "final:s1:1");
+  assert.equal(s1Recs[1].dedupeKey, "final:s1:2");
+} finally {
+  fs.rmSync(tmpRoot, {recursive: true, force: true});
+}
+
 console.log("CREDENTIAL_REDACTOR_TESTS_PASSED");

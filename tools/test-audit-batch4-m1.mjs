@@ -19,7 +19,7 @@ function testAndroidWiring() {
     assert.match(app, /isUserUnlocked == true.*getOrDefault\(false\)/);
     assert.match(app, /registerReceiver\(unlockReceiver, filter\)\s*}\s*if \(isUnlocked\(\)\) unlockReceiver.finish\(\)/);
     assert.match(app, /if \(!ceInitialized.compareAndSet\(false, true\)\) return/);
-    const mobile = source("engine/mobile/MobileUseEngine");
+    const mobile = source("engine/mobile/MobileUseEngine") + "\n" + source("engine/mobile/SelfBuildApkHost");
     const metadata = mobile.slice(mobile.indexOf("internal fun buildBaselineDexMetadata"), mobile.indexOf("internal enum class SensitiveReadDecision"));
     assert.doesNotMatch(metadata, /readBytes\(/);
     assert.match(metadata, /copied <= source.size/);

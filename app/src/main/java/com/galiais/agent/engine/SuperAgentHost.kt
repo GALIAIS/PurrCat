@@ -46,6 +46,7 @@ internal interface SuperAgentHost {
         repoCwd: String,
         isolatedWorktree: Boolean = true,
     ): WorkTicket? = null
+    suspend fun ensureLoaded(key: ConversationKey) {}
     suspend fun setEffort(key: ConversationKey, effort: String)
     fun title(key: ConversationKey, title: String)
     fun trust(cwd: String)
@@ -172,7 +173,7 @@ internal class RepositorySuperAgentHost(
         repoCwd = repoCwd,
         isolatedWorktree = isolatedWorktree,
     )
-    private suspend fun ensureLoaded(key: ConversationKey) {
+    override suspend fun ensureLoaded(key: ConversationKey) {
         if (repo.state(key)?.loaded != true) repo.withEngineOperation(key.engine.id) { repo.adapter(key.engine).load(key) }
     }
     override suspend fun setEffort(key: ConversationKey, effort: String) {

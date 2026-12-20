@@ -42,14 +42,21 @@ export const HARD_DENY_MOBILE_PACKAGES = Object.freeze([
 export const LOCAL_ONLY_TOOL_PREFIXES = Object.freeze([
   "galiais_mobile_",
   "galiais_pc_",
+  "galiais_browser_",
+  "galiais_file_",
   "galiais_self_build",
+  "galiais_plugin_scaffold",
   "galiais_plugin_apply",
+  "galiais_plugin_patch",
+  "galiais_plugin_reload",
+  "galiais_plugin_install_deps",
   "galiais_plugin_rollback",
   "galiais_studio_override",
 ]);
 
 export const LOCAL_ONLY_MCP_SERVERS = Object.freeze([
   "galiais_plugin_ctl",
+  "galiais-plugin-ctl",
   "galiais-mobile",
   "galiais-pc",
 ]);
@@ -404,6 +411,7 @@ export const GALIAIS_HIDDEN_LEAVES = Object.freeze([
   "remote-endpoints.json",
   "remote-endpoints.json.key",
   "accounts",
+  "plugins-secrets",
 ]);
 
 /** ~/.galiais 下只读审计/策略/运行态叶子（可读供诊断，禁止通过普通文件通道写入篡改）。 */

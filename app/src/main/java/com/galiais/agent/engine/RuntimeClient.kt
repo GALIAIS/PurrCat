@@ -835,7 +835,8 @@ class RuntimeClient(val app: Application) {
         app.startForegroundService(
             Intent(app, VmRuntimeService::class.java)
                 .setAction(VmRuntimeService.RESTART)
-                .putExtra(VmRuntimeService.EXTRA_MODE, modeOverride ?: settingsState.effectiveRuntimeMode),
+                .putExtra(VmRuntimeService.EXTRA_MODE, modeOverride ?: settingsState.effectiveRuntimeMode)
+                .putExtra(VmRuntimeService.EXTRA_FORCE_STOP, true),
         )
     }
 }

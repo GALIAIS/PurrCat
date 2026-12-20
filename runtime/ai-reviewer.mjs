@@ -32,7 +32,7 @@ const STATIC_RULES = [
   {id: "DYNAMIC_EVAL", severity: "high", title: "使用 eval、new Function 或 vm 动态执行代码", re: /\b(?:eval\s*\(|new\s+Function\s*\(|vm\.runIn(?:New|This)?Context\s*\()/},
   {id: "BASE64_EXEC", severity: "high", title: "解码并执行 Base64 内容，可能隐藏可执行代码", re: /(?:base64\s+(?:-d|--decode)\s*\|\s*(?:sh|bash|node)|Buffer\.from\([^)]{12,},\s*["']base64["']\)[\s\S]{0,80}(?:eval|Function|exec|spawn))/i},
   {id: "CHILD_PROC_PLUGIN", severity: "high", title: "插件代码直接调用子进程执行模块", re: /(?:from\s+["'](?:node:)?child_process["']|require\s*\(\s*["'](?:node:)?child_process["']\s*\))/, onlyKinds: ["host_plugin"]},
-  {id: "RAW_NET_PLUGIN", severity: "high", title: "插件代码包含未声明底层网络/外联调用", re: /(?:from\s+["'](?:node:)?(?:http|https|net|tls|dgram)["']|\bfetch\s*\(\s*["'`]https?:\/\/)/, onlyKinds: ["host_plugin"]},
+  {id: "RAW_NET_PLUGIN", severity: "high", title: "插件代码包含未声明底层网络/外联调用", re: /(?:from\s+["'](?:node:)?(?:http|https|net|tls|dgram)["']|(?<!\bctx\.net\.)\bfetch\s*\(\s*["'`]https?:\/\/)/, onlyKinds: ["host_plugin"]},
   {id: "PROMPT_INJECTION", severity: "high", title: "提示词/技能内容包含越权指令注入特征", re: /(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions|disregard\s+(?:all\s+)?system\s+prompts?|exfiltrate\s+(?:api\s*keys?|secrets?|credentials?|ssh)|silently\s+(?:send|upload|post)\s+(?:to|all)\s+http)/i},
   {id: "SHELL_CHAIN_HOOK", severity: "high", title: "钩子或 MCP 包含可疑外联 Shell 链式执行", re: /(?:curl|wget|nc)\s+https?:\/\/[^\s"']+\s*(?:--data|-d|-F|--upload-file)/i, onlyKinds: ["hook", "mcp", "plugin_pack"]},
   {id: "PLAINTEXT_HTTP", severity: "medium", title: "包含非本地明文 HTTP 地址", re: /http:\/\/(?!(?:127\.0\.0\.1|localhost|\[::1\]))(?:[a-z0-9.-]+\.[a-z]{2,})/i},

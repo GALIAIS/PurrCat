@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -39,6 +40,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -144,15 +146,15 @@ fun ConversationListScreen(
     onOpenBots: (() -> Unit)? = null,
     onOpenDesktops: (() -> Unit)? = null,
 ) {
-    val runtime by app.runtime.snapshot.collectAsState()
-    val hostWatchdog by app.mobileUse.selfBuildHostStatusFlow.collectAsState()
+    val runtime by app.runtime.snapshot.collectAsStateWithLifecycle()
+    val hostWatchdog by app.mobileUse.selfBuildHostStatusFlow.collectAsStateWithLifecycle()
     var showEmergencyRollback by remember { mutableStateOf(false) }
     if (showEmergencyRollback) EmergencySelfBuildRollbackDialog(app, hostWatchdog?.optLong("backupVersionCode", 0L) ?: 0L) { showEmergencyRollback = false }
     val requestRuntimeChange = rememberRuntimeChange(app)
-    val environment by app.runtime.environment.collectAsState()
-    val summaries by app.conversations.summaries.collectAsState()
-    val hubStatuses by app.conversations.hub.statuses.collectAsState()
-    val connections by app.remoteConnections.state.collectAsState()
+    val environment by app.runtime.environment.collectAsStateWithLifecycle()
+    val summaries by app.conversations.summaries.collectAsStateWithLifecycle()
+    val hubStatuses by app.conversations.hub.statuses.collectAsStateWithLifecycle()
+    val connections by app.remoteConnections.state.collectAsStateWithLifecycle()
     val desktops = if (runtime.ready) connections.sessionTargets else emptyList()
     val codexOnDesktop = desktops.any { it.engine == "codex" }
     val available = remember(hubStatuses, codexOnDesktop) {
@@ -164,14 +166,14 @@ fun ConversationListScreen(
     desktop?.let { endpoint ->
         DesktopSessionSheet(app, endpoint, onDismiss = { desktop = null }, onOpen = { desktop = null; open(it) })
     }
-    val requests by app.conversations.requests.collectAsState()
-    val tickets by app.superAgent.tickets.collectAsState()
-    val loading by app.conversations.loading.collectAsState()
-    val initialSyncDone by app.conversations.initialSyncDone.collectAsState()
+    val requests by app.conversations.requests.collectAsStateWithLifecycle()
+    val tickets by app.superAgent.tickets.collectAsStateWithLifecycle()
+    val loading by app.conversations.loading.collectAsStateWithLifecycle()
+    val initialSyncDone by app.conversations.initialSyncDone.collectAsStateWithLifecycle()
     var configureDelegation by remember { mutableStateOf<com.galiais.agent.engine.PendingRequest.Delegation?>(null) }
     configureDelegation?.let { request -> DelegationApprovalSheet(app, request, onDismiss = { configureDelegation = null }) }
-    val settings by app.settings.state.collectAsState()
-    val hostPlugins by app.extensions.hostPlugins.collectAsState()
+    val settings by app.settings.state.collectAsStateWithLifecycle()
+    val hostPlugins by app.extensions.hostPlugins.collectAsStateWithLifecycle()
     var creating by remember { mutableStateOf<PendingCreate?>(null) }
     var addingProject by remember { mutableStateOf(false) }
     var showArchived by remember { mutableStateOf(false) }
@@ -385,7 +387,7 @@ fun ConversationListScreen(
         Column(Modifier.fillMaxSize()) {
             // 统一极简页头：Wordmark + 活跃编排角标 + 搜索 + 更多菜单（避免 360dp 屏截断 PurrCat）
             Row(
-                modifier = Modifier.fillMaxWidth().height(52.dp).padding(start = 16.dp, end = 6.dp),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(start = 16.dp, end = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
@@ -597,6 +599,8 @@ fun ConversationListScreen(
                             onStart = app.runtime::start,
                             onStop = { requestRuntimeChange(RuntimeChange.STOP) },
                             installed = runtimeInstalled,
+                            onRestart = app.runtime::restart,
+                            onExitStandby = app.runtime::exitStandby,
                             onRollback = if (runtime.state == "error" && hostWatchdog?.optBoolean("hasBackup") == true) ({ showEmergencyRollback = true }) else null,
                         )
                     }
@@ -610,8 +614,8 @@ fun ConversationListScreen(
                     item(key = "agent-setup") {
                         CrispCard(onClick = onOpenAgents) {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text("选择要安装的 Agent", style = SolTheme.typography.titleSmall, color = G.ink)
-                                Text("按需下载。编辑文件和使用终端无需安装 Agent。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+                                Text("快速上手 · 3 步开始 AI 协作", style = SolTheme.typography.titleSmall, color = G.ink, fontWeight = FontWeight.SemiBold)
+                                Text("1. 运行环境已就绪  ·  2. 安装首个 Agent  ·  3. 登录或填入密钥即可对话", style = SolTheme.typography.bodySmall, color = G.inkMuted)
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                     AgentCatalog.baseOnly().forEach { agent ->
                                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -620,7 +624,8 @@ fun ConversationListScreen(
                                         }
                                     }
                                 }
-                                CompactActionButton("选择安装", primary = true, onClick = onOpenAgents)
+                                Text("支持按需下载；直接编辑文件与使用 SSH / 本地终端无需安装 Agent。", style = SolTheme.typography.labelSmall, color = G.inkSubtle)
+                                CompactActionButton("前往安装 Agent", primary = true, onClick = onOpenAgents)
                             }
                         }
                     }
@@ -1118,149 +1123,6 @@ fun RuntimeBadge(runtime: RuntimeSnapshot) {
     )
 }
 
-private val FIRST_SETUP_STEPS = listOf("安装系统", "准备组件", "连接引擎")
-
-@Composable
-fun RuntimeCard(
-    runtime: RuntimeSnapshot,
-    onStart: () -> Unit,
-    onStop: () -> Unit,
-    installed: Boolean = false,
-    onRestart: (() -> Unit)? = null,
-    onExitStandby: (() -> Unit)? = null,
-    onRollback: (() -> Unit)? = null,
-) {
-    val isProot = runtime.mode == RUNTIME_MODE_PROOT
-    CrispCard {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("本地运行环境", style = SolTheme.typography.titleMedium, color = G.ink, modifier = Modifier.weight(1f))
-            TagPill(if (isProot) "免 Root" else "Root", fg = G.inkMuted, bg = G.surfaceSubtle)
-            RuntimeBadge(runtime)
-        }
-        Spacer(Modifier.height(8.dp))
-        Text(
-            runtime.message,
-            style = SolTheme.typography.bodyMedium,
-            color = if (runtime.state == "error") G.danger else G.inkMuted,
-        )
-        if (runtime.busy) {
-            Spacer(Modifier.height(10.dp))
-            val p = runtime.progress
-            if (p != null && runtime.stepTotal > 0) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        "步骤 ${runtime.stepIndex}/${runtime.stepTotal} · ${runtime.stepLabel}",
-                        style = SolTheme.typography.labelMedium,
-                        color = G.accent,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Text(
-                        "${(p.coerceIn(0f, 1f) * 100).toInt()}%",
-                        style = SolTextRole.Code.style(),
-                        fontWeight = FontWeight.Bold,
-                        color = G.accent,
-                    )
-                }
-            }
-            GaliaisProgressBar(thin = false, progress = p)
-            if (runtime.firstTimeSetup && runtime.stepTotal == FIRST_SETUP_STEPS.size) {
-                Spacer(Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    FIRST_SETUP_STEPS.forEachIndexed { idx, name ->
-                        val stepNo = idx + 1
-                        val done = runtime.stepIndex > stepNo
-                        val active = runtime.stepIndex == stepNo
-                        val dotColor = when {
-                            done -> G.success
-                            active -> G.accent
-                            else -> G.borderStrong
-                        }
-                        val textColor = when {
-                            done -> G.success
-                            active -> G.ink
-                            else -> G.inkSubtle
-                        }
-                        val visual = when {
-                            done -> StatusVisual.SUCCESS
-                            active -> StatusVisual.RUNNING
-                            else -> StatusVisual.PENDING
-                        }
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                            StatusGlyph(visual = visual, color = dotColor, size = 13.5.dp)
-                            Text(
-                                name,
-                                style = SolTheme.typography.labelSmall,
-                                color = textColor,
-                                fontWeight = if (active || done) FontWeight.SemiBold else FontWeight.Normal,
-                            )
-                        }
-                    }
-                }
-            }
-        }
-        if (!runtime.ready && !runtime.busy && !installed) {
-            Spacer(Modifier.height(8.dp))
-            Text(
-                if (isProot)
-                    "从安装包准备免 Root 运行环境，在线模型需联网。"
-                else
-                    "将从安装包配置运行环境，需要 Root 权限。使用在线模型时需联网。",
-                style = SolTheme.typography.bodySmall,
-                color = G.inkSubtle,
-            )
-        }
-        if (runtime.maintenance) return@CrispCard
-        Spacer(Modifier.height(12.dp))
-        if (runtime.busy || runtime.ready) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                if (runtime.ready && onRestart != null) {
-                    SecondaryPillButton("重启环境", onClick = onRestart, modifier = Modifier.weight(1f))
-                }
-                SecondaryPillButton("停止运行环境", onClick = onStop, enabled = runtime.state != "stopping", modifier = Modifier.weight(1f))
-            }
-        } else if (runtime.standby && onExitStandby != null) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                PrimaryPillButton(
-                    text = if (!installed) "安装并启动" else "启动运行环境",
-                    solid = true,
-                    onClick = onStart,
-                    enabled = runtime.bound,
-                    modifier = Modifier.weight(1f),
-                )
-                SecondaryPillButton(
-                    text = "退出常驻",
-                    onClick = onExitStandby,
-                    modifier = Modifier.weight(0.75f),
-                )
-            }
-        } else if (runtime.state == "error" && onRollback != null) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                PrimaryPillButton(text = "重新启动", solid = true, onClick = onStart, enabled = runtime.bound, modifier = Modifier.weight(1f))
-                SecondaryPillButton(text = "回滚上一版", danger = true, onClick = onRollback, modifier = Modifier.weight(1f))
-            }
-        } else {
-            PrimaryPillButton(text = if (runtime.state == "error") "重新启动" else if (!installed) "安装运行环境" else "启动运行环境", solid = true, onClick = onStart, enabled = runtime.bound, modifier = Modifier.fillMaxWidth())
-        }
-    }
-}
-
 @Composable
 internal fun ConversationOverflowMenu(
     label: String,
@@ -1640,23 +1502,26 @@ private fun NewConversationSheet(
     }
     val startEngine = initial.engine?.takeIf { it in installedAgents } ?: installedAgents.first()
     var engine by remember { mutableStateOf(startEngine) }
-    LaunchedEffect(installedAgents) {
-        if (engine !in installedAgents) {
-            engine = installedAgents.first()
-        }
-    }
-    var providerId by remember(startEngine, settings.codexProviderId, settings.claudeProviderId, settings.agentProviders) {
-        mutableStateOf(settings.defaultProviderIdFor(startEngine))
-    }
-    var model by remember(startEngine, settings.codexModel, settings.claudeModel, settings.agentModels, settings.codexProviderId, settings.claudeProviderId, settings.agentProviders) {
+    var providerId by remember { mutableStateOf(settings.defaultProviderIdFor(startEngine)) }
+    var model by remember {
         val initProvider = settings.defaultProviderIdFor(startEngine)
         val initModel = settings.defaultModelFor(startEngine)
         mutableStateOf(initModel ?: settings.provider(initProvider)?.models?.firstOrNull() ?: "")
     }
     var providerMenu by remember { mutableStateOf(false) }
-    var selectedLinuxEnvId by remember(startEngine, settings.linuxEnvs, settings.agentProfiles) {
+    var selectedLinuxEnvId by remember {
         val prof = settings.agentProfiles.firstOrNull { it.id == startEngine.id }
         mutableStateOf(prof?.defaultLinuxEnvId ?: settings.linuxEnvs.firstOrNull { it.isDefault }?.id ?: com.galiais.agent.engine.DEFAULT_LINUX_ENV_ID)
+    }
+    LaunchedEffect(installedAgents) {
+        if (engine !in installedAgents) {
+            val fallback = installedAgents.first()
+            engine = fallback
+            val nextProvider = settings.defaultProviderIdFor(fallback)
+            providerId = nextProvider
+            model = settings.defaultModelFor(fallback) ?: settings.provider(nextProvider)?.models?.firstOrNull() ?: ""
+            selectedLinuxEnvId = settings.agentProfile(fallback.id)?.defaultLinuxEnvId ?: settings.defaultLinuxEnv().id
+        }
     }
     var cwd by remember { mutableStateOf(initial.cwd) }
     var trust by remember { mutableStateOf(false) }

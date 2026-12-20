@@ -620,20 +620,6 @@ fun LazyListScope.turnBlockItems(
                             onOpenArtifact = actions.onOpenArtifact,
                             globalOffset = chunkOffset,
                         )
-                        if (!msg.streaming) {
-                            val pluginFooter = LocalPluginMessageFooter.current
-                            if (pluginFooter != null && pluginFooter.first.isNotEmpty() && msg.text.isNotBlank()) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().padding(top = D.space(6.dp)),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    pluginFooter.first.forEach { slot ->
-                                        CompactActionButton(text = slot.badge.ifBlank { slot.label.ifBlank { slot.id } }, tonal = true, onClick = { pluginFooter.second(slot, msg) })
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -1484,7 +1470,7 @@ private fun TurnFooterActionBar(
 
         val pluginFooter = LocalPluginMessageFooter.current
         if (!copyText.isNullOrBlank() && pluginFooter != null) {
-            pluginFooter.first.take(2).forEach { slot ->
+            pluginFooter.first.take(3).forEach { slot ->
                 Row(
                     modifier = Modifier
                         .height(32.dp)

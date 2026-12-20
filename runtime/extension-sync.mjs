@@ -17,6 +17,7 @@ import {readDownloadNetwork, downloadEnvironment, githubDownloadUrl, redactNetwo
 import {loadEffectiveUserEnv} from "./env-ssh-hub.mjs";
 import {getBuiltinCrystallizeSkills} from "./skill-crystallize.mjs";
 import {getStandingLessonsInstructionItems, ensureMcpPoolGatewayDaemon} from "./hub-extensions.mjs";
+import {writeTextAtomicFsync} from "./fs-atomic.mjs";
 
 const execFileAsync = promisify(execFile);
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -112,15 +113,8 @@ async function writeAtomic(file, content, mode = 0o600) {
       // 读取失败时仍继续原子写入，不阻塞同步
     }
   }
-  await fs.mkdir(path.dirname(file), {recursive: true});
-  const tmp = `${file}.${randomUUID()}.tmp`;
-  try {
-    await fs.writeFile(tmp, content, {mode, flag: "wx"});
-    await fs.rename(tmp, file);
-    return true;
-  } finally {
-    await fs.rm(tmp, {force: true});
-  }
+  await writeTextAtomicFsync(file, content, mode);
+  return true;
 }
 
 /**
@@ -1175,7 +1169,15 @@ async function syncHooksJsonFile(filePath, items, managedState) {
 }
 
 const AGY_GROUPED_HOOK_EVENTS = new Set(["PreToolUse", "PostToolUse"]);
-const AGY_FLAT_HOOK_EVENTS = new Set(["SessionStart", "PreInvocation", "PostInvocation", "Stop", "Notification", "PreCompact"]);
+const AGY_FLAT_HOOK_EVENTS = new Set(["SessionStart", "PreInvocation", "PostInvocation", "Stop"]);
+const CODEX_HOOK_EVENTS = new Set(["PreToolUse", "PostToolUse", "PermissionRequest", "UserPromptSubmit", "SessionStart", "SessionEnd", "Stop", "SubagentStart", "SubagentStop", "PreCompact", "PostCompact", "Interrupt", "ModelRequest", "PreModelRequest", "PostModelRequest"]);
+const CLAUDE_UNSUPPORTED_HOOK_EVENTS = new Set(["PreInvocation", "PostInvocation", "ModelRequest", "PreModelRequest", "PostModelRequest"]);
+export const hookEventSupportedByEngine = (engine, eventName) => {
+  const ev = String(eventName || "PreToolUse").trim();
+  return engine === "antigravity" ? (AGY_GROUPED_HOOK_EVENTS.has(ev) || AGY_FLAT_HOOK_EVENTS.has(ev))
+    : engine === "codex" ? CODEX_HOOK_EVENTS.has(ev)
+    : engine === "claude" ? !CLAUDE_UNSUPPORTED_HOOK_EVENTS.has(ev) : true;
+};
 
 async function syncAgyHooksJsonFile(filePath, items) {
   const existing = await readJsonSafe(filePath, {});
@@ -1194,23 +1196,19 @@ async function syncAgyHooksJsonFile(filePath, items) {
   }
   delete nextRoot["galiais-managed"];
   delete nextRoot[legacyName + "-managed"];
-  if (items.length > 0) {
+  const supported = items.filter(h => hookEventSupportedByEngine("antigravity", h?.event));
+  if (supported.length > 0) {
     const managed = {enabled: true};
-    for (const h of items) {
+    for (const h of supported) {
       const ev = String(h.event || "PreToolUse").trim();
       const timeoutSec = Math.max(1, Math.min(300, Number(h.timeoutSec) || 30));
       const handler = {type: "command", command: String(h.command || ""), timeout: timeoutSec};
       if (AGY_GROUPED_HOOK_EVENTS.has(ev)) {
-        if (!Array.isArray(managed[ev])) managed[ev] = [];
         const rawMatcher = String(h.matcher || "").trim();
         const matcher = (!rawMatcher || rawMatcher === "*") ? "" : rawMatcher;
-        managed[ev].push({...(matcher ? {matcher} : {}), hooks: [handler]});
+        (managed[ev] ||= []).push({...(matcher ? {matcher} : {}), hooks: [handler]});
       } else if (AGY_FLAT_HOOK_EVENTS.has(ev)) {
-        if (!Array.isArray(managed[ev])) managed[ev] = [];
-        managed[ev].push(handler);
-      } else {
-        if (!Array.isArray(managed[ev])) managed[ev] = [];
-        managed[ev].push(handler);
+        (managed[ev] ||= []).push(handler);
       }
     }
     nextRoot["galiais-managed"] = managed;
@@ -1218,16 +1216,16 @@ async function syncAgyHooksJsonFile(filePath, items) {
   if (Object.keys(nextRoot).length > 0 || Object.keys(existing || {}).length > 0) {
     await writeJsonAtomic(filePath, nextRoot, 0o600);
   }
-  return items.length;
+  return supported.length;
 }
 
 async function syncAllHooks(registry) {
   const all = (registry.hooks || []).filter(h => h && h.enabled !== false && String(h.command || "").trim());
   const globalItems = all.filter(h => !h.scope || h.scope === "global");
   const managedState = await readJsonSafe(MANAGED_HOOKS_STATE_FILE, {});
-  const c1 = await syncHooksJsonFile(CODEX_HOOKS_FILE, globalItems.filter(h => matchesTarget(h.targets, "codex")), managedState);
-  const c2 = await syncAgyHooksJsonFile(AGY_HOOKS_FILE, globalItems.filter(h => matchesTarget(h.targets, "antigravity")));
-  const c3 = await syncHooksJsonFile(CLAUDE_SETTINGS_FILE, globalItems.filter(h => matchesTarget(h.targets, "claude")), managedState);
+  const c1 = await syncHooksJsonFile(CODEX_HOOKS_FILE, globalItems.filter(h => matchesTarget(h.targets, "codex") && hookEventSupportedByEngine("codex", h.event)), managedState);
+  const c2 = await syncAgyHooksJsonFile(AGY_HOOKS_FILE, globalItems.filter(h => matchesTarget(h.targets, "antigravity") && hookEventSupportedByEngine("antigravity", h.event)));
+  const c3 = await syncHooksJsonFile(CLAUDE_SETTINGS_FILE, globalItems.filter(h => matchesTarget(h.targets, "claude") && hookEventSupportedByEngine("claude", h.event)), managedState);
   const projectDirs = new Set(
     (registry.hooks || [])
       .map(h => (typeof h?.scope === "string" && h.scope.startsWith("project:")) ? h.scope.slice("project:".length).trim() : "")
@@ -1240,9 +1238,9 @@ async function syncAllHooks(registry) {
     });
     if (!okDir) continue;
     const pItems = all.filter(h => h.scope === `project:${dir}`);
-    await syncHooksJsonFile(path.join(dir, ".codex", "hooks.json"), pItems.filter(h => matchesTarget(h.targets, "codex")), managedState).catch(() => {});
-    await syncAgyHooksJsonFile(path.join(dir, ".agents", "hooks.json"), pItems.filter(h => matchesTarget(h.targets, "antigravity"))).catch(() => {});
-    await syncHooksJsonFile(path.join(dir, ".claude", "settings.json"), pItems.filter(h => matchesTarget(h.targets, "claude")), managedState).catch(() => {});
+    await syncHooksJsonFile(path.join(dir, ".codex", "hooks.json"), pItems.filter(h => matchesTarget(h.targets, "codex") && hookEventSupportedByEngine("codex", h.event)), managedState).catch(() => {});
+    await syncAgyHooksJsonFile(path.join(dir, ".agents", "hooks.json"), pItems.filter(h => matchesTarget(h.targets, "antigravity") && hookEventSupportedByEngine("antigravity", h.event))).catch(() => {});
+    await syncHooksJsonFile(path.join(dir, ".claude", "settings.json"), pItems.filter(h => matchesTarget(h.targets, "claude") && hookEventSupportedByEngine("claude", h.event)), managedState).catch(() => {});
   }
   await writeJsonAtomic(MANAGED_HOOKS_STATE_FILE, managedState, 0o600).catch(() => {});
   return {codexHooks: c1, antigravityHooks: c2, claudeHooks: c3};
@@ -1343,164 +1341,36 @@ export async function testHookCommand({event = "PostToolUse", matcher = "*", com
 /** 列出指定技能目录下的附属文件（SKILL.md / scripts / references / assets，深度 <= 2）。 */
 export async function listSkillCompanionFiles({dirPath}) {
   const dir = String(dirPath || "").trim();
-  if (!dir || !path.isAbsolute(dir)) return {files: []};
+  const realHome = await fs.realpath(HOME).catch(() => path.resolve(HOME)), realDir = dir && path.isAbsolute(dir) ? await fs.realpath(dir).catch(() => "") : "";
+  if (!realDir || (realDir !== realHome && !realDir.startsWith(realHome + path.sep))) return {files: []};
   const files = [];
   async function walk(cur, relPrefix, depth) {
-    const entries = await fs.readdir(cur, {withFileTypes: true}).catch(() => []);
-    for (const e of entries) {
+    for (const e of await fs.readdir(cur, {withFileTypes: true}).catch(() => [])) {
       if (e.name === ".git" || e.name === "node_modules") continue;
-      const abs = path.join(cur, e.name);
-      const rel = relPrefix ? `${relPrefix}/${e.name}` : e.name;
-      if (e.isDirectory()) {
-        if (depth < 2) await walk(abs, rel, depth + 1);
-      } else if (e.isFile()) {
-        const st = await fs.stat(abs).catch(() => null);
-        files.push({relPath: rel, absPath: abs, size: st?.size || 0});
-      }
+      const abs = path.join(cur, e.name), rel = relPrefix ? `${relPrefix}/${e.name}` : e.name;
+      if (e.isDirectory()) { if (depth < 2) await walk(abs, rel, depth + 1); }
+      else if (e.isFile()) { const st = await fs.stat(abs).catch(() => null); files.push({relPath: rel, absPath: abs, size: st?.size || 0}); }
       if (files.length >= 60) return;
     }
   }
-  await walk(dir, "", 0);
+  await walk(realDir, "", 0);
   files.sort((a, b) => (a.relPath === "SKILL.md" ? -1 : b.relPath === "SKILL.md" ? 1 : a.relPath.localeCompare(b.relPath)));
   return {files};
 }
 
-const BUILTIN_PLUGIN_SDK_SKILL = `---
-name: galiais-plugin-sdk
-description: PurrCat Host 插件开发与升级指南。适用于创建、修改、调试和回滚插件、命令、WebView 面板、Compose SDUI、界面槽位、Agent 驱动、协议转换器和工作台渲染器。
----
-
-# PurrCat Host 插件开发与升级
-
-## 1. 按顺序执行插件升级步骤
-1. **检查插件**：\`galiais_plugin_list\` 查看全部插件、SDUI 页面、UI 槽位、动态驱动、协议转换器与 Studio 覆写；\`galiais_plugin_read\` 读取目标源码。
-2. 用 \`galiais_plugin_validate\` 检查核心插件保护、Manifest、路径、静态安全规则及 \`node --check\` 结果。
-3. 用 \`galiais_plugin_apply\` 保存快照、原子写入并重载插件。激活失败时自动回滚。允许覆盖非 \`core\` 内置插件。
-4. 如需第三方依赖，先声明 \`deps.npm\`，再调用 \`galiais_plugin_install_deps\`。安装时强制使用 \`--ignore-scripts\`。
-5. **验证插件**
-   - \`galiais_plugin_test\` 支持 \`command | panel | rpc\`
-   - \`galiais_plugin_test_sdui\` 校验并预览 Compose SDUI AST
-   - \`galiais_plugin_test_driver\` 测试 \`agent.driver\` 或 \`provider.translator\`
-   - \`galiais_plugin_logs\` 核查运行日志无异常。
-6. 用 \`galiais_studio_override\` 更新离线渲染器。支持 \`list | read | apply | rollback | reset\`。
-7. 用 \`galiais_plugin_snapshots\` 查找快照，再用 \`galiais_plugin_rollback\` 回滚。恢复内置插件可传 \`restoreBuiltin: true\`。
-8. 变更 Kotlin、Compose 或宿主内核时，调用 \`galiais_self_build\` 在本机构建 APK。
-   - \`action: "status"\` 检查 ARM64 JDK 17、Android SDK、\`aapt2\`、安装确认策略 \`installConfirmMode\` 和首帧状态。
-   - \`action: "build_and_apply"\` 运行单元测试，增量编译 \`arm64-v8a\` 并校验签名。安装方式由 \`installConfirmMode\` 决定。\`auto\` 在本轮回复结束后自动安装并重启，\`dialog\` 在回复结束后弹窗确认，\`manual\` 保留 APK 供手动安装。收到 \`deferredUntilTurnIdle: true\` 后，更新步骤并简要总结。不得要求用户输入“构建”或“确认安装”。
-   - \`action: "build"\` 仅编译，\`action: "apply"\` 安装指定 APK。默认保留 \`last-known-good.apk\` 备份，若 20 秒内未收到首帧心跳则自动回滚。
-
-## 2. 安全边界与隔离执行层
-- 标记为 \`kind: "core"\` 核心服务严格锁定，严禁覆写或停用。
-- 优先使用 process-isolated。受限进程依赖 Linux 系统调用过滤，不支持时拒绝启动。只加载插件目录内的 .js 和 .mjs 相对模块，源码总计最多 2 MiB。不支持 npm、原生模块和直接文件或网络访问。
-- worker-isolated 隔离 JavaScript 线程，trusted-in-process 在宿主主线程执行。两者都共享系统权限，仅用于可信代码。
-- 在插件市场核对来源和公钥指纹，签名覆盖清单和源文件。自动更新由用户逐个开启，禁止跳过预检、扩展授权或覆盖本地修改。
-- 禁止在插件代码中使用 child_process、eval、new Function 或越界访问。workspace.read 和 workspace.write 只允许在工作区内操作，文件不能有硬链接。
-
-## 3. 宿主能力与常用 SDK 接口
-- 用 galiais_plugin_list 查看宿主能力和实际授权。galiais_plugin_scaffold 的 template 支持 basic、sdui、hook、translator、flow、bot。通过 executionTier 指定运行方式。
-- 读取源码后，将 generationId 作为 expectedGenerationId 传给更新或回滚请求。运行方式、权限或服务连接变更时，应从插件中心重新导入并确认。
-- 用 galiais_plugin_metrics 查看激活时间、调用耗时、错误和可用服务。命令行可用 galiais plugin metrics。
-- 声明 bridge.provide 和 bridgeClients 后用 ctx.bridge.provide(name, handler) 提供服务。调用方需要 bridge.call 和 bridgeTargets，调用 ctx.bridge.call(pluginId, name, data)。回调接收 data 和含 callerId 的对象。单次 JSON 限 64 KB，超时为 5 秒。
-- events.publish 允许 ctx.events.publish(topic, data)。订阅方使用 events.observe 和 ctx.events.observe("plugin:插件ID:主题", handler)。flows 数组中每条规则包含 when 和 steps。步骤填写 pluginId 和 name，前一步输出作为下一步输入。
-- bot.observe 配合 events.observe 接收 bot.started、bot.completed、bot.failed，只含阶段、引擎、模式和轮次。参与 Bot 对话的驱动仅使用受限进程，同时申请 agent.driver 与 bot.driver，不可申请其他业务权限。用户在 Bot 编辑器选择驱动，源码、版本或权限变化后须重新选择。
-- **原生 Compose SDUI**
-  - \`ctx.ui.registerSurface({id, title, description, render: async ({cwd, params}) => ({title, subtitle, nodes: [...]})})\`
-  - 节点类型：\`column | row | flow | card | section | divider | spacer | text | badge | metric | progress | kv | code | list | button | toggle | input\`
-  - 动作类型：\`{type: "rpc", method, params}\`、\`{type: "command", command, args}\`、\`{type: "panel", panelId}\`、\`{type: "surface", surfaceId, fullScreen?}\`、\`{type: "navigate", route: "plugin://<pluginId>/<surfaceId>"}\`、\`{type: "prompt", text}\`、\`{type: "copy", text}\`、\`{type: "refresh"}\`
-- **原生界面槽位按需显示**：\`ctx.ui.registerSlot({id, slot, label, badge?, surfaceId?, panelId?, command?, render?, routes?, alignment?, offsetX?, offsetY?, draggable?, displayMode?})\`
-  - **全局浮层支持定位和拖动**：\`"global.overlay"\` 可配置 \`routes\`: \`["*"]\` 或 \`["home","chat","files","ssh","terminal","settings"]\`；\`alignment\`: 九宫格 \`topStart..bottomEnd\`；\`offsetX/offsetY\`；\`draggable: true\`；\`displayMode: "pill"|"fab"|"card"\`
-  - **底部导航动态 Tab**：\`"nav.tab"\` 最多支持 2 个独立 SDUI 页面或面板
-  - **整页替换支持切回原界面**：\`"home.replace"\`、\`"chat.replace"\`、\`"files.replace"\`、\`"ssh.replace"\`、\`"settings.replace"\`
-  - **首页**：\`"home.topbar"\`、\`"home.banner"\`、\`"home.footer"\`
-  - **聊天页**：\`"chat.topbar"\`、\`"chat.banner"\`、\`"chat.composerBar"\`、\`"chat.messageFooter"\`
-  - **文件与终端**：\`"files.toolbar"\`、\`"files.banner"\`、\`"ssh.toolbar"\`、\`"ssh.banner"\`、\`"terminal.toolbar"\`
-  - **设置与工作台**：\`"settings.section"\`、\`"studio.toolbar"\`
-- **动态可执行 Agent 驱动**：\`ctx.drivers.register({id, name, protocol: "plugin-driver", listModels, execute: async ({prompt, cwd, emitChunk, emitThought, emitTool, emitPlan}) => ({text})})\`
-- **热插拔 LLM 协议转换器**：\`ctx.providers.registerTranslator({id, name, baseProtocol, toUpstream: (req, ctx) => ({path, headers, body}), fromUpstream: (res, ctx) => ...})\` 在服务商中以 \`protocol: "plugin:<id>"\` 挂载
-- **其他常用**：\`ctx.commands.register\`、\`ctx.panels.register\`、\`ctx.composer.registerAction\`、\`ctx.hooks.onBeforePrompt / onAfterResponse\`、\`ctx.rpc.register\`、\`ctx.storage\`、\`ctx.workspace\`。
-
-## 4. 在 chroot 或 PRoot 中操控电脑
-- 在电脑上运行 \`node pc-agent/galiais-pc-agent.mjs\`。Windows 可运行 \`pc-agent/start-windows.ps1\` 自动配置 USB \`adb reverse tcp:29840 tcp:29840\`。请用户在「设置 → 电脑操控」中配对，再用 \`galiais_pc_hosts\` 查看主机。
-  - \`galiais_pc_hosts\` 可检查连接、启用急停和查看审计记录。连接方式为 \`lan / usb / ssh / public / relay\`，权限为 \`observe / operate / admin\`。更改权限或解除急停需用户在应用内操作。\`galiais_pc_wake\` 通过 WoL 远程开机。
-  - \`galiais_pc_screenshot\` 截屏，\`galiais_pc_ui_tree\` 读取 Windows UIA、macOS AX 或 Linux AT-SPI2，\`galiais_pc_window\` 管理窗口，\`galiais_pc_mouse\` 支持 0..1000 归一化坐标，\`galiais_pc_keyboard\` 支持 Unicode 和快捷键。
-  - \`galiais_pc_shell\`、\`galiais_pc_process\`、\`galiais_pc_system\` 和 \`galiais_pc_clipboard\` 用于系统操作。\`galiais_pc_files\` 支持双向 pull/push，\`galiais_pc_browser\` 通过 CDP 控制 Chrome 或 Edge。
-`;
-
-const BUILTIN_NATIVE_CTL_SKILL = `---
-name: galiais-native-ctl
-description: PurrCat 原生控制命令。支持 Android Root 与 Shizuku 命令、手机与电脑操控、跨 Agent 委派、构建 APK、管理插件与工具链。
----
-
-# PurrCat 宿主控制命令
-
-\`galiais\` 已加入 \`PATH\`，通过 \`~/.galiais/run/plugin-ctl.sock\` 连接本地控制服务。优先使用 \`run_command\`、\`Bash\` 或 \`shell\` 调用。
-
-## Android 系统命令
-
-- 先运行 \`galiais mobile status\` 或调用 \`galiais_ctl\` 的 \`mobileStatus\`。检查 \`hostShell.ready\`、\`backend\`、\`uid\`、\`root\`、\`approvalRequired\` 和 \`reason\`。顶层 \`ready\` 只反映手机操控状态，\`hostHealth\` 只检查服务。
-- 当前 Linux 环境与 Android 宿主权限独立。\`linuxRuntime.hubUid\` 是 Linux 控制服务的 UID。终端的 \`id\` 和 Linux 运行模式都不能证明 Android 已授权。
-- 用户需在「设置 → 手机操控 → 能力与策略」中开启「执行系统命令」（主屏与独立副屏均可使用）。Root 驱动可直接执行 Android Root 命令。Shizuku 以授权 UID 执行，通常为 Shell 用户 2000。只有 UID 0 才是 Root。无障碍服务不支持系统命令。
-- 已获授权时，用 \`galiais mobile host --json '{"operation":"shell","command":"id"}'\` 查看 Android 身份。等价工具调用为 \`galiais_ctl\`，参数为 \`{"action":"mobileHost","params":{"operation":"shell","command":"id"}}\`。检查返回的 \`scope\`、\`exitCode\` 和 \`output\`。
-- \`operation\` 支持 \`shell\`、\`logcat\`、\`settings_get\`、\`settings_put\`、\`getprop\`、\`setprop\`、\`dumpsys\` 和 \`ps\`。命令超时 \`timeoutSec\` 默认为 20 秒，可设为 1 至 90 秒。
-- 遵守用户授权、审批和急停。遇到拒绝或权限变化时停止操作，按 \`reason\` 提示用户。不要切换通道规避限制。电脑命令用 \`pcShell\`。运行 \`galiais actions\` 查看动作名。
-
-## 1. 跨 Agent 委派
-- **直接运行**。配合 \`run_command\` 可在后台唤醒。
-  \`galiais delegate run --agent codex --model gpt-6-astra --effort xhigh --desc "审查改动" --task-file /tmp/review-prompt.md\`
-- **并行委派多个子任务**
-  - 启动并返回 \`jobId\`：\`galiais delegate start --agent codex --model gpt-6-astra --effort xhigh --task "..."\`
-  - 等待结果。设 \`--timeout 0\` 可持续等待，也可分段等待：\`galiais delegate wait --job <jobId> --timeout 0\`
-  - 查询状态和列表。支持跨会话、跨 Agent 读取，\`--mine\` 仅看当前会话：\`galiais delegate status --job <jobId>\` / \`galiais delegate list\`
-- 长提示词请用 \`--task-file <path>\` 或 \`--stdin\`，避免 shell 转义问题。
-
-## 2. 跨会话读取
-- 支持短链 \`sb://s/agy/<id>\` 与长链 \`galiais://session/<engine>/<sessionId>\`
-- **列出所有引擎会话及其链接**：
-  \`galiais session list [--agent antigravity|codex|claude] [--query 关键词] [--limit 30]\`
-- Antigravity、Codex 和 Claude 可互读会话，支持 8 位短链前缀。
-  \`galiais session read "sb://s/agy/<id>" [--tail 24] [--offset N --limit N] [--max-chars 32000] [--query 关键词] [--include-tools] [--include-thoughts]\`
-- 当用户在消息中粘贴 \`sb://s/...\` 或 \`galiais://session/...\` 链接时，优先直接执行上述命令拉取对应会话记录，无需手动翻找磁盘文件。
-
-## 3. 本机构建 APK 与回滚
-- \`galiais self-build status\`
-- \`galiais self-build build-and-apply --variant debug\`
-- \`galiais self-build build --variant debug\` / \`galiais self-build rollback\`
-
-## 4. 插件管理、设备操控和工具链
-- 健康检查：\`galiais health\`
-- 插件管理：\`galiais plugin list | read <id> | validate --json-file ... | apply --json-file ... | reload [id] | test --json ... | rollback --id <id>\`
-- 手机操控（全手机能力 + 用户分层授权）：
-  - 先用 \`galiais mobile status\` 查看 \`capabilities\` 矩阵、\`controlDaemonConnected\`（Root/Shizuku 零子进程常驻 Binder 极速引擎）、\`hostShell\`、驱动状态与权限开关（chroot 自动优先 Root 零手动直启；PRoot 优先 Shizuku → 无障碍 + Android 原生权限）。
-  - 高效组合交互：
-    - 一站式感知：\`galiais mobile observe --json '{"includeUiTree":true,"includeScreenshot":false,"diff":true}'\`（单次返回前台应用、锁屏状态、增量 UI 树含 \`hintText\`/\`stateDescription\`、可选标注截屏与活跃通知数）。
-    - 多步原子编排：\`galiais mobile batch --json '{"steps":[{"action":"app","params":{"operation":"launch","name":"设置"}},{"action":"tap","params":{"text":"网络","waitMs":4000}},{"action":"observe"}]}'\`（最多 15 步，每步仍遵守全部安全策略）。
-    - 智能点击与输入：\`tap\` 支持 \`waitMs\` 等待元素出现、\`scrollIfNotFound:true\` 自动滚动查找、\`hint\` 匹配输入框占位符；\`type\` 支持先按 \`hint\`/\`targetText\`/\`resourceId\`/\`nodeIndex\` 自动聚焦再清空输入并提交。
-    - 异步事件等待：\`sms.wait_otp\` 实时等待新验证码短信/通知到达；\`notification.wait\` 实时等待目标应用新通知。
-  - 视觉与基础交互：\`galiais mobile screenshot | ui-tree | tap --json '{"x":500,"y":800}' | swipe --json '...' | type --json '{"text":"..."}' | key --json '{"key":"back"}'\`
-    - 截图自动落盘至 \`imagePath\`，直接用原生 \`read_file\` 查看图片，避免在 JSON 中嵌入大型图片。
-  - 零手动打开应用与浏览器：\`galiais mobile intent --json '{"operation":"browser","url":"https://example.com"}'\` 或 \`galiais mobile app --json '{"operation":"launch","name":"Chrome","url":"https://..."}'\`（Root/Shizuku 走 \`am start -W\` 后台直启，独立副屏模式也可直接拉起浏览器网页）。
-  - 整机通信、数据与深度系统管理（遵守用户独立开关与高危二次确认）：
-    - 短信：\`galiais mobile sms --json '{"operation":"list|search|threads|otp|wait_otp|mark_read|send|draft",...}'\`
-    - 通讯录：\`galiais mobile contacts --json '{"operation":"list|search|lookup|add|delete",...}'\`
-    - 通话：\`galiais mobile phone --json '{"operation":"state|sim_info|call_log|dial|call|answer|end_call",...}'\`
-    - 日历/闹钟/相册媒体/系统数据：\`galiais mobile data --json '{"operation":"calendar_events|calendar_add|calendar_delete|alarms|media_list|downloads|content_query",...}'\`
-    - 应用深度管理：\`app\` 除启动/安装/卸载/冻结/权限外还支持 \`components\`（导出组件）、\`clear_cache\`、\`battery_whitelist\`、\`standby_bucket\`、\`usage_stats\`、\`memory\`。
-    - 通知/剪贴板/设备/文件：\`device\` 支持遥测/网络/电池/温控/Wi-Fi 扫描与连接/个人热点/蓝牙设备/输入法切换/语音播报 TTS/音量/响铃静音/亮度/勿扰/定位/非安全锁屏唤醒等。
-- 电脑操控：\`galiais pc hosts | screenshot --json '{"hostId":"..."}' | ui-tree --json '...' | shell --json '...' | browser --json '...'\`
-- 工具链/编译：\`galiais toolchain list\` / \`galiais deps scan --cwd .\` / \`galiais compile --json '{"cwd":"."}'\`
-- 安全文件工具：\`galiais file read <path>\` / \`galiais file search --json '...'\`
-- 通用动作直调：\`galiais call <action> --json '{...}'\`
-`;
+async function loadBuiltinSkillAsset(fileName) {
+  return await fs.readFile(path.join(THIS_DIR, fileName), "utf8");
+}
 
 async function ensureBuiltinPluginSdkSkill() {
   const dir = path.join(BUILTIN_SKILLS_DIR, "plugin-sdk");
-  await writeAtomic(path.join(dir, "SKILL.md"), BUILTIN_PLUGIN_SDK_SKILL, 0o644);
+  await writeAtomic(path.join(dir, "SKILL.md"), await loadBuiltinSkillAsset("skill-galiais-plugin-sdk.md"), 0o644);
   return {safeId: "plugin-sdk", dirPath: dir};
 }
 
 async function ensureBuiltinNativeCtlSkill() {
   const dir = path.join(BUILTIN_SKILLS_DIR, "native-ctl");
-  await writeAtomic(path.join(dir, "SKILL.md"), BUILTIN_NATIVE_CTL_SKILL, 0o644);
+  await writeAtomic(path.join(dir, "SKILL.md"), await loadBuiltinSkillAsset("skill-galiais-native-ctl.md"), 0o644);
   return {safeId: "native-ctl", dirPath: dir};
 }
 
@@ -1636,7 +1506,7 @@ export async function probeMcpServer({server, secrets}) {
   const cwd = typeof server.scope === "string" && server.scope.startsWith("project:") ? server.scope.slice(8) : HOME;
   // 探测外部 MCP 时遵循最小环境变量暴露原则，绝不把全局用户密钥（userEnv）泄漏给第三方 MCP 子进程
   const safeBaseEnv = {};
-  for (const k of ["HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "TERM", "TMPDIR", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "GALIAIS_PLUGIN_CTL_SOCKET", "GALIAIS_PLUGIN_CTL_TOKEN", "GALIAIS_DELEGATE_SOCKET", "GALIAIS_DELEGATE_TOKEN"]) {
+  for (const k of ["HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "TERM", "TMPDIR", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"]) {
     if (process.env[k] !== undefined) safeBaseEnv[k] = process.env[k];
   }
   const env = {...safeBaseEnv, ...downloadEnvironment(await readDownloadNetwork(), safeBaseEnv), ...(server.env || {})};
@@ -2457,7 +2327,7 @@ export async function inspectAgentEcosystem({agentId, cwd = "", home = HOME} = {
     hooks.push(...collectHooksFromClaudeStyle(cHooks?.hooks, "global"));
   }
   for (const hk of (registry.hooks || [])) {
-    if (!hk || !matchesTarget(hk.targets, base)) continue;
+    if (!hk || !matchesTarget(hk.targets, base) || !hookEventSupportedByEngine(base, hk.event)) continue;
     const dup = hooks.some(x => x.event === hk.event && x.command === hk.command);
     if (!dup) {
       hooks.push({

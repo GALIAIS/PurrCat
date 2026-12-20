@@ -136,7 +136,7 @@ test("both native preview entry points load the sandbox and route prompts into c
     assert.match(source, /LocalArtifactDraft\.current/);
     assert.doesNotMatch(source, /LocalChatPromptSender\.current|conversations\.send\(/);
   }
-  assert.match(kotlin("ChatScreen"), /LocalArtifactDraft provides \{ text -> restoreDraft\(text\) \}/);
+  assert.match(kotlin("ChatScreen"), /LocalArtifactDraft provides (?:remember\([^)]*\)\s*\{\s*)?\{\s*text(?::\s*String)?\s*->\s*restoreDraft\(text\)\s*\}/);
   const bootstrap = inline.match(/<!doctype html><meta charset="utf-8"><script>([\s\S]*?)<\/script>/)[1];
   const writes = [], parent = {};
   let listener;
@@ -162,7 +162,7 @@ test("island notifications install private content, redacted public copy and aut
   assert.doesNotMatch(publicCopy, /copy\.|state\.(?!phase)|addAction|addExtras/);
   assert.match(notification, /Build\.VERSION\.SDK_INT >= Build\.VERSION_CODES\.S\) setAuthenticationRequired\(true\)/);
   for (const label of ["允许本次", "拒绝"]) assert.ok(notification.includes('addAction(approvalAction("' + label + '"'));
-  const service = src("VmRuntimeService");
+  const service = src("VmRuntimeService") + "\n" + src("VmRuntimeMaintenance");
   assert.match(service, /KeyguardManager::class\.java\)\?\.isKeyguardLocked != false/);
-  assert.match(service, /pendingNotificationDecision\(locked, engine, conversation,[\s\S]*?requests\.value\) \?: return/);
+  assert.match(service, /pendingNotificationDecision\(locked, engine, conversation,[\s\S]*?requests\.value(?:,\s*instance)?\) \?: return/);
 });

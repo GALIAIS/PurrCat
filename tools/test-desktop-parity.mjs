@@ -6,10 +6,10 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import vm from "node:vm";
 import {spawn} from "node:child_process";
 import {createInterface} from "node:readline";
 import {fileURLToPath} from "node:url";
+import {createAgyStreamDriverClass} from "../runtime/agy-stream-driver.mjs";
 
 import {
   HmacPolicyStore,
@@ -738,16 +738,11 @@ export async function testDesktopParity() {
 
     // 6. Antigravity Persistent Bidirectional --input-format stream-json multi-turn PID reuse
     if (process.platform !== "win32") {
-      const hubSource = await fsp.readFile(new URL("../runtime/agent-hub.mjs", import.meta.url), "utf8");
-      const start = hubSource.indexOf("function inferModelContextWindow(");
-      const end = hubSource.indexOf("\nasync function queryAgyCatalog(", start);
-      const Driver = vm.runInNewContext(hubSource.slice(start, end) + "\nAgyStreamJsonDriver", {
-        fs: fsp, path, process, HOME: tmp, spawn, createInterface,
-        setTimeout, clearTimeout, setInterval, clearInterval, AcpStreamStallError, computeStallTimeoutMs, createProcessStallGuard,
-        extractStepUpdateDelta, parseAgyInternalRetryLine,
-        isSoftAgentErrorReply, isSoftNetworkReply, stripSoftErrorPrefix, extractHttpStatusFromSoftError, splitTrailingSoftAgentError,
-        agyFailureMessage, agyToolDetails, agyModelOptions, parsePlanSteps,
-        resolveAgyConcreteModel: m => m, hubDelegateTokenMap: new Map(), writeAgyCustomSettings: async () => null,
+      const Driver = createAgyStreamDriverClass({
+        home: tmp,
+        resolveAgyConcreteModel: m => m,
+        hubDelegateTokenMap: new Map(),
+        writeAgyCustomSettings: async () => null,
       });
       const fakeBin = path.join(tmp, "agy-persistent-fixture");
       await fsp.writeFile(fakeBin, `#!/usr/bin/env node

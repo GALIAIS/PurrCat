@@ -8,7 +8,8 @@ import {promisify} from "node:util";
 import {fileURLToPath} from "node:url";
 
 const execFileAsync = promisify(execFile);
-import {PluginKernel, startPluginControlServer} from "../runtime/plugin-kernel.mjs";
+import {PluginKernel} from "../runtime/plugin-kernel.mjs";
+import {startPluginControlServer} from "../runtime/host-control-server.mjs";
 import {legacyName} from "../runtime/agent-migration.mjs";
 import {ACTION_TIMEOUT_MS, MOBILE_HOST_REPLY_MS, callHostControl} from "../runtime/galiais-ctl-client.mjs";
 import {
@@ -1082,6 +1083,107 @@ async function testLargeSessionForkAndCrossSessionLinks() {
   }
 }
 
+async function testSessionTitleLockAndDriftPrevention() {
+  const {
+    adoptNativeTitleIntoRecord,
+    applyIncomingSessionTitleUpdate,
+    hasSettledSessionTitle,
+    sanitizeSessionTitle,
+    sessionTitle,
+  } = await import("../runtime/session-title-policy.mjs");
+
+  // 1. Brand-new Antigravity session accepts first AI session_info_update ONCE, then rejects all later drift
+  const agyRec = {
+    id: "agy-1",
+    agentId: "antigravity",
+    remoteSessionId: "rem-1",
+    title: null,
+    nativeTitle: null,
+    firstPromptPreview: "帮我移植 Codex App 浏览器",
+  };
+  assert.equal(hasSettledSessionTitle(agyRec), false);
+  const first = applyIncomingSessionTitleUpdate(
+    agyRec,
+    {sessionUpdate: "session_info_update", title: "移植 Codex App 浏览器"},
+    {isAgy: true},
+  );
+  assert.equal(first.changed, true);
+  assert.equal(first.title, "移植 Codex App 浏览器");
+  assert.equal(agyRec.nativeTitle, "移植 Codex App 浏览器");
+  assert.equal(hasSettledSessionTitle(agyRec), true);
+
+  // Turn 2 session_info_update (title-only) is dropped completely and never mutates record
+  const second = applyIncomingSessionTitleUpdate(
+    agyRec,
+    {sessionUpdate: "session_info_update", title: "把 Linux 环境时区对齐本机"},
+    {isAgy: true},
+  );
+  assert.equal(second.changed, false);
+  assert.equal(second.forwardUpdate, null);
+  assert.equal(sessionTitle(agyRec), "移植 Codex App 浏览器");
+
+  // Turn 3 session_info_update with preview strips title/name but preserves preview
+  const third = applyIncomingSessionTitleUpdate(
+    agyRec,
+    {sessionUpdate: "session_info_update", title: "多子代理代码审查", preview: "最新预览"},
+    {isAgy: true},
+  );
+  assert.equal(third.changed, false);
+  assert.equal(third.forwardUpdate?.title, undefined);
+  assert.equal(third.forwardUpdate?.preview, "最新预览");
+  assert.equal(sessionTitle(agyRec), "移植 Codex App 浏览器");
+
+  // sessions/syncAcp adoptNativeTitleIntoRecord must NOT overwrite already settled nativeTitle
+  assert.equal(adoptNativeTitleIntoRecord(agyRec, "rem-1", "同步覆盖的漂移标题"), false);
+  assert.equal(sessionTitle(agyRec), "移植 Codex App 浏览器");
+
+  // 2. Non-Agy Turn-1 preview title upgrades ONCE to first AI title, then locks permanently
+  const ocRec = {
+    id: "oc-1",
+    agentId: "opencode",
+    remoteSessionId: "oc-rem-1",
+    title: "帮我排查构建问题",
+    firstPromptPreview: "帮我排查构建问题",
+    titleSource: "preview",
+  };
+  assert.equal(hasSettledSessionTitle(ocRec), false);
+  const ocFirst = applyIncomingSessionTitleUpdate(
+    ocRec,
+    {sessionUpdate: "session_info_update", title: "排查构建问题"},
+    {isAgy: false},
+  );
+  assert.equal(ocFirst.changed, true);
+  assert.equal(sessionTitle(ocRec), "排查构建问题");
+  assert.equal(hasSettledSessionTitle(ocRec), true);
+  const ocSecond = applyIncomingSessionTitleUpdate(
+    ocRec,
+    {sessionUpdate: "session_title_update", title: "后续自动改名"},
+    {isAgy: false},
+  );
+  assert.equal(ocSecond.changed, false);
+  assert.equal(ocSecond.forwardUpdate, null);
+  assert.equal(sessionTitle(ocRec), "排查构建问题");
+
+  // Explicit user rename ALWAYS succeeds & stays locked
+  const renamed = applyIncomingSessionTitleUpdate(
+    ocRec,
+    {sessionUpdate: "session_title_update", title: "手动固定标题", explicit: true},
+    {isAgy: false},
+  );
+  assert.equal(renamed.changed, true);
+  assert.equal(ocRec.titleLocked, true);
+  assert.equal(sessionTitle(ocRec), "手动固定标题");
+
+  // Sanitization strips ambient browser context & bridge prefix
+  assert.equal(sanitizeSessionTitle("真正标题\n<in-app-browser-context>url: x</in-app-browser-context>"), "真正标题");
+  assert.equal(sanitizeSessionTitle("[以下为此会话此前的对话上下文，请自然承接]"), "");
+
+  // Pi driver must not turn extension UI `setTitle` into `session_title_update`
+  const piSrc = fs.readFileSync(path.join(ROOT, "runtime", "pi-rpc-driver.mjs"), "utf8");
+  assert.ok(piSrc.includes('sessionUpdate: "session_title_update", title: evt.name.trim(), explicit: true'));
+  assert.ok(!piSrc.includes('if (method === "setTitle" && req.title)'));
+}
+
 async function main() {
   testPackagingAndShellWrappers();
   await testUnifiedControlBusCliAndInProcessHandlers();
@@ -1089,6 +1191,7 @@ async function main() {
   await testNodeBrowserCdpPoolAndRichActions();
   await testFullAuditP0Regressions();
   await testLargeSessionForkAndCrossSessionLinks();
+  await testSessionTitleLockAndDriftPrevention();
   console.log("NATIVE_CTL_TESTS_PASSED");
 }
 

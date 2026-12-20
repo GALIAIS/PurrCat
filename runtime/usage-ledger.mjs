@@ -44,7 +44,7 @@ const MODEL_PRICES = [
   [/claude-sonnet-5|claude-sonnet-4-6|claude-sonnet-4-5|claude-sonnet-4|MODEL_PLACEHOLDER_M35/i, [3, 15, 0.3, 1.25]],
   [/claude-haiku-4-5/i, [1, 5, 0.1, 1.25]],
   [/claude-3-5-haiku/i, [0.8, 4, 0.08, 1.25]],
-  [/gpt-6/i, [2.5, 10, 0.25, 1.0]],
+  [/gpt-6|gpt-reserve/i, [2.5, 10, 0.25, 1.0]],
   [/gpt-5\.4|gpt-5\.3|gpt-5\.2|gpt-5\.1/i, [2.5, 10, 0.25, 1.0]],
   [/gpt-5(?!-mini|-nano)/i, [1.25, 10, 0.125, 1.0]],
   [/gpt-5-mini|o4-mini|o3-mini/i, [0.25, 2.0, 0.025, 1.0]],
@@ -56,7 +56,7 @@ const MODEL_PRICES = [
   [/gpt-4o|o3|o1/i, [2.5, 10, 0.25, 1.0]],
   [/gemini-.*flash-lite/i, [0.1, 0.4, 0.025, 1.0]],
   [/gemini-.*flash|MODEL_PLACEHOLDER_M36/i, [0.3, 2.5, 0.075, 1.0]],
-  [/gemini-4|gemini-pro|gemini-2\.5-pro|gemini-3|MODEL_PLACEHOLDER_M29|MODEL_PLACEHOLDER_M37|MODEL_PLACEHOLDER_M26/i, [1.25, 10, 0.3125, 1.0]],
+  [/gemini-4|gemini-helium|gemini-pro|gemini-2\.5-pro|gemini-3|MODEL_PLACEHOLDER_M29|MODEL_PLACEHOLDER_M37|MODEL_PLACEHOLDER_M26/i, [1.25, 10, 0.3125, 1.0]],
   [/deepseek-reasoner|deepseek-r1|deepseek-v4-pro/i, [0.55, 2.19, 0.14, 1.0]],
   [/deepseek/i, [0.27, 1.1, 0.07, 1.0]],
   [/kimi|moonshot/i, [0.6, 2.5, 0.15, 1.0]],
@@ -153,12 +153,12 @@ export function redactUsageError(message, maxLen = 0) {
   return redactAndClip(preRedacted, maxLen);
 }
 
-export function recordUsageEvent(entry) {
+function buildNormalizedUsageRecord(entry) {
   const dedupeKey = entry.dedupeKey ? String(entry.dedupeKey).slice(0, 140) : "";
   const replacesDedupeKey = entry.replacesDedupeKey ? String(entry.replacesDedupeKey).slice(0, 140) : "";
   const replacesPrefix = entry.replacesPrefix ? String(entry.replacesPrefix).slice(0, 140) : "";
   if (dedupeKey) {
-    if (recordedDedupeKeys.has(dedupeKey)) return Promise.resolve({skipped: true});
+    if (recordedDedupeKeys.has(dedupeKey)) return null;
     recordedDedupeKeys.add(dedupeKey);
     if (recordedDedupeKeys.size > 20000) {
       const first = recordedDedupeKeys.values().next().value;
@@ -169,7 +169,6 @@ export function recordUsageEvent(entry) {
   const cacheWrite = Math.max(0, Math.round(Number(entry.cacheWrite || 0)));
   const cacheWrite1h = Math.min(cacheWrite, Math.max(0, Math.round(Number(entry.cacheWrite1h || 0))));
   const rawIn = Math.max(0, Math.round(Number(entry.in || 0)));
-  // 若未显式归一化且 rawIn < cacheRead + cacheWrite，则 rawIn 必为未命中缓存增量输入，应相加而非截断覆盖
   const cacheSum = cacheRead + cacheWrite;
   const inTok = (!entry.inNormalized && rawIn > 0 && rawIn < cacheSum)
     ? (rawIn + cacheSum)
@@ -185,7 +184,7 @@ export function recordUsageEvent(entry) {
   const {matched: priceMatched} = lookupModelPrice(entry.model);
   const normalizedUsage = {in: inTok, out: outTok, cacheRead, cacheWrite, cacheWrite1h};
   const explicitCost = entry.cost !== undefined && entry.cost !== null && Number.isFinite(Number(entry.cost)) && Number(entry.cost) >= 0;
-  const rec = {
+  return {
     t: entry.t || Date.now(),
     agent: String(entry.agent || "gateway"),
     providerId: String(entry.providerId || "official"),
@@ -221,6 +220,43 @@ export function recordUsageEvent(entry) {
     ...(replacesDedupeKey ? {replacesDedupeKey} : {}),
     ...(replacesPrefix ? {replacesPrefix} : {}),
   };
+}
+
+export function recordUsageEventsBatch(entries) {
+  if (!Array.isArray(entries) || entries.length === 0) return Promise.resolve({recorded: 0, records: []});
+  const records = [];
+  let carriedReplacePrefix = "";
+  let carriedReplaceKey = "";
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object") continue;
+    const merged = (carriedReplacePrefix && !entry.replacesPrefix) || (carriedReplaceKey && !entry.replacesDedupeKey)
+      ? {...entry, ...(carriedReplacePrefix && !entry.replacesPrefix ? {replacesPrefix: carriedReplacePrefix} : {}), ...(carriedReplaceKey && !entry.replacesDedupeKey ? {replacesDedupeKey: carriedReplaceKey} : {})}
+      : entry;
+    const rec = buildNormalizedUsageRecord(merged);
+    if (rec) {
+      records.push(rec);
+      carriedReplacePrefix = "";
+      carriedReplaceKey = "";
+    } else {
+      if (merged.replacesPrefix) carriedReplacePrefix = String(merged.replacesPrefix).slice(0, 140);
+      if (merged.replacesDedupeKey) carriedReplaceKey = String(merged.replacesDedupeKey).slice(0, 140);
+    }
+  }
+  if (!records.length) return Promise.resolve({recorded: 0, records: []});
+  const payload = records.map(r => JSON.stringify(r)).join("\n") + "\n";
+  const write = appendTail.then(() => withCrossProcessLedgerLock(() =>
+    fs.appendFile(LEDGER_FILE, payload, {encoding: "utf8", mode: 0o600})
+  )).then(() => {
+    for (const rec of records) notifyUsageListeners(rec);
+    return {recorded: records.length, records};
+  });
+  appendTail = write.catch(err => { process.stderr.write(`[usage-ledger] batch write failed: ${err.message}\n`); });
+  return write;
+}
+
+export function recordUsageEvent(entry) {
+  const rec = buildNormalizedUsageRecord(entry);
+  if (!rec) return Promise.resolve({skipped: true});
   const write = appendTail.then(() => withCrossProcessLedgerLock(() =>
     fs.appendFile(LEDGER_FILE, JSON.stringify(rec) + "\n", {encoding: "utf8", mode: 0o600})
   )).then(() => {
@@ -230,6 +266,7 @@ export function recordUsageEvent(entry) {
   appendTail = write.catch(err => { process.stderr.write(`[usage-ledger] write failed: ${err.message}\n`); });
   return write;
 }
+recordUsageEvent.batch = recordUsageEventsBatch;
 
 function normalizeUsageRecord(r) {
   if (!r.source) r.source = String(r.providerId || "").startsWith("official_") ? "direct" : "gateway";
@@ -272,8 +309,14 @@ const ledgerCache = {
   remainder: "",
   records: [],
   byDedupeKey: new Map(),
+  byPrefixBucket: new Map(),
 };
 let ledgerSyncInFlight = null;
+
+function dedupeBucketOf(key) {
+  const idx = key.indexOf(":");
+  return idx > 0 ? key.slice(0, idx) : "";
+}
 
 function resetLedgerCache() {
   ledgerCache.dev = null;
@@ -282,6 +325,7 @@ function resetLedgerCache() {
   ledgerCache.remainder = "";
   ledgerCache.records = [];
   ledgerCache.byDedupeKey.clear();
+  ledgerCache.byPrefixBucket.clear();
 }
 
 function ingestLedgerLine(line) {
@@ -291,10 +335,16 @@ function ingestLedgerLine(line) {
   if (!record || typeof record.t !== "number") return;
   if (record.replacesPrefix) {
     const prefix = String(record.replacesPrefix);
-    for (const [k, idx] of ledgerCache.byDedupeKey.entries()) {
-      if (k.startsWith(prefix) && idx >= 0 && ledgerCache.records[idx]) {
-        ledgerCache.records[idx] = null;
-        ledgerCache.byDedupeKey.set(k, -1);
+    const bucketKey = dedupeBucketOf(prefix);
+    const candidates = bucketKey ? ledgerCache.byPrefixBucket.get(bucketKey) : ledgerCache.byDedupeKey.keys();
+    if (candidates) {
+      for (const k of candidates) {
+        if (!k.startsWith(prefix)) continue;
+        const idx = ledgerCache.byDedupeKey.get(k);
+        if (idx !== undefined && idx >= 0 && ledgerCache.records[idx]) {
+          ledgerCache.records[idx] = null;
+          ledgerCache.byDedupeKey.set(k, -1);
+        }
       }
     }
   }
@@ -314,6 +364,12 @@ function ingestLedgerLine(line) {
   ledgerCache.records.push(normalized);
   if (normalized.dedupeKey) {
     ledgerCache.byDedupeKey.set(normalized.dedupeKey, idx);
+    const bucketKey = dedupeBucketOf(normalized.dedupeKey);
+    if (bucketKey) {
+      let bucket = ledgerCache.byPrefixBucket.get(bucketKey);
+      if (!bucket) { bucket = new Set(); ledgerCache.byPrefixBucket.set(bucketKey, bucket); }
+      bucket.add(normalized.dedupeKey);
+    }
   }
 }
 

@@ -19,6 +19,7 @@ import {
   repairNativeAnthropicBody, normalizeNativeGeminiBody,
 } from "./provider-translators.mjs";
 import {recordUsageEvent as writeUsageEvent, redactUsageError} from "./usage-ledger.mjs";
+import {installDaemonTelemetry} from "./credential-redactor.mjs";
 import {readDownloadNetwork} from "./download-network.mjs";
 import {applyGatewayEffort} from "./agent-model-options.mjs";
 import {resolveProfilePaths} from "./profile-manager.mjs";
@@ -29,6 +30,8 @@ import {keepProviderConnectionAlive, canRetryProviderResponse, startProviderStre
 import {matchResponseTransport} from "./provider-response-format.mjs";
 import {restoreGeminiRequestSignatures, protectGeminiResponse} from "./gemini-signatures.mjs";
 import {callHostControl} from "./galiais-ctl-client.mjs";
+import {normalizePluginRequestBody, extractRichTranslatedPayload, streamPluginSseUpstream, isSseContentType, wrapPluginTranslatorError} from "./plugin-translator-bridge.mjs";
+import {isCustomProtocol, syncCustomProtocols, listCustomProtocols, normalizeCustomProtocolEndpoints, resolveStandardAdapterProtocol, handleCustomProtocolHttp, fetchCustomProtocolCatalog} from "./provider-custom-protocols.mjs";
 import {
   interpolateHeaders, isBothAuthRefused, unwrapBusinessErrorResponse,
   zhipuCodingFallbackUrl, pairedRegionAlternateUrl, maybeFixUnsupportedParamBody,
@@ -77,22 +80,14 @@ function tuneUpstreamSocket(sock) {
 
 function decodeNodeResponseStream(res, respHeaders) {
   const enc = String(res.headers["content-encoding"] || "").trim().toLowerCase();
-  if (enc === "gzip" || enc === "x-gzip") {
-    respHeaders.delete("content-encoding");
-    respHeaders.delete("content-length");
-    return res.pipe(zlib.createGunzip());
-  }
-  if (enc === "br") {
-    respHeaders.delete("content-encoding");
-    respHeaders.delete("content-length");
-    return res.pipe(zlib.createBrotliDecompress());
-  }
-  if (enc === "deflate") {
-    respHeaders.delete("content-encoding");
-    respHeaders.delete("content-length");
-    return res.pipe(zlib.createInflate());
-  }
-  return res;
+  const dec = (enc === "gzip" || enc === "x-gzip") ? zlib.createGunzip()
+    : enc === "br" ? zlib.createBrotliDecompress()
+    : enc === "deflate" ? zlib.createInflate() : null;
+  if (!dec) return res;
+  respHeaders.delete("content-encoding");
+  respHeaders.delete("content-length");
+  res.on("error", err => { if (!dec.destroyed) dec.destroy(err); });
+  return res.pipe(dec);
 }
 
 function normalizeUpstreamTransportError(err) {
@@ -153,19 +148,20 @@ async function runPluginProtocolUpstream(provider, target, ingressBody, route, s
       context: {baseUrl: target.baseUrl, route, model},
     }, signal);
   } catch (err) {
-    const raw = err?.message || String(err);
-    const wrapped = new Error(`插件协议 plugin:${translatorId} 不可用。请检查插件是否已卸载、停用或处于安全模式。${raw}`);
-    wrapped.isFailover = true;
-    wrapped.status = 503;
-    throw wrapped;
+    throw wrapPluginTranslatorError(translatorId, err);
   }
   const url = pluginRequestUrl(provider, target, translated);
-  const reqBody = translated?.body !== undefined ? translated.body : translated;
-  const extraHeaders = translated?.headers && typeof translated.headers === "object" ? translated.headers : {};
-  for (const [name, value] of Object.entries(extraHeaders)) {
-    if ((name.toLowerCase() === "host" || name === ":authority") && String(value).toLowerCase() !== new URL(url).host) {
-      throw new Error("插件请求头与服务商地址不一致");
+  const reqBody = normalizePluginRequestBody(translated, ingressBody);
+  const extraHeaders = {};
+  const rawExtra = translated?.headers && typeof translated.headers === "object" ? translated.headers : {};
+  for (const [name, value] of Object.entries(rawExtra)) {
+    const lk = String(name || "").trim().toLowerCase();
+    if (!lk || lk.startsWith(":") || lk === "authorization" || lk === "proxy-authorization" || lk === "x-api-key") {
+      if (lk === ":authority" && String(value).toLowerCase() !== new URL(url).host) throw new Error("插件请求头与服务商地址不一致");
+      continue;
     }
+    if (lk === "host" && String(value).toLowerCase() !== new URL(url).host) throw new Error("插件请求头与服务商地址不一致");
+    extraHeaders[name] = value;
   }
   const upstream = await fetchWithKeyPool(provider, url, reqBody, extraHeaders, signal, {model, protocol: target.protocol});
   return {translatorId, upstream};
@@ -187,79 +183,14 @@ export function pluginRequestUrl(provider, target, translated) {
   return url.href;
 }
 
-function extractTranslatedPayload(out) {
-  if (typeof out === "string") return {text: out, toolCalls: [], stopReason: "end_turn", usage: {inputTokens: 0, outputTokens: 0}};
-  if (!out || typeof out !== "object") return {text: "", toolCalls: [], stopReason: "end_turn", usage: {inputTokens: 0, outputTokens: 0}};
+const extractTranslatedPayload = extractRichTranslatedPayload;
 
-  let text = "";
-  const toolCalls = [];
-  const pushTool = (id, name, rawArgs) => {
-    const cleanName = String(name || "").trim();
-    if (!cleanName) return;
-    const callId = String(id || `call_${randomBytes(6).toString("hex")}`);
-    let argsStr = "{}";
-    let argsObj = {};
-    if (typeof rawArgs === "string") {
-      argsStr = rawArgs.trim() || "{}";
-      try { const p = JSON.parse(argsStr); if (p && typeof p === "object") argsObj = p; } catch {}
-    } else if (rawArgs && typeof rawArgs === "object") {
-      argsObj = rawArgs;
-      argsStr = JSON.stringify(rawArgs);
-    }
-    toolCalls.push({id: callId, name: cleanName, arguments: argsStr, input: argsObj});
-  };
-
-  if (typeof out.text === "string") text = out.text;
-  else if (typeof out.output_text === "string") text = out.output_text;
-
-  // OpenAI Chat Completions 风格
-  const chatMsg = out.choices?.[0]?.message;
-  if (chatMsg) {
-    if (!text && typeof chatMsg.content === "string") text = chatMsg.content;
-    if (Array.isArray(chatMsg.tool_calls)) {
-      for (const tc of chatMsg.tool_calls) {
-        pushTool(tc?.id, tc?.function?.name || tc?.name, tc?.function?.arguments ?? tc?.arguments ?? tc?.input);
-      }
-    }
+async function translatePluginResponseSafe(translatorId, response, context, signal) {
+  try {
+    return await callPluginCtlBridge("translateResponse", {translatorId, response, context}, signal);
+  } catch (err) {
+    throw wrapPluginTranslatorError(translatorId, err);
   }
-  // OpenAI Responses 风格（output 数组含 message / function_call）
-  if (Array.isArray(out.output)) {
-    for (const item of out.output) {
-      if (item?.type === "function_call") {
-        pushTool(item.call_id || item.id, item.name, item.arguments);
-      } else if (item?.type === "message" && Array.isArray(item.content)) {
-        const joined = item.content.filter(c => (c?.type === "output_text" || c?.type === "text") && typeof c.text === "string").map(c => c.text).join("");
-        if (!text && joined) text = joined;
-      }
-    }
-  }
-  // Anthropic Messages 风格（content 数组含 text / tool_use）
-  if (Array.isArray(out.content)) {
-    const joined = out.content.filter(b => b?.type === "text" && typeof b.text === "string").map(b => b.text).join("");
-    if (!text && joined) text = joined;
-    for (const b of out.content) {
-      if (b?.type === "tool_use") pushTool(b.id, b.name, b.input);
-    }
-  }
-  // 顶层直接携带 tool_calls / toolCalls
-  const directCalls = Array.isArray(out.tool_calls) ? out.tool_calls : (Array.isArray(out.toolCalls) ? out.toolCalls : []);
-  if (toolCalls.length === 0 && directCalls.length > 0) {
-    for (const tc of directCalls) {
-      pushTool(tc?.id || tc?.call_id, tc?.function?.name || tc?.name, tc?.function?.arguments ?? tc?.arguments ?? tc?.input);
-    }
-  }
-
-  const rawStop = String(out.stop_reason || out.finish_reason || out.choices?.[0]?.finish_reason || "").toLowerCase();
-  const stopReason = rawStop === "max_tokens" || rawStop === "length" || out.status === "incomplete"
-    ? "max_tokens"
-    : toolCalls.length > 0 ? "tool_use"
-      : (rawStop === "stop_sequence") ? "stop_sequence"
-        : "end_turn";
-
-  const u = out.usage && typeof out.usage === "object" ? out.usage : {};
-  const inputTokens = Math.max(0, Number(u.input_tokens ?? u.prompt_tokens ?? u.inputTokens ?? 0) || 0);
-  const outputTokens = Math.max(0, Number(u.output_tokens ?? u.completion_tokens ?? u.outputTokens ?? 0) || 0);
-  return {text, toolCalls, stopReason, usage: {inputTokens, outputTokens}};
 }
 
 function extractTranslatedText(out) {
@@ -618,8 +549,7 @@ export async function proxiedFetch(urlStr, init, proxyRaw) {
       const bodyStream = noBody ? null : decodeNodeResponseStream(res, respHeaders);
       const onAbortStream = () => {
         const reason = signal?.reason || Object.assign(new Error("Aborted"), {name: "AbortError"});
-        res.destroy(reason);
-        if (bodyStream && bodyStream !== res) bodyStream.destroy(reason);
+        if (bodyStream && bodyStream !== res) { bodyStream.destroy(reason); res.destroy(); } else res.destroy(reason);
       };
       signal?.addEventListener?.("abort", onAbortStream, {once: true});
       res.once("close", () => signal?.removeEventListener?.("abort", onAbortStream));
@@ -698,8 +628,7 @@ async function directHttpFetch(urlStr, init, netCfg, freshSocket = false) {
         const bodyStream = noBody ? null : decodeNodeResponseStream(res, respHeaders);
         const onAbortStream = () => {
           const reason = signal?.reason || Object.assign(new Error("Aborted"), {name: "AbortError"});
-          res.destroy(reason);
-          if (bodyStream && bodyStream !== res) bodyStream.destroy(reason);
+          if (bodyStream && bodyStream !== res) { bodyStream.destroy(reason); res.destroy(); } else res.destroy(reason);
         };
         signal?.addEventListener?.("abort", onAbortStream, {once: true});
         res.once("close", () => signal?.removeEventListener?.("abort", onAbortStream));
@@ -1075,7 +1004,7 @@ function normalizeProvider(raw) {
   if (!raw || typeof raw !== "object") throw new Error("Invalid provider");
   const id = String(raw.id ?? "");
   if (!/^[a-z0-9_-]{1,64}$/i.test(id)) throw new Error("Invalid provider id");
-  if (!PROTOCOLS.has(raw.protocol) && !PLUGIN_PROTOCOL_RE.test(String(raw.protocol || ""))) {
+  if (!PROTOCOLS.has(raw.protocol) && !PLUGIN_PROTOCOL_RE.test(String(raw.protocol || "")) && !isCustomProtocol(raw.protocol)) {
     throw new Error("Unsupported protocol: " + raw.protocol);
   }
   const authMode = AUTH_MODES.has(raw.authMode) ? raw.authMode : "bearer";
@@ -1160,6 +1089,7 @@ function normalizeProvider(raw) {
     responsesUrl: endpoint(raw.responsesUrl, "openai_responses"),
     anthropicUrl: endpoint(raw.anthropicUrl, "anthropic_messages"),
     geminiUrl: endpoint(raw.geminiUrl, "google_gemini"),
+    customProtocolEndpoints: normalizeCustomProtocolEndpoints(raw.customProtocolEndpoints, validateUrl),
     authMode,
     apiKey: apiKeys[0] || "",
     apiKeys,
@@ -1250,6 +1180,7 @@ function resolveNativeTarget(provider, desiredProtocol, model = "") {
   if (pinnedProto && PROTOCOLS.has(pinnedProto)) {
     return {protocol: pinnedProto, baseUrl: provider.baseUrl};
   }
+  if (isCustomProtocol(provider.protocol)) return {protocol: resolveStandardAdapterProtocol(provider.protocol), baseUrl: provider.chatUrl || provider.baseUrl};
   return {protocol: provider.protocol, baseUrl: provider.baseUrl};
 }
 
@@ -1562,7 +1493,7 @@ async function fetchWithKeyPoolRaw(provider, url, payloadObj, extraHeaders, sign
     const rawResp = await safeFetch(targetUrl, {
       method,
       headers: makeHeaders(key, authMode),
-      ...(PLUGIN_PROTOCOL_RE.test(provider.protocol) ? {redirect: "error"} : {}),
+      ...(PLUGIN_PROTOCOL_RE.test(protocol || provider.protocol) ? {redirect: "error"} : {}),
       ...(bodyStr !== undefined ? {body: bodyStr} : {}),
       signal,
       transportOpts: transportOptsFor(provider, keyMeta),
@@ -2110,18 +2041,32 @@ async function handleCompatibleIngress(provider, route, subPath, body, req, res,
   if (PLUGIN_PROTOCOL_RE.test(String(target.protocol || ""))) {
     const {translatorId, upstream: plugUp} = await runPluginProtocolUpstream(provider, target, body, route, signal, model);
     if (!plugUp.ok) { const err = await readErrorText(plugUp, provider); failOrSend(res, route, plugUp.status, err, meta, startedAt, allowFailover); return; }
+    if (stream && isSseContentType(plugUp)) {
+      const writer = new CompatibleResponseWriter(res, model, route, true);
+      let toolSeq = 0;
+      const streamed = await streamPluginSseUpstream({
+        upstream: plugUp, translatorId, route, model, signal, callBridge: callPluginCtlBridge,
+        onDelta: p => {
+          if (p.thinking && typeof writer.reasoningDelta === "function") writer.reasoningDelta(p.thinking);
+          if (p.text) writer.textDelta(p.text);
+          for (const tc of p.toolCalls) writer.toolDelta(toolSeq++, tc.id, tc.name, tc.arguments);
+        },
+      });
+      const u = streamed?.usage || {inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0};
+      void recordUsageEvent({...meta, in: u.inputTokens, out: u.outputTokens, cacheRead: u.cacheReadTokens, ms: Date.now() - startedAt, status: 200});
+      writer.setUsage(u.inputTokens, u.outputTokens);
+      writer.finish(streamed?.stopReason === "max_tokens" ? "length" : "stop");
+      return;
+    }
     const rawText = await plugUp.text();
     let parsedUp = rawText;
     try { parsedUp = JSON.parse(rawText); } catch {}
-    const out = await callPluginCtlBridge("translateResponse", {
-      translatorId,
-      response: parsedUp,
-      context: {route, model, stream},
-    });
+    const out = await translatePluginResponseSafe(translatorId, parsedUp, {route, model, stream}, signal);
     const parsedOut = extractTranslatedPayload(out);
-    void recordUsageEvent({...meta, in: parsedOut.usage.inputTokens, out: parsedOut.usage.outputTokens, ms: Date.now() - startedAt, status: 200});
+    void recordUsageEvent({...meta, in: parsedOut.usage.inputTokens, out: parsedOut.usage.outputTokens, cacheRead: parsedOut.usage.cacheReadTokens, ms: Date.now() - startedAt, status: 200});
     if (stream) {
       const writer = new CompatibleResponseWriter(res, model, route, true);
+      if (parsedOut.thinking && typeof writer.reasoningDelta === "function") writer.reasoningDelta(parsedOut.thinking);
       if (parsedOut.text) writer.textDelta(parsedOut.text);
       parsedOut.toolCalls.forEach((tc, idx) => writer.toolDelta(idx, tc.id, tc.name, tc.arguments));
       writer.setUsage(parsedOut.usage.inputTokens, parsedOut.usage.outputTokens);
@@ -2279,11 +2224,7 @@ async function handleCompatibleResponsesCompact(provider, target, body, res, sig
     const rawText = await plugUp.text();
     let parsedUp = rawText;
     try { parsedUp = JSON.parse(rawText); } catch {}
-    const out = await callPluginCtlBridge("translateResponse", {
-      translatorId,
-      response: parsedUp,
-      context: {route: "openai-responses-compact", model: modelName, stream: false},
-    });
+    const out = await translatePluginResponseSafe(translatorId, parsedUp, {route: "openai-responses-compact", model: modelName, stream: false}, signal);
     summaryText = extractTranslatedText(out);
   } else {
     const {req: gemReq} = responsesToGeminiRequest(compactReqBody);
@@ -2387,16 +2328,24 @@ async function handleCodexIngress(provider, subPath, body, req, res, signal, req
   if (PLUGIN_PROTOCOL_RE.test(String(target.protocol || ""))) {
     const {translatorId, upstream: plugUp} = await runPluginProtocolUpstream(provider, target, materializeResponsesTools(body), "openai-responses", signal);
     if (!plugUp.ok) { const err = await readErrorText(plugUp, provider); failOrSend(res, "openai", plugUp.status, err, meta, startedAt, allowFailover); return; }
+    if (body.stream !== false && isSseContentType(plugUp)) {
+      let fullText = "";
+      const allCalls = [];
+      const streamed = await streamPluginSseUpstream({
+        upstream: plugUp, translatorId, route: "openai-responses", model: body.model || "", signal, callBridge: callPluginCtlBridge,
+        onDelta: p => { if (p.text) fullText += p.text; for (const tc of p.toolCalls) allCalls.push(tc); },
+      });
+      const u = streamed?.usage || {inputTokens: 0, outputTokens: 0, cacheReadTokens: 0};
+      void recordUsageEvent({...meta, in: u.inputTokens, out: u.outputTokens, cacheRead: u.cacheReadTokens, ms: Date.now() - startedAt, status: 200});
+      writeSynthesizedResponsesSse(res, body.model || "", {text: fullText, tool_calls: allCalls, stop_reason: streamed?.stopReason, usage: u});
+      return;
+    }
     const rawText = await plugUp.text();
     let parsedUp = rawText;
     try { parsedUp = JSON.parse(rawText); } catch {}
-    const out = await callPluginCtlBridge("translateResponse", {
-      translatorId,
-      response: parsedUp,
-      context: {route: "openai-responses", model: body.model || "", stream: body.stream !== false},
-    });
+    const out = await translatePluginResponseSafe(translatorId, parsedUp, {route: "openai-responses", model: body.model || "", stream: body.stream !== false}, signal);
     const parsedOut = extractTranslatedPayload(out);
-    void recordUsageEvent({...meta, in: parsedOut.usage.inputTokens, out: parsedOut.usage.outputTokens, ms: Date.now() - startedAt, status: 200});
+    void recordUsageEvent({...meta, in: parsedOut.usage.inputTokens, out: parsedOut.usage.outputTokens, cacheRead: parsedOut.usage.cacheReadTokens, ms: Date.now() - startedAt, status: 200});
     if (body.stream !== false) {
       writeSynthesizedResponsesSse(res, body.model || "", out);
     } else {
@@ -2502,16 +2451,24 @@ async function handleClaudeIngress(provider, subPath, query, body, req, res, sig
   if (PLUGIN_PROTOCOL_RE.test(String(target.protocol || ""))) {
     const {translatorId, upstream: plugUp} = await runPluginProtocolUpstream(provider, target, body, "anthropic", signal);
     if (!plugUp.ok) { const err = await readErrorText(plugUp, provider); failOrSend(res, "anthropic", plugUp.status, err, meta, startedAt, allowFailover); return; }
+    if (body.stream === true && isSseContentType(plugUp)) {
+      let fullText = "";
+      const allCalls = [];
+      const streamed = await streamPluginSseUpstream({
+        upstream: plugUp, translatorId, route: "anthropic", model: body.model || "", signal, callBridge: callPluginCtlBridge,
+        onDelta: p => { if (p.text) fullText += p.text; for (const tc of p.toolCalls) allCalls.push(tc); },
+      });
+      const u = streamed?.usage || {inputTokens: 0, outputTokens: 0, cacheReadTokens: 0};
+      void recordUsageEvent({...meta, in: u.inputTokens, out: u.outputTokens, cacheRead: u.cacheReadTokens, ms: Date.now() - startedAt, status: 200});
+      writeSynthesizedAnthropicSse(res, body.model || "", {text: fullText, tool_calls: allCalls, stop_reason: streamed?.stopReason, usage: u});
+      return;
+    }
     const rawText = await plugUp.text();
     let parsedUp = rawText;
     try { parsedUp = JSON.parse(rawText); } catch {}
-    const out = await callPluginCtlBridge("translateResponse", {
-      translatorId,
-      response: parsedUp,
-      context: {route: "anthropic", model: body.model || "", stream: body.stream === true},
-    });
+    const out = await translatePluginResponseSafe(translatorId, parsedUp, {route: "anthropic", model: body.model || "", stream: body.stream === true}, signal);
     const parsedOut = extractTranslatedPayload(out);
-    void recordUsageEvent({...meta, in: parsedOut.usage.inputTokens, out: parsedOut.usage.outputTokens, ms: Date.now() - startedAt, status: 200});
+    void recordUsageEvent({...meta, in: parsedOut.usage.inputTokens, out: parsedOut.usage.outputTokens, cacheRead: parsedOut.usage.cacheReadTokens, ms: Date.now() - startedAt, status: 200});
     if (body.stream === true) {
       writeSynthesizedAnthropicSse(res, body.model || "", out);
     } else {
@@ -2691,10 +2648,8 @@ async function handleOfficialPassthrough(req, res, url, ptMatch) {
 async function handleHttp(req, res) {
   const url = new URL(req.url || "/", "http://127.0.0.1");
   const ptMatch = /^\/passthrough\/(anthropic|codex-openai|codex-chatgpt)\/([a-f0-9]{64})(?:\/agent\/([a-z0-9][a-z0-9_-]{1,31}))?(\/.*)?$/i.exec(url.pathname);
-  if (ptMatch) {
-    await handleOfficialPassthrough(req, res, url, ptMatch);
-    return;
-  }
+  if (ptMatch) { await handleOfficialPassthrough(req, res, url, ptMatch); return; }
+  if (await handleCustomProtocolHttp(req, res, url, {tokenValid, sendError, providers, orderedKeyEntries, buildHeaders, transportOptsFor, safeFetch, readRequestText: async r => { const cs = []; for await (const c of r) cs.push(c); return Buffer.concat(cs).toString("utf8"); }})) return;
   const sharedCodex = /^\/codex(\/.*)?$/.exec(url.pathname);
   const match = sharedCodex ? [url.pathname, "openai-responses", "", "", sharedCodex[1]]
     : /^\/(openai-responses|anthropic|openai-chat|gemini)\/([a-z0-9_-]+)(?:\/sid\/([^/]+))?(\/.*)?$/i.exec(url.pathname);
@@ -2942,6 +2897,8 @@ function catalogEntry(raw, proto) {
 }
 
 async function fetchModelCatalog(provider) {
+  const fullCat = await fetchCustomProtocolCatalog(provider, {orderedKeyEntries, buildHeaders, transportOptsFor, safeFetch});
+  if (fullCat) return fullCat;
   const plugMatch = PLUGIN_PROTOCOL_RE.exec(String(provider.protocol || ""));
   if (plugMatch) {
     const translatorId = plugMatch[1].toLowerCase();
@@ -3183,7 +3140,9 @@ async function dispatch(method, params) {
   }
   if (method === "providers/setCodexRoute") return await changeCodexRoute(params);
   if (method === "providers/removeCodexRoute") return await changeCodexRoute(params, true);
+  if (method === "providers/listCustomProtocols") return {customProtocols: listCustomProtocols()};
   if (method === "providers/sync") {
+    const customProtocolCount = syncCustomProtocols(params.customProtocols);
     const list = Array.isArray(params.providers) ? params.providers : [];
     const next = new Map();
     for (const item of list) {
@@ -3214,7 +3173,7 @@ async function dispatch(method, params) {
       const gid = k.split(":")[0];
       if (!routingGroups.has(gid) || !providers.has(pid)) sessionRouteAffinity.delete(k);
     }
-    return {count: providers.size, groupCount: routingGroups.size};
+    return {count: providers.size, groupCount: routingGroups.size, customProtocolCount};
   }
   if (method === "providers/health") {
     const now = Date.now();
@@ -3552,6 +3511,7 @@ function shutdown() {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  installDaemonTelemetry("provider-gateway");
   let buffered = Buffer.alloc(0);
   process.stdin.on("data", (chunk) => {
     try {

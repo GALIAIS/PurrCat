@@ -9,7 +9,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HOME_DIR="${HOME:-/home/agent}"
-SIGNING_PROPERTIES="${GALIAIS_SIGNING_PROPERTIES:-$HOME_DIR/.galiais/self-build-signing.properties}"
+SIGNING_PROPERTIES="${GALIAIS_SIGNING_PROPERTIES:-$HOME_DIR/.galiais/release-signing.properties}"
 HEARTBEAT_FILE="/data/user/0/com.galiais.agent/files/self-update-healthy.json"
 WATCHDOG_WORK_DIR="/data/adb/galiais-self-update"
 WATCHDOG_STATUS_FILE="$WATCHDOG_WORK_DIR/status.json"
@@ -361,6 +361,9 @@ cmd_status() {
     [ -n "$repo_dir" ] && repo_ok="true"
     local keystore_ok="false"
     local signing_cert_sha256=""
+    if [ ! -r "$SIGNING_PROPERTIES" ] && [ -r "$HOME_DIR/.galiais/release-signing.properties" ]; then
+        SIGNING_PROPERTIES="$HOME_DIR/.galiais/release-signing.properties"
+    fi
     if [ -r "$SIGNING_PROPERTIES" ]; then
         local sf
         sf="$(awk -F= '/^storeFile=/{sub(/^[^=]*=/,""); print; exit}' "$SIGNING_PROPERTIES" | tr -d '\r')"
@@ -483,20 +486,23 @@ cmd_bootstrap() {
         done
         if [ -n "$downloaded_url" ] && [ -f "$tmp_aapt2" ]; then
             local expected_sha="${GALIAIS_AAPT2_SHA256:-}"
-            if [ -z "$expected_sha" ]; then
-                expected_sha="$(curl -fsSL --connect-timeout 15 --max-time 30 "${curl_extra[@]}" "${downloaded_url}.sha256" 2>/dev/null | awk '{print $1}' | tr -d '\r\n' || true)"
-            fi
             if [ -z "$expected_sha" ] && [ "$aapt2_tag" = "platform-tools-36.1.0" ]; then
                 expected_sha="4c26df03aaffd2878b5e57390b6a7b889583e804cfa62b35c3ed179ba6d5954a"
             fi
-            if [ -n "$expected_sha" ]; then
-                local actual_sha
-                actual_sha="$(sha256sum "$tmp_aapt2" | awk '{print $1}')"
-                if [ "$actual_sha" != "$expected_sha" ]; then
-                    echo "ERROR: 下载的 aapt2 SHA-256 校验失败，预期 $expected_sha，实际 $actual_sha" >&2
-                    rm -f "$tmp_aapt2"
-                    exit 1
-                fi
+            if [ -z "$expected_sha" ]; then
+                expected_sha="$(curl -fsSL --connect-timeout 15 --max-time 30 "${curl_extra[@]}" "${downloaded_url}.sha256" 2>/dev/null | awk '{print $1}' | tr -d '\r\n' || true)"
+            fi
+            if [ -z "$expected_sha" ] || ! [[ "$expected_sha" =~ ^[0-9a-fA-F]{64}$ ]]; then
+                echo "ERROR: 缺少有效的 aapt2 SHA-256 校验值，已拒绝使用未验签二进制" >&2
+                rm -f "$tmp_aapt2"
+                exit 1
+            fi
+            local actual_sha
+            actual_sha="$(sha256sum "$tmp_aapt2" | awk '{print $1}')"
+            if [ "$actual_sha" != "$expected_sha" ]; then
+                echo "ERROR: 下载的 aapt2 SHA-256 校验失败，预期 $expected_sha，实际 $actual_sha" >&2
+                rm -f "$tmp_aapt2"
+                exit 1
             fi
             chmod 755 "$tmp_aapt2"
             if ! "$tmp_aapt2" version >/dev/null 2>&1; then
@@ -544,14 +550,14 @@ NODE
 cmd_build() {
     local repo_arg=""
     local skip_tests="false" fast="false" started=$SECONDS
-    local variant="debug"
+    local variant="release"
     local abis="" target_abi="" target="app"
     while [ $# -gt 0 ]; do
         case "$1" in
             --repo) repo_arg="${2:-}"; shift 2 ;;
             --skip-tests) skip_tests="true"; shift ;;
             --fast) fast="true"; shift ;;
-            --variant) variant="${2:-debug}"; shift 2 ;;
+            --variant) variant="${2:-release}"; shift 2 ;;
             --target) target="${2:?}"; shift 2 ;;
             --abi) target_abi="${2:?}"; shift 2 ;;
             --abis) abis="${2:?}"; shift 2 ;;
@@ -576,6 +582,7 @@ cmd_build() {
     [ -f "$android_home/platforms/android-36/android.jar" ] || { echo "ERROR: 未找到 Android SDK platforms/android-36 · $android_home" >&2; exit 1; }
     [ -n "$repo_dir" ] || { echo "ERROR: 未找到 PurrCat 源码仓库，请传入 --repo <path>" >&2; exit 1; }
     local release_signing=""
+    local debug_signing=""
     if [ "$variant" = "release" ]; then
         for cand_sig in "${GALIAIS_RELEASE_SIGNING_PROPERTIES:-}" "$repo_dir/release-signing.properties" "$HOME_DIR/.galiais/release-signing.properties" "$SIGNING_PROPERTIES"; do
             if [ -n "$cand_sig" ] && [ -r "$cand_sig" ]; then
@@ -585,7 +592,13 @@ cmd_build() {
         done
         [ -n "$release_signing" ] || { echo "ERROR: Release 构建缺少签名配置，请提供 release-signing.properties 或设置 GALIAIS_RELEASE_SIGNING_PROPERTIES" >&2; exit 1; }
     else
-        [ -r "$SIGNING_PROPERTIES" ] || { echo "ERROR: 请先配置已安装版本的原签名密钥" >&2; exit 1; }
+        for cand_sig in "$SIGNING_PROPERTIES" "$HOME_DIR/.galiais/release-signing.properties" "$repo_dir/release-signing.properties" "$HOME_DIR/.galiais/self-build-signing.properties"; do
+            if [ -n "$cand_sig" ] && [ -r "$cand_sig" ]; then
+                debug_signing="$cand_sig"
+                break
+            fi
+        done
+        [ -n "$debug_signing" ] || { echo "ERROR: 请先配置已安装版本的原签名密钥" >&2; exit 1; }
     fi
     if [ "$arch" = "aarch64" ] && [ -z "$aapt2_bin" ]; then
         echo "ERROR: ARM64 环境缺少原生 aapt2，请安装 apt-get install -y aapt2 或设置 GALIAIS_AAPT2_BIN" >&2
@@ -640,15 +653,14 @@ cmd_build() {
     fi
     local passwd_home=""
     passwd_home="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6 || true)"
-    local default_debug_signing="$HOME_DIR/.galiais/self-build-signing.properties"
     local default_release_signing="$HOME_DIR/.galiais/release-signing.properties"
     local unset_env=()
-    if [ -r "$SIGNING_PROPERTIES" ]; then
-        if [ -n "$passwd_home" ] && [ "$HOME_DIR" = "$passwd_home" ] && [ "$SIGNING_PROPERTIES" = "$default_debug_signing" ] && [ ! -f "$repo_dir/signing.properties" ]; then
-            # build.gradle.kts 默认自动发现 ~/.galiais/self-build-signing.properties；避免附加多余属性导致 Configuration Cache 失效。
+    if [ -n "$debug_signing" ]; then
+        if [ -n "$passwd_home" ] && [ "$HOME_DIR" = "$passwd_home" ] && [ "$debug_signing" = "$default_release_signing" ] && [ ! -f "$repo_dir/release-signing.properties" ] && [ ! -f "$repo_dir/signing.properties" ]; then
+            # build.gradle.kts 默认自动发现 ~/.galiais/release-signing.properties；避免附加多余属性导致 Configuration Cache 失效。
             unset_env+=(-u GALIAIS_SIGNING_PROPERTIES)
         else
-            gradle_args+=("-PgaliaisSigningProperties=$SIGNING_PROPERTIES")
+            gradle_args+=("-PgaliaisSigningProperties=$debug_signing")
         fi
     fi
     if [ "$variant" = "release" ] && [ -n "$release_signing" ]; then
@@ -671,12 +683,22 @@ cmd_build() {
     fi
     if [ -n "${GALIAIS_EXTRA_GRADLE_ARGS:-}" ]; then
         local tok
+        set -f
         for tok in $GALIAIS_EXTRA_GRADLE_ARGS; do
-            case "$tok" in
-                -[A-Za-z0-9._:=/-]*) gradle_args+=("$tok") ;;
-                *) echo "ERROR: 不允许的附加 Gradle 参数：$tok" >&2; exit 1 ;;
-            esac
+            if [[ "$tok" =~ ^-(I|-init-script(=.*)?)$ ]]; then
+                set +f
+                echo "ERROR: 安全拦截：禁止通过附加参数注入 Gradle init-script" >&2
+                exit 1
+            fi
+            if [[ "$tok" =~ ^-[A-Za-z0-9._:=/-]+$ ]]; then
+                gradle_args+=("$tok")
+            else
+                set +f
+                echo "ERROR: 不允许的附加 Gradle 参数：$tok" >&2
+                exit 1
+            fi
         done
+        set +f
     fi
 
     local tasks=()

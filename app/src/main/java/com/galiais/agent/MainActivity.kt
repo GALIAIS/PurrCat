@@ -80,10 +80,6 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         configureAdaptiveRefreshRateWindow(window)
         SmartRefreshRateController.setWindowFocused(hasWindowFocus())
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            requestNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
         val app = application as GaliaisApplication
         shareDelivery = SystemShareDelivery(savedInstanceState?.getBoolean("shareDeliveryHandled") == true)
         handleIncomingShareIntent(app, intent)
@@ -92,6 +88,14 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null) app.runtime.requestAutoStart(forceForUpdateVerify = verifyRuntimeOnLaunch)
         setContent {
             val settings by app.settings.state.collectAsState()
+            val runtimeSnap by app.runtime.snapshot.collectAsState()
+            LaunchedEffect(runtimeSnap.busy, runtimeSnap.ready) {
+                if ((runtimeSnap.busy || runtimeSnap.ready) &&
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                    requestNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }
             val theme = settings.theme
             val dark = when (theme.mode) {
                 "dark" -> true

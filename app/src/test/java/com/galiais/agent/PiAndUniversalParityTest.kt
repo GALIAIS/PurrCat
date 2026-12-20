@@ -155,6 +155,63 @@ class PiAndUniversalParityTest {
         assertEquals(450L, contextOnly.inputTokens)
         assertEquals(350L, contextOnly.cachedInputTokens)
         assertEquals(50L, contextOnly.outputTokens)
+
+        val agyMetaTurnUsage = applyLiveUsageUpdate(
+            contextOnly,
+            JSONObject()
+                .put("used", 14_500L)
+                .put("size", 1_048_576L)
+                .put(
+                    "_meta",
+                    JSONObject().put(
+                        "antigravity",
+                        JSONObject().put(
+                            "turnUsage",
+                            JSONObject()
+                                .put("inputTokens", 12_000L)
+                                .put("cachedReadTokens", 8_000L)
+                                .put("cachedWriteTokens", 1_000L)
+                                .put("outputTokens", 450L)
+                                .put("thoughtTokens", 320L)
+                                .put("totalTokens", 21_450L),
+                        ),
+                    ),
+                ),
+            1_048_576L,
+        )
+        assertNotNull(agyMetaTurnUsage)
+        assertEquals(14_500L, agyMetaTurnUsage!!.totalTokens)
+        assertEquals(21_000L, agyMetaTurnUsage.inputTokens)
+        assertEquals(12_000L, agyMetaTurnUsage.uncachedInputTokens)
+        assertEquals(8_000L, agyMetaTurnUsage.cachedInputTokens)
+        assertEquals(1_000L, agyMetaTurnUsage.cacheWriteTokens)
+        assertEquals(450L, agyMetaTurnUsage.outputTokens)
+        assertEquals(320L, agyMetaTurnUsage.reasoningTokens)
+        assertEquals(1_048_576L, agyMetaTurnUsage.contextWindow)
+
+        // When `used` is omitted and prev is null, totalTokens falls back to turnUsage.totalTokens
+        val noUsed = applyLiveUsageUpdate(
+            null,
+            JSONObject().put(
+                "_meta",
+                JSONObject().put(
+                    "antigravity",
+                    JSONObject().put(
+                        "turnUsage",
+                        JSONObject()
+                            .put("inputTokens", 5_000L)
+                            .put("cachedReadTokens", 3_000L)
+                            .put("outputTokens", 200L)
+                            .put("totalTokens", 8_200L),
+                    ),
+                ),
+            ),
+            1_048_576L,
+        )
+        assertNotNull(noUsed)
+        assertEquals(8_200L, noUsed!!.totalTokens)
+        assertEquals(8_000L, noUsed.inputTokens)
+        assertEquals(5_000L, noUsed.uncachedInputTokens)
     }
 
     @Test

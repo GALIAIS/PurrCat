@@ -37,7 +37,7 @@ internal fun EngineKind.botApprovals(workspace: BotWorkspacePolicy): List<BotApp
     if (edit) add(BotApproval.READ_ONLY)
     if (isCodexFamily) add(BotApproval.ON_REQUEST)
     if (edit && (isClaudeFamily || isAntigravityFamily)) add(BotApproval.ACCEPT_EDITS)
-    if (isCodexFamily || edit && !isOpenCodeFamily && !isOmpFamily) add(BotApproval.AUTO)
+    if (isCodexFamily || edit && isClaudeFamily) add(BotApproval.AUTO)
     if (isCodexFamily) add(BotApproval.GUARDIAN)
     if (isCodexFamily || edit && isClaudeFamily) add(BotApproval.DONT_ASK)
     if (edit) add(BotApproval.FULL_ACCESS)
@@ -82,7 +82,8 @@ internal fun BotStep.options(workspace: BotWorkspacePolicy): CreateOptions {
             sandboxMode = "read-only", collaborationMode = "plan", allowDelegation = false,
             inheritConfiguration = true, botSession = true, botBinding = route.pluginBinding)
     }
-    require(approval in engine.botApprovals(workspace)) { "此成员不支持当前执行策略" }
+    val legacyAgyAuto = engine.isAntigravityFamily && workspace != BotWorkspacePolicy.READ_ONLY && approval == BotApproval.AUTO
+    require(legacyAgyAuto || approval in engine.botApprovals(workspace)) { "此成员不支持当前执行策略" }
     val edit = workspace != BotWorkspacePolicy.READ_ONLY && approval != BotApproval.READ_ONLY
     val mode = when (approval) {
         BotApproval.DEFAULT, BotApproval.READ_ONLY -> when {
@@ -93,7 +94,11 @@ internal fun BotStep.options(workspace: BotWorkspacePolicy): CreateOptions {
         }
         BotApproval.ON_REQUEST, BotApproval.GUARDIAN -> "on-request"
         BotApproval.ACCEPT_EDITS -> if (engine.isClaudeFamily) "acceptEdits" else "accept-edits"
-        BotApproval.AUTO -> if (engine.isCodexFamily) "on-request" else "auto"
+        BotApproval.AUTO -> when {
+            engine.isCodexFamily -> "on-request"
+            engine.isAntigravityFamily -> "accept-edits"
+            else -> "auto"
+        }
         BotApproval.DONT_ASK -> if (engine.isCodexFamily) "never" else "dontAsk"
         BotApproval.FULL_ACCESS -> when {
             engine.isCodexFamily -> "never"
@@ -135,8 +140,11 @@ internal fun SuperAgentHost.matchesBotPolicy(key: ConversationKey, options: Crea
             actual.codexSandboxMode == options.sandboxMode
         key.engine.isOpenCodeFamily || key.engine.isOmpFamily ->
             actual.permissionMode == options.permissionMode && actual.bypassPermissions == options.bypassPermissions
-        key.engine.isClaudeFamily || key.engine.isAntigravityFamily ->
-            actual.permissionMode == options.permissionMode
+        key.engine.isClaudeFamily -> actual.permissionMode == options.permissionMode
+        key.engine.isAntigravityFamily ->
+            actual.permissionMode == options.permissionMode ||
+                (options.permissionMode == "bypass" && actual.bypassPermissions) ||
+                (options.permissionMode == "auto" && actual.permissionMode == "accept-edits")
         else -> key.engine.isNativePermissionBotEngine
     }
 }

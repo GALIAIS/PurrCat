@@ -60,7 +60,7 @@ fun AgentControlCenterDialog(
             busy = true
             errorMessage = ""
             try {
-                val res = app.runtime.hubRequest("agentControl/read", jsonOf("agentId" to agentId))
+                val res = app.hostOps.readAgentControl(agentId)
                 val (parsed, parsedCapture, defArt) = withContext(Dispatchers.Default) {
                     Triple(
                         parseAgentControlDraft(res.optJSONObject("profile")),
@@ -87,8 +87,7 @@ fun AgentControlCenterDialog(
         if (!runtime.ready) return
         scope.launch {
             try {
-                val method = if (clear) "agentControl/clearCapture" else "agentControl/capture"
-                val res = app.runtime.hubRequest(method, jsonOf("agentId" to agentId))
+                val res = app.hostOps.readAgentControlCapture(agentId, clear = clear)
                 capture = withContext(Dispatchers.Default) { parseWireCaptureSnapshot(res.optJSONObject("capture")) }
                 statusMessage = if (clear) "已清除本地快照" else if (capture != null) "已刷新快照" else "暂无快照"
             } catch (e: CancellationException) {
@@ -107,10 +106,7 @@ fun AgentControlCenterDialog(
             statusMessage = ""
             try {
                 val payload = withContext(Dispatchers.Default) { serializeAgentControlDraft(draft) }
-                val res = app.runtime.hubRequest(
-                    "agentControl/write",
-                    jsonOf("agentId" to agentId, "profile" to payload),
-                )
+                val res = app.hostOps.writeAgentControl(agentId, payload)
                 val (parsed, parsedCapture) = withContext(Dispatchers.Default) {
                     parseAgentControlDraft(res.optJSONObject("profile")) to parseWireCaptureSnapshot(res.optJSONObject("capture"))
                 }
@@ -316,7 +312,7 @@ fun AgentControlCenterDialog(
                     busy = true
                     errorMessage = ""
                     try {
-                        val res = app.runtime.hubRequest("agentControl/reset", jsonOf("agentId" to agentId, "inherit" to inheritOnReset))
+                        val res = app.hostOps.resetAgentControl(agentId, inherit = inheritOnReset)
                         val parsed = withContext(Dispatchers.Default) { parseAgentControlDraft(res.optJSONObject("profile")) }
                         AgentControlBadgeCache.put(agentId, parsed.enabled)
                         draft = parsed

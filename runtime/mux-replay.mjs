@@ -21,9 +21,45 @@ export class MuxReplay {
     this.window = Number.isInteger(window) ? Math.max(1, Math.min(window, 4096)) : 4096;
     for (const entry of this.entries.values()) entry.replayed = true;
   }
+  compact() {
+    if (this.fd === null) return;
+    if (!this.entries.size) { this.close(); return; }
+    const file = path.join(this.directory, ".replay-" + randomUUID());
+    const nextFd = fs.openSync(file, "wx+", 0o600);
+    fs.unlinkSync(file);
+    let nextOffset = 0;
+    try {
+      for (const entry of this.entries.values()) {
+        if (entry.gap) continue;
+        const buf = Buffer.allocUnsafe(entry.length);
+        for (let at = 0; at < entry.length;) {
+          const n = fs.readSync(this.fd, buf, at, entry.length - at, entry.offset + at);
+          if (!n) throw new Error("short read during compact");
+          at += n;
+        }
+        for (let at = 0; at < buf.length;) {
+          const w = fs.writeSync(nextFd, buf, at, buf.length - at, nextOffset + at);
+          if (!w) throw new Error("short write during compact");
+          at += w;
+        }
+        entry.offset = nextOffset;
+        nextOffset += buf.length;
+      }
+      fs.closeSync(this.fd);
+      this.fd = nextFd;
+      this.offset = nextOffset;
+    } catch (err) {
+      try { fs.closeSync(nextFd); } catch {}
+      throw err;
+    }
+  }
   append(line, replayed = false) {
     const data = Buffer.from(line);
-    if (this.entries.size >= 65536 || this.offset + data.length > 64 * 1024 * 1024) return false;
+    if (this.entries.size >= 65536) return false;
+    if (this.offset + data.length > 64 * 1024 * 1024 && this.fd !== null) {
+      this.compact();
+    }
+    if (this.offset + data.length > 64 * 1024 * 1024) return false;
     if (this.fd === null) {
       const file = path.join(this.directory, ".replay-" + randomUUID());
       this.fd = fs.openSync(file, "wx+", 0o600);

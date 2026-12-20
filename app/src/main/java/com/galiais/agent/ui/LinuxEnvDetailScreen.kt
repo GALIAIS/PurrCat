@@ -11,13 +11,18 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -32,22 +37,72 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.galiais.agent.GaliaisApplication
+import com.galiais.agent.engine.LINUX_TIMEZONE_MODE_CUSTOM
+import com.galiais.agent.engine.LINUX_TIMEZONE_MODE_HOST
 import com.galiais.agent.engine.LinuxBindMount
 import com.galiais.agent.engine.LinuxDistroCatalog
 import com.galiais.agent.engine.LinuxEnvConfig
 import com.galiais.agent.engine.LinuxEnvRuntimeState
 import com.galiais.agent.engine.LinuxManagedService
 import com.galiais.agent.engine.RUNTIME_MODE_PROOT
+import com.galiais.agent.engine.availableLinuxTimezones
+import com.galiais.agent.engine.canonicalizeLinuxTimezoneId
+import com.galiais.agent.engine.formatTimezoneClockPreview
+import com.galiais.agent.engine.formatTimezoneOffsetLabel
+import com.galiais.agent.engine.isKnownLinuxTimezoneId
 import com.galiais.agent.engine.linuxLoginHint
 import com.galiais.agent.engine.linuxLoginName
+import com.galiais.agent.engine.resolveEffectiveLinuxTimezone
+import com.galiais.agent.engine.resolveHostTimezoneId
+import com.galiais.agent.ui.ds.SolSearchField
 import com.galiais.agent.ui.ds.SolTextRole
 import com.galiais.agent.ui.ds.solVerticalScrollFade
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+private data class LinuxNumericDraft(
+    val idleSleepMinutes: String,
+    val intervalHours: String,
+    val maxKeep: String,
+    val sshdPort: String,
+    val uid: String,
+    val shmSizeMb: String,
+    val oomScoreAdj: String,
+    val cpuQuotaPercent: String,
+    val memoryMaxMb: String,
+    val ulimitNoFile: String,
+    val ulimitNproc: String,
+) {
+    companion object {
+        fun from(cfg: LinuxEnvConfig) = LinuxNumericDraft(
+            idleSleepMinutes = cfg.idleSleepMinutes.toString(),
+            intervalHours = cfg.backup.intervalHours.toString(),
+            maxKeep = cfg.backup.maxKeep.toString(),
+            sshdPort = cfg.network.sshdPort.toString(),
+            uid = cfg.tuning.uid.toString(),
+            shmSizeMb = cfg.tuning.shmSizeMb.toString(),
+            oomScoreAdj = cfg.tuning.oomScoreAdj.toString(),
+            cpuQuotaPercent = cfg.tuning.cpuQuotaPercent.toString(),
+            memoryMaxMb = cfg.tuning.memoryMaxMb.toString(),
+            ulimitNoFile = cfg.tuning.ulimitNoFile.toString(),
+            ulimitNproc = cfg.tuning.ulimitNproc.toString(),
+        )
+    }
+}
+
+private fun filterUnsignedDigits(raw: String): String = raw.filter { it.isDigit() }
+private fun filterSignedDigits(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return ""
+    val neg = trimmed.startsWith('-')
+    val digits = trimmed.filter { it.isDigit() }
+    return if (neg) "-$digits" else digits
+}
 
 @Composable
 fun LinuxEnvDetailScreen(
@@ -71,30 +126,79 @@ fun LinuxEnvDetailScreen(
     }.collectAsStateWithLifecycle(initialValue = app.linuxEnvs.states.value[envId] ?: LinuxEnvRuntimeState(envId))
 
     var draft by remember(envId) { mutableStateOf(persisted) }
-    androidx.compose.runtime.LaunchedEffect(persisted.isDefault) {
-        if (draft.isDefault != persisted.isDefault) draft = draft.copy(isDefault = persisted.isDefault)
+    var numDraft by remember(envId) { mutableStateOf(LinuxNumericDraft.from(persisted)) }
+    var lastSyncedPersisted by remember(envId) { mutableStateOf(persisted) }
+    var tab by remember(envId) { mutableIntStateOf(0) }
+    var pkgInput by remember(envId) { mutableStateOf("") }
+    var pkgOutput by remember(envId) { mutableStateOf("") }
+    var svcLogText by remember(envId) { mutableStateOf("") }
+    var newMountHost by remember(envId) { mutableStateOf("") }
+    var newMountGuest by remember(envId) { mutableStateOf("") }
+    var newMountRo by remember(envId) { mutableStateOf(false) }
+    var newSvcName by remember(envId) { mutableStateOf("") }
+    var newSvcCmd by remember(envId) { mutableStateOf("") }
+    var confirmDelete by remember(envId) { mutableStateOf(false) }
+    var showTimezonePicker by remember(envId) { mutableStateOf(false) }
+    var clockNowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(15_000L)
+            clockNowMs = System.currentTimeMillis()
+        }
     }
-    var tab by remember { mutableIntStateOf(0) }
-    var pkgInput by remember { mutableStateOf("") }
-    var pkgOutput by remember { mutableStateOf("") }
-    var svcLogText by remember { mutableStateOf("") }
-    var newMountHost by remember { mutableStateOf("") }
-    var newMountGuest by remember { mutableStateOf("") }
-    var newMountRo by remember { mutableStateOf(false) }
-    var newSvcName by remember { mutableStateOf("") }
-    var newSvcCmd by remember { mutableStateOf("") }
-    var confirmDelete by remember { mutableStateOf(false) }
     var customDevText by remember(envId) { mutableStateOf(persisted.devices.customDevNodes.joinToString("\n")) }
     var hostsText by remember(envId) { mutableStateOf(persisted.network.hostsEntries.joinToString("\n")) }
     var dnsText by remember(envId) { mutableStateOf(persisted.network.dnsServers.joinToString(", ")) }
     var envVarsText by remember(envId) { mutableStateOf(persisted.distroOps.envVars.entries.joinToString("\n") { "${it.key}=${it.value}" }) }
     var prootArgsText by remember(envId) { mutableStateOf(persisted.tuning.prootExtraArgs.joinToString("\n")) }
 
+    LaunchedEffect(persisted) {
+        val isClean = draft == lastSyncedPersisted &&
+            numDraft == LinuxNumericDraft.from(lastSyncedPersisted) &&
+            customDevText == lastSyncedPersisted.devices.customDevNodes.joinToString("\n") &&
+            hostsText == lastSyncedPersisted.network.hostsEntries.joinToString("\n") &&
+            dnsText == lastSyncedPersisted.network.dnsServers.joinToString(", ") &&
+            envVarsText == lastSyncedPersisted.distroOps.envVars.entries.joinToString("\n") { "${it.key}=${it.value}" } &&
+            prootArgsText == lastSyncedPersisted.tuning.prootExtraArgs.joinToString("\n")
+        if (isClean) {
+            draft = persisted
+            numDraft = LinuxNumericDraft.from(persisted)
+            customDevText = persisted.devices.customDevNodes.joinToString("\n")
+            hostsText = persisted.network.hostsEntries.joinToString("\n")
+            dnsText = persisted.network.dnsServers.joinToString(", ")
+            envVarsText = persisted.distroOps.envVars.entries.joinToString("\n") { "${it.key}=${it.value}" }
+            prootArgsText = persisted.tuning.prootExtraArgs.joinToString("\n")
+        } else if (draft.isDefault != persisted.isDefault) {
+            draft = draft.copy(isDefault = persisted.isDefault)
+        }
+        lastSyncedPersisted = persisted
+    }
+
     fun applyDraft(): Boolean {
         if (!linuxLoginName.matches(draft.tuning.defaultUser)) {
             app.conversations.notify(linuxLoginHint)
             return false
         }
+        fun parseIntField(raw: String, fallback: Int, label: String): Int? {
+            val t = raw.trim()
+            if (t.isEmpty()) return fallback
+            return t.toIntOrNull() ?: run {
+                app.conversations.notify("请检查「$label」数值格式")
+                null
+            }
+        }
+        val idleSleepMinutes = parseIntField(numDraft.idleSleepMinutes, 0, "闲置时长") ?: return false
+        val intervalHours = parseIntField(numDraft.intervalHours, 24, "备份间隔") ?: return false
+        val maxKeep = parseIntField(numDraft.maxKeep, 3, "保留份数") ?: return false
+        val sshdPort = parseIntField(numDraft.sshdPort, 2222, "SSH 监听端口") ?: return false
+        val uid = parseIntField(numDraft.uid, 1000, "UID") ?: return false
+        val shmSizeMb = parseIntField(numDraft.shmSizeMb, 64, "共享内存") ?: return false
+        val oomScoreAdj = parseIntField(numDraft.oomScoreAdj, -500, "OOM 权重") ?: return false
+        val cpuQuotaPercent = parseIntField(numDraft.cpuQuotaPercent, 0, "CPU 限额") ?: return false
+        val memoryMaxMb = parseIntField(numDraft.memoryMaxMb, 0, "内存上限") ?: return false
+        val ulimitNoFile = parseIntField(numDraft.ulimitNoFile, 65536, "文件描述符上限") ?: return false
+        val ulimitNproc = parseIntField(numDraft.ulimitNproc, 4096, "进程数上限") ?: return false
+
         val envMap = linkedMapOf<String, String>()
         envVarsText.lineSequence().forEach { line ->
             val i = line.indexOf('=')
@@ -107,7 +211,10 @@ fun LinuxEnvDetailScreen(
             envMap[key] = line.substring(i + 1)
         }
         val merged = draft.copy(
+            idleSleepMinutes = idleSleepMinutes,
+            backup = draft.backup.copy(intervalHours = intervalHours, maxKeep = maxKeep),
             network = draft.network.copy(
+                sshdPort = sshdPort,
                 dnsServers = dnsText.split(",", "\n").map { it.trim() }.filter { it.isNotEmpty() },
                 hostsEntries = hostsText.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList(),
             ),
@@ -115,19 +222,56 @@ fun LinuxEnvDetailScreen(
                 customDevNodes = customDevText.lineSequence().map { it.trim() }.filter { it.startsWith("/dev/") }.toList(),
             ),
             tuning = draft.tuning.copy(
+                uid = uid,
+                shmSizeMb = shmSizeMb,
+                oomScoreAdj = oomScoreAdj,
+                cpuQuotaPercent = cpuQuotaPercent,
+                memoryMaxMb = memoryMaxMb,
+                ulimitNoFile = ulimitNoFile,
+                ulimitNproc = ulimitNproc,
                 prootExtraArgs = prootArgsText.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList(),
             ),
             distroOps = draft.distroOps.copy(envVars = envMap),
         )
-        draft = runCatching { app.linuxEnvs.saveEnvConfig(merged) }.getOrElse {
+        val saved = runCatching { app.linuxEnvs.saveEnvConfig(merged) }.getOrElse {
             app.conversations.notify(it.message ?: "保存失败")
             return false
         }
+        draft = saved
+        numDraft = LinuxNumericDraft.from(saved)
+        lastSyncedPersisted = saved
         return true
     }
 
     fun saveAll() {
-        if (applyDraft()) app.conversations.notify("已保存 ${draft.name}")
+        val tzChanged = draft.tuning.timezoneMode != persisted.tuning.timezoneMode ||
+            canonicalizeLinuxTimezoneId(draft.tuning.timezone) != canonicalizeLinuxTimezoneId(persisted.tuning.timezone)
+        if (!applyDraft()) return
+        if (tzChanged) {
+            scope.launch {
+                runCatching { app.linuxEnvs.applyTimezoneConfig(draft.id) }
+                    .onSuccess { tz -> app.conversations.notify("已保存并对齐时区 $tz（${formatTimezoneOffsetLabel(tz)}）") }
+                    .onFailure { app.conversations.notify("配置已保存，但时区应用失败：${it.message}") }
+            }
+        } else {
+            app.conversations.notify("已保存 ${draft.name}")
+        }
+    }
+
+    fun applyTimezone() {
+        if (draft.tuning.timezoneMode == LINUX_TIMEZONE_MODE_CUSTOM && !isKnownLinuxTimezoneId(draft.tuning.timezone)) {
+            app.conversations.notify("请输入有效的 IANA 时区标识（如 Asia/Shanghai 或 UTC）")
+            return
+        }
+        if (!applyDraft()) return
+        scope.launch {
+            runCatching { app.linuxEnvs.applyTimezoneConfig(draft.id) }
+                .onSuccess { tz ->
+                    clockNowMs = System.currentTimeMillis()
+                    app.conversations.notify("已对齐时区 $tz（${formatTimezoneOffsetLabel(tz)}），新终端与进程立即生效")
+                }
+                .onFailure { app.conversations.notify("时区应用失败：${it.message}") }
+        }
     }
 
     val tabOptions = remember {
@@ -175,9 +319,14 @@ fun LinuxEnvDetailScreen(
                         0 -> LinuxEnvOverviewTab(
                             app = app,
                             draft = draft,
+                            numDraft = numDraft,
+                            onNumDraftChange = { numDraft = it },
                             state = runtimeState,
+                            clockNowMs = clockNowMs,
                             onDraftChange = { draft = it },
                             onSave = ::saveAll,
+                            onApplyTimezone = ::applyTimezone,
+                            onOpenTimezonePicker = { showTimezonePicker = true },
                             onCopyRecipe = {
                                 scope.launch {
                                     clipboard.setClipEntry(ClipData.newPlainText("env_recipe", app.linuxEnvs.exportRecipeJson(draft.id)).toClipEntry())
@@ -200,6 +349,8 @@ fun LinuxEnvDetailScreen(
                         )
                         2 -> LinuxEnvNetworkTab(
                             draft = draft,
+                            numDraft = numDraft,
+                            onNumDraftChange = { numDraft = it },
                             dnsText = dnsText,
                             onDnsText = { dnsText = it },
                             hostsText = hostsText,
@@ -215,6 +366,8 @@ fun LinuxEnvDetailScreen(
                         )
                         3 -> LinuxEnvKernelTab(
                             draft = draft,
+                            numDraft = numDraft,
+                            onNumDraftChange = { numDraft = it },
                             customDevText = customDevText,
                             onCustomDevText = { customDevText = it },
                             prootArgsText = prootArgsText,
@@ -238,6 +391,10 @@ fun LinuxEnvDetailScreen(
                             svcLogText = svcLogText,
                             onSvcLogText = { svcLogText = it },
                             onDraftChange = { draft = it },
+                            onUpdateDraftAndSave = { transform ->
+                                draft = transform(draft)
+                                saveAll()
+                            },
                             onSave = ::saveAll,
                         )
                     }
@@ -245,6 +402,23 @@ fun LinuxEnvDetailScreen(
                 }
             }
         }
+    }
+
+    if (showTimezonePicker) {
+        LinuxTimezonePickerSheet(
+            selectedTimezone = canonicalizeLinuxTimezoneId(draft.tuning.timezone).ifBlank { resolveHostTimezoneId() },
+            clockNowMs = clockNowMs,
+            onSelect = { tzId ->
+                draft = draft.copy(
+                    tuning = draft.tuning.copy(
+                        timezoneMode = LINUX_TIMEZONE_MODE_CUSTOM,
+                        timezone = tzId,
+                    ),
+                )
+                showTimezonePicker = false
+            },
+            onDismiss = { showTimezonePicker = false },
+        )
     }
 
     if (confirmDelete) {
@@ -269,9 +443,14 @@ fun LinuxEnvDetailScreen(
 private fun LinuxEnvOverviewTab(
     app: GaliaisApplication,
     draft: LinuxEnvConfig,
+    numDraft: LinuxNumericDraft,
+    onNumDraftChange: (LinuxNumericDraft) -> Unit,
     state: LinuxEnvRuntimeState,
+    clockNowMs: Long,
     onDraftChange: (LinuxEnvConfig) -> Unit,
     onSave: () -> Unit,
+    onApplyTimezone: () -> Unit,
+    onOpenTimezonePicker: () -> Unit,
     onCopyRecipe: () -> Unit,
     onRequestDelete: () -> Unit,
 ) {
@@ -354,6 +533,93 @@ private fun LinuxEnvOverviewTab(
         }
     }
 
+    SectionLabel("时间与时区")
+    val hostTz = remember(clockNowMs) { resolveHostTimezoneId() }
+    val effectiveTz = remember(draft.tuning.timezoneMode, draft.tuning.timezone, hostTz) {
+        resolveEffectiveLinuxTimezone(draft.tuning, hostTz)
+    }
+    val effectiveOffset = remember(effectiveTz, clockNowMs) { formatTimezoneOffsetLabel(effectiveTz, clockNowMs) }
+    val effectiveClock = remember(effectiveTz, clockNowMs) { formatTimezoneClockPreview(effectiveTz, clockNowMs) }
+    val customTzInvalid = draft.tuning.timezoneMode == LINUX_TIMEZONE_MODE_CUSTOM &&
+        draft.tuning.timezone.isNotBlank() && !isKnownLinuxTimezoneId(draft.tuning.timezone)
+    CrispCard {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = effectiveTz,
+                        style = SolTheme.typography.titleSmall.copy(fontFamily = Mono),
+                        fontWeight = FontWeight.SemiBold,
+                        color = G.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = if (draft.tuning.timezoneMode == LINUX_TIMEZONE_MODE_HOST) {
+                            "默认对齐 Android 本机时间 · $effectiveOffset"
+                        } else {
+                            "自定义时区 · $effectiveOffset（本机 $hostTz）"
+                        },
+                        style = SolTheme.typography.bodySmall,
+                        color = G.inkMuted,
+                    )
+                }
+                CrispCard(background = G.surfaceSubtle, padding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)) {
+                    Text(
+                        text = effectiveClock,
+                        style = SolTheme.typography.labelMedium.copy(fontFamily = Mono),
+                        color = G.ink,
+                    )
+                }
+            }
+            SegmentedPillBar(
+                options = listOf(LINUX_TIMEZONE_MODE_HOST to "跟随本机时间", LINUX_TIMEZONE_MODE_CUSTOM to "自定义时区"),
+                selected = draft.tuning.timezoneMode,
+                onSelect = { mode ->
+                    val nextTz = if (mode == LINUX_TIMEZONE_MODE_CUSTOM && draft.tuning.timezone.isBlank()) hostTz else draft.tuning.timezone
+                    onDraftChange(draft.copy(tuning = draft.tuning.copy(timezoneMode = mode, timezone = nextTz)))
+                },
+            )
+            if (draft.tuning.timezoneMode == LINUX_TIMEZONE_MODE_CUSTOM) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    GaliaisTextField(
+                        value = draft.tuning.timezone,
+                        onValueChange = { onDraftChange(draft.copy(tuning = draft.tuning.copy(timezone = it.trim()))) },
+                        label = { Text("IANA 时区标识") },
+                        placeholder = { Text("如 Asia/Shanghai、UTC") },
+                        singleLine = true,
+                        shape = D.fieldShape,
+                        colors = galiaisTextFieldColors(),
+                        textStyle = SolTheme.typography.bodyMedium.copy(fontFamily = Mono),
+                        modifier = Modifier.weight(1f),
+                    )
+                    CompactActionButton(
+                        text = "选择",
+                        icon = GaliaisIcons.Globe,
+                        tonal = true,
+                        onClick = onOpenTimezonePicker,
+                    )
+                }
+                if (customTzInvalid) {
+                    Text(
+                        text = "未识别的时区标识，请输入标准 IANA 时区或点击「选择」",
+                        style = SolTheme.typography.labelSmall,
+                        color = G.danger,
+                    )
+                }
+            }
+            PrimaryPillButton("保存并应用时区", onClick = onApplyTimezone, modifier = Modifier.fillMaxWidth())
+        }
+    }
+
     SectionLabel("资源与存储")
     val resources by produceState<HostResources?>(null, draft.id, state.phase) {
         value = withContext(Dispatchers.IO) { readHostResources() }
@@ -413,8 +679,8 @@ private fun LinuxEnvOverviewTab(
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             if (!draft.isPrimaryDefault) {
                 GaliaisTextField(
-                    value = draft.idleSleepMinutes.toString(),
-                    onValueChange = { onDraftChange(draft.copy(idleSleepMinutes = it.toIntOrNull() ?: 0)) },
+                    value = numDraft.idleSleepMinutes,
+                    onValueChange = { onNumDraftChange(numDraft.copy(idleSleepMinutes = filterUnsignedDigits(it))) },
                     label = { Text("闲置时长 · 分钟") },
                     placeholder = { Text("填 0 关闭自动休眠") },
                     singleLine = true,
@@ -440,8 +706,8 @@ private fun LinuxEnvOverviewTab(
                     onCheckedChange = { onDraftChange(draft.copy(backup = draft.backup.copy(wifiOnly = it))) },
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GaliaisTextField(value = draft.backup.intervalHours.toString(), onValueChange = { onDraftChange(draft.copy(backup = draft.backup.copy(intervalHours = it.toIntOrNull() ?: 24))) }, label = { Text("间隔 · 小时") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.weight(1f))
-                    GaliaisTextField(value = draft.backup.maxKeep.toString(), onValueChange = { onDraftChange(draft.copy(backup = draft.backup.copy(maxKeep = it.toIntOrNull() ?: 3))) }, label = { Text("保留份数") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.weight(1f))
+                    GaliaisTextField(value = numDraft.intervalHours, onValueChange = { onNumDraftChange(numDraft.copy(intervalHours = filterUnsignedDigits(it))) }, label = { Text("间隔 · 小时") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.weight(1f))
+                    GaliaisTextField(value = numDraft.maxKeep, onValueChange = { onNumDraftChange(numDraft.copy(maxKeep = filterUnsignedDigits(it))) }, label = { Text("保留份数") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.weight(1f))
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -579,7 +845,11 @@ private fun LinuxEnvMountsTab(
             GaliaisTextField(value = newHost, onValueChange = onNewHost, label = { Text("设备路径") }, placeholder = { Text("如 /sdcard/Download") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), textStyle = SolTheme.typography.bodyMedium.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth())
             GaliaisTextField(value = newGuest, onValueChange = onNewGuest, label = { Text("环境内路径") }, placeholder = { Text("如 /mnt/download") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), textStyle = SolTheme.typography.bodyMedium.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth())
             if (draft.backend == RUNTIME_MODE_PROOT) {
-                Text("PRoot 仅支持读写挂载。需要内核级只读保护时请选择 Root 模式。")
+                Text(
+                    "PRoot 仅支持读写挂载。需要内核级只读保护时请选择 Root 模式。",
+                    style = SolTheme.typography.bodySmall,
+                    color = G.inkMuted,
+                )
             } else SettingsToggleRow(
                 title = "只读挂载",
                 subtitle = "禁止在环境内修改或删除此目录中的文件",
@@ -632,6 +902,8 @@ private fun LinuxEnvMountsTab(
 @Composable
 private fun LinuxEnvNetworkTab(
     draft: LinuxEnvConfig,
+    numDraft: LinuxNumericDraft,
+    onNumDraftChange: (LinuxNumericDraft) -> Unit,
     dnsText: String,
     onDnsText: (String) -> Unit,
     hostsText: String,
@@ -675,7 +947,7 @@ private fun LinuxEnvNetworkTab(
                 onCheckedChange = { onDraftChange(draft.copy(network = draft.network.copy(sshdEnabled = it))) },
             )
             if (draft.network.sshdEnabled) {
-                GaliaisTextField(value = draft.network.sshdPort.toString(), onValueChange = { onDraftChange(draft.copy(network = draft.network.copy(sshdPort = it.toIntOrNull() ?: 2222))) }, label = { Text("监听端口") }, placeholder = { Text("1024 至 65535") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.fillMaxWidth())
+                GaliaisTextField(value = numDraft.sshdPort, onValueChange = { onNumDraftChange(numDraft.copy(sshdPort = filterUnsignedDigits(it))) }, label = { Text("监听端口") }, placeholder = { Text("1024 至 65535") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.fillMaxWidth())
             }
             PrimaryPillButton("保存并应用网络配置", onClick = onApply, modifier = Modifier.fillMaxWidth())
         }
@@ -685,6 +957,8 @@ private fun LinuxEnvNetworkTab(
 @Composable
 private fun LinuxEnvKernelTab(
     draft: LinuxEnvConfig,
+    numDraft: LinuxNumericDraft,
+    onNumDraftChange: (LinuxNumericDraft) -> Unit,
     customDevText: String,
     onCustomDevText: (String) -> Unit,
     prootArgsText: String,
@@ -697,7 +971,7 @@ private fun LinuxEnvKernelTab(
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 GaliaisTextField(value = draft.tuning.defaultUser, onValueChange = { onDraftChange(draft.copy(tuning = draft.tuning.copy(defaultUser = it))) }, label = { Text("默认用户") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.weight(1f))
-                GaliaisTextField(value = draft.tuning.uid.toString(), onValueChange = { onDraftChange(draft.copy(tuning = draft.tuning.copy(uid = it.toIntOrNull() ?: 1000))) }, label = { Text("UID") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.weight(1f))
+                GaliaisTextField(value = numDraft.uid, onValueChange = { onNumDraftChange(numDraft.copy(uid = filterUnsignedDigits(it))) }, label = { Text("UID") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.weight(1f))
             }
             if (!linuxLoginName.matches(draft.tuning.defaultUser)) Text(linuxLoginHint, color = G.danger)
             GaliaisTextField(value = draft.tuning.loginShell, onValueChange = { onDraftChange(draft.copy(tuning = draft.tuning.copy(loginShell = it))) }, label = { Text("默认 Shell") }, placeholder = { Text("如 /bin/bash、/bin/zsh、/bin/ash") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), textStyle = SolTheme.typography.bodyMedium.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth())
@@ -716,16 +990,16 @@ private fun LinuxEnvKernelTab(
         CrispCard {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GaliaisTextField(value = draft.tuning.shmSizeMb.toString(), onValueChange = { onDraftChange(draft.copy(tuning = draft.tuning.copy(shmSizeMb = it.toIntOrNull() ?: 64))) }, label = { Text("共享内存 MB") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.weight(1f))
-                    GaliaisTextField(value = draft.tuning.oomScoreAdj.toString(), onValueChange = { onDraftChange(draft.copy(tuning = draft.tuning.copy(oomScoreAdj = it.toIntOrNull() ?: -500))) }, label = { Text("OOM 权重") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.weight(1f))
+                    GaliaisTextField(value = numDraft.shmSizeMb, onValueChange = { onNumDraftChange(numDraft.copy(shmSizeMb = filterUnsignedDigits(it))) }, label = { Text("共享内存 MB") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.weight(1f))
+                    GaliaisTextField(value = numDraft.oomScoreAdj, onValueChange = { onNumDraftChange(numDraft.copy(oomScoreAdj = filterSignedDigits(it))) }, label = { Text("OOM 权重") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.weight(1f))
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GaliaisTextField(value = draft.tuning.cpuQuotaPercent.toString(), onValueChange = { onDraftChange(draft.copy(tuning = draft.tuning.copy(cpuQuotaPercent = it.toIntOrNull() ?: 0))) }, label = { Text("CPU 限额 %") }, placeholder = { Text("0 为不限") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.weight(1f))
-                    GaliaisTextField(value = draft.tuning.memoryMaxMb.toString(), onValueChange = { onDraftChange(draft.copy(tuning = draft.tuning.copy(memoryMaxMb = it.toIntOrNull() ?: 0))) }, label = { Text("内存上限 MB") }, placeholder = { Text("0 为不限") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.weight(1f))
+                    GaliaisTextField(value = numDraft.cpuQuotaPercent, onValueChange = { onNumDraftChange(numDraft.copy(cpuQuotaPercent = filterUnsignedDigits(it))) }, label = { Text("CPU 限额 %") }, placeholder = { Text("0 为不限") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.weight(1f))
+                    GaliaisTextField(value = numDraft.memoryMaxMb, onValueChange = { onNumDraftChange(numDraft.copy(memoryMaxMb = filterUnsignedDigits(it))) }, label = { Text("内存上限 MB") }, placeholder = { Text("0 为不限") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.weight(1f))
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GaliaisTextField(value = draft.tuning.ulimitNoFile.toString(), onValueChange = { onDraftChange(draft.copy(tuning = draft.tuning.copy(ulimitNoFile = it.toIntOrNull() ?: 65536))) }, label = { Text("文件描述符上限") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.weight(1f))
-                    GaliaisTextField(value = draft.tuning.ulimitNproc.toString(), onValueChange = { onDraftChange(draft.copy(tuning = draft.tuning.copy(ulimitNproc = it.toIntOrNull() ?: 4096))) }, label = { Text("进程数上限") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.weight(1f))
+                    GaliaisTextField(value = numDraft.ulimitNoFile, onValueChange = { onNumDraftChange(numDraft.copy(ulimitNoFile = filterUnsignedDigits(it))) }, label = { Text("文件描述符上限") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.weight(1f))
+                    GaliaisTextField(value = numDraft.ulimitNproc, onValueChange = { onNumDraftChange(numDraft.copy(ulimitNproc = filterUnsignedDigits(it))) }, label = { Text("进程数上限") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.weight(1f))
                 }
                 GaliaisTextField(value = draft.tuning.cpuSet, onValueChange = { onDraftChange(draft.copy(tuning = draft.tuning.copy(cpuSet = it))) }, label = { Text("CPU 核心绑定") }, placeholder = { Text("如 0-3 或 4-7，留空不限制") }, singleLine = true, shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.fillMaxWidth())
                 Hairline()
@@ -797,13 +1071,13 @@ private fun LinuxEnvDistroOpsTab(
     svcLogText: String,
     onSvcLogText: (String) -> Unit,
     onDraftChange: (LinuxEnvConfig) -> Unit,
+    onUpdateDraftAndSave: ((LinuxEnvConfig) -> LinuxEnvConfig) -> Unit,
     onSave: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val pm = LinuxDistroCatalog.pkgManagerFor(draft.distroId)
-    fun saveServices(next: LinuxEnvConfig) {
-        onDraftChange(next)
-        onSave()
+    fun saveServices(transform: (LinuxEnvConfig) -> LinuxEnvConfig) {
+        onUpdateDraftAndSave(transform)
     }
 
     SectionHeader(title = "软件源与包管理 · $pm") {
@@ -892,8 +1166,12 @@ private fun LinuxEnvDistroOpsTab(
                 text = "添加服务",
                 enabled = newSvcName.isNotBlank() && newSvcCmd.isNotBlank(),
                 onClick = {
-                    val next = draft.copy(distroOps = draft.distroOps.copy(services = draft.distroOps.services + LinuxManagedService(name = newSvcName.trim(), command = newSvcCmd.trim(), cwd = "/home/${draft.tuning.defaultUser}")))
-                    saveServices(next); onNewSvcName(""); onNewSvcCmd("")
+                    val svcName = newSvcName.trim()
+                    val svcCmd = newSvcCmd.trim()
+                    saveServices { cur ->
+                        cur.copy(distroOps = cur.distroOps.copy(services = cur.distroOps.services + LinuxManagedService(name = svcName, command = svcCmd, cwd = "/home/${cur.tuning.defaultUser}")))
+                    }
+                    onNewSvcName(""); onNewSvcCmd("")
                 },
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -903,8 +1181,10 @@ private fun LinuxEnvDistroOpsTab(
                     SettingsToggleRow(
                         title = "随环境启动 ${svc.name}", subtitle = "下次启动环境时生效", checked = svc.autoStart,
                         onCheckedChange = { selected ->
-                            val next = draft.distroOps.services.map { if (it.id == svc.id) it.copy(autoStart = selected) else it }
-                            saveServices(draft.copy(distroOps = draft.distroOps.copy(services = next)))
+                            saveServices { cur ->
+                                val next = cur.distroOps.services.map { if (it.id == svc.id) it.copy(autoStart = selected) else it }
+                                cur.copy(distroOps = cur.distroOps.copy(services = next))
+                            }
                         },
                     )
                 }
@@ -934,10 +1214,11 @@ private fun LinuxEnvDistroOpsTab(
                         scope.launch {
                             runCatching { app.linuxEnvs.stopService(draft.id, svc.id) }
                                 .onSuccess {
-                                    val latest = app.linuxEnvs.getEnv(draft.id)
-                                    saveServices(draft.copy(distroOps = draft.distroOps.copy(
-                                        services = latest.distroOps.services.filterNot { it.id == svc.id },
-                                    )))
+                                    saveServices { cur ->
+                                        cur.copy(distroOps = cur.distroOps.copy(
+                                            services = cur.distroOps.services.filterNot { it.id == svc.id },
+                                        ))
+                                    }
                                 }
                                 .onFailure { app.conversations.notify(it.message ?: "服务停止失败") }
                         }
@@ -949,6 +1230,99 @@ private fun LinuxEnvDistroOpsTab(
             if (svcLogText.isNotBlank()) {
                 CrispCard(background = G.codeBg, borderColor = G.codeBorder, padding = PaddingValues(10.dp)) {
                     Text(svcLogText.takeLast(2000), style = SolTheme.typography.bodySmall.copy(fontFamily = Mono), color = G.codeInk)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LinuxTimezonePickerSheet(
+    selectedTimezone: String,
+    clockNowMs: Long,
+    onSelect: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val hostTz = remember(clockNowMs) { resolveHostTimezoneId() }
+    val allZones = remember { availableLinuxTimezones() }
+    var query by remember { mutableStateOf("") }
+    val filtered = remember(allZones, query) {
+        val needle = query.trim().lowercase()
+        if (needle.isEmpty()) allZones
+        else allZones.filter {
+            it.id.lowercase().contains(needle) || it.offsetLabel.lowercase().contains(needle)
+        }
+    }
+    GaliaisSheetScaffold(
+        title = "选择时区",
+        subtitle = "当前本机 · $hostTz (${formatTimezoneOffsetLabel(hostTz, clockNowMs)})",
+        scrollable = false,
+        onDismiss = onDismiss,
+        footer = {
+            SecondaryPillButton("取消", onClick = onDismiss, modifier = Modifier.fillMaxWidth())
+        },
+    ) {
+        SolSearchField(
+            value = query,
+            onValueChange = { query = it },
+            placeholder = "搜索地区、城市或 UTC 偏移（如 Shanghai / +08:00）",
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Text(
+            text = "共 ${filtered.size} 个系统时区",
+            style = SolTheme.typography.labelSmall,
+            color = G.inkMuted,
+        )
+        if (filtered.isEmpty()) {
+            Text(
+                text = "未找到匹配的时区，请尝试英文城市名或 UTC 偏移（如 Tokyo、+09:00）",
+                style = SolTheme.typography.bodySmall,
+                color = G.inkMuted,
+                modifier = Modifier.padding(vertical = 12.dp),
+            )
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 380.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                items(filtered, key = { it.id }) { option ->
+                    val isSelected = option.id == selectedTimezone
+                    CrispCard(
+                        background = if (isSelected) G.accentContainer else G.surfaceSubtle,
+                        borderColor = if (isSelected) G.accent else G.border,
+                        padding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        onClick = { onSelect(option.id) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = option.id,
+                                    style = SolTheme.typography.bodyMedium.copy(fontFamily = Mono),
+                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (isSelected) G.accent else G.ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = option.offsetLabel,
+                                    style = SolTheme.typography.labelSmall,
+                                    color = G.inkMuted,
+                                )
+                            }
+                            Text(
+                                text = formatTimezoneClockPreview(option.id, clockNowMs, "HH:mm"),
+                                style = SolTheme.typography.labelMedium.copy(fontFamily = Mono),
+                                color = if (isSelected) G.accent else G.inkMuted,
+                            )
+                        }
+                    }
                 }
             }
         }

@@ -139,7 +139,7 @@ internal suspend fun applySduiFormAction(
 internal fun parsePluginNavigateTarget(action: JSONObject, fallbackPluginId: String): Pair<String, String>? {
     val rawRoute = action.optString("route").trim()
     if (rawRoute.startsWith("plugin://", ignoreCase = true)) {
-        val parts = rawRoute.removePrefix("plugin://").removePrefix("PLUGIN://").split("/", limit = 2)
+        val parts = rawRoute.substring(9).split("/", limit = 2)
         if (parts.size == 2 && SAFE_PLUGIN_SEG_RE.matches(parts[0]) && SAFE_PLUGIN_SEG_RE.matches(parts[1])) {
             return parts[0] to parts[1]
         }
@@ -168,9 +168,7 @@ internal data class PluginSurfaceKey(
         require(SAFE_RPC_METHOD_RE.matches(method)) { "插件 RPC 方法名无效" }
         check("rpc" in grants) { "插件没有 RPC 权限" }
         return request(app) {
-            app.runtime.hubRequest("plugins/invokeRpc", JSONObject()
-                .put("pluginId", pluginId).put("method", method).put("params", params)
-                .put("expectedGenerationId", generation), timeoutMs = 15_000)
+            app.hostOps.invokeHostPluginRpc(pluginId, method, params, generation)
         }
     }
 
@@ -279,6 +277,24 @@ internal fun rememberPluginSurface(
         }
     }
 
+    // 服务端主动推送失效刷新（ctx.ui.invalidateSurface）：零闪烁静默拉取最新状态
+    LaunchedEffect(owner, pageVisible) {
+        if (owner.unavailable != null || !pageVisible) return@LaunchedEffect
+        app.extensions.surfaceInvalidations.collect { ev ->
+            if (ev.pluginId == owner.pluginId && (ev.surfaceId.isBlank() || ev.surfaceId == owner.surfaceId || ev.surfaceId == owner.slot?.id)) {
+                if (!state.loading) {
+                    runCatching {
+                        val next = fetchSurface(silent = true)
+                        if (next != null) {
+                            state.error = null
+                            if (!next.hasSameContentAs(state.payload)) state.payload = next
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 静默增量实时数据轮询：仅当页面处于前台可见且插件声明 refreshIntervalMs >= 1000ms 时触发，
     // 全程不切 loading、不闪顶部进度条、不重置滚动与 Tab 状态，数据未变时零重组。
     val refreshIntervalMs = state.payload?.refreshIntervalMs ?: 0
@@ -331,66 +347,68 @@ internal fun pluginActionHandler(
             onDismiss()
         }
     }
-    return { action ->
-        scope.launch {
-            try {
-                owner.request(app) {
-                    when (action.optString("type")) {
-                        "refresh" -> refresh()
-                        "rpc" -> {
-                            val method = action.optString("method").trim()
-                            val params = JSONObject(action.optJSONObject("params")?.toString() ?: "{}")
-                            form.forEach { (k, v) -> if (!params.has(k)) params.put(k, v) }
-                            val res = owner.invokeRpc(app, method, params)
-                            val message = res.optString("notice").ifBlank { res.optString("message") }
-                            if (message.isNotBlank()) app.conversations.notify(message)
-                            refresh()
-                        }
-                        "command" -> {
-                            val cmd = action.optString("command").trim()
-                            require(cmd.isNotBlank()) { "缺少插件命令" }
-                            val res = owner.request(app) {
-                                app.extensions.runHostPluginCommand(pluginId, cmd, action.optString("args"), owner.cwd, sessionId)
+    return remember(owner, sessionId, form, refresh, onOpenSurface, onOpenPanel, onInjectPrompt, onDismiss, navigate) {
+        { action ->
+            scope.launch {
+                try {
+                    owner.request(app) {
+                        when (action.optString("type")) {
+                            "refresh" -> refresh()
+                            "rpc" -> {
+                                val method = action.optString("method").trim()
+                                val params = JSONObject(action.optJSONObject("params")?.toString() ?: "{}")
+                                form.forEach { (k, v) -> if (!params.has(k)) params.put(k, v) }
+                                val res = owner.invokeRpc(app, method, params)
+                                val message = res.optString("notice").ifBlank { res.optString("message") }
+                                if (message.isNotBlank()) app.conversations.notify(message)
+                                refresh()
                             }
-                            when {
-                                res.kind == "prompt" -> inject(res.prompt)
-                                res.kind == "artifact" && res.content.isNotBlank() -> {
-                                    val kind = ArtifactKind.fromMimeOrLang(res.artifactKind, res.artifactKind)
-                                    onOpenPanel(pluginId, ChatArtifact("hostcmd:$pluginId:$cmd", "hostcmd-$pluginId-$cmd",
-                                        res.title.ifBlank { "/$cmd" }, kind, kind.extension, res.content))
+                            "command" -> {
+                                val cmd = action.optString("command").trim()
+                                require(cmd.isNotBlank()) { "缺少插件命令" }
+                                val res = owner.request(app) {
+                                    app.extensions.runHostPluginCommand(pluginId, cmd, action.optString("args"), owner.cwd, sessionId)
                                 }
-                                else -> app.conversations.notify(res.message.ifBlank { "/$cmd 已执行" })
+                                when {
+                                    res.kind == "prompt" -> inject(res.prompt)
+                                    res.kind == "artifact" && res.content.isNotBlank() -> {
+                                        val kind = ArtifactKind.fromMimeOrLang(res.artifactKind, res.artifactKind)
+                                        onOpenPanel(pluginId, ChatArtifact("hostcmd:$pluginId:$cmd", "hostcmd-$pluginId-$cmd",
+                                            res.title.ifBlank { "/$cmd" }, kind, kind.extension, res.content))
+                                    }
+                                    else -> app.conversations.notify(res.message.ifBlank { "/$cmd 已执行" })
+                                }
+                                refresh()
                             }
-                            refresh()
+                            "panel" -> {
+                                val id = action.optString("panelId").trim()
+                                require(id.isNotBlank()) { "缺少插件面板" }
+                                val panel = owner.request(app) { app.extensions.renderHostPluginPanel(pluginId, id, owner.cwd) }
+                                onOpenPanel(pluginId, panel)
+                            }
+                            "surface", "navigate" -> {
+                                val route = action.optString("type") == "navigate"
+                                val target = if (route) parsePluginNavigateTarget(action, pluginId)
+                                    else action.optString("surfaceId").trim().takeIf(String::isNotBlank)?.let { pluginId to it }
+                                requireNotNull(target) { "插件页面地址无效" }
+                                if (navigate != null && (route || action.optBoolean("fullScreen", false))) {
+                                    onDismiss()
+                                    navigate(target.first, target.second)
+                                } else onOpenSurface(target.first, target.second)
+                            }
+                            "prompt" -> inject(interpolateSduiTemplate(action.optString("text"), form))
+                            "submit" -> {
+                                val prefix = interpolateSduiTemplate(action.optString("prefix").ifBlank { "表单内容" }, form)
+                                inject(prefix + "\n" + form.entries.joinToString("\n") { (k, v) -> "- $k: $v" })
+                            }
+                            else -> applySduiFormAction(action, form, clipboard, app.conversations::notify)
                         }
-                        "panel" -> {
-                            val id = action.optString("panelId").trim()
-                            require(id.isNotBlank()) { "缺少插件面板" }
-                            val panel = owner.request(app) { app.extensions.renderHostPluginPanel(pluginId, id, owner.cwd) }
-                            onOpenPanel(pluginId, panel)
-                        }
-                        "surface", "navigate" -> {
-                            val route = action.optString("type") == "navigate"
-                            val target = if (route) parsePluginNavigateTarget(action, pluginId)
-                                else action.optString("surfaceId").trim().takeIf(String::isNotBlank)?.let { pluginId to it }
-                            requireNotNull(target) { "插件页面地址无效" }
-                            if (navigate != null && (route || action.optBoolean("fullScreen", false))) {
-                                onDismiss()
-                                navigate(target.first, target.second)
-                            } else onOpenSurface(target.first, target.second)
-                        }
-                        "prompt" -> inject(interpolateSduiTemplate(action.optString("text"), form))
-                        "submit" -> {
-                            val prefix = interpolateSduiTemplate(action.optString("prefix").ifBlank { "表单内容" }, form)
-                            inject(prefix + "\n" + form.entries.joinToString("\n") { (k, v) -> "- $k: $v" })
-                        }
-                        else -> applySduiFormAction(action, form, clipboard, app.conversations::notify)
                     }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (e: Exception) {
+                    app.conversations.notify(e.message ?: "插件操作失败")
                 }
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (e: Exception) {
-                app.conversations.notify(e.message ?: "插件操作失败")
             }
         }
     }
@@ -410,6 +428,8 @@ internal fun rememberPluginCards(
     if (slots.isEmpty()) return emptyList()
     val runtime by app.runtime.snapshot.collectAsState()
     val host by app.extensions.hostPlugins.collectAsState()
+    val pageVisible = LocalPageAnimationsActive.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     if (!runtime.ready || host.safeMode) return emptyList()
     val owners = remember(slots, host, runtime.mode, cwd) {
         slots.filter { it.hasRender }.map { host.pluginSurfaceKey(runtime, it.pluginId, "", cwd, it.id) }
@@ -420,15 +440,37 @@ internal fun rememberPluginCards(
     for (owner in owners) key(owner) {
         var payload by remember { mutableStateOf<HostPluginSduiPayload?>(null) }
         val slot = checkNotNull(owner.slot)
+        suspend fun fetchCard(): HostPluginSduiPayload? = try {
+            limit.withPermit {
+                owner.request(app) { app.extensions.renderHostPluginSlot(owner.pluginId, slot.id, cwd) }
+            }.takeIf { !it.hidden && it.nodes.isNotEmpty() }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            null
+        }
         LaunchedEffect(refresh) {
-            payload = try {
-                limit.withPermit {
-                    owner.request(app) { app.extensions.renderHostPluginSlot(owner.pluginId, slot.id, cwd) }
-                }.takeIf { !it.hidden && it.nodes.isNotEmpty() }
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (_: Exception) {
-                null
+            val next = fetchCard()
+            if (next == null || !next.hasSameContentAs(payload)) payload = next
+        }
+        LaunchedEffect(owner, pageVisible) {
+            if (!pageVisible) return@LaunchedEffect
+            app.extensions.surfaceInvalidations.collect { ev ->
+                if (ev.pluginId == owner.pluginId && (ev.surfaceId.isBlank() || ev.surfaceId == slot.id)) {
+                    val next = fetchCard()
+                    if (next == null || !next.hasSameContentAs(payload)) payload = next
+                }
+            }
+        }
+        val cardRefreshMs = payload?.refreshIntervalMs ?: 0
+        LaunchedEffect(owner, cardRefreshMs, pageVisible) {
+            if (cardRefreshMs < 1_000 || !pageVisible) return@LaunchedEffect
+            lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                while (true) {
+                    delay(cardRefreshMs.toLong())
+                    val next = fetchCard()
+                    if (next != null && !next.hasSameContentAs(payload)) payload = next
+                }
             }
         }
         payload?.let { cards += Triple(owner.pluginId, slot.id, it) }
@@ -890,11 +932,14 @@ private fun RenderSduiNode(node: JSONObject, formState: MutableMap<String, Any>,
         }
         "metric" -> {
             val (fg, _) = sduiToneColors(node.optString("tone", "accent"))
+            val metricVal = interpolateSduiTemplate(node.optString("value", "0"), formState)
+            val metricLabel = interpolateSduiTemplate(node.optString("label"), formState)
+            val metricDelta = interpolateSduiTemplate(node.optString("delta"), formState)
             Surface(modifier = modifier, shape = D.shape(12.dp), color = G.surfaceSubtle, border = BorderStroke(D.borderWidth, G.border)) {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 11.dp, vertical = 9.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(node.optString("value", "0"), style = SolTheme.typography.titleLarge, color = fg, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(node.optString("label"), style = SolTheme.typography.labelSmall, color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    node.optString("delta").takeIf { it.isNotBlank() }?.let {
+                    Text(metricVal, style = SolTheme.typography.titleLarge, color = fg, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(metricLabel, style = SolTheme.typography.labelSmall, color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    metricDelta.takeIf { it.isNotBlank() }?.let {
                         Text(it, style = SolTextRole.CodeCaption.style(), color = G.inkSubtle, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
@@ -918,9 +963,26 @@ private fun RenderSduiNode(node: JSONObject, formState: MutableMap<String, Any>,
                 )
             }
         }
-        "kv" -> Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(node.optString("key"), style = SolTheme.typography.bodySmall, color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(0.45f))
-            Text(node.optString("value"), style = SolTextRole.Code.style(), color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.End, modifier = Modifier.weight(0.55f))
+        "kv" -> {
+            val kvItems = node.optJSONArray("items")
+            if (kvItems != null && kvItems.length() > 0) {
+                Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for (idx in 0 until kvItems.length().coerceAtMost(32)) {
+                        val item = kvItems.optJSONObject(idx) ?: continue
+                        val k = interpolateSduiTemplate(item.optString("key").ifBlank { item.optString("label") }, formState)
+                        val v = interpolateSduiTemplate(item.optString("value"), formState)
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text(k, style = SolTheme.typography.bodySmall, color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(0.45f))
+                            Text(v, style = SolTextRole.Code.style(), color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.End, modifier = Modifier.weight(0.55f))
+                        }
+                    }
+                }
+            } else {
+                Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(interpolateSduiTemplate(node.optString("key"), formState), style = SolTheme.typography.bodySmall, color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(0.45f))
+                    Text(interpolateSduiTemplate(node.optString("value"), formState), style = SolTextRole.Code.style(), color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.End, modifier = Modifier.weight(0.55f))
+                }
+            }
         }
         "code" -> Surface(
             modifier = modifier.fillMaxWidth(),
@@ -932,27 +994,35 @@ private fun RenderSduiNode(node: JSONObject, formState: MutableMap<String, Any>,
                 CodeContent(AnnotatedString(node.optString("text"), SpanStyle(color = G.codeInk)), baseSize = 11.5f, contentPadding = 10.dp)
             }
         }
-        "list" -> LazyColumn(modifier.fillMaxWidth().heightIn(max = 420.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            val entries = node.arr("items")
-            items(entries.length(), key = { idx -> "$idx:${entries.optJSONObject(idx)?.optString("id").orEmpty()}" }, contentType = { "sdui-item" }) { index ->
-                val item = entries.optJSONObject(index) ?: return@items
-                val act = item.optJSONObject("action")
-                Row(
-                    modifier = Modifier.fillMaxWidth().clip(D.shape(8.dp))
-                        .then(if (act != null) Modifier.clickable(role = Role.Button) { onAction(act) } else Modifier)
-                        .padding(horizontal = 6.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                        Text(item.optString("title"), style = SolTheme.typography.bodyMedium, color = G.ink)
-                        item.optString("subtitle").takeIf { it.isNotBlank() }?.let {
-                            Text(it, style = SolTheme.typography.labelSmall, color = G.inkMuted)
+        "list" -> {
+            val entries = node.arr("items").objects()
+            var expandedAll by remember(node.optString("id"), entries.size) { mutableStateOf(false) }
+            val visible = if (expandedAll || entries.size <= 30) entries else entries.take(30)
+            Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                visible.forEachIndexed { index, item ->
+                    key("$index:${item.optString("id")}") {
+                        val act = item.optJSONObject("action")
+                        Row(
+                            modifier = Modifier.fillMaxWidth().clip(D.shape(8.dp))
+                                .then(if (act != null) Modifier.clickable(role = Role.Button) { onAction(act) } else Modifier)
+                                .padding(horizontal = 6.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                Text(interpolateSduiTemplate(item.optString("title"), formState), style = SolTheme.typography.bodyMedium, color = G.ink)
+                                item.optString("subtitle").takeIf { it.isNotBlank() }?.let {
+                                    Text(interpolateSduiTemplate(it, formState), style = SolTheme.typography.labelSmall, color = G.inkMuted)
+                                }
+                            }
+                            item.optString("badge").takeIf { it.isNotBlank() }?.let {
+                                TagPill(interpolateSduiTemplate(it, formState), fg = G.inkMuted, bg = G.surfaceSubtle)
+                            }
                         }
                     }
-                    item.optString("badge").takeIf { it.isNotBlank() }?.let {
-                        TagPill(it, fg = G.inkMuted, bg = G.surfaceSubtle)
-                    }
+                }
+                if (!expandedAll && entries.size > 30) {
+                    CompactActionButton(text = "展开其余 ${entries.size - 30} 项", tonal = true, onClick = { expandedAll = true })
                 }
             }
         }
@@ -960,7 +1030,7 @@ private fun RenderSduiNode(node: JSONObject, formState: MutableMap<String, Any>,
             val style = node.optString("style")
             val action = node.optJSONObject("action")
             SolButton(
-                text = node.optString("label", node.optString("text", "执行")),
+                text = interpolateSduiTemplate(node.optString("label", node.optString("text", "执行")), formState),
                 onClick = { action?.let(onAction) }, modifier = modifier,
                 variant = when (style) {
                     "primary", "solid" -> SolButtonVariant.Solid

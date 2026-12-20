@@ -30,22 +30,6 @@ import com.galiais.agent.engine.PcGuardTestResult
 import com.galiais.agent.ui.ds.SolTextRole
 import kotlinx.coroutines.launch
 
-private data class GuardPresetTemplate(
-    val label: String,
-    val title: String,
-    val pattern: String,
-    val matchType: String,
-    val action: String,
-)
-
-private val GUARD_PRESET_TEMPLATES = listOf(
-    GuardPresetTemplate("放行 rm -rf ./dist", "放行清理 dist 目录", "rm -rf ./dist", "contains", "allow"),
-    GuardPresetTemplate("放行 rm -rf node_modules", "放行清理依赖目录", "rm -rf node_modules", "contains", "allow"),
-    GuardPresetTemplate("确认 docker prune", "确认清理 Docker 缓存", "docker system prune", "contains", "confirm"),
-    GuardPresetTemplate("拦截 DROP DATABASE", "禁止删库命令", "drop database", "contains", "deny"),
-    GuardPresetTemplate("确认 mkfs", "磁盘格式化改弹窗确认", "mkfs", "contains", "confirm"),
-)
-
 /**
  * 电脑操控底层命令安全护栏面板（独立于 Codex「Guardian 子代理」审批策略）：
  * - 总开关与敏感窗口防护开关；
@@ -217,33 +201,11 @@ internal fun ComputerUseGuardPanel(
 
     if (policy.customRules.isEmpty()) {
         CrispCard(padding = PaddingValues(12.dp)) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    "暂无自定义规则，可按命令配置放行、确认或拦截",
-                    style = SolTheme.typography.bodySmall,
-                    color = G.inkMuted,
-                )
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    GUARD_PRESET_TEMPLATES.take(3).forEach { tpl ->
-                        TagPill(
-                            text = "+ ${tpl.label}",
-                            fg = G.accent,
-                            bg = G.accentContainer,
-                            onClick = if (runtimeReady && !saving) ({
-                                runPolicyUpdate {
-                                    app.computerUse.upsertCustomGuardRule(
-                                        title = tpl.title,
-                                        pattern = tpl.pattern,
-                                        matchType = tpl.matchType,
-                                        action = tpl.action,
-                                        enabled = true,
-                                    )
-                                }
-                            }) else null,
-                        )
-                    }
-                }
-            }
+            Text(
+                "暂无自定义规则，可点击右上角「新增规则」按命令配置放行、确认或拦截。",
+                style = SolTheme.typography.bodySmall,
+                color = G.inkMuted,
+            )
         }
     } else {
         CrispCard(padding = PaddingValues(0.dp)) {
@@ -445,19 +407,24 @@ private fun BuiltinGuardRuleRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text(
-                text = rule.title,
-                style = SolTheme.typography.bodyMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = if (enabled) G.ink else G.inkMuted,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false),
-            )
-            if (rule.action != rule.defaultAction) {
-                TagPill("已调整", fg = G.accent, bg = G.accentContainer)
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = rule.title,
+                    style = SolTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (enabled) G.ink else G.inkMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (rule.action != rule.defaultAction) {
+                    TagPill("已调整", fg = G.accent, bg = G.accentContainer)
+                }
             }
-            Spacer(Modifier.weight(1f))
             GuardActionBadge(rule.action)
         }
         if (rule.patternPreview.isNotBlank()) {
@@ -529,25 +496,6 @@ private fun PcGuardRuleEditorDialog(
         title = if (initial == null) "添加自定义命令规则" else "编辑命令规则",
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (initial == null) {
-                    Text("常用模板", style = SolTheme.typography.labelSmall, color = G.inkMuted)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        GUARD_PRESET_TEMPLATES.forEach { tpl ->
-                            TagPill(
-                                text = tpl.label,
-                                fg = G.accent,
-                                bg = G.accentContainer,
-                                onClick = {
-                                    title = tpl.title
-                                    pattern = tpl.pattern
-                                    matchType = tpl.matchType
-                                    action = tpl.action
-                                    error = null
-                                },
-                            )
-                        }
-                    }
-                }
                 GaliaisTextField(
                     value = pattern,
                     onValueChange = { pattern = it; error = null },

@@ -161,6 +161,10 @@ class SelfBuildConfigTest {
     fun defaultsAndRoundTripsInstallConfirmMode() {
         val def = SelfBuildConfig()
         assertEquals(SELF_BUILD_CONFIRM_DIALOG, def.installConfirmMode)
+        assertEquals("release", def.variant)
+        assertEquals("/home/agent/.galiais/release-signing.properties", def.signingPropertiesPath)
+        assertEquals("release", SelfBuildConfig.fromJson("{}").variant)
+        assertEquals("/home/agent/.galiais/release-signing.properties", SelfBuildConfig.fromJson("{}").signingPropertiesPath)
 
         for (mode in listOf(SELF_BUILD_CONFIRM_DIALOG, SELF_BUILD_CONFIRM_AUTO, SELF_BUILD_CONFIRM_MANUAL)) {
             val cfg = SelfBuildConfig(

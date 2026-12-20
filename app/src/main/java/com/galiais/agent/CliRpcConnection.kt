@@ -92,6 +92,10 @@ class CliRpcConnection(private val context: Context, private val event: (JSONObj
         val attachedSocket = directSocketFile?.let { tryOpenDirectMuxSocket(it, expectedGeneration) }
         if (attachedSocket != null) {
             directSocket = attachedSocket
+            if (isClosed) {
+                runCatching { attachedSocket.close() }
+                throw closeCause.get() ?: IllegalStateException("引擎连接已关闭")
+            }
             launched.complete(Unit)
             reader.execute {
                 try {
@@ -111,6 +115,10 @@ class CliRpcConnection(private val context: Context, private val event: (JSONObj
             ownedProcess = managed
             val child = managed.process
             process = child
+            if (isClosed) {
+                runCatching { managed.close() }
+                throw closeCause.get() ?: IllegalStateException("引擎连接已关闭")
+            }
             reader.execute {
                 try {
                     val input = java.io.InputStreamReader(child.inputStream, strictUtf8Decoder()).buffered()
@@ -135,7 +143,7 @@ class CliRpcConnection(private val context: Context, private val event: (JSONObj
                         val readerErr = java.io.BufferedReader(java.io.InputStreamReader(input, decoder))
                         while (!isClosed) {
                             val line = readerErr.readLine() ?: break
-                            // stderr 可能含用户内容，不复制到 Android 日志或构建产物。
+                            recordStderrLine(line)
                             if (line.contains("No usable sandbox")) event(JSONObject().put("type", "platform-warning").put("message", "引擎仍要求当前设备不支持的沙箱，请检查引擎配置"))
                         }
                     }
@@ -251,12 +259,32 @@ class CliRpcConnection(private val context: Context, private val event: (JSONObj
         else if (packet.has("result")) future.complete(packet.opt("result").takeUnless { it == JSONObject.NULL })
         else future.completeExceptionally(IllegalStateException("引擎响应既无结果也无错误"))
     }
+    private val stderrTail = ArrayDeque<String>()
+    private var stderrTailChars = 0
+
+    private fun recordStderrLine(line: String) {
+        val clean = line.trim().take(512)
+        if (clean.isEmpty()) return
+        val redacted = clean.replace(Regex("(Bearer\\s+|sk-|AIza|ghp_|gho_|x-api-key[\"':=\\s]+)[^\\s\"',;}]+", RegexOption.IGNORE_CASE), "$1[redacted]")
+        synchronized(stderrTail) {
+            stderrTail.addLast(redacted)
+            stderrTailChars += redacted.length
+            while (stderrTail.size > 40 || stderrTailChars > 16_384) {
+                stderrTailChars -= stderrTail.removeFirst().length
+            }
+        }
+    }
+
+    internal fun recentStderrSummary(): String = synchronized(stderrTail) {
+        stderrTail.takeLast(6).joinToString(" | ").take(600)
+    }
+
     private fun boundedTextLine(input: java.io.Reader): String? {
-        val line = StringBuilder()
+        val line = StringBuilder(256)
         while (true) {
             val value = input.read()
             if (value < 0) return if (line.isEmpty()) null else error("引擎消息被截断")
-            if (value == 10) return line.toString()
+            if (value == '\n'.code) return line.toString()
             check(line.length < 16 * 1024 * 1024) { "引擎消息超过 16 MB" }
             line.append(value.toChar())
         }

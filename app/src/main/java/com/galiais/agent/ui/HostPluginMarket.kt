@@ -36,7 +36,7 @@ internal fun PluginMarketSheet(
     app: GaliaisApplication,
     host: (() -> PluginReviewHost)? = null,
     market: suspend (String, JSONObject) -> JSONObject = { method, args ->
-        withContext(Dispatchers.Default) { app.runtime.hubRequest("plugins/market/$method", args, 120_000) }
+        app.hostOps.pluginMarketRequest(method, args)
     },
     preview: suspend (JSONObject) -> HostPluginReview = app.extensions::reviewPlugin,
     install: suspend (HostPluginReview, Set<String>) -> Unit = app.extensions::installReviewedPlugin,

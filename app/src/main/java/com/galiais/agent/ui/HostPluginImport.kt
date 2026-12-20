@@ -131,7 +131,16 @@ private val capabilityLabels = mapOf(
     "events.publish" to "发布插件事件", "bot.observe" to "接收 Bot 运行状态",
     "bridge.call" to "调用其他插件的服务", "bridge.provide" to "与指定插件共享服务",
     "bot.driver" to "参与 Bot 房间对话",
+    "secrets.local" to "读写插件专属加密密钥",
+    "net.http" to "访问声明的外部 HTTPS 接口",
+    "llm.invoke" to "通过宿主网关调用大模型推理",
 )
+
+internal fun pluginCapabilityRiskTier(cap: String): String = when (cap) {
+    "services.consume", "workspace.write", "deps.npm", "net.http", "llm.invoke", "hooks.prompt" -> "高危"
+    "workspace.read", "ui.slot", "agent.driver", "bot.driver", "provider.translator", "secrets.local", "bridge.call" -> "中危"
+    else -> "常规"
+}
 
 @Composable
 internal fun PluginPermissionChoices(
@@ -152,9 +161,11 @@ internal fun PluginPermissionChoices(
             required -> "必需"
             else -> "可选"
         }
+        val risk = pluginCapabilityRiskTier(cap)
+        val riskPrefix = if (risk == "常规") "" else "[$risk] "
         SettingsToggleRow(
             title = capabilityLabels[cap] ?: cap,
-            subtitle = "$label · $cap",
+            subtitle = "$riskPrefix$label · $cap",
             checked = !unsupported && (fixed || cap in selected),
             enabled = enabled && !fixed && !unsupported,
             onCheckedChange = { want -> change(if (want) selected + cap else selected - cap) },
@@ -330,6 +341,15 @@ internal fun PluginReviewDetails(
     }
     if (checked.dependencies.isNotEmpty()) SectionLabel("版本依赖")
     checked.dependencies.forEach { PluginNote(it) }
+    if (plugin.allowedDomains.isNotEmpty()) {
+        SectionLabel("声明的网络域名白名单")
+        PluginNote(plugin.allowedDomains.joinToString("、"), warning = true)
+    }
+    val takeoverSlots = plugin.uiSlots.filter { it.slot.endsWith(".replace") || it.slot == "global.overlay" }
+    if (takeoverSlots.isNotEmpty()) {
+        SectionLabel("界面接管 / 悬浮窗声明")
+        PluginNote("此插件声明了 ${takeoverSlots.joinToString("、") { it.slot }} 槽位，可能覆盖主界面或显示全局浮窗。", warning = true)
+    }
     if (checked.connections.isNotEmpty()) SectionLabel("服务与事件")
     checked.connections.forEach { PluginNote(it) }
     if (checked.blockedReason.isNotBlank()) PluginNote(checked.blockedReason, true)

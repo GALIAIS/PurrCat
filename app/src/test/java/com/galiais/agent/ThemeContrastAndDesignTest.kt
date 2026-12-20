@@ -461,4 +461,21 @@ class ThemeContrastAndDesignTest {
         val ratio = ColorEngine.contrastRatio(foreground, background)
         assertTrue("$label: expected at least $minimum:1, got $ratio:1", ratio >= minimum)
     }
+
+    @Test
+    fun wcagSemanticDangerArtifactAccentAndFriendlyRuntimeErrors() {
+        val configs = listOf("default" to ThemeConfig()) + ThemePresetCatalog.PRESETS.map { it.id to it.config }
+        for ((name, cfg) in configs) {
+            for (dark in listOf(false, true)) {
+                val c = galiaisColors(cfg, dark)
+                val bg = if (dark) c.surface else c.canvas
+                assertContrast("$name dark=$dark accent", c.accent, bg, 4.5)
+                assertContrast("$name dark=$dark danger", c.danger, bg, 4.5)
+                assertContrast("$name dark=$dark artifact", c.artifact, bg, 4.5)
+            }
+        }
+        assertTrue(com.galiais.agent.ui.formatFriendlyRuntimeError("ENOSPC: no space left on device").contains("存储空间不足"))
+        assertTrue(com.galiais.agent.ui.formatFriendlyRuntimeError("ECONNREFUSED 127.0.0.1").contains("强制重启"))
+        assertTrue(com.galiais.agent.ui.formatFriendlyRuntimeError("killed by SIGKILL exit 137").contains("OOM"))
+    }
 }

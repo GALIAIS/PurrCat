@@ -1,4 +1,4 @@
-import {startProviderStream} from "./provider-connection.mjs";
+import {startProviderStream, createThoughtSignatureCache} from "./provider-connection.mjs";
 import {createHash, randomUUID} from "node:crypto";
 
 // 协议转换工具：支持 OpenAI Responses、OpenAI Chat Completions、Anthropic Messages、Google Gemini 四种协议双向互通。
@@ -6,9 +6,7 @@ import {createHash, randomUUID} from "node:crypto";
 export const GEMINI_SKIP_THOUGHT_SIG = "skip_thought_signature_validator";
 export const GEMINI_SKIP_THOUGHT_SIG_B64 = Buffer.from(GEMINI_SKIP_THOUGHT_SIG, "utf8").toString("base64");
 
-const MAX_THOUGHT_SIGS = 4096;
-const geminiThoughtSignatures = new Map(); // callId -> {sig, providerId}
-const anthropicThinkingRecords = new Map(); // key -> {blocks, rawSig, providerId}
+const thoughtSigCache = createThoughtSignatureCache();
 
 function toolCallFingerprint(name, argsRaw) {
   const n = String(name || "").trim();
@@ -29,18 +27,12 @@ function isStrictStandardBase64(s) {
 
 export function recordGeminiThoughtSignature(callId, sig, providerId = "") {
   if (!callId || typeof sig !== "string" || !sig.trim()) return;
-  const key = String(callId);
-  geminiThoughtSignatures.delete(key);
-  geminiThoughtSignatures.set(key, {sig, providerId: String(providerId || "")});
-  if (geminiThoughtSignatures.size > MAX_THOUGHT_SIGS) {
-    const oldest = geminiThoughtSignatures.keys().next().value;
-    if (oldest !== undefined) geminiThoughtSignatures.delete(oldest);
-  }
+  thoughtSigCache.setGemini(String(callId), {sig, providerId: String(providerId || "")});
 }
 
 export function lookupGeminiThoughtSignature(callId, providerId = "") {
   if (!callId) return null;
-  const entry = geminiThoughtSignatures.get(String(callId));
+  const entry = thoughtSigCache.getGemini(String(callId));
   if (!entry) return null;
   if (providerId && entry.providerId && entry.providerId !== String(providerId)) return null;
   return entry.sig;
@@ -64,18 +56,13 @@ export function recordAnthropicThinking(callId, blocks, providerId = "", fallbac
   const record = {blocks: cleanBlocks, rawSig, providerId: String(providerId || "")};
   const keys = thinkingKeys(providerId, sessionId, callId, fallbackKey);
   for (const key of keys) {
-    anthropicThinkingRecords.delete(key);
-    anthropicThinkingRecords.set(key, record);
-    if (anthropicThinkingRecords.size > MAX_THOUGHT_SIGS) {
-      const oldest = anthropicThinkingRecords.keys().next().value;
-      if (oldest !== undefined) anthropicThinkingRecords.delete(oldest);
-    }
+    thoughtSigCache.setAnthropic(key, record);
   }
 }
 
 export function lookupAnthropicThinking(callId, providerId = "", fallbackKey = "", sessionId = "") {
   for (const key of thinkingKeys(providerId, sessionId, callId, fallbackKey)) {
-    const entry = anthropicThinkingRecords.get(key);
+    const entry = thoughtSigCache.getAnthropic(key);
     if (!entry) continue;
     return entry;
   }
@@ -2249,11 +2236,9 @@ export class AnthropicSseWriter {
   }
   closeCurrent() {
     if (!this.openBlock) return;
-    if (this.openBlock.type === "thinking") {
-      this.completedBlocks.push({type: "thinking", thinking: this.openBlock.buf, signature: this.openBlock.signature || ""});
-    } else if (this.openBlock.type === "text") {
-      this.completedBlocks.push({type: "text", text: this.openBlock.buf});
-    }
+    if (this.openBlock.type === "thinking") this.completedBlocks.push({type: "thinking", thinking: this.openBlock.buf, signature: this.openBlock.signature || ""});
+    else if (this.openBlock.type === "text") this.completedBlocks.push({type: "text", text: this.openBlock.buf});
+    else if (this.openBlock.type === "tool_use") { this.closeTool(this.openBlock.slot); return; }
     if (this.stream) writeSse(this.res, "content_block_stop", {type: "content_block_stop", index: this.openBlock.index});
     this.openBlock = null;
   }
@@ -2261,8 +2246,7 @@ export class AnthropicSseWriter {
     if (!delta) return;
     this.start();
     if (this.openBlock?.type !== "thinking") {
-      this.closeCurrent();
-      const index = this.nextIndex++;
+      this.closeCurrent(); const index = this.nextIndex++;
       this.openBlock = {type: "thinking", index, buf: "", signature: ""};
       if (this.stream) writeSse(this.res, "content_block_start", {type: "content_block_start", index, content_block: {type: "thinking", thinking: "", signature: ""}});
     }
@@ -2278,8 +2262,7 @@ export class AnthropicSseWriter {
     if (!delta) return;
     this.start();
     if (this.openBlock?.type !== "text") {
-      this.closeCurrent();
-      const index = this.nextIndex++;
+      this.closeCurrent(); const index = this.nextIndex++;
       this.openBlock = {type: "text", index, buf: ""};
       if (this.stream) writeSse(this.res, "content_block_start", {type: "content_block_start", index, content_block: {type: "text", text: ""}});
     }
@@ -2287,35 +2270,45 @@ export class AnthropicSseWriter {
     if (this.stream) writeSse(this.res, "content_block_delta", {type: "content_block_delta", index: this.openBlock.index, delta: {type: "text_delta", text: delta}});
   }
   toolDelta(slot, callId, name, partialJson) {
-    this.start();
-    this.sawTool = true;
+    this.start(); this.sawTool = true;
     const decodedName = name ? (this.toolNameMap.get(name) || name) : "";
     let block = this.toolBlocks.get(slot);
-    if (!block) {
-      block = {id: this.allocateToolId(callId), rawId: callId || "", name: decodedName, json: "", emitted: false};
-      this.toolBlocks.set(slot, block);
-    } else if (callId && !block.rawId) {
-      block.rawId = callId;
-      block.id = this.allocateToolId(callId);
-    }
-    if (decodedName) block.name = decodedName;
+    if (!block) { block = {id: this.allocateToolId(callId), rawId: callId || "", name: decodedName, json: "", pending: "", emitted: false, started: false, sentNonEmpty: false, closed: false, index: -1}; this.toolBlocks.set(slot, block); }
+    else if (callId && !block.rawId && !block.started) { block.rawId = callId; block.id = this.allocateToolId(callId); }
+    if (decodedName && !block.started) block.name = decodedName;
     if (partialJson) block.json += partialJson;
+    if (this.stream && block.name && !block.emitted) {
+      if (!block.started && (!this.openBlock || this.openBlock.type !== "tool_use")) {
+        this.closeCurrent(); block.index = this.nextIndex++; block.started = true; this.openBlock = {type: "tool_use", slot, index: block.index};
+        writeSse(this.res, "content_block_start", {type: "content_block_start", index: block.index, content_block: {type: "tool_use", id: block.id, name: block.name, input: {}}});
+        const initial = block.pending + (partialJson || ""); block.pending = "";
+        if (initial) { if (initial.trim()) block.sentNonEmpty = true; writeSse(this.res, "content_block_delta", {type: "content_block_delta", index: block.index, delta: {type: "input_json_delta", partial_json: initial}}); }
+      } else if (block.started && this.openBlock?.type === "tool_use" && this.openBlock.slot === slot) {
+        if (partialJson) { if (partialJson.trim()) block.sentNonEmpty = true; writeSse(this.res, "content_block_delta", {type: "content_block_delta", index: block.index, delta: {type: "input_json_delta", partial_json: partialJson}}); }
+      } else if (partialJson) block.pending += partialJson;
+    } else if (partialJson) block.pending += partialJson;
     return block.id;
   }
   closeTool(slot) {
     const block = this.toolBlocks.get(slot);
     if (!block || block.emitted) return;
     if (!block.name) throw new Error("Upstream tool call is missing its name");
+    if (this.stream && !block.started && this.openBlock?.type === "tool_use" && this.openBlock.slot !== slot) { block.closed = true; return; }
     const safeArgs = safeParseToolJson(block.json);
-    this.closeCurrent();
     this.completedBlocks.push({type: "tool_use", id: block.id, name: block.name, input: safeArgs.obj});
-    if (this.stream) {
-      const index = this.nextIndex++;
-      writeSse(this.res, "content_block_start", {type: "content_block_start", index, content_block: {type: "tool_use", id: block.id, name: block.name, input: {}}});
-      writeSse(this.res, "content_block_delta", {type: "content_block_delta", index, delta: {type: "input_json_delta", partial_json: safeArgs.json}});
-      writeSse(this.res, "content_block_stop", {type: "content_block_stop", index});
-    }
     block.emitted = true;
+    if (!this.stream) return;
+    if (block.started) {
+      if (!block.sentNonEmpty) writeSse(this.res, "content_block_delta", {type: "content_block_delta", index: block.index, delta: {type: "input_json_delta", partial_json: safeArgs.json}});
+      writeSse(this.res, "content_block_stop", {type: "content_block_stop", index: block.index});
+      if (this.openBlock?.type === "tool_use" && this.openBlock.slot === slot) this.openBlock = null;
+      for (const [s, b] of this.toolBlocks.entries()) { if (b.closed && !b.emitted) this.closeTool(s); }
+      return;
+    }
+    this.closeCurrent(); const index = this.nextIndex++;
+    writeSse(this.res, "content_block_start", {type: "content_block_start", index, content_block: {type: "tool_use", id: block.id, name: block.name, input: {}}});
+    writeSse(this.res, "content_block_delta", {type: "content_block_delta", index, delta: {type: "input_json_delta", partial_json: safeArgs.json}});
+    writeSse(this.res, "content_block_stop", {type: "content_block_stop", index});
   }
   finish(stopReason = null) {
     this.start();
@@ -2329,16 +2322,7 @@ export class AnthropicSseWriter {
     else reason = "end_turn";
     if (!this.stream) {
       this.res.writeHead(200, {"Content-Type": "application/json; charset=utf-8"});
-      this.res.end(JSON.stringify({
-        id: this.messageId,
-        type: "message",
-        role: "assistant",
-        model: this.model,
-        content: this.completedBlocks,
-        stop_reason: reason,
-        stop_sequence: null,
-        usage: this.buildUsage(false),
-      }));
+      this.res.end(JSON.stringify({id: this.messageId, type: "message", role: "assistant", model: this.model, content: this.completedBlocks, stop_reason: reason, stop_sequence: null, usage: this.buildUsage(false)}));
       return;
     }
     writeSse(this.res, "message_delta", {type: "message_delta", delta: {stop_reason: reason, stop_sequence: null}, usage: this.buildUsage(false)});
@@ -2398,7 +2382,7 @@ export async function pipeChatToResponses(upstream, res, model, namespaceMap, cu
   let stopReason = "stop";
   for await (const ev of parseSse(mode.body)) {
     if (ev.data === "[DONE]") { completed = true; break; }
-    const chunk = JSON.parse(ev.data);
+    let chunk; try { chunk = JSON.parse(ev.data); } catch { continue; }
     if (chunk.usage) applyChatUsage(chunk.usage);
     const ch = chunk.choices?.[0];
     if (ch?.finish_reason) { completed = true; stopReason = ch.finish_reason; }
@@ -2414,7 +2398,7 @@ export async function pipeChatToResponses(upstream, res, model, namespaceMap, cu
         const slot = tc.index ?? 0;
         writer.toolDelta(slot, tc.id, tc.function?.name, tc.function?.arguments ?? "");
         if (gSig) {
-          const cid = tc.id || writer.calls?.get?.(slot)?.id;
+          const cid = tc.id || writer.calls?.get?.(slot)?.callId || writer.calls?.get?.(slot)?.id;
           if (cid) recordGeminiThoughtSignature(cid, gSig, providerId);
           writer.setToolSignature?.(slot, gSig);
         }
@@ -2497,7 +2481,7 @@ export async function pipeAnthropicToResponses(upstream, res, model, namespaceMa
   };
   for await (const ev of parseSse(mode.body)) {
     if (ev.data === "[DONE]") continue;
-    const chunk = JSON.parse(ev.data);
+    let chunk; try { chunk = JSON.parse(ev.data); } catch { continue; }
     const type = chunk.type || ev.event;
     if (type === "message_start" && chunk.message?.usage) applyAnthUsage(chunk.message.usage);
     else if (type === "content_block_start") {
@@ -2624,7 +2608,7 @@ export async function pipeGeminiToResponses(upstream, res, model, namespaceMap, 
   }
   for await (const ev of parseSse(mode.body)) {
     if (ev.data === "[DONE]") continue;
-    const chunk = JSON.parse(ev.data);
+    let chunk; try { chunk = JSON.parse(ev.data); } catch { continue; }
     handle(chunk);
   }
   if (!stopReason) throw new Error("Gemini stream ended before completion");
@@ -2665,7 +2649,7 @@ export async function pipeChatToAnthropic(upstream, res, model, stream = true, o
   let completed = false;
   for await (const ev of parseSse(mode.body)) {
     if (ev.data === "[DONE]") { completed = true; break; }
-    const chunk = JSON.parse(ev.data);
+    let chunk; try { chunk = JSON.parse(ev.data); } catch { continue; }
     if (chunk.usage) applyChatUsage(chunk.usage);
     const choice = chunk.choices?.[0];
     if (!choice) continue;
@@ -2759,9 +2743,10 @@ async function consumeResponsesStream(body, writer, reasoningDelta, onCreated) {
 
   for await (const event of parseSse(body)) {
     if (event.data === "[DONE]") continue;
-    const chunk = JSON.parse(event.data);
+    let chunk; try { chunk = JSON.parse(event.data); } catch { continue; }
     const type = chunk.type || event.event;
     if (type === "response.created") onCreated?.();
+    else if (type === "response.failed" || type === "error") throw new Error(chunk.response?.error?.message || chunk.error?.message || "Responses stream failed");
     else if (type === "response.output_item.added" && chunk.item) {
       const state = resolve(chunk, chunk.item.type);
       state.name = chunk.item.name;
@@ -2891,7 +2876,7 @@ export async function pipeGeminiToAnthropic(upstream, res, model, stream = true,
   }
   for await (const ev of parseSse(mode.body)) {
     if (ev.data === "[DONE]") continue;
-    const chunk = JSON.parse(ev.data);
+    let chunk; try { chunk = JSON.parse(ev.data); } catch { continue; }
     handle(chunk);
   }
   if (!completed) throw new Error("Gemini stream ended before completion");

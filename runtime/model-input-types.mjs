@@ -1,6 +1,6 @@
 // Shared input-modality vocabulary for provider /models rows and models.dev.
 // A vendor may name a kind bare ("image") or by MIME ("image/png",
-// "application/pdf"); both mean the same five kinds Solbraid edits.
+// "application/pdf"); both mean the same five kinds PurrCat edits.
 
 const INPUT_KINDS = new Set(["text", "image", "audio", "video", "pdf"]);
 

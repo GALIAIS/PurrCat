@@ -4,6 +4,7 @@ import com.galiais.agent.engine.RuntimeSnapshot
 import com.galiais.agent.engine.SelfBuildConfig
 import com.galiais.agent.engine.mobile.buildWatchdogApplyEnv
 import com.galiais.agent.engine.mobile.classifySelfBuildRuntimeHealth
+import com.galiais.agent.engine.mobile.shouldAutoRestartBlockedUpgradeDaemon
 import com.galiais.agent.engine.mobile.computeFileSha256Hex
 import com.galiais.agent.engine.mobile.extractLastJsonObject
 import com.galiais.agent.engine.mobile.formatWatchdogOutcomeNotice
@@ -145,6 +146,18 @@ class SelfBuildWatchdogHardeningTest {
         assertEquals("starting", classifySelfBuildRuntimeHealth(idleUninstalled, hubAvailable = false, requireRuntime = true, runtimeInstalled = true).state)
         assertEquals("skipped", classifySelfBuildRuntimeHealth(err, hubAvailable = false, requireRuntime = false, runtimeInstalled = true).state)
         assertEquals("a b c", sanitizeHeartbeatField("a\n\"b\"\\c"))
+
+        val blockedErr = RuntimeSnapshot(
+            state = "error",
+            message = "旧版引擎（Agent 服务）仍有未结束任务，可等待完成后重试，或点击「强制重启」立即升级",
+            bound = true,
+        )
+        assertTrue(shouldAutoRestartBlockedUpgradeDaemon(blockedErr, requireRuntime = true, runtimeInstalled = true, alreadyRetried = false))
+        assertFalse(shouldAutoRestartBlockedUpgradeDaemon(blockedErr, requireRuntime = true, runtimeInstalled = true, alreadyRetried = true))
+        assertFalse(shouldAutoRestartBlockedUpgradeDaemon(blockedErr, requireRuntime = false, runtimeInstalled = true, alreadyRetried = false))
+        assertFalse(shouldAutoRestartBlockedUpgradeDaemon(blockedErr, requireRuntime = true, runtimeInstalled = false, alreadyRetried = false))
+        assertFalse(shouldAutoRestartBlockedUpgradeDaemon(err, requireRuntime = true, runtimeInstalled = true, alreadyRetried = false))
+        assertFalse(shouldAutoRestartBlockedUpgradeDaemon(ready, requireRuntime = true, runtimeInstalled = true, alreadyRetried = false))
     }
 
     @Test

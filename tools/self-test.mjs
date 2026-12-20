@@ -55,8 +55,10 @@ import {
 import {createStreamIdleHeartbeat} from "../runtime/provider-connection.mjs";
 import {CliBridgeDriver} from "../runtime/cli-bridge-driver.mjs";
 import {createDevToolsHub} from "../runtime/dev-tools-hub.mjs";
-import {PluginKernel, validatePluginManifest, negotiateCapabilities, validateSduiTree, startPluginControlServer} from "../runtime/plugin-kernel.mjs";
-import {createMobileAutomation, registerBuiltinHostPlugins} from "../runtime/plugin-builtins.mjs";
+import {PluginKernel, validatePluginManifest, negotiateCapabilities, validateSduiTree} from "../runtime/plugin-kernel.mjs";
+import {startPluginControlServer} from "../runtime/host-control-server.mjs";
+import {createSelfBuildService} from "../runtime/self-build-service.mjs";
+import {createMobileAutomation, bindHostAutomation, registerBuiltinHostPlugins} from "../runtime/plugin-builtins.mjs";
 import {reviewResourceBundle, computeBundleSha256} from "../runtime/ai-reviewer.mjs";
 import {createComputerUseHub, buildWolPacket, signPcRequest} from "../runtime/computer-use-hub.mjs";
 import {createPcAgentApp} from "../pc-agent/galiais-pc-agent.mjs";
@@ -70,7 +72,6 @@ import {testConversationImages} from "./test-conversation-images.mjs";
 import {testSuperMaintenance} from "./test-super-agent-maintenance.mjs";
 import {testSuperAgentWorktrees} from "./test-super-agent-worktrees.mjs";
 import {testClaudeTurnLifecycle} from "./test-claude-turn-lifecycle.mjs";
-import {testToolDetails} from "./test-tool-details.mjs";
 import {testPlanProgress} from "./test-plan-progress.mjs";
 import {testPcUsbAutodetect} from "./test-pc-usb-autodetect.mjs";
 import {testDesktopParity} from "./test-desktop-parity.mjs";
@@ -1341,8 +1342,10 @@ async function testSelfEvolvingPluginPipeline() {
     const initResp = await rpc("initialize", {protocolVersion: "2025-06-18"});
     assert.equal(initResp.result.serverInfo.name, "galiais-plugin-ctl");
     const listTools = await rpc("tools/list");
-    assert.equal(listTools.result.tools.length, 65);
-    assert.equal(new Set(listTools.result.tools.map(t => t.name)).size, 65);
+    assert.equal(listTools.result.tools.length, 78);
+    assert.equal(new Set(listTools.result.tools.map(t => t.name)).size, 78);
+    assert.ok(listTools.result.tools.some(t => t.name === "galiais_plugin_patch") && listTools.result.tools.some(t => t.name === "galiais_browser_tabs"));
+    assert.ok(listTools.result.tools.some(t => t.name === "galiais_skydive_run") && listTools.result.tools.some(t => t.name === "galiais_skydive_decide"));
     assert.deepEqual(listTools.result.tools.find(t => t.name === "galiais_plugin_metrics").inputSchema.required, ["pluginId"]);
     assert.ok(listTools.result.tools.some(t => t.name === "galiais_host_health"));
     assert.ok(listTools.result.tools.some(t => t.name === "galiais_ctl"));
@@ -1374,11 +1377,12 @@ async function testSelfEvolvingPluginPipeline() {
     const sbDeniedOff = await callTool("galiais_self_build", {action: "apply", apkPath: "/tmp/fake.apk"});
     assert.equal(sbDeniedOff.isError, true);
     assert.ok(String(sbDeniedOff.data.error || "").includes("当前已关闭"));
-    await kernel.saveSelfBuildConfig({enabled: true, allowAgentApply: true});
+    const selfBuildSvc = createSelfBuildService({home: kernel.home});
+    await selfBuildSvc.saveConfig({enabled: true, allowAgentApply: true});
     const sbDeniedConfirm = await callTool("galiais_self_build", {action: "apply", apkPath: "/tmp/fake.apk"});
     assert.equal(sbDeniedConfirm.isError, true);
     assert.ok(String(sbDeniedConfirm.data.error || "").includes("confirmInstall"));
-    await kernel.saveSelfBuildConfig({enabled: false, allowAgentApply: false});
+    await selfBuildSvc.saveConfig({enabled: false, allowAgentApply: false});
 
     // 2. list 验证控制通道就绪、7 个核心内核服务（含自进化控制内核）与测试桩输入栏快捷动作
     const listed0 = await callTool("galiais_plugin_list");
@@ -2888,8 +2892,8 @@ async function testClaudeFixesAndSelfBuildDefaultOff() {
   // 5. 本机 ARM64 APK 自迭代闭环：默认关闭 + 全自由配置持久化 + Agent 权限护栏 + 防命令注入
   const sbHome = fs.mkdtempSync(path.join(os.tmpdir(), "galiais-selfbuild-cfg-"));
   try {
-    const k1 = new PluginKernel({home: sbHome});
-    const defCfg = await k1.getSelfBuildConfig();
+    const k1 = createSelfBuildService({home: sbHome});
+    const defCfg = await k1.getConfig();
     assert.equal(defCfg.enabled, false, "self-build must default to disabled");
     assert.equal(defCfg.allowAgentBuild, false);
     assert.equal(defCfg.allowAgentApply, false);
@@ -2899,21 +2903,21 @@ async function testClaudeFixesAndSelfBuildDefaultOff() {
     assert.equal(defCfg.targetAbis, "arm64-v8a");
 
     // 默认关闭状态下：status 只读放行，build / apply / bootstrap / rollback 全部拒绝
-    const stOff = await k1.manageSelfBuild({action: "status", source: "agent"});
+    const stOff = await k1.manage({action: "status", source: "agent"});
     assert.equal(stOff.ok, true);
     assert.equal(stOff.enabled, false);
-    await assert.rejects(() => k1.manageSelfBuild({action: "build", source: "ui"}), /当前已关闭/);
-    await assert.rejects(() => k1.manageSelfBuild({action: "build", source: "agent"}), /当前已关闭/);
-    await assert.rejects(() => k1.manageSelfBuild({action: "apply", source: "agent", apkPath: "/tmp/a.apk", confirmInstall: true}), /当前已关闭/);
-    await assert.rejects(() => k1.manageSelfBuild({action: "bootstrap", source: "ui"}), /当前已关闭/);
-    await assert.rejects(() => k1.manageSelfBuild({action: "rollback", source: "ui", confirmRollback: true}), /当前已关闭/);
+    await assert.rejects(() => k1.manage({action: "build", source: "ui"}), /当前已关闭/);
+    await assert.rejects(() => k1.manage({action: "build", source: "agent"}), /当前已关闭/);
+    await assert.rejects(() => k1.manage({action: "apply", source: "agent", apkPath: "/tmp/a.apk", confirmInstall: true}), /当前已关闭/);
+    await assert.rejects(() => k1.manage({action: "bootstrap", source: "ui"}), /当前已关闭/);
+    await assert.rejects(() => k1.manage({action: "rollback", source: "ui", confirmRollback: true}), /当前已关闭/);
 
     // 参数注入拦截
-    await assert.rejects(() => k1.saveSelfBuildConfig({customGradleArgs: "--offline; rm -rf /"}), /不允许的特殊字符/);
-    await assert.rejects(() => k1.saveSelfBuildConfig({repoDir: "relative/path"}), /无效绝对路径/);
+    await assert.rejects(() => k1.saveConfig({customGradleArgs: "--offline; rm -rf /"}), /不允许的特殊字符/);
+    await assert.rejects(() => k1.saveConfig({repoDir: "relative/path"}), /无效绝对路径/);
 
     // 开启总开关但未放行 Agent 权限：Agent 编译与安装仍被拦截
-    const saved = await k1.saveSelfBuildConfig({
+    const saved = await k1.saveConfig({
       enabled: true,
       allowAgentBuild: false,
       allowAgentApply: false,
@@ -2930,31 +2934,31 @@ async function testClaudeFixesAndSelfBuildDefaultOff() {
     assert.equal(saved.variant, "release");
 
     // 跨重启持久化验证
-    const k2 = new PluginKernel({home: sbHome});
-    const reloaded = await k2.getSelfBuildConfig();
+    const k2 = createSelfBuildService({home: sbHome});
+    const reloaded = await k2.getConfig();
     assert.equal(reloaded.enabled, true);
     assert.equal(reloaded.gradleHeapMb, 3072);
     assert.equal(reloaded.watchdogTimeoutSec, 45);
     assert.equal(reloaded.customGradleArgs, "--offline --stacktrace");
 
     // Agent 权限护栏校验
-    await assert.rejects(() => k2.manageSelfBuild({action: "build", source: "agent"}), /未允许 Agent 触发本机 APK 编译/);
-    await assert.rejects(() => k2.manageSelfBuild({action: "apply", source: "agent", apkPath: "/tmp/a.apk", confirmInstall: true}), /未允许 Agent 触发本机 APK 安装/);
-    await assert.rejects(() => k2.manageSelfBuild({action: "bootstrap", source: "agent"}), /请由用户.*手动初始化工具链/);
-    await assert.rejects(() => k2.manageSelfBuild({action: "rollback", source: "agent", confirmRollback: true}), /请由用户.*手动回滚版本/);
+    await assert.rejects(() => k2.manage({action: "build", source: "agent"}), /未允许 Agent 触发本机 APK 编译/);
+    await assert.rejects(() => k2.manage({action: "apply", source: "agent", apkPath: "/tmp/a.apk", confirmInstall: true}), /未允许 Agent 触发本机 APK 安装/);
+    await assert.rejects(() => k2.manage({action: "bootstrap", source: "agent"}), /请由用户.*手动初始化工具链/);
+    await assert.rejects(() => k2.manage({action: "rollback", source: "agent", confirmRollback: true}), /请由用户.*手动回滚版本/);
 
     // 允许 Agent 安装但缺少 confirmInstall=true 仍拦截（默认 installConfirmMode=dialog）
-    await k2.saveSelfBuildConfig({allowAgentApply: true});
-    assert.equal((await k2.getSelfBuildConfig()).installConfirmMode, "dialog");
-    await assert.rejects(() => k2.manageSelfBuild({action: "apply", source: "agent", apkPath: "/tmp/a.apk", confirmInstall: false}), /confirmInstall: true/);
+    await k2.saveConfig({allowAgentApply: true});
+    assert.equal((await k2.getConfig()).installConfirmMode, "dialog");
+    await assert.rejects(() => k2.manage({action: "apply", source: "agent", apkPath: "/tmp/a.apk", confirmInstall: false}), /confirmInstall: true/);
 
     // 显式开启 auto 模式后，apply 免 confirmInstall 拦截并直接转发给宿主安装校验（requireConfirmation=false）
-    await k2.saveSelfBuildConfig({installConfirmMode: "auto"});
-    assert.equal((await k2.getSelfBuildConfig()).installConfirmMode, "auto");
+    await k2.saveConfig({installConfirmMode: "auto"});
+    assert.equal((await k2.getConfig()).installConfirmMode, "auto");
     const fakeApk = path.join(sbHome, "candidate.apk");
     fs.writeFileSync(fakeApk, "apk-bytes");
     let capturedOpts = null;
-    const autoApplied = await k2.manageSelfBuild({
+    const autoApplied = await k2.manage({
       action: "apply",
       source: "agent",
       apkPath: fakeApk,
@@ -2965,9 +2969,9 @@ async function testClaudeFixesAndSelfBuildDefaultOff() {
     assert.equal(capturedOpts?.opts?.requireConfirmation, false);
 
     // dialog 模式下传入 confirmInstall=true 应向宿主传递 requireConfirmation=true 且 agent 来源传递 deferUntilIdle=true
-    await k2.saveSelfBuildConfig({installConfirmMode: "dialog"});
+    await k2.saveConfig({installConfirmMode: "dialog"});
     capturedOpts = null;
-    await k2.manageSelfBuild({
+    await k2.manage({
       action: "apply",
       source: "agent",
       apkPath: fakeApk,
@@ -2979,7 +2983,7 @@ async function testClaudeFixesAndSelfBuildDefaultOff() {
 
     // ui 来源手动点击安装不应延迟等待 Agent 空闲
     capturedOpts = null;
-    await k2.manageSelfBuild({
+    await k2.manage({
       action: "apply",
       source: "ui",
       apkPath: fakeApk,
@@ -2989,7 +2993,7 @@ async function testClaudeFixesAndSelfBuildDefaultOff() {
     assert.equal(capturedOpts?.opts?.deferUntilIdle, false);
 
     // build_and_apply 与 Gradle 热守护进程契约检查
-    const mcpSrc = fs.readFileSync(path.join(rootDir, "runtime", "plugin-mcp.mjs"), "utf8");
+    const mcpSrc = fs.readFileSync(path.join(rootDir, "runtime", "mcp-tools-ops.mjs"), "utf8");
     assert.ok(mcpSrc.includes('"build_and_apply"'), "galiais_self_build MCP schema must support build_and_apply");
     const selfBuildScript = fs.readFileSync(path.join(rootDir, "runtime", "self-build-apk.sh"), "utf8");
     const idleTimeoutMatch = selfBuildScript.match(/org\.gradle\.daemon\.idletimeout=(\d+)/);
@@ -3451,10 +3455,11 @@ async function testPerfectReadEditCreateRuntime() {
     const afterPrune = await listFileCheckpoints({checkpointRoot: cpRoot, sessionId: "sess-prune"});
     assert.ok(afterPrune.length <= 3, `expected <=3 checkpoints after prune, got ${afterPrune.length}`);
 
-    // 6. agent-hub / claude-host / plugin-mcp 契约校验
+    // 6. agent-hub / hub-rpc-ops / claude-host 契约校验
     const hubSrc = fs.readFileSync(path.join(rootDir, "runtime", "agent-hub.mjs"), "utf8");
-    assert.ok(hubSrc.includes('case "files/revertCheckpoint":'), "agent-hub must expose files/revertCheckpoint");
-    assert.ok(hubSrc.includes('case "files/listCheckpoints":'), "agent-hub must expose files/listCheckpoints");
+    const opsSrc = fs.readFileSync(path.join(rootDir, "runtime", "hub-rpc-ops.mjs"), "utf8");
+    assert.ok(opsSrc.includes('case "files/revertCheckpoint":'), "hub-rpc-ops must expose files/revertCheckpoint");
+    assert.ok(opsSrc.includes('case "files/listCheckpoints":'), "hub-rpc-ops must expose files/listCheckpoints");
     assert.ok(hubSrc.includes("captureFileCheckpoint("), "agent-hub must capture pre-edit checkpoints on ACP diff");
     const claudeSrc = fs.readFileSync(path.join(rootDir, "runtime", "claude-host.mjs"), "utf8");
     assert.ok(claudeSrc.includes("captureFileCheckpoint("), "claude-host must capture pre-edit checkpoints in canUseTool");
@@ -3542,7 +3547,6 @@ async function testPerfectReadEditCreateRuntime() {
     assert.equal(searchRes.hits[0].lineNumber, 20000);
 
     // 7e. 端到端通过 plugin-mcp.mjs + startPluginControlServer 验证全部 5 个 Agent 统一文件工具
-    const {PluginKernel, startPluginControlServer} = await import(pathToFileURL(path.join(rootDir, "runtime", "plugin-kernel.mjs")).href);
     const mcpHome = path.join(tmp, "mcp-home");
     fs.mkdirSync(path.join(mcpHome, "workspace"), {recursive: true});
     const testKernel = new PluginKernel({home: mcpHome});
@@ -3617,7 +3621,6 @@ async function testMobileUseAndDualModeParity() {
   assert.ok(selfBuildSh.includes("galiais-cli.mjs") && selfBuildSh.includes("self-build apply"), "self-build-apk.sh must delegate apply through native galiais-cli host bridge");
 
   // 2. 端到端通过 plugin-mcp.mjs + startPluginControlServer 验证全部 9 个 Mobile-Use 工具（含多模态图片返回）
-  const {PluginKernel, startPluginControlServer} = await import(pathToFileURL(path.join(rootDir, "runtime", "plugin-kernel.mjs")).href);
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "galiais-mobile-use-"));
   const calls = [];
   const fakeJpegB64 = Buffer.from([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]).toString("base64");
@@ -4719,9 +4722,10 @@ async function testToolchainAndDepsHub() {
     assert.equal(cleaned.after.entries.find(e => e.id === "npm").bytes, 0);
 
     // 6. MCP 工具清单验证（含 3 个新工具）
-    const mcpSrc = fs.readFileSync(path.join(rootDir, "runtime", "plugin-mcp.mjs"), "utf8");
+    const {PLUGIN_MCP_TOOLS} = await import(pathToFileURL(path.join(rootDir, "runtime", "plugin-mcp.mjs")).href);
+    const mcpNames = new Set(PLUGIN_MCP_TOOLS.map(t => t.name));
     for (const toolName of ["galiais_toolchains", "galiais_deps", "galiais_compile"]) {
-      assert.ok(mcpSrc.includes(`name: "${toolName}"`), `Missing MCP tool ${toolName}`);
+      assert.ok(mcpNames.has(toolName), `Missing MCP tool ${toolName}`);
     }
   } finally {
     fs.rmSync(tmpHome, {recursive: true, force: true});
@@ -5006,7 +5010,6 @@ await runRegisteredRegression("tools/test-super-agent-worktrees.mjs", testSuperA
 await runRegisteredRegression("tools/test-super-agent-maintenance.mjs", testSuperMaintenance);
 await runRegisteredRegression("tools/test-claude-turn-lifecycle.mjs", testClaudeTurnLifecycle);
 await testPlanProgress();
-await testToolDetails();
 await testDiffCompactCacheAndPerStepUsage();
 await testPerfectReadEditCreateRuntime();
 await testMobileUseAndDualModeParity();
@@ -5301,27 +5304,12 @@ async function testThreeAgentRetryAndThoughtAlignment() {
   assert.equal(parsed?.retryIn, "500ms");
 }
 
-async function testDualModeBackgroundAndSelfBuildHardening() {
-  const claudeHostSrc = fs.readFileSync(path.join(rootDir, "runtime", "claude-host.mjs"), "utf8");
-  assert.ok(claudeHostSrc.includes('env.BASH_DEFAULT_TIMEOUT_MS = "600000"'), "claude-host.mjs must raise default Bash timeout for mobile builds");
-  assert.ok(claudeHostSrc.includes('env.BASH_MAX_TIMEOUT_MS = "3600000"'), "claude-host.mjs must raise max Bash timeout for mobile builds");
-  assert.ok(claudeHostSrc.includes('env.BASH_DEFAULT_BACKGROUND_TIMEOUT_MS = "3600000"'), "claude-host.mjs must raise background Bash timeout");
-  assert.ok(claudeHostSrc.includes('env.CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP = "1"'), "claude-host.mjs must disable Android memory-pressure background shell reaping");
-
-  const runLinuxSrc = fs.readFileSync(path.join(rootDir, "runtime", "run-linux.sh"), "utf8");
-  const runProotSrc = fs.readFileSync(path.join(rootDir, "runtime", "run-proot.sh"), "utf8");
-  const selfBuildSrc = fs.readFileSync(path.join(rootDir, "runtime", "self-build-apk.sh"), "utf8");
-  assert.ok(runLinuxSrc.includes('bind_custom_mount "$base/vm-runtime" "/opt/galiais-codex/vm-runtime" "ro"'), "Root mode run-linux.sh must mount vm-runtime read-only for self-build offline hydration");
-  assert.ok(runProotSrc.includes('-b "$base/proot-archives:/opt/galiais-codex/vm-runtime"'), "PRoot mode run-proot.sh must bind isolated proot-archives for self-build offline hydration without exposing privileged vm-runtime");
-  assert.ok(!runProotSrc.includes('-b "$base/vm-runtime:'), "PRoot mode run-proot.sh must never expose host privileged vm-runtime directly");
-  assert.ok(selfBuildSrc.includes('"/opt/galiais-codex/vm-runtime"'), "self-build-apk.sh must read /opt/galiais-codex/vm-runtime in both Root and PRoot modes");
-  assert.ok(selfBuildSrc.includes('"$rt_src"/xterm-*.tgz'), "self-build-apk.sh must hydrate xterm-*.tgz offline terminal archives");
-}
-
 await testLatestThreeAgentProtocolAdaptations();
 await testLiveUsageAndTelemetryRealtime();
 await testThreeAgentRetryAndThoughtAlignment();
-await testDualModeBackgroundAndSelfBuildHardening();
+const {testColabCliBridge, testDualModeBackgroundAndSelfBuildHardening} = await import("./test-colab-cli-bridge.mjs");
+await testDualModeBackgroundAndSelfBuildHardening(rootDir);
+await testColabCliBridge();
 const {testLongTurnLifecycle} = await import("./test-long-turn-lifecycle.mjs");
 await testLongTurnLifecycle();
 await runRegisteredRegression("tools/test-desktop-parity.mjs", testDesktopParity);

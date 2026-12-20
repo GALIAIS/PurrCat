@@ -33,6 +33,8 @@ const USAGE = `PurrCat 宿主控制命令
       ${MOBILE_HOST_USAGE}
       Root 驱动可直接运行 Android Root 命令。Shizuku 使用授权 UID，Linux 权限独立。
   galiais pc <hosts|screenshot|ui-tree|window|mouse|keyboard|shell|process|system|files|clipboard|browser|wake> [--json '{...}']
+  galiais browser <tabs|navigate|observe|act|eval> [--json '{...}']
+  galiais skydive <status|config|test|guide|confirm|decide|run|task> [--json '{...}']
   galiais toolchain|deps|compile [--json '{...}']
   galiais file <read|edit|create|search|revert> [--json '{...}']
   galiais job <start|wait|status|list> [<action>] [--job <jobId>] [--json '{...}'] [--timeout <秒，0=无上限>]
@@ -65,7 +67,7 @@ function parseFlags(argv) {
       continue;
     }
     const key = cur.slice(2);
-    const boolKeys = new Set(["stdin", "raw", "skip-tests", "confirm", "dry-run", "restore-builtin", "dev", "refresh", "help", "mine", "include-tools", "include-thoughts"]);
+    const boolKeys = new Set(["stdin", "raw", "skip-tests", "confirm", "dry-run", "restore-builtin", "dev", "refresh", "help", "mine", "include-tools", "include-thoughts", "read-only", "readOnly"]);
     if (boolKeys.has(key)) {
       flags[key] = true;
       continue;
@@ -102,6 +104,7 @@ const PLUGIN_SUB_MAP = Object.freeze({
   scaffold: "scaffold",
   validate: "validate",
   apply: "apply",
+  patch: "patch",
   reload: "reload",
   test: "test",
   logs: "logs",
@@ -153,6 +156,25 @@ const PC_SUB_MAP = Object.freeze({
   wake: "pcWake",
 });
 
+const BROWSER_SUB_MAP = Object.freeze({
+  tabs: "browserTabs",
+  navigate: "browserNavigate",
+  observe: "browserObserve",
+  act: "browserAct",
+  eval: "browserEval",
+});
+
+const SKYDIVE_SUB_MAP = Object.freeze({
+  status: "skydiveStatus",
+  config: "skydiveConfig",
+  test: "skydiveConfig",
+  guide: "skydiveGuide",
+  confirm: "skydiveConfirm",
+  decide: "skydiveDecide",
+  run: "skydiveRun",
+  task: "skydiveTask",
+});
+
 const FILE_SUB_MAP = Object.freeze({
   read: "fileRead",
   edit: "fileEdit",
@@ -167,10 +189,14 @@ function emitOutput(reply, rawMode, action) {
       process.stdout.write(reply.data.text + (reply.data.text.endsWith("\n") ? "" : "\n"));
     } else if (rawMode && typeof reply.data?.content === "string") {
       process.stdout.write(reply.data.content + (reply.data.content.endsWith("\n") ? "" : "\n"));
+    } else if (rawMode && typeof reply.data?.state === "string") {
+      process.stdout.write(reply.data.state + (reply.data.state.endsWith("\n") ? "" : "\n"));
+    } else if (rawMode && typeof reply.data?.formatted === "string") {
+      process.stdout.write(reply.data.formatted + (reply.data.formatted.endsWith("\n") ? "" : "\n"));
     } else {
       process.stdout.write(JSON.stringify(reply.data ?? {ok: true}, null, 2) + "\n");
     }
-    return action === "mobileHost" && reply.data?.ok === false ? 1 : 0;
+    return action !== "jobWait" && action !== "jobStatus" && reply.data?.ok === false ? 1 : 0;
   }
   const errObj = {ok: false, error: reply?.error || "执行失败", ...(reply?.data !== undefined ? {details: reply.data} : {})};
   process.stdout.write(JSON.stringify(errObj, null, 2) + "\n");
@@ -218,7 +244,7 @@ export async function runGaliaisCli(argv = process.argv.slice(2), env = process.
         params.timeoutSec = timeoutSec;
       }
       const action = sub === "wait" ? "jobWait" : "jobStatus";
-      return emitOutput(await callHostControl(action, params, {...callOpts, ...(sub === "wait" ? {timeoutMs: 0} : {})}), rawMode);
+      return emitOutput(await callHostControl(action, params, {...callOpts, ...(sub === "wait" ? {timeoutMs: 0} : {})}), rawMode, action);
     }
     if (sub === "start") {
       const targetAction = String(positional[2] || flags.action || payload.action || "").trim();
@@ -308,7 +334,7 @@ export async function runGaliaisCli(argv = process.argv.slice(2), env = process.
         ...(flags.effort ? {effort: String(flags.effort)} : {}),
         ...((flags["service-tier"] || flags.serviceTier || flags.speed) ? {serviceTier: String(flags["service-tier"] || flags.serviceTier || flags.speed)} : {}),
         ...(flags.resume ? {resumeSessionId: String(flags.resume)} : {}),
-        ...(flags["read-only"] === true || flags.readOnly === true ? {readOnly: true} : {}),
+        ...(flags["read-only"] === true || flags.readOnly === true || /^(?:true|1)$/i.test(String(flags["read-only"] ?? flags.readOnly ?? "")) ? {readOnly: true} : {}),
         cwd: typeof flags.cwd === "string" ? path.resolve(flags.cwd) : (basePayload.cwd || process.cwd()),
       };
       const action = sub === "start" ? "delegateStart" : "delegateRun";
@@ -414,6 +440,36 @@ export async function runGaliaisCli(argv = process.argv.slice(2), env = process.
     const action = Object.hasOwn(PC_SUB_MAP, sub) ? PC_SUB_MAP[sub] : null;
     if (!action) throw new Error(`未知 pc 子命令：${sub}`);
     const payload = await parseJsonPayload(flags);
+    const reply = await callHostControl(action, payload, callOpts);
+    return emitOutput(reply, rawMode, action);
+  }
+
+  if (group === "browser") {
+    const sub = String(positional[1] || "tabs").trim().toLowerCase();
+    const action = Object.hasOwn(BROWSER_SUB_MAP, sub) ? BROWSER_SUB_MAP[sub] : null;
+    if (!action) throw new Error(`未知 browser 子命令：${sub}，支持 tabs | navigate | observe | act | eval`);
+    const payload = await parseJsonPayload(flags);
+    if (!payload.action) {
+      if (positional[2]) payload.action = String(positional[2]).trim();
+      else if (sub === "tabs") payload.action = "list";
+      else if (sub === "observe") payload.action = "ax_snapshot";
+    }
+    if (flags.tab && !payload.tabId) payload.tabId = String(flags.tab).trim();
+    if (flags.url && !payload.url) payload.url = String(flags.url).trim();
+    const reply = await callHostControl(action, payload, callOpts);
+    return emitOutput(reply, rawMode, action);
+  }
+
+  if (group === "skydive") {
+    const sub = String(positional[1] || "status").trim().toLowerCase();
+    const action = Object.hasOwn(SKYDIVE_SUB_MAP, sub) ? SKYDIVE_SUB_MAP[sub] : null;
+    if (!action) throw new Error(`未知 skydive 子命令：${sub}，支持 status | config | test | guide | confirm | decide | run | task`);
+    const payload = await parseJsonPayload(flags);
+    if (sub === "test" && !payload.operation) payload.operation = "test";
+    if (sub === "config" && !payload.operation && positional[2]) payload.operation = String(positional[2]).trim().toLowerCase();
+    if (sub === "task" && !payload.operation && positional[2]) payload.operation = String(positional[2]).trim().toLowerCase();
+    if (flags.goal && !payload.goal) payload.goal = String(flags.goal).trim();
+    if (flags.mode && !payload.mode) payload.mode = String(flags.mode).trim();
     const reply = await callHostControl(action, payload, callOpts);
     return emitOutput(reply, rawMode, action);
   }

@@ -91,12 +91,135 @@ fi
 env_bin="/usr/bin/env"
 test -x "$root$env_bin" || env_bin="/bin/env"
 
+canonical_tz() {
+    case "$1" in
+        Asia/Calcutta) printf '%s' "Asia/Kolkata" ;;
+        Asia/Chongqing|Asia/Chungking|Asia/Harbin|PRC) printf '%s' "Asia/Shanghai" ;;
+        Asia/Kashgar) printf '%s' "Asia/Urumqi" ;;
+        Asia/Katmandu) printf '%s' "Asia/Kathmandu" ;;
+        Asia/Macao) printf '%s' "Asia/Macau" ;;
+        Asia/Rangoon) printf '%s' "Asia/Yangon" ;;
+        Asia/Saigon) printf '%s' "Asia/Ho_Chi_Minh" ;;
+        Asia/Ujung_Pandang) printf '%s' "Asia/Makassar" ;;
+        Europe/Kiev) printf '%s' "Europe/Kyiv" ;;
+        ROC) printf '%s' "Asia/Taipei" ;;
+        ROK) printf '%s' "Asia/Seoul" ;;
+        Japan) printf '%s' "Asia/Tokyo" ;;
+        Hongkong) printf '%s' "Asia/Hong_Kong" ;;
+        Singapore) printf '%s' "Asia/Singapore" ;;
+        US/Eastern) printf '%s' "America/New_York" ;;
+        US/Central) printf '%s' "America/Chicago" ;;
+        US/Mountain) printf '%s' "America/Denver" ;;
+        US/Pacific) printf '%s' "America/Los_Angeles" ;;
+        US/Alaska) printf '%s' "America/Anchorage" ;;
+        US/Hawaii) printf '%s' "Pacific/Honolulu" ;;
+        GMT|GMT0|GMT+0|GMT-0|Etc/GMT|Etc/GMT+0|Etc/GMT-0|Etc/UTC|Universal|Zulu) printf '%s' "UTC" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+host_posix_offset() {
+    _z=$(date +%z 2>/dev/null || true)
+    case "$_z" in
+        +0000|-0000) printf '%s' "UTC0" ;;
+        [+-][0-9][0-9][0-9][0-9])
+            _sgn=${_z%????}
+            _hhmm=${_z#?}
+            _hh=${_hhmm%??}; _hh=${_hh#0}; _hh=${_hh:-0}
+            _mm=${_hhmm#??}; _mm=${_mm#0}; _mm=${_mm:-0}
+            _ps=$(test "$_sgn" = "+" && printf '-' || printf '+')
+            if test "$_mm" -eq 0; then printf 'UTC%s%d' "$_ps" "$_hh"; else printf 'UTC%s%d:%02d' "$_ps" "$_hh" "$_mm"; fi
+            ;;
+    esac
+}
+is_safe_tz() {
+    case "$1" in
+        ""|/*|*/|*..*|*[!A-Za-z0-9_+/-]*) return 1 ;;
+    esac
+    test "${#1}" -le 64
+}
+env_tz="${GALIAIS_ENV_TZ:-}"
+env_tz_posix="${GALIAIS_ENV_TZ_POSIX:-}"
+tz_marker="$base/lx-tz-$env_id"
+if test -z "$env_tz" && test -f "$tz_marker" && test ! -L "$tz_marker"; then
+    { IFS= read -r env_tz || true; IFS= read -r _m_posix || true; } < "$tz_marker"
+    if test "$env_tz" != "AUTO" && test -z "$env_tz_posix"; then
+        env_tz_posix="$_m_posix"
+    fi
+fi
+if test -z "$env_tz" || test "$env_tz" = "AUTO"; then
+    _live_tz=$(getprop persist.sys.timezone 2>/dev/null || true)
+    _host_tz=""
+    _host_posix=""
+    if test -f "$base/lx-tz-host" && test ! -L "$base/lx-tz-host"; then
+        { IFS= read -r _host_tz || true; IFS= read -r _host_posix || true; } < "$base/lx-tz-host"
+    fi
+    if test -n "$_live_tz"; then
+        env_tz="$_live_tz"
+        if test -z "$env_tz_posix" && test "$(canonical_tz "$_live_tz")" = "$(canonical_tz "$_host_tz")"; then
+            env_tz_posix="$_host_posix"
+        fi
+    else
+        env_tz="$_host_tz"
+        test -n "$env_tz_posix" || env_tz_posix="$_host_posix"
+    fi
+fi
+env_tz=$(canonical_tz "${env_tz:-}")
+tz_fallback=""
+if is_safe_tz "$env_tz"; then
+    tz_synced=0
+    if test -d "$root/etc" && test ! -L "$root/etc"; then
+        if test ! -d "$root/etc/timezone"; then
+            cur_tz=""
+            if test -f "$root/etc/timezone" && test ! -L "$root/etc/timezone"; then
+                IFS= read -r cur_tz < "$root/etc/timezone" || true
+            fi
+            if test "$cur_tz" != "$env_tz"; then
+                _tz_tmp=$(mktemp "$root/etc/.timezone.XXXXXXXX" 2>/dev/null || true)
+                if test -n "$_tz_tmp"; then
+                    if printf '%s\n' "$env_tz" > "$_tz_tmp" 2>/dev/null; then
+                        chmod 644 "$_tz_tmp" 2>/dev/null || true
+                        mv -f "$_tz_tmp" "$root/etc/timezone" 2>/dev/null || rm -f "$_tz_tmp" 2>/dev/null || true
+                    else
+                        rm -f "$_tz_tmp" 2>/dev/null || true
+                    fi
+                fi
+            fi
+        fi
+        if test -f "$root/usr/share/zoneinfo/$env_tz" && test ! -d "$root/etc/localtime"; then
+            cur_lt=$(readlink "$root/etc/localtime" 2>/dev/null || true)
+            if test "$cur_lt" = "/usr/share/zoneinfo/$env_tz"; then
+                tz_synced=1
+            else
+                _lt_tmp="$root/etc/.localtime.$$.tmp"
+                rm -f "$_lt_tmp" 2>/dev/null || true
+                if ln -s "/usr/share/zoneinfo/$env_tz" "$_lt_tmp" 2>/dev/null && mv -f "$_lt_tmp" "$root/etc/localtime" 2>/dev/null; then
+                    tz_synced=1
+                else
+                    rm -f "$_lt_tmp" 2>/dev/null || true
+                fi
+            fi
+        fi
+    fi
+    if test "$tz_synced" != 1; then
+        case "${env_tz_posix:-}" in
+            ""|*[!A-Za-z0-9_:+-]*)
+                _hp=$(host_posix_offset)
+                tz_fallback="${_hp:-$env_tz}"
+                ;;
+            *) tz_fallback="$env_tz_posix" ;;
+        esac
+    fi
+fi
+
 if test -n "${GALIAIS_USER_ENV_FILE:-}" && test -f "$GALIAIS_USER_ENV_FILE"; then
     while IFS= read -r _kv || test -n "${_kv:-}"; do
         case "$_kv" in
             [A-Za-z_]*=*) set -- "$_kv" "$@" ;;
         esac
     done < "$GALIAIS_USER_ENV_FILE"
+fi
+if test -n "$tz_fallback"; then
+    set -- "TZ=$tz_fallback" "$@"
 fi
 
 generation="$nlib"
@@ -178,6 +301,18 @@ if test "${GALIAIS_PROOT_KILL_ON_EXIT:-1}" = "1"; then
 fi
 if test "${GALIAIS_PROOT_LINK2SYMLINK:-1}" != "0"; then
     set -- --link2symlink "$@"
+fi
+if test -n "${GALIAIS_PROOT_EXTRA_ARGS:-}"; then
+    _extra_args=$(printf '%s\n' "$GALIAIS_PROOT_EXTRA_ARGS" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    set -f
+    for _arg in $_extra_args; do
+        case "$_arg" in
+            ""|--bind*|-b*|-r*|--root*|-R*|-S*|-q*|--qemu*) ;;
+            --kill-on-exit|--link2symlink|--sysvipc|-L|-p|-0) set -- "$_arg" "$@" ;;
+            -k[A-Za-z0-9._-]*|-v[0-9]*) set -- "$_arg" "$@" ;;
+        esac
+    done
+    set +f
 fi
 set -- -r "$root" -b /dev -b /proc -b /sys -b "$nlib:/opt/galiais-native" "$@"
 if [ "$(uname -m)" = x86_64 ] && { [ "${GALIAIS_HOST_PAGE_SIZE:-4096}" -gt 4096 ] || [ "$(getprop ro.build.version.sdk)" = 28 ]; }; then

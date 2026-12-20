@@ -290,6 +290,7 @@ class LinuxEnvManager(
         require(current.backend == normalized.backend) { "不能更改已安装环境的运行模式" }
         LinuxEnvOps.validateMounts(normalized)
         if (current.mounts != normalized.mounts) LinuxEnvOps.writeExtraMountsFile(app, normalized)
+        LinuxEnvTimezone.writeEnvTimezoneMarker(app.filesDir, normalized.id, normalized.tuning)
         settings.saveLinuxEnv(normalized)
         return normalized
     }
@@ -537,12 +538,34 @@ class LinuxEnvManager(
         ).normalized()
         check(File(srcRoot, ".galiais-ready").isFile) { "源环境尚未安装完成" }
         installEnvironment(copy) { dstRoot ->
-            val archive = File.createTempFile("lx-clone-", ".tar", app.cacheDir)
-            try {
-                createArchive(src, srcRoot, archive, snapshot = false)
-                extractRootfsArchive(archive, dstRoot, copy)
-            } finally { archive.delete() }
+            if (src.backend == RUNTIME_MODE_ROOT && copy.backend == RUNTIME_MODE_ROOT) {
+                streamCloneRootTree(src, srcRoot, dstRoot)
+            } else {
+                val archive = File.createTempFile("lx-clone-", ".tar", app.cacheDir)
+                try {
+                    createArchive(src, srcRoot, archive, snapshot = false)
+                    extractRootfsArchive(archive, dstRoot, copy)
+                } finally { archive.delete() }
+            }
         }
+    }
+
+    private fun streamCloneRootTree(src: LinuxEnvConfig, srcRoot: File, dstRoot: File) {
+        LinuxEnvOps.validateMounts(src)
+        val excluded = LinuxEnvOps.excludedTrees(src).toMutableSet()
+        excluded += "tmp"
+        if (src.isPrimaryDefault) {
+            val list = File(app.filesDir, "workspace-mounts.list")
+            if (list.isFile) list.forEachLine { line ->
+                line.substringAfter('|', "").trim().removePrefix("/").takeIf { it.isNotEmpty() }?.let { excluded += it }
+            }
+        }
+        val options = excluded.joinToString(" ") { "--exclude=" + quote("./$it") }
+        val tar = resolveTarBinary()
+        dstRoot.mkdirs()
+        val cmd = "set -o pipefail; (cd ${quote(srcRoot.absolutePath)} && $tar --one-file-system $options -cf - .) | $tar -xf - -C ${quote(dstRoot.absolutePath)}"
+        val res = LinuxEnvOps.runRootOneShot(cmd, 300)
+        check(res.code == 0) { "流式克隆失败 ${res.stderr.ifBlank { res.stdout }}" }
     }
 
     private fun createArchive(env: LinuxEnvConfig, root: File, target: File, snapshot: Boolean) {
@@ -572,7 +595,10 @@ class LinuxEnvManager(
         val env = getEnv(envId)
         LinuxEnvOps.validateMounts(env)
         if (env.isPrimaryDefault) {
-            withContext(Dispatchers.IO) { LinuxEnvOps.writeExtraMountsFile(app, env) }
+            withContext(Dispatchers.IO) {
+                LinuxEnvOps.writeExtraMountsFile(app, env)
+                LinuxEnvTimezone.writeEnvTimezoneMarker(app.filesDir, env.id, env.tuning)
+            }
             runtime.start()
             return
         }
@@ -588,6 +614,7 @@ class LinuxEnvManager(
                 check(result.code == 0) { result.stderr.ifBlank { "启动脚本失败，退出码 ${result.code}" } }
             }
             applyNetworkLocked(envId)
+            applyTimezoneLocked(envId)
             val probe = LinuxEnvOps.execInEnv(app, env, listOf("/bin/sh", "-c", "uname -a"), 30)
             if (probe.code != 0) error(probe.stderr.ifBlank { probe.stdout }.ifBlank { "环境自检失败" })
             if (env.distroOps.postStartHook.isNotBlank()) {
@@ -665,6 +692,7 @@ class LinuxEnvManager(
                 File(app.filesDir, "lx-mounts-${env.id}.list").delete()
                 File(app.filesDir, "lx-env-${env.id}.env").delete()
                 File(app.filesDir, "lx-network-$envId.json").delete()
+                LinuxEnvTimezone.deleteEnvTimezoneMarker(app.filesDir, env.id)
                 File(app.filesDir, ".linux-mount-${env.id}.lock").delete()
                 deleteManagedTree(app.filesDir, LinuxEnvOps.stageDir(app, env.id))
                 deleteManagedTree(app.filesDir, File(app.filesDir, "lx-backups/${env.id}"))
@@ -1060,6 +1088,45 @@ class LinuxEnvManager(
         }
     }
 
+    /** 将指定 Linux 环境的时区配置写入容器 `/etc/timezone`、`/etc/localtime` 与宿主标记文件，立即对新进程生效。 */
+    suspend fun applyTimezoneConfig(envId: String): String = restoreLock.withLock {
+        applyTimezoneLocked(envId)
+    }
+
+    private suspend fun applyTimezoneLocked(envId: String): String {
+        val env = getEnv(envId)
+        val effectiveTz = resolveEffectiveLinuxTimezone(env.tuning)
+        withContext(Dispatchers.IO) {
+            LinuxEnvTimezone.writeEnvTimezoneMarker(app.filesDir, env.id, env.tuning)
+            if (env.isPrimaryDefault) {
+                val activeBackend = settings.state.value.effectiveRuntimeMode
+                val linux = LinuxRuntime(app, activeBackend)
+                if (linux.ready) linux.syncTimezone(RunControl(), effectiveTz)
+                return@withContext
+            }
+            val root = LinuxEnvOps.resolveEnvRoot(app, env)
+            if (!File(root, ".galiais-ready").isFile) return@withContext
+            if (env.backend == RUNTIME_MODE_ROOT) {
+                val res = LinuxEnvOps.runRootOneShot(LinuxEnvTimezone.buildRootfsSyncScript(root, effectiveTz), 15)
+                check(res.code == 0) { "写入时区失败：${res.stderr.ifBlank { res.stdout }}" }
+            } else {
+                LinuxEnvTimezone.syncProotRootfsDirect(app.filesDir, root, effectiveTz)
+            }
+        }
+        return effectiveTz
+    }
+
+    /** Android 系统时区切换时，自动重新对齐所有配置为「跟随本机时间」的已安装 Linux 环境。 */
+    fun syncHostAlignedTimezonesAsync() {
+        scope.launch(Dispatchers.IO) {
+            runCatching { LinuxEnvTimezone.writeHostTimezoneMarker(app.filesDir) }
+            val envs = settings.state.value.linuxEnvs.filter { it.tuning.timezoneMode == LINUX_TIMEZONE_MODE_HOST }
+            for (env in envs) {
+                runCatching { applyTimezoneConfig(env.id) }
+            }
+        }
+    }
+
     suspend fun startService(envId: String, service: LinuxManagedService): JSONObject =
         restoreLock.withLock { startServiceLocked(envId, service) }
 
@@ -1389,6 +1456,8 @@ class LinuxEnvManager(
         val hostName = env.network.hostname.trim().ifBlank { "galiais" }
         val hostsContent = "127.0.0.1 localhost $hostName\n::1 localhost\n" +
             env.network.hostsEntries.filter { it.isNotBlank() }.joinToString("\n").let { if (it.isEmpty()) "" else "$it\n" }
+        val effectiveTz = resolveEffectiveLinuxTimezone(env.tuning)
+        LinuxEnvTimezone.writeEnvTimezoneMarker(app.filesDir, env.id, env.tuning)
 
         if (env.backend == RUNTIME_MODE_ROOT) {
             val qRoot = quote(root.absolutePath)
@@ -1428,6 +1497,7 @@ class LinuxEnvManager(
                 append("printf '%s' ${quote(hostsContent)} > $qRoot/etc/hosts\n")
                 append("if [ -L $qRoot/etc/resolv.conf ]; then rm -f $qRoot/etc/resolv.conf; fi\n")
                 append("printf '%s' ${quote(resolvContent)} > $qRoot/etc/resolv.conf\n")
+                appendLine(LinuxEnvTimezone.buildRootfsSyncScript(root, effectiveTz).removePrefix("set -eu\n"))
                 append("printf 'multi-env-v1\\n' > $qRoot/.galiais-ready\n")
             }
             val res = LinuxEnvOps.runRootOneShot(script, 30)
@@ -1462,6 +1532,7 @@ class LinuxEnvManager(
         Files.deleteIfExists(resolvFile.toPath())
         resolvFile.writeText(resolvContent, Charsets.UTF_8)
         guestFile("etc/hosts").writeText(hostsContent, Charsets.UTF_8)
+        LinuxEnvTimezone.syncProotRootfsDirect(app.filesDir, root, effectiveTz)
         guestFile(".galiais-ready").writeText("multi-env-v1\n", Charsets.UTF_8)
     }
 

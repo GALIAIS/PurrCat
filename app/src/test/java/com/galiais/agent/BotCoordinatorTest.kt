@@ -579,8 +579,10 @@ class BotCoordinatorTest {
         assertEquals("bypassPermissions", policy("claude", BotApproval.FULL_ACCESS).permissionMode)
         assertEquals("dontAsk", policy("claude", BotApproval.DONT_ASK).permissionMode)
         assertEquals("accept-edits", policy("antigravity", BotApproval.ACCEPT_EDITS).permissionMode)
+        assertFalse(BotApproval.AUTO in EngineKind.of("antigravity").botApprovals(direct))
+        assertEquals("accept-edits", policy("antigravity", BotApproval.AUTO).permissionMode)
+        assertEquals("auto", policy("claude", BotApproval.AUTO).permissionMode)
         for (agent in listOf("claude", "antigravity")) {
-            assertEquals("auto", policy(agent, BotApproval.AUTO).permissionMode)
             assertEquals("default", policy(agent, BotApproval.DEFAULT).permissionMode)
             assertEquals("plan", policy(agent, BotApproval.DEFAULT, read).permissionMode)
             assertTrue(runCatching { policy(agent, BotApproval.GUARDIAN) }.isFailure)

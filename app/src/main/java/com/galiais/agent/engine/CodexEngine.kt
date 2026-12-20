@@ -135,7 +135,7 @@ class CodexEngine(
         parent: ConversationKey? = null,
         parentKind: ConversationParentKind? = null,
     ): ConversationSummary {
-        val preview = thread.optString("preview")
+        val preview = com.galiais.agent.engine.browser.InAppBrowserPromptFormatter.stripAmbientContext(thread.optString("preview"))
         val nickname = thread.str("agentNickname")?.takeIf { it.isNotBlank() }
         val role = thread.str("agentRole")?.takeIf { it.isNotBlank() }
         val rawTitle = displayThreadTitle(thread.str("name"), preview)
@@ -341,7 +341,7 @@ class CodexEngine(
                 val tid = thread.str("id")?.trim()?.takeIf(String::isNotBlank) ?: continue
                 val parentTid = thread.str("parentThreadId")?.trim()
                 if (parentTid != parentKey.id && tid !in referencedIds) continue
-                val preview = thread.optString("preview").trim()
+                val preview = com.galiais.agent.engine.browser.InAppBrowserPromptFormatter.stripAmbientContext(thread.optString("preview")).trim()
                 val nickname = thread.str("agentNickname")?.trim()?.takeIf(String::isNotBlank)
                 val role = thread.str("agentRole")?.trim()?.takeIf(String::isNotBlank)
                 val rawTitle = displayThreadTitle(thread.str("name"), preview)
@@ -377,7 +377,7 @@ class CodexEngine(
             } catch (_: Exception) {
                 null
             } ?: continue
-            val preview = thread.optString("preview").trim()
+            val preview = com.galiais.agent.engine.browser.InAppBrowserPromptFormatter.stripAmbientContext(thread.optString("preview")).trim()
             val nickname = thread.str("agentNickname")?.trim()?.takeIf(String::isNotBlank)
             val role = thread.str("agentRole")?.trim()?.takeIf(String::isNotBlank)
             val rawTitle = displayThreadTitle(thread.str("name"), preview)
@@ -543,6 +543,7 @@ class CodexEngine(
         attached += key.id
         val providerId = id
         if (providerId != null) threadProviderIds[key.id] = providerId else threadProviderIds.remove(key.id)
+        val serverPerms = reconcileCodexServerPermissions(effectivePolicy(key), resumeSandbox, resumed)
         repo.update(key) { state ->
             // 保护已持久化的父子关系与选项，防止 attach 在任何竞态下回写空字段抹掉 parent/effort/approvalPolicy。
             val base = if (saved != null) {
@@ -559,12 +560,15 @@ class CodexEngine(
                     webSearch = state.webSearch ?: saved.webSearch,
                 )
             } else state
-            base.copy(providerId = providerId, codexSandboxMode = resumeSandbox, codexGoal = base.codexGoal.copy(detached = false),
+            base.copy(providerId = providerId, codexSandboxMode = serverPerms.sandboxMode,
+                approvalPolicy = if (serverPerms.clampNotice != null) serverPerms.approvalPolicy else base.approvalPolicy,
+                codexGoal = base.codexGoal.copy(detached = false),
                 model = if (base.model == current?.model) binding?.model ?: resumed.str("model") ?: base.model else base.model,
                 effort = if (saved == null && base.effort == null) binding?.effort ?: resumed.str("reasoningEffort") else base.effort,
                 serviceTier = if (saved == null) binding?.serviceTier ?: resumed.str("serviceTier") else base.serviceTier,
                 collaborationMode = base.collaborationMode ?: resumed.obj("collaborationMode")?.str("mode"))
         }
+        serverPerms.clampNotice?.let(repo::notify)
         repo.persistOptions(key)
         if (providerId != null) {
             val latest = repo.state(key)
@@ -630,7 +634,7 @@ class CodexEngine(
         repo.update(key, restoringHistory = true) { state ->
             val turnChanged = state.activeTurnId != before?.activeTurnId || state.running != (before?.running == true)
             val loadedSummary = summary(thread, state.summary.parent, state.summary.parentKind)
-            state.copy(summary = if (before?.summary?.title == state.summary.title) loadedSummary else loadedSummary.copy(title = state.summary.title),
+            state.copy(summary = loadedSummary.copy(title = ConversationTitlePolicy.mergeTitle(loadedSummary.title, before?.summary?.title, state.summary.title)),
                 items = state.mergeHistoryItems(before, page.items), loaded = true, historyCursor = page.nextCursor,
                 codexGoal = if (turnChanged) state.codexGoal else state.codexGoal.copy(
                     detached = thread.obj("status")?.str("type") == "notLoaded" && key.id !in attached,
@@ -711,20 +715,19 @@ class CodexEngine(
             check(cursor == null || seen.add(cursor)) { "轮次消息分页标识重复" }
         } while (cursor != null)
         if (deferredIds.isNotEmpty()) {
-            runCatching {
-                val hydrated = call(
-                    "thread/items/read",
-                    jsonOf("threadId" to key.id, "turnId" to turnId, "itemIds" to JSONArray(deferredIds)),
-                )
-                val byId = (hydrated.optJSONArray("data") ?: hydrated.optJSONArray("items"))
-                    ?.objects()
-                    ?.associateBy { (it.optJSONObject("item") ?: it).optString("id") }
-                    .orEmpty()
+            try {
+                val byId = mutableMapOf<String, JSONObject>()
+                for (chunk in deferredIds.chunked(100)) {
+                    val hydrated = call("thread/items/read", jsonOf("threadId" to key.id, "turnId" to turnId, "itemIds" to JSONArray(chunk)))
+                    (hydrated.optJSONArray("data") ?: hydrated.optJSONArray("items"))?.objects()?.forEach { row ->
+                        val id = (row.optJSONObject("item") ?: row).optString("id")
+                        if (id.isNotBlank()) byId[id] = row
+                    }
+                }
                 if (byId.isNotEmpty()) {
                     for (i in 0 until items.length()) {
                         val existing = items.optJSONObject(i) ?: continue
-                        val id = existing.optString("id")
-                        val fullEntry = byId[id] ?: continue
+                        val fullEntry = byId[existing.optString("id")] ?: continue
                         val fullItem = fullEntry.optJSONObject("item") ?: fullEntry
                         for (field in listOf("startedAtMs", "completedAtMs")) {
                             if (!existing.isNull(field) && fullItem.isNull(field)) fullItem.put(field, existing.get(field))
@@ -732,7 +735,7 @@ class CodexEngine(
                         items.put(i, fullItem)
                     }
                 }
-            }
+            } catch (c: kotlinx.coroutines.CancellationException) { throw c } catch (_: Exception) {}
         }
         turn.put("items", items)
         if (items.objects().any { it.str("type") == "webSearch" && it.isNull("results") }) {
@@ -776,7 +779,7 @@ class CodexEngine(
                         list += withDur
                     } else list += mapped
                 }
-                turn.obj("error")?.let { list += TimelineItem.Notice("error-${turn.optString("id")}", it.optString("message"), error = true) }
+                turn.obj("error")?.let { list += TimelineItem.Notice("error-${turn.optString("id")}", formatCodexTurnError(it, it.optString("message")), error = true) }
                 if (turn.optString("status") == "inProgress") runningTurn = tid
             }
             ConversationHistoryPage(
@@ -816,7 +819,7 @@ class CodexEngine(
         }
         val effort = requestedEffort?.takeIf { allowedEfforts.isEmpty() && provider == null && it in REASONING_EFFORT_VALUES || it in allowedEfforts }
         require(options.effort == null || effort == options.effort) { "当前模型不支持所选推理强度" }
-        val approvalPolicy = options.permissionMode?.takeIf { it in CODEX_APPROVAL_POLICIES } ?: settings.approvalPolicy
+        val approvalPolicy = (if (options.permissionMode == "read-only") "untrusted" else options.permissionMode)?.takeIf { it in CODEX_APPROVAL_POLICIES } ?: settings.approvalPolicy
         val approvalsReviewer = options.approvalsReviewer?.takeIf { it in CODEX_APPROVAL_REVIEWERS } ?: settings.approvalsReviewer
         val reasoningSummary = if (options.inheritConfiguration) options.reasoningSummary
             else options.reasoningSummary?.takeIf { it in REASONING_SUMMARIES } ?: settings.reasoningSummary
@@ -862,18 +865,15 @@ class CodexEngine(
         attached += key.id
         newEmptyThreads += key.id
         if (provider != null) threadProviderIds[key.id] = provider.id else threadProviderIds.remove(key.id)
+        val serverPerms = reconcileCodexServerPermissions(approvalPolicy, sandboxMode, started)
         repo.update(key) { state ->
             state.copy(summary = summary(thread, options.parent ?: state.summary.parent, options.parentKind ?: state.summary.parentKind).copy(title = state.summary.title.takeUnless { it == "新会话" } ?: "新会话"),
                 loaded = true, desktop = desktop, providerId = provider?.id, model = binding?.model ?: started.str("model") ?: resolvedModel,
-                effort = effort,
-                codexSandboxMode = sandboxMode,
-                approvalPolicy = approvalPolicy,
-                approvalsReviewer = approvalsReviewer,
-                reasoningSummary = reasoningSummary,
-                serviceTier = tier,
-                collaborationMode = collaborationMode,
-                webSearch = webSearch)
+                effort = effort, codexSandboxMode = serverPerms.sandboxMode, approvalPolicy = serverPerms.approvalPolicy,
+                approvalsReviewer = approvalsReviewer, reasoningSummary = reasoningSummary, serviceTier = tier,
+                collaborationMode = collaborationMode, webSearch = webSearch)
         }
+        serverPerms.clampNotice?.let(repo::notify)
         return key
     }
 
@@ -1073,7 +1073,7 @@ class CodexEngine(
             val clientId = preInsertedClientId ?: ("local-" + newId())
             val alreadyInserted = preInsertedClientId != null && initial?.items?.any { it.id == preInsertedClientId } == true
             val firstTurn = key.id in newEmptyThreads
-            val preview = text.lineSequence().firstOrNull { it.isNotBlank() }?.trim()?.take(80)
+            val preview = com.galiais.agent.engine.browser.InAppBrowserPromptFormatter.stripAmbientContext(text).lineSequence().firstOrNull { it.isNotBlank() }?.trim()?.take(80)
                 ?: if (attachments.isNotEmpty()) "[图片]" else ""
             val needsAttach = key.id !in attached
             val isSynthetic = isSyntheticNetworkContinuationPrompt(text)
@@ -1627,7 +1627,7 @@ class CodexEngine(
         val email = acctObj?.cleanStr("email") ?: acct?.cleanStr("email")
         val wsName = acctObj?.cleanStr("workspaceName")
         val accountLabel = listOfNotNull(email, wsName).joinToString(" · ").takeIf { it.isNotBlank() }
-        val plan = acctObj?.cleanStr("planType") ?: acct?.cleanStr("planType") ?: acctObj?.cleanStr("type") ?: acct?.cleanStr("authMode")
+        val plan = formatCodexPlanType(acctObj?.cleanStr("planType") ?: acct?.cleanStr("planType") ?: acctObj?.cleanStr("type") ?: acct?.cleanStr("authMode"))
         return EngineUsageReport(
             engine = kind,
             planLabel = plan,
@@ -2016,29 +2016,37 @@ class CodexEngine(
         text
     }.getOrNull()
 
-    /** 多账号会话列表与切换（`accountSession/...`）。 */
-    suspend fun accountSessions(): List<CodexAccountSessionItem> = runCatching {
-        parseCodexAccountSessions(call("accountSession/list", jsonOf()))
-    }.getOrDefault(emptyList())
+    /** 多账号会话列表、新增与切换（`accountSession/...`）。 */
+    suspend fun accountSessionsSnapshot(refreshWorkspaceMetadata: Boolean = false): CodexAccountSessionsSnapshot = runCatching {
+        val params = if (refreshWorkspaceMetadata) jsonOf("refreshWorkspaceMetadata" to true) else jsonOf()
+        parseCodexAccountSessionState(call("accountSession/list", params))
+    }.getOrDefault(CodexAccountSessionsSnapshot())
 
-    suspend fun switchAccountSession(
-        sessionId: String,
-        accountId: String? = null,
-        allowBrowserLogin: Boolean = true,
-    ): String? {
+    suspend fun accountSessions(): List<CodexAccountSessionItem> = accountSessionsSnapshot().sessions
+
+    private fun trackAccountBrowserLogin(res: JSONObject): String? {
+        val authUrl = res.cleanStr("authUrl") ?: res.cleanStr("auth_url") ?: return null
+        val loginId = res.cleanStr("loginId") ?: res.cleanStr("login_id") ?: ""
+        loginFlowMutable.value = CodexLoginFlowState(loginId = loginId, type = "chatgpt", authUrl = authUrl, running = true)
+        return authUrl
+    }
+
+    suspend fun addAccountSession(switchToAddedAccount: Boolean = true): String? {
+        val res = call("accountSession/add", jsonOf("switchToAddedAccount" to switchToAddedAccount))
+        return trackAccountBrowserLogin(res) ?: run { accountVersionFlow.value += 1; null }
+    }
+
+    suspend fun switchAccountSession(sessionId: String, accountId: String? = null, allowBrowserLogin: Boolean = true): String? {
         val resolvedAccountId = accountId?.takeIf { it.isNotBlank() }
             ?: accountSessions().firstOrNull { it.id == sessionId && !it.accountId.isNullOrBlank() }?.accountId
             ?: runCatching { call("account/read", jsonOf("refreshToken" to false)).cleanStr("userId") }.getOrNull()
             ?: sessionId
-        val params = jsonOf(
-            "sessionId" to sessionId,
-            "accountId" to resolvedAccountId,
-            "allowBrowserLogin" to allowBrowserLogin,
-        )
-        val res = call("accountSession/switch", params)
-        accountVersionFlow.value += 1
-        repo.launchOperation("同步账号池失败") { repo.hub.reconcileAccountPool("codex") }
-        return res.cleanStr("authUrl")
+        val res = call("accountSession/switch", jsonOf("sessionId" to sessionId, "accountId" to resolvedAccountId, "allowBrowserLogin" to allowBrowserLogin))
+        return trackAccountBrowserLogin(res) ?: run {
+            accountVersionFlow.value += 1
+            repo.launchOperation("同步账号池失败") { repo.hub.reconcileAccountPool("codex") }
+            null
+        }
     }
 
     /** 原生 Hooks 与插件列表（`hooks/list`、`plugin/...`）。 */
@@ -2292,34 +2300,32 @@ class CodexEngine(
         return next
     }
 
+    /** 同步审批策略到已附加线程（供持续目标/审校/命令生效），运行中同时更新当前轮审校者。 */
+    suspend fun syncApprovalSettings(key: ConversationKey, policy: String, reviewer: String, prevPolicy: String?, prevReviewer: String?) {
+        if (key.id in attached) try { call("thread/settings/update", buildCodexApprovalSettingsParams(key.id, policy, reviewer, sandboxPolicyFor(key))) } catch (c: CancellationException) { throw c } catch (_: Exception) {}
+        if (repo.state(key)?.running == true) {
+            if (reviewer != prevReviewer) updateActiveTurnSettings(key, approvalsReviewer = reviewer)
+            else if (policy != prevPolicy) repo.notify("已切换审批策略，下一轮生效")
+        }
+    }
+
     /** 运行中实时更新当前 Turn 的模型/推理强度/服务档位/审校者（Codex 0.174.0 `turn/settings/update`）。 */
     suspend fun updateActiveTurnSettings(
-        key: ConversationKey,
-        model: String? = null,
-        effort: String? = null,
-        summary: String? = null,
-        serviceTier: String? = null,
-        approvalsReviewer: String? = null,
+        key: ConversationKey, model: String? = null, effort: String? = null,
+        summary: String? = null, serviceTier: String? = null, approvalsReviewer: String? = null,
     ) {
         val st = repo.state(key) ?: return
         val turnId = st.activeTurnId ?: return
         if (!st.running) return
         val params = jsonOf("threadId" to key.id, "turnId" to turnId)
-        if (model != null) params.put("model", model)
-        if (effort != null) params.put("effort", effort)
+        if (model != null) params.put("model", model); if (effort != null) params.put("effort", effort)
         if (summary != null) params.put("summary", resolveCodexWireReasoningSummary(summary))
-        if (serviceTier != null) params.put("serviceTier", serviceTier)
-        if (approvalsReviewer != null) params.put("approvalsReviewer", approvalsReviewer)
+        if (serviceTier != null) params.put("serviceTier", serviceTier); if (approvalsReviewer != null) params.put("approvalsReviewer", approvalsReviewer)
         try {
             val result = call("turn/settings/update", params)
-            if (result.str("status") == "targetUnavailable" && repo.state(key)?.activeTurnId == turnId) {
-                repo.notify("当前轮不再接受设置，下一轮生效")
-            }
-        } catch (cancel: CancellationException) {
-            throw cancel
-        } catch (_: Exception) {
-            if (repo.state(key)?.activeTurnId == turnId) repo.notify("当前轮未应用新设置，下一轮生效")
-        }
+            if (result.str("status") == "targetUnavailable" && repo.state(key)?.activeTurnId == turnId) repo.notify("当前轮不再接受设置，下一轮生效")
+        } catch (cancel: CancellationException) { throw cancel }
+        catch (_: Exception) { if (repo.state(key)?.activeTurnId == turnId) repo.notify("当前轮未应用新设置，下一轮生效") }
     }
 
     override suspend fun setModel(key: ConversationKey, model: String?) {
@@ -2785,7 +2791,7 @@ class CodexEngine(
                 ) }
             }
             "thread/name/updated" -> threadKey?.let { key -> params.str("threadName")?.let { name ->
-                repo.update(key) { it.copy(summary = it.summary.copy(title = displayThreadTitle(name, it.summary.preview))) }
+                repo.update(key) { it.copy(summary = it.summary.copy(title = ConversationTitlePolicy.mergeTitle(displayThreadTitle(name, it.summary.preview), it.summary.title, it.summary.title))) }
             } }
             "thread/settings/updated" -> threadKey?.let { key ->
                 val updated = params.obj("threadSettings") ?: return@let
@@ -3008,19 +3014,7 @@ class CodexEngine(
                 userInterruptedThreads.remove(key.id)
                 inFlightStreamItemIds.remove(key.id)
                 if (error != null) {
-                    val codeInfo = error.opt("codexErrorInfo")?.let {
-                        when (it) {
-                            is String -> it.takeIf { s -> s.isNotBlank() }
-                            is JSONObject -> it.keys().asSequence().firstOrNull()
-                            else -> null
-                        }
-                    }
-                    val extraDetail = error.str("additionalDetails")?.takeIf { it.isNotBlank() }
-                    val formattedBase = buildString {
-                        append(errorMsg)
-                        if (!codeInfo.isNullOrBlank() && !errorMsg.contains(codeInfo, ignoreCase = true)) append(" [$codeInfo]")
-                        if (!extraDetail.isNullOrBlank() && !errorMsg.contains(extraDetail)) append(" · $extraDetail")
-                    }
+                    val formattedBase = formatCodexTurnError(error, errorMsg)
                     val noticeText = if (currentRetryCount > 0) {
                         "${formatAgentNetworkReason(errorMsg)}，已自动重试 $currentRetryCount 次仍失败：$formattedBase"
                     } else formattedBase
@@ -3178,7 +3172,7 @@ class CodexEngine(
                 val srv = params.str("name") ?: "MCP"
                 val st = params.str("status")?.lowercase().orEmpty()
                 val err = params.str("error") ?: params.str("failureReason")
-                if (st in setOf("failed", "error") && !err.isNullOrBlank()) {
+                if (srv != "codex_apps" && st in setOf("failed", "error") && !err.isNullOrBlank()) {
                     threadKey?.let { key ->
                         repo.upsertItem(key, TimelineItem.Notice("mcp-startup-$srv", "MCP「$srv」启动失败：${err.take(160)}", error = true))
                     } ?: repo.notify("MCP「$srv」启动失败：${err.take(120)}")
@@ -3371,7 +3365,9 @@ class CodexEngine(
                 appendText(key, id, params.optString("delta"), "command_output") { TimelineItem.CommandRun(id, "", null, "", null, ItemStatus.RUNNING) }
             }
             "error" -> {
-                val message = params.obj("error")?.optString("message") ?: "Codex 出错"
+                val errObj = params.obj("error")
+                val rawMessage = errObj?.optString("message") ?: "Codex 出错"
+                val message = if (errObj != null) formatCodexTurnError(errObj, rawMessage) else rawMessage
                 if (params.optBoolean("willRetry")) {
                     threadKey?.let { key ->
                         repo.findItem(key, "")
@@ -3379,7 +3375,7 @@ class CodexEngine(
                         stepStartedAt[key.id] = System.currentTimeMillis()
                         stepFirstTokenAt.remove(key.id)
                         stepLastTokenAt.remove(key.id)
-                        val focus = formatCodexStreamRetryFocus(message)
+                        val focus = formatCodexStreamRetryFocus(rawMessage)
                         repo.update(key) { st ->
                             st.copy(
                                 focusText = focus,

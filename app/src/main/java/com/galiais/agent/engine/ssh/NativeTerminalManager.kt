@@ -347,9 +347,14 @@ class LiveTerminalSession(
             val safeTitle = title.replace(Regex("""[^A-Za-z0-9._\-]"""), "_").take(24).ifBlank { "term" }
             val file = File(outputDir, "transcript-$safeTitle-$stamp.log")
             val writer = BufferedWriter(OutputStreamWriter(FileOutputStream(file, false), Charsets.UTF_8))
-            val hostInfo = sshHost?.let { "${it.user}@${it.host}:${it.port}" } ?: "Local Linux PTY"
-            writer.write(TerminalAnsiUtils.formatTranscriptPrologue(title, hostInfo, liveCwd.value))
-            writer.flush()
+            try {
+                val hostInfo = sshHost?.let { "${it.user}@${it.host}:${it.port}" } ?: "Local Linux PTY"
+                writer.write(TerminalAnsiUtils.formatTranscriptPrologue(title, hostInfo, liveCwd.value))
+                writer.flush()
+            } catch (e: Exception) {
+                runCatching { writer.close() }
+                throw e
+            }
             transcriptDecoder = TranscriptDecoder()
             transcriptWriter = writer
             transcriptFile = file
@@ -503,6 +508,9 @@ class LiveTerminalSession(
             writeToScreen("\r\n\u001b[2m● 会话已结束 · 退出码 $codeText\u001b[0m\r\n")
         }
         stopTranscript()
+        runCatching { outbound.close() }
+        writerJob?.cancel()
+        writerJob = null
         onStatusChanged()
     }
 
@@ -887,6 +895,8 @@ class NativeTerminalManager(
     private fun connectLocalInto(session: LiveTerminalSession, cwd: String, options: JSONObject?, envBridge: JSONObject? = null) {
         val job = scope.launch {
             var socket: Socket? = null
+            var openedPtyId: String? = null
+            var attached = false
             try {
                 if (options != null) prepareLocalRuntime() else runCatching { prepareLocalRuntime() }
                 val (c, r) = session.dimensions.value
@@ -905,11 +915,9 @@ class NativeTerminalManager(
                 )
                 val sessJson = res.getJSONObject("session")
                 val ptyId = sessJson.getString("ptyId")
+                openedPtyId = ptyId
                 session.localBackendPtyId = ptyId
-                if (session.disposed) {
-                    runCatching { runtime.hubRequest("pty/close", jsonOf("ptyId" to ptyId), timeoutMs = 4_000) }
-                    return@launch
-                }
+                if (session.disposed) return@launch
                 val streamPort = res.optInt("streamPort", 0)
                 val streamToken = res.optString("streamToken", "")
                 check(streamPort in 1..65535 && streamToken.isNotBlank()) { "本地终端二进制流端口不可用，请重启运行环境" }
@@ -927,11 +935,9 @@ class NativeTerminalManager(
                 val ack = PtyStreamCodec.readHandshakeLine(input)
                 check(ack == "OK") { "终端流鉴权失败：$ack" }
 
-                if (session.disposed) {
-                    runCatching { runtime.hubRequest("pty/close", jsonOf("ptyId" to ptyId), timeoutMs = 4_000) }
-                    return@launch
-                }
+                if (session.disposed) return@launch
                 session.attachLocal(ptyId, sock, out, coroutineContext[Job]!!)
+                attached = true
 
                 while (true) {
                     val frame = PtyStreamCodec.readFrame(input) ?: break
@@ -953,6 +959,12 @@ class NativeTerminalManager(
                 session.markExited(null, e.message ?: "本地终端连接失败")
             } finally {
                 runCatching { socket?.close() }
+                if (openedPtyId != null && (!attached || session.disposed)) {
+                    val idToClose = openedPtyId
+                    scope.launch(Dispatchers.IO) {
+                        runCatching { runtime.hubRequest("pty/close", jsonOf("ptyId" to idToClose), timeoutMs = 4_000) }
+                    }
+                }
                 refreshActiveFlag()
             }
         }
@@ -1031,6 +1043,14 @@ class NativeTerminalManager(
         val arr = JSONArray().apply { next.forEach { put(it.toJson()) } }
         prefs.edit().putString("snippets.v1", arr.toString()).apply()
     }
+
+    var extraDeckExpanded: Boolean
+        get() = prefs.getBoolean("extra_deck_expanded_v3", false)
+        set(value) { prefs.edit().putBoolean("extra_deck_expanded_v3", value).apply() }
+
+    var keepScreenOn: Boolean
+        get() = prefs.getBoolean("keep_screen_on", true)
+        set(value) { prefs.edit().putBoolean("keep_screen_on", value).apply() }
 
     companion object {
         const val MAX_SESSIONS = 8

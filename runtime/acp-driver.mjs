@@ -535,6 +535,29 @@ export function buildPerStepUsageRecords({
     }];
   }
   const n = validSteps.length;
+  if (validSteps.every(s => s.exactStepUsage && typeof s.exactStepUsage === "object")) {
+    return validSteps.map((s, idx) => {
+      const ex = s.exactStepUsage;
+      const stepMs = Math.max(1, Math.round(Number(s.apiMs || Math.max(1, Math.round(apiDurationMs / n)))));
+      const stepTtft = s.streamed ? Math.min(stepMs, Math.max(0, Math.round(Number(s.ttftMs || 0)))) : 0;
+      const stepGen = s.streamed ? Math.min(Math.max(0, stepMs - stepTtft), Math.max(0, Math.round(Number(s.genMs || 0)))) : 0;
+      return {
+        t: Number(s.endedAt) || (turnStartMs + Math.round(((idx + 1) / n) * Math.max(1, doneAt - turnStartMs))),
+        in: Math.max(0, Math.round(Number(ex.in || 0))),
+        out: Math.max(0, Math.round(Number(ex.out || 0))),
+        cacheRead: Math.max(0, Math.round(Number(ex.cacheRead || 0))),
+        cacheWrite: Math.max(0, Math.round(Number(ex.cacheWrite || 0))),
+        reasoning: Math.max(0, Math.round(Number(ex.reasoning || 0))),
+        ms: stepMs,
+        ttftMs: stepTtft,
+        genMs: stepGen,
+        streamed: Boolean(s.streamed),
+        exact: true,
+        contextUsed: Math.max(0, Math.round(Number(s.used || ((ex.in || 0) + (ex.out || 0))))),
+        contextWindow: Math.max(0, Math.round(Number(s.contextWindow || contextWindow || 0))),
+      };
+    });
+  }
   const totalIn = Math.max(0, Math.round(Number(inTok || 0)));
   const totalOut = Math.max(0, Math.round(Number(outTok || 0)));
   const totalCr = Math.min(totalIn, Math.max(0, Math.round(Number(cacheRead || 0))));

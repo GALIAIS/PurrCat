@@ -1,5 +1,7 @@
 package com.galiais.agent.ui
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -7,6 +9,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -154,34 +157,34 @@ fun SessionCopyDialog(
             SessionCopyMode.entries.forEachIndexed { idx, mode ->
                 val enabled = mode != SessionCopyMode.NATIVE_FIDELITY || supportsNative
                 val active = selectedMode == mode
-                CrispCard(
-                    onClick = if (enabled) ({ selectedMode = mode }) else null,
-                    background = if (active) G.accentContainer.copy(alpha = 0.42f) else G.surface,
-                    borderColor = if (active) G.accent else G.border.copy(alpha = 0f),
-                    padding = PaddingValues(12.dp),
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(if (active) G.accentContainer.copy(alpha = 0.42f) else G.surface)
+                        .then(if (enabled) Modifier.clickable { selectedMode = mode } else Modifier)
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                mode.label,
-                                style = SolTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (enabled) G.ink else G.inkSubtle,
-                            )
-                            if (!enabled) {
-                                TagPill("当前组合不可用", fg = G.inkSubtle, bg = G.surfaceSubtle)
-                            } else if (active) {
-                                TagPill("已选择", fg = G.accent, bg = G.accentContainer)
-                            }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            mode.label,
+                            style = SolTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (enabled) G.ink else G.inkSubtle,
+                        )
+                        if (!enabled) {
+                            TagPill("当前组合不可用", fg = G.inkSubtle, bg = G.surfaceSubtle)
+                        } else if (active) {
+                            TagPill("已选择", fg = G.accent, bg = G.accentContainer)
                         }
-                        Text(mode.description, style = SolTheme.typography.bodySmall, color = G.inkMuted)
                     }
+                    Text(mode.description, style = SolTheme.typography.bodySmall, color = G.inkMuted)
                 }
-                if (idx == 0) Hairline()
+                if (idx < SessionCopyMode.entries.lastIndex) Hairline()
             }
         }
 

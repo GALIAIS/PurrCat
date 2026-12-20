@@ -346,6 +346,32 @@ internal object MobileUseExtraOps {
         )
     }
 
+    private val sensitiveGuestPathRe = Regex(
+        """(^|/)(\.galiais|\.ssh|\.codex|\.claude|\.gemini|\.npmrc|\.gitconfig|etc|opt/galiais-profiles|opt/solbraid-profiles)(/|$)""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    internal fun resolveSafeGuestPath(activeLinuxRootDir: File, raw: String): File {
+        val clean = raw.trim()
+        require(clean.startsWith("/") && !clean.contains("..") && !clean.contains('\u0000')) {
+            "容器路径必须为绝对路径 · $raw"
+        }
+        val rootCanon = activeLinuxRootDir.canonicalFile
+        val rawTarget = File(rootCanon, clean.removePrefix("/"))
+        require(!java.nio.file.Files.isSymbolicLink(rawTarget.toPath())) {
+            "安全拦截：容器目标路径不得为符号链接 · $raw"
+        }
+        val candidate = rawTarget.canonicalFile
+        require(candidate.path == rootCanon.path || candidate.path.startsWith(rootCanon.path + File.separator)) {
+            "拒绝访问容器目录之外的路径：$raw"
+        }
+        val rel = candidate.path.removePrefix(rootCanon.path).trimStart(File.separatorChar).replace(File.separatorChar, '/')
+        require(!sensitiveGuestPathRe.containsMatchIn(rel)) {
+            "安全拦截：禁止通过手机操控通道读写受保护的容器敏感路径（$raw）"
+        }
+        return candidate
+    }
+
     suspend fun executeFiles(
         app: Application,
         backend: MobileBackendKind,
@@ -366,18 +392,7 @@ internal object MobileUseExtraOps {
             sdcardRoot = sdcardRoot,
         )
 
-        fun resolveGuestPath(raw: String): File {
-            val clean = raw.trim()
-            require(clean.startsWith("/") && !clean.contains("..") && !clean.contains('\u0000')) {
-                "容器路径必须为绝对路径 · $raw"
-            }
-            val rootCanon = activeLinuxRootDir.canonicalFile
-            val candidate = File(rootCanon, clean.removePrefix("/")).canonicalFile
-            require(candidate.path == rootCanon.path || candidate.path.startsWith(rootCanon.path + File.separator)) {
-                "拒绝访问容器目录之外的路径：$raw"
-            }
-            return candidate
-        }
+        fun resolveGuestPath(raw: String): File = resolveSafeGuestPath(activeLinuxRootDir, raw)
 
         return when (op) {
             "list" -> {
@@ -550,12 +565,13 @@ internal object MobileUseExtraOps {
             "logcat" -> {
                 val lines = params.optInt("lines", 120).coerceIn(10, 600)
                 val tag = params.optString("tag").trim()
-                val level = params.optString("level", "D").trim().uppercase().take(1)
+                val levelRaw = params.optString("level", "D").trim().uppercase().take(1)
+                val level = if (levelRaw in setOf("V", "D", "I", "W", "E", "F", "S")) levelRaw else throw IllegalArgumentException("非法 logcat 级别：$levelRaw")
                 val pkg = params.optString("packageName").trim()
                 if (params.optBoolean("clear", false)) {
                     "logcat -c && echo CLEARED"
                 } else {
-                    val filter = if (tag.isNotEmpty()) "${shQuote("$tag:$level")} '*:S'" else "*:$level"
+                    val filter = if (tag.isNotEmpty()) "${shQuote("$tag:$level")} '*:S'" else shQuote("*:$level")
                     val base = "logcat -d -t $lines -v time $filter"
                     if (pkg.isNotEmpty()) "$base | grep -F ${shQuote(pkg)} | tail -n $lines" else base
                 }

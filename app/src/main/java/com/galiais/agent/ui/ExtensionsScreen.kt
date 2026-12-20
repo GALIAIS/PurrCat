@@ -281,7 +281,7 @@ fun ExtensionsScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBac
                             }
                             if (filteredPacks.isEmpty()) {
                                 EmptyStateView(
-                                    icon = GaliaisIcons.Layers,
+                                    icon = GaliaisIcons.PuzzlePiece,
                                     title = if (registry.plugins.isEmpty()) "尚未创建插件包" else "无匹配插件包",
                                     description = if (registry.plugins.isEmpty()) "创建插件包以管理命令、MCP 服务和技能，也可从 GitHub 导入。" else "没有匹配「$searchQuery」的插件包。",
                                     compact = true,

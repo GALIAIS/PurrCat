@@ -3,7 +3,7 @@
 import {execFile, spawn} from "node:child_process";
 import {createHash, randomUUID} from "node:crypto";
 import {EventEmitter, once} from "node:events";
-import {closeSync, constants as fsFlags} from "node:fs";
+import {closeSync, constants as fsFlags, rmSync} from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import {fileURLToPath} from "node:url";
@@ -11,7 +11,7 @@ import {promisify} from "node:util";
 import vm from "node:vm";
 
 const SELF = fileURLToPath(import.meta.url);
-const MAX_FRAME = 4 * 1024 * 1024;
+const MAX_FRAME = 16 * 1024 * 1024;
 const MAX_PENDING = 2 * MAX_FRAME;
 const MAX_SOURCE = 2 * 1024 * 1024;
 const MAX_MODULES = 128;
@@ -19,6 +19,7 @@ const CHILD_ARG = "--plugin-sandbox";
 const GUARD_FD = 3;
 const GUARD_FILE = "/proc/self/fd/" + GUARD_FD;
 const stringify = JSON.stringify;
+let cachedDevGuardPromise = null;
 
 async function nativeGuard() {
   if (process.platform !== "linux" || !["x64", "arm64"].includes(process.arch)) {
@@ -34,22 +35,28 @@ async function nativeGuard() {
     return {binary, clean: async () => {}};
   }
 
-  // A development checkout may not have Android's prebuilt resource. Never
-  // execute a compiler from PATH or load a shared cache writable by plugins.
-  const temp = await fs.mkdtemp("/tmp/purrcat-plugin-guard-");
-  let cleanup;
-  const clean = () => cleanup ??= fs.rm(temp, {recursive: true, force: true});
-  const output = path.join(temp, "guard.node");
-  try {
-    await promisify(execFile)("/usr/bin/cc", ["-O2", "-nostdlib", "-shared", "-fPIC",
-      "-Wl,-z,relro,-z,now", "-o", output, path.join(path.dirname(SELF), "plugin-sandbox.c")], {
-      cwd: temp, env: {LANG: "C", PATH: "/usr/bin:/bin", TMPDIR: temp}, timeout: 8000, maxBuffer: 16384,
-    });
-    return {binary: output, clean};
-  } catch (err) {
-    await clean();
-    throw new Error(`缺少插件进程隔离组件，无法编译：${err.code || "cc"}`);
+  // Dev checkout cache: private 0700 per-process temp dir keyed by plugin-sandbox.c hash.
+  if (!cachedDevGuardPromise) {
+    cachedDevGuardPromise = (async () => {
+      const temp = await fs.mkdtemp("/tmp/purrcat-plugin-guard-");
+      await fs.chmod(temp, 0o700).catch(() => {});
+      const output = path.join(temp, "guard.node");
+      try {
+        await promisify(execFile)("/usr/bin/cc", ["-O2", "-nostdlib", "-shared", "-fPIC",
+          "-Wl,-z,relro,-z,now,-z,noexecstack,-z,max-page-size=16384", "-o", output, path.join(path.dirname(SELF), "plugin-sandbox.c")], {
+          cwd: temp, env: {LANG: "C", PATH: "/usr/bin:/bin", TMPDIR: temp}, timeout: 8000, maxBuffer: 16384,
+        });
+        process.once("exit", () => { try { rmSync(temp, {recursive: true, force: true}); } catch {} });
+        return output;
+      } catch (err) {
+        cachedDevGuardPromise = null;
+        await fs.rm(temp, {recursive: true, force: true}).catch(() => {});
+        throw new Error(`缺少插件进程隔离组件，无法编译：${err.code || "cc"}`);
+      }
+    })();
   }
+  const output = await cachedDevGuardPromise;
+  return {binary: output, clean: async () => {}};
 }
 
 async function readSources(pluginRoot, entryUrl) {
@@ -98,7 +105,7 @@ async function readSources(pluginRoot, entryUrl) {
 
 function frame(message, token = "") {
   const line = token + stringify(message) + "\n";
-  if (Buffer.byteLength(line) > MAX_FRAME) throw new Error("插件消息超过 4 MiB");
+  if (Buffer.byteLength(line) > MAX_FRAME) throw new Error("插件消息超过 16 MiB");
   return line;
 }
 
@@ -117,7 +124,7 @@ function receive(stream, onLine, fail) {
         const end = chunk.indexOf(10, start);
         const part = chunk.subarray(start, end === -1 ? chunk.length : end);
         size += part.length;
-        if (size > MAX_FRAME) throw new Error("插件消息超过 4 MiB");
+        if (size > MAX_FRAME) throw new Error("插件消息超过 16 MiB");
         parts.push(part);
         if (end === -1) break;
         const line = Buffer.concat(parts, size).toString("utf8");
@@ -247,17 +254,25 @@ export function spawnSandbox(init, pluginRoot, onSourceDigest) {
 function loader(entry, sources, port) {
   const files = new Map(sources);
   const modules = new Map();
-  const console = {};
+  const console = Object.create(null);
   for (const level of ["info", "warn", "error"]) {
     console[level] = (...args) => port.postMessage({type: "log", level, message: args.map(String).join(" ").slice(0, 1000)});
   }
   console.log = console.info;
+  Object.freeze(console);
+  const safeCrypto = Object.freeze(Object.assign(Object.create(null), {
+    randomUUID: () => randomUUID(),
+    sha256: input => createHash("sha256").update(String(input ?? ""), "utf8").digest("hex"),
+  }));
+  const safeBtoa = str => Buffer.from(String(str ?? ""), "latin1").toString("base64");
+  const safeAtob = b64 => Buffer.from(String(b64 ?? ""), "base64").toString("latin1");
   // vm provides a minimal SDK environment. The security boundary is the
   // process-wide kernel filter, including on Node's pre-existing libuv threads.
   const context = vm.createContext(Object.assign(Object.create(null), {
     console, AbortController, AbortSignal, URL, URLSearchParams, TextEncoder, TextDecoder,
     setTimeout, clearTimeout, setInterval, clearInterval, queueMicrotask, structuredClone,
-    crypto: Object.freeze({randomUUID}),
+    btoa: safeBtoa, atob: safeAtob,
+    crypto: safeCrypto,
   }), {codeGeneration: {strings: false, wasm: false}});
   function link(specifier, parent) {
     if (!/^\.{1,2}\//.test(specifier)) throw new Error("隔离插件只支持包内相对导入");

@@ -265,7 +265,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
 
     internal suspend fun retainSentImages(key: ConversationKey, id: String, text: String, attachments: List<ImageAttachment>): TimelineItem.UserMessage =
         withContext(Dispatchers.IO) {
-            messageImages.retain(key, TimelineItem.UserMessage(id, text, attachments.size, images = attachments.map { it.messageImage() }))
+            messageImages.retain(key, TimelineItem.UserMessage(id, com.galiais.agent.engine.browser.InAppBrowserPromptFormatter.stripAmbientContext(text), attachments.size, images = attachments.map { it.messageImage() }))
         }
 
     internal suspend fun loadMessageImageAttachments(key: ConversationKey, message: TimelineItem.UserMessage): RestoredImageAttachments =
@@ -775,7 +775,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
 
     private fun mergeListedSummary(listed: ConversationSummary, previous: ConversationState?, current: ConversationState?): ConversationState {
         if (current == null) return initialState(listed).copy(running = listed.running)
-        val title = if (current.summary.title != previous?.summary?.title) current.summary.title else listed.title
+        val title = ConversationTitlePolicy.mergeTitle(listed.title, previous?.summary?.title, current.summary.title)
         val resolvedParent = listed.parent ?: current.summary.parent
         val resolvedParentKind = if (resolvedParent == null) null else current.summary.parentKind ?: listed.parentKind
         return current.copy(summary = listed.copy(title = title, parent = resolvedParent, parentKind = resolvedParentKind).asIndependentCopy())
@@ -1057,6 +1057,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         if (next === existing) return
         val summaryChanged = existing.summary != next.summary || existing.running != next.running || !current.containsKey(key)
         publishConversations(current + (key to next), syncSummaryList = summaryChanged)
+        if (existing.running != next.running) extensions.observeTurnTransition(key, existing, next)
         if (next.loaded && !existing.loaded) recordLoadedAndEvictIfNeeded(key)
         // 指纹防抖持久化：仅在空闲且有已加载消息时异步分块落盘；若回退至空会话则同步清理旧快照，避免重开闪出已撤销消息
         if (next.loaded && !next.running) {
@@ -1092,9 +1093,11 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             val head = st.queuedSubmissions.firstOrNull() ?: return@launch
             update(key) { cur -> cur.copy(queuedSubmissions = cur.queuedSubmissions.filterNot { it.id == head.id }) }
             launchOperation("发送队列消息失败") {
-                val doc = head.document
-                if (doc != null) {
-                    sendClaudeDocumentNow(key, head.text, doc.name, doc.mimeType, doc.data, doc.isPdf)
+                val docs = head.documents
+                if (docs.isNotEmpty()) {
+                    withSend(key, waitForPrevious = false) {
+                        deliverAttachmentsForTurn(key, newAttachmentClientId(key), head.text, head.attachments, docs)
+                    }
                 } else {
                     sendRecoverably(key, head.text, head.attachments)
                 }
@@ -1628,29 +1631,24 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     internal val composerDrafts by lazy { DraftAttachmentStore.forApp(runtime.app) }
 
     internal fun sendComposer(key: ConversationKey, operationId: String, text: String,
-        images: List<ImageAttachment>, document: PendingClaudeDocument?, steerTurnId: String?,
+        images: List<ImageAttachment>, documents: List<PendingClaudeDocument>, steerTurnId: String?,
         onStaged: (DraftAttachmentSnapshot) -> Unit,
     ): Job {
         composerOperations[operationId]?.let { return it.job }
         val operation = ComposerSend(key)
-        val clientId = when {
-            key.engine.isCodexFamily -> "local-" + operationId
-            key.engine.isClaudeFamily -> operationId
-            else -> "user-" + operationId
-        }
+        val clientId = newAttachmentClientId(key, operationId)
         val job = launchOperation("发送失败") {
-            require(document == null || key.engine.isClaudeFamily) { "仅 Claude Code 支持文档块" }
             val staged = withContext(Dispatchers.IO) {
-                composerDrafts.beginSend(key.route, operationId, images, document, clientId)
+                composerDrafts.beginSendFiles(key.route, operationId, images, documents, clientId)
             }
             try {
                 onStaged(staged)
                 withSend(key, waitForPrevious = steerTurnId != null) {
                     operation.submission.checkPreparing()
-                    require(images.size <= DraftAttachmentStore.MAX_IMAGES &&
+                    require(images.size <= DraftAttachmentStore.MAX_IMAGES && documents.size <= DraftAttachmentStore.MAX_FILES &&
                         images.sumOf { it.base64.length.toLong() } + text.toByteArray().size < 7 * 1024 * 1024) { "消息附件过大" }
                     autoDrainSuppressed -= key
-                    val trimmedBang = if (steerTurnId == null && images.isEmpty() && document == null) text.trim() else ""
+                    val trimmedBang = if (steerTurnId == null && images.isEmpty() && documents.isEmpty()) text.trim() else ""
                     val isInlineShell = trimmedBang.startsWith("!") && trimmedBang.length > 1 &&
                         (key.engine.isCodexFamily || key.engine.isPiFamily)
                     when {
@@ -1696,20 +1694,17 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                                 throw e
                             }
                         }
-                        document != null -> claudeFor(key.engine).sendWithDocument(key, text, document.name,
-                            document.mimeType, document.data, document.isPdf, clientId)
-                        steerTurnId != null -> adapter(key.engine).steer(key, steerTurnId, text, images, clientId)
-                        else -> adapter(key.engine).sendPreInserted(key, clientId, text, images)
+                        else -> deliverAttachmentsForTurn(key, clientId, text, images, documents, steerTurnId) { operation.submission.checkPreparing() }
                     }
                 }
             } catch (unknown: SubmitResultUnknown) {
                 throw unknown
             } catch (accepted: TurnFailedAfterDeliveryException) {
-                withContext(Dispatchers.IO) { composerDrafts.completeSend(key.route, operationId) }
+                withContext(Dispatchers.IO) { composerDrafts.completeSendFiles(key.route, operationId) }
                 throw accepted
             } catch (failure: Exception) {
                 withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
-                    composerDrafts.completeSend(key.route, operationId, images, document)
+                    composerDrafts.completeSendFiles(key.route, operationId, images, documents)
                 }
                 if (text.isNotEmpty()) update(key) { st ->
                     val recovered = listOfNotNull(st.unsentMessage?.text, text).joinToString("\n\n")
@@ -1717,7 +1712,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                 }
                 throw failure
             }
-            withContext(Dispatchers.IO) { composerDrafts.completeSend(key.route, operationId) }
+            withContext(Dispatchers.IO) { composerDrafts.completeSendFiles(key.route, operationId) }
         }
         operation.job = job
         composerOperations[operationId] = operation
@@ -1794,24 +1789,26 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         text: String,
         attachments: List<ImageAttachment> = emptyList(),
         document: PendingClaudeDocument? = null,
+        documents: List<PendingClaudeDocument> = emptyList(),
     ) = launchOperation("加入队列失败") {
         val clean = text.trim()
-        require(clean.isNotEmpty() || attachments.isNotEmpty() || document != null) { "消息内容不能为空" }
+        val allDocs = documents.ifEmpty { listOfNotNull(document) }
+        require(clean.isNotEmpty() || attachments.isNotEmpty() || allDocs.isNotEmpty()) { "消息内容不能为空" }
         autoDrainSuppressed -= key
         if (key.engine.isCodexFamily) {
-            require(document == null) { "Codex 暂不支持原生文档块排队，请以图片或文字排队" }
+            val stagedPrompt = preparePromptForCodexQueue(key, clean, allDocs)
             sendRecoverably(key, clean, attachments, followUp = true) {
-                codexFor(key.engine).enqueueMessage(key, clean, attachments)
+                codexFor(key.engine).enqueueMessage(key, stagedPrompt, attachments)
             }
         } else {
-            val queuedImages = if (document != null) emptyList() else attachments
             val entry = QueuedSubmission(
                 id = "q-" + com.galiais.agent.newId(),
                 text = clean,
                 editable = true,
-                attachments = queuedImages,
-                imageCount = queuedImages.size,
-                document = document,
+                attachments = attachments,
+                imageCount = attachments.size,
+                document = allDocs.firstOrNull(),
+                extraDocuments = if (allDocs.size > 1) allDocs.drop(1) else emptyList(),
             )
             update(key) { st -> st.copy(queuedSubmissions = st.queuedSubmissions + entry) }
         }
@@ -1873,11 +1870,11 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         }
         val st = state(key) ?: error("会话不存在")
         val target = st.queuedSubmissions.firstOrNull { it.id == submissionId } ?: error("该消息已离开队列")
-        val doc = target.document
-        if (doc != null) {
-            check(!st.running) { "附带文档的消息不支持运行中引导，将在本轮结束后自动发送" }
+        val docs = target.documents
+        if (docs.isNotEmpty()) {
+            check(!st.running) { "附带文件的消息不支持运行中引导，将在本轮结束后自动发送" }
             update(key) { cur -> cur.copy(queuedSubmissions = cur.queuedSubmissions.filterNot { it.id == submissionId }) }
-            sendClaudeDocumentNow(key, target.text, doc.name, doc.mimeType, doc.data, doc.isPdf)
+            withSend(key, waitForPrevious = false) { deliverAttachmentsForTurn(key, newAttachmentClientId(key), target.text, target.attachments, docs) }
             return
         }
         update(key) { cur -> cur.copy(queuedSubmissions = cur.queuedSubmissions.filterNot { it.id == submissionId }) }
@@ -1892,17 +1889,13 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         autoDrainSuppressed -= key
         val st = state(key) ?: error("会话不存在")
         val target = st.queuedSubmissions.firstOrNull { it.id == submissionId } ?: error("该消息已离开队列")
-        val doc = target.document
-        if (doc != null && st.running) {
-            error("附带文档的消息不支持运行中引导，将在本轮结束后自动发送")
-        }
-        if (target.imageCount > 0 && target.attachments.isEmpty()) {
-            error("包含未缓存图片的排队消息不支持转为引导，请等待自动发送或使用立即执行")
-        }
+        val docs = target.documents
+        if (docs.isNotEmpty() && st.running) error("附带文件的消息不支持运行中引导，将在本轮结束后自动发送")
+        if (target.imageCount > 0 && target.attachments.isEmpty()) error("包含未缓存图片的排队消息不支持转为引导，请等待自动发送或使用立即执行")
         deleteQueuedMessage(key, submissionId)
         val latest = state(key)
-        if (doc != null) {
-            sendClaudeDocumentNow(key, target.text, doc.name, doc.mimeType, doc.data, doc.isPdf)
+        if (docs.isNotEmpty()) {
+            withSend(key, waitForPrevious = false) { deliverAttachmentsForTurn(key, newAttachmentClientId(key), target.text, target.attachments, docs) }
         } else if (latest?.running == true) {
             val turnId = latest.activeTurnId ?: if (key.engine.isCodexFamily) error("当前轮次尚未就绪，请重试") else "active"
             adapter(key.engine).steer(key, turnId, target.text, target.attachments)
@@ -2198,6 +2191,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         newText: String,
         attachments: List<ImageAttachment> = emptyList(),
         rewindClaudeFiles: Boolean = false,
+        editedDocuments: List<PendingClaudeDocument>? = null,
         onMigrated: suspend (ConversationKey) -> Unit = {},
         onFailedBeforeSend: (String) -> Unit = {},
         onFinished: () -> Unit = {},
@@ -2211,21 +2205,15 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         val operationId = com.galiais.agent.newId()
         try {
             val original = findItem(key, userMessageId) as? TimelineItem.UserMessage ?: error("历史节点未找到，请刷新后重试")
-            val documents = if (key.engine.isClaudeFamily) withContext(Dispatchers.IO) {
-                messageImages.restoreDocuments(key, original)
-            } else emptyList()
+            val documents = editedDocuments ?: withContext(Dispatchers.IO) { messageImages.restoreDocuments(key, original) }
             val cleanText = newText.trim()
             require(cleanText.isNotEmpty() || attachments.isNotEmpty() || documents.isNotEmpty()) { "消息内容不能为空" }
             require(
-                attachments.size <= DraftAttachmentStore.MAX_IMAGES &&
+                attachments.size <= DraftAttachmentStore.MAX_IMAGES && documents.size <= DraftAttachmentStore.MAX_FILES &&
                     attachments.sumOf { it.base64.length.toLong() } + cleanText.toByteArray(Charsets.UTF_8).size < 7 * 1024 * 1024,
             ) { "消息附件过大，请减少图片或降低图片大小" }
             ensureConversationProviderAvailable(key)
-            val clientMessageId = when {
-                key.engine.isCodexFamily -> "local-" + operationId
-                key.engine.isClaudeFamily -> operationId
-                else -> "user-" + operationId
-            }
+            val clientMessageId = newAttachmentClientId(key, operationId)
             if (attachments.isNotEmpty()) {
                 withContext(Dispatchers.IO) { composerDrafts.beginSend(key.route, operationId, attachments, null, clientMessageId) }
                 staged = true
@@ -2248,14 +2236,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             activeTargetKey = outcome.targetKey
             pendingClientId = outcome.optimisticClientMessageId
             sendRecoverably(outcome.targetKey, cleanText, attachments) {
-                if (documents.isNotEmpty()) claudeFor(outcome.targetKey.engine).sendDocuments(
-                    outcome.targetKey, clientMessageId, cleanText, documents, attachments,
-                ) else adapter(outcome.targetKey.engine).sendPreInserted(
-                    key = outcome.targetKey,
-                    clientMessageId = clientMessageId,
-                    text = cleanText,
-                    attachments = attachments,
-                )
+                deliverAttachmentsForTurn(outcome.targetKey, clientMessageId, cleanText, attachments, documents)
             }
             restoreAttachments = false
         } catch (cancel: CancellationException) {
@@ -2446,11 +2427,10 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     }
     fun setCodexApproval(key: ConversationKey, policy: String, reviewer: String = "user") {
         require(policy in CODEX_APPROVAL_POLICIES && reviewer in CODEX_APPROVAL_REVIEWERS)
+        val before = state(key)
         update(key) { it.copy(approvalPolicy = policy, approvalsReviewer = reviewer) }
         persistOptions(key)
-        if (key.engine.isCodexFamily && state(key)?.running == true) {
-            scope.launch { codexFor(key.engine).updateActiveTurnSettings(key, approvalsReviewer = reviewer) }
-        }
+        if (key.engine.isCodexFamily) scope.launch { codexFor(key.engine).syncApprovalSettings(key, policy, reviewer, before?.approvalPolicy, before?.approvalsReviewer) }
     }
 
     fun setReasoningSummary(key: ConversationKey, summary: String) = launchOperation("切换推理摘要失败") {
@@ -2530,6 +2510,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         val out = mutableListOf<ConversationSummary>()
         runCatching { out += codex.listArchived() }
         runCatching { out += claude.listArchived() }
+        clonedNativeAdapters.values.forEach { adapter -> runCatching { when (adapter) { is CodexEngine -> out += adapter.listArchived(); is ClaudeEngine -> out += adapter.listArchived() } } }
         runCatching {
             val res = runtime.hubRequest("sessions/list", jsonOf("includeArchived" to true))
             val arr = res.optJSONArray("sessions")
@@ -2757,7 +2738,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             when (channel) {
                 "gateway" -> syncedProvidersFingerprint = null
                 "agent-hub" -> { extensions.disconnectHostPlugins(); hub.reset(); envSsh.resetRuntimeState() }
-                else -> if (event.engine.isCodexFamily || event.engine.isClaudeFamily) adapter(event.engine).reset()
+                else -> { if (event.engine.isClaudeFamily) envSsh.clearSyncedClaudeSecrets(channel); if (event.engine.isCodexFamily || event.engine.isClaudeFamily) adapter(event.engine).reset() }
             }
             val disconnected = event.params.optBoolean("disconnected")
             if (disconnected) cliUpdates.engineDisconnected(channel)
@@ -2777,15 +2758,12 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                     if (disconnected) "引擎已断开，请在 Agent 管理页重新加载" else "引擎已重启，请核对上一轮执行结果", error = true))
             }
         } else {
-            if (channel == "gateway" || channel == "codex") syncProviderConfigurations(force = true)
+            if (channel == "gateway" || event.engine.isCodexFamily) syncProviderConfigurations(force = true)
+            if (event.engine.isClaudeFamily) envSsh.syncClaudeSecretsForChannel(channel)
             if (channel == "gateway") hub.configureAndProbe()
             if (channel == "agent-hub") {
-                cliUpdates.refresh()
-                hub.configureAndProbe()
-                envSsh.syncAllOnReady()
-                extensions.syncNow()
-                extensions.refreshHostPlugins()
-                syncSelfBuildConfigNow()
+                cliUpdates.refresh(); hub.configureAndProbe(); envSsh.syncAllOnReady()
+                extensions.syncNow(); extensions.refreshHostPlugins(); syncSelfBuildConfigNow()
             }
             refresh()
             recoveryReloadKeys.remove(channel).orEmpty().forEach { open(it, reload = true) }
@@ -2801,10 +2779,11 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             list.forEach { p -> put(p.toGatewayJson(settings.providerApiKey(p.id), settings.providerApiKeys(p.id))) }
         }
         val groupsPayload = JSONArray().apply { st.routingGroups.forEach { put(it.toJson()) } }
+        val customProtosPayload = JSONArray().apply { st.customProtocols.forEach { put(it.toJson()) } }
         val endpointTag = runtime.gatewayEndpoint?.let { "${it.first}:${it.second}" }.orEmpty()
-        val fp = "$endpointTag|$payload|$groupsPayload"
+        val fp = "$endpointTag|$payload|$groupsPayload|$customProtosPayload"
         if (!force && fp == syncedProvidersFingerprint) return@withLock
-        runtime.gatewayRequest("providers/sync", jsonOf("providers" to payload, "routingGroups" to groupsPayload))
+        runtime.gatewayRequest("providers/sync", jsonOf("providers" to payload, "routingGroups" to groupsPayload, "customProtocols" to customProtosPayload))
         syncedProvidersFingerprint = fp
     }
 
@@ -3146,7 +3125,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                 is TimelineItem.UserMessage -> {
                     sb.appendLine("## 用户")
                     if (item.imageCount > 0) sb.appendLine("_附带 ${item.imageCount} 张图片_")
-                    sb.appendLine(item.text)
+                    sb.appendLine(com.galiais.agent.engine.browser.InAppBrowserPromptFormatter.stripAmbientContext(item.text))
                     sb.appendLine()
                 }
                 is TimelineItem.AgentMessage -> {

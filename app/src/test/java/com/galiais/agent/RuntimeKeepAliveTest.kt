@@ -756,4 +756,89 @@ class RuntimeKeepAliveTest {
             )
         }
     }
+
+    @Test
+    fun upgradeDeadlockRecoveryContractsAndUiEscapeHatch() {
+        val tmpDir = java.nio.file.Files.createTempDirectory("galiais-mux-pid-").toFile()
+        try {
+            val fakeProc = File(tmpDir, "proc").apply { mkdirs() }
+            val liveDir = File(fakeProc, "12345").apply { mkdirs() }
+            File(liveDir, "cmdline").writeBytes("/opt/node\u0000/opt/galiais-codex/android/guest-mux.mjs\u0000--daemon\u0000agent-hub\u0000".toByteArray())
+            val profileDir = File(fakeProc, "23456").apply { mkdirs() }
+            File(profileDir, "cmdline").writeBytes("/opt/node\u0000/opt/galiais-codex/android/guest-mux.mjs\u0000--daemon\u0000codex:cx_1\u0000".toByteArray())
+            val reusedDir = File(fakeProc, "34567").apply { mkdirs() }
+            File(reusedDir, "cmdline").writeBytes("/system/bin/sh\u0000-c\u0000sleep 99\u0000".toByteArray())
+
+            val livePid = File(tmpDir, "agent-hub.pid").apply { writeText("12345\n") }
+            val profilePid = File(tmpDir, "codex-cx_1.pid").apply { writeText("23456\n") }
+            val reusedPid = File(tmpDir, "reused.pid").apply { writeText("34567\n") }
+            val deadPid = File(tmpDir, "dead.pid").apply { writeText("99999\n") }
+            val invalidPid = File(tmpDir, "invalid.pid").apply { writeText("1\n") }
+
+            assertEquals(true, isMuxPidAlive(livePid, "agent-hub", fakeProc))
+            assertEquals(false, isMuxPidAlive(livePid, "codex", fakeProc))
+            assertEquals(true, isMuxPidAlive(profilePid, canonicalMuxChannelName("codex-cx_1"), fakeProc))
+            assertEquals(false, isMuxPidAlive(reusedPid, "agent-hub", fakeProc))
+            assertEquals(false, isMuxPidAlive(deadPid, "agent-hub", fakeProc))
+            assertEquals(false, isMuxPidAlive(invalidPid, "agent-hub", fakeProc))
+            assertNull(isMuxPidAlive(File(tmpDir, "missing.pid"), "agent-hub", fakeProc))
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+
+        assertEquals(MuxReloadProbeStatus.UNAVAILABLE, parsePrivilegedMuxProbeStatus("""{"channel":"agent-hub","status":"unavailable"}""", "agent-hub"))
+        assertEquals(MuxReloadProbeStatus.IDLE, parsePrivilegedMuxProbeStatus("noise\n{\"channel\":\"agent-hub\",\"status\":\"idle\"}\n", "agent-hub"))
+        assertEquals(MuxReloadProbeStatus.REPLAY_ONLY, parsePrivilegedMuxProbeStatus("""{"channel":"codex","status":"replay_only"}""", "codex"))
+        assertEquals(MuxReloadProbeStatus.CLIENT_ONLY, parsePrivilegedMuxProbeStatus("""{"channel":"codex","status":"client_only"}""", "codex"))
+        assertEquals(MuxReloadProbeStatus.ACTIVE_WORK, parsePrivilegedMuxProbeStatus("""{"channel":"claude","status":"active_work"}""", "claude"))
+        assertEquals(MuxReloadProbeStatus.UNKNOWN, parsePrivilegedMuxProbeStatus("""{"channel":"other","status":"idle"}""", "claude"))
+        assertEquals(MuxReloadProbeStatus.UNKNOWN, parsePrivilegedMuxProbeStatus("not-json", "claude"))
+
+        val activeMsg = ProtectedWorkReport(listOf(MuxChannelIssue("agent-hub", MuxReloadProbeStatus.ACTIVE_WORK))).formatUpgradeBlockedMessage()
+        assertTrue(activeMsg.contains("Agent 服务") && activeMsg.contains("强制重启"))
+        assertTrue(isUpgradeBlockedRuntimeError(activeMsg))
+
+        val clientMsg = ProtectedWorkReport(listOf(MuxChannelIssue("codex", MuxReloadProbeStatus.CLIENT_ONLY))).formatUpgradeBlockedMessage()
+        assertTrue(clientMsg.contains("Codex") && clientMsg.contains("连接未断开") && clientMsg.contains("强制重启"))
+        assertTrue(isUpgradeBlockedRuntimeError(clientMsg))
+
+        val unknownMsg = ProtectedWorkReport(listOf(MuxChannelIssue("gateway", MuxReloadProbeStatus.UNKNOWN))).formatUpgradeBlockedMessage()
+        assertTrue(unknownMsg.contains("协议网关") && unknownMsg.contains("强制重启"))
+        assertTrue(isUpgradeBlockedRuntimeError(unknownMsg))
+        assertTrue(isUpgradeBlockedRuntimeError("旧版引擎仍有任务或状态未知，已保留运行环境，请稍后重连"))
+        assertFalse(isUpgradeBlockedRuntimeError("系统当前限制在后台启动前台服务，请打开应用后重试"))
+
+        // 强制重启必须无条件停止目标模式旧守护进程（即使 daemonPresent/hasArtifacts 漏检），但未安装环境跳过。
+        assertTrue(shouldStopModeOnRestart(linuxReady = true, vmProvisioned = true, daemonPresent = false, hasArtifacts = false, forceStop = true))
+        assertTrue(shouldStopModeOnRestart(linuxReady = true, vmProvisioned = true, daemonPresent = false, hasArtifacts = true, forceStop = false))
+        assertFalse(shouldStopModeOnRestart(linuxReady = true, vmProvisioned = true, daemonPresent = false, hasArtifacts = false, forceStop = false))
+        assertFalse(shouldStopModeOnRestart(linuxReady = false, vmProvisioned = true, daemonPresent = true, hasArtifacts = true, forceStop = true))
+
+        // RuntimeCard 错误态逃生舱：升级阻塞主按钮为「强制重启」+ 副按钮「重试重连」；一般已安装错误亦提供「强制重启」。
+        val blockedPlan = com.galiais.agent.ui.resolveRuntimeErrorActionPlan(activeMsg, installed = true, hasRestart = true)
+        assertEquals("强制重启", blockedPlan.primaryLabel)
+        assertTrue(blockedPlan.primaryForcesRestart)
+        assertEquals("重试重连", blockedPlan.secondaryLabel)
+        assertFalse(blockedPlan.secondaryForcesRestart)
+
+        val generalPlan = com.galiais.agent.ui.resolveRuntimeErrorActionPlan("网络超时", installed = true, hasRestart = true)
+        assertEquals("重新启动", generalPlan.primaryLabel)
+        assertFalse(generalPlan.primaryForcesRestart)
+        assertEquals("强制重启", generalPlan.secondaryLabel)
+        assertTrue(generalPlan.secondaryForcesRestart)
+
+        val uninstalledPlan = com.galiais.agent.ui.resolveRuntimeErrorActionPlan("下载失败", installed = false, hasRestart = true)
+        assertEquals("重新启动", uninstalledPlan.primaryLabel)
+        assertNull(uninstalledPlan.secondaryLabel)
+
+        val cwd = File(System.getProperty("user.dir") ?: ".")
+        val repo = if (File(cwd, "app/src/main/java").isDirectory) cwd else cwd.parentFile ?: cwd
+        val convListSrc = File(repo, "app/src/main/java/com/galiais/agent/ui/ConversationListScreen.kt").readText()
+        assertTrue(convListSrc.contains("onRestart = app.runtime::restart"))
+        val clientSrc = File(repo, "app/src/main/java/com/galiais/agent/engine/RuntimeClient.kt").readText()
+        assertTrue(clientSrc.contains("VmRuntimeService.EXTRA_FORCE_STOP"))
+        val serviceSrc = File(repo, "app/src/main/java/com/galiais/agent/VmRuntimeService.kt").readText()
+        assertTrue(serviceSrc.contains("closeStartupConnections(mode, upgrading = checkpoint.changed)"))
+        assertTrue(serviceSrc.contains("shouldStopModeOnRestart("))
+    }
 }

@@ -4,6 +4,20 @@
 
 每节的 JVM 和设备行列出相对 `com.galiais.agent` 和 `com.galiais.agent.acceptance` 的测试方法。Node 行列出脚本路径，Python 行列出维护工具测试类和方法。设备行只代表必须验收的入口。
 
+## 插件框架安全纵深、微内核解耦与流式能力升级（Wave 0–4）
+
+2026-12-18 多 Agent 架构审查发现插件系统存在四类系统性隐患：1) Android `decodeSduiBitmap` 对 `image` 节点直读任意本地文件路径、`ArtifactStudioSheet` 缺少原生 HTTP CSP 响应头、`CodexTurnTimeline` 双重渲染未限流 `messageFooter` 且手输 `/plugin-cmd` 未接管直接发给模型；2) `plugin-kernel.mjs` 存在多观察者/多钩子覆盖泄漏、卸载后悬垂句柄、`apiVersion` 脆弱子串匹配、`studioOverride` 绕过安全模式、回滚绕过层级校验及无中断换盘/启动死循环自愈；3) 沙箱插件默认落回 `trusted-in-process`、缺少受控 `net.http`/`secrets.local`/`llm.invoke` 能力代理、协议转换器仅返回 `{headers}` 时抹除 `body` 且全量缓冲不支持真 SSE 流式、Codex/Claude 未接通 `hooks.prompt` 与会话事件；4) SDUI 扩展节点 `remember(node)` 按引用失效且 `rememberPluginCards` 忽略 `refreshIntervalMs` 与实时推送、市场目录缺少过期/撤回/密钥轮换治理。现已完成 Wave 0–4 全量改造：拆离 `plugin-store.mjs`/`plugin-broker.mjs`/`plugin-templates.mjs`/`studio-overrides.mjs`/`self-build-service.mjs`/`host-control-server.mjs`/`plugin-translator-bridge.mjs`，补齐 `PluginTurnInterceptor.kt` 跨 6 引擎桥接、SDUI 推送与安全护栏、`purrcat-market-v2` 与 `@purrcat/plugin-sdk` 单一事实来源及三套 `process-isolated` 官方示范插件。
+
+- JVM `PluginFrameworkV2Test.sduiImageSourceRejectsLocalFilesystemPathsAndAllowsValidBase64DataUri` `PluginFrameworkV2Test.sanitizeInlineSduiNodesEnforcesNodeCountAndDepthBounds` `PluginFrameworkV2Test.studioViewerSecurityHeadersProvideStrictCspAndNoSniff` `PluginFrameworkV2Test.matchTypedHostPluginSlashCommandMatchesOnlyHostPluginsCaseInsensitively` `PluginFrameworkV2Test.pluginCapabilityRiskTierAndAllowedDomainsAndBotLlmInvokeContracts` `PluginFrameworkV2Test.workbenchTestKindsCoverSlotsAndHooksAndRequireAuthForDomainChanges`
+- Node `tools/test-plugin-v2-architecture.mjs`
+
+## 本机私有环境配置对非登录引擎不可见且 Claude 独立进程缺少加密变量
+
+2026-12-17 核查环境变量全链路发现两处结构断层：一是 `run-linux.sh` 以 `env -i` 非登录方式启动后台引擎，`~/.bashrc` 不会执行，导致写入 `~/.galiais/github.env` 的 `GH_TOKEN`/`GITHUB_TOKEN` 等私有凭据对全部 Agent 与内建终端不可见；二是 `EnvSshRepository` 仅将 Android Keystore 加密 Secret 同步至 `agent-hub.mjs` 进程内存，独立运行的 `claude-host.mjs` 进程 `inMemoryEnvSecrets` 恒为空。现将环境中心升级为统一分层引擎：`loadEffectiveUserEnvDetailed` 按 `toolchain < local_file(严格 0600 私有 drop-in) < global < project` 合并并支持 `${VAR}` 展开与循环保护，补充 `claude-host.mjs` `env/syncSecrets` 跨进程内存秘钥同步、受保护键扩展（含 `LD_PRELOAD`/`LD_LIBRARY_PATH` 与插件令牌）、本机私有文件发现与一键 Keystore 加密导入、`~/.gitconfig` 身份与 SSH/OpenPGP 签名同步、GitHub 双键联动及来源/PATH 诊断快照。
+
+- JVM `EnvHubSuiteTest.sensitiveEnvKeyDetectionMatchesSecretsWithoutFalsePositives` `EnvHubSuiteTest.validateEnvEntryBlocksAllProtectedKeys` `EnvHubSuiteTest.detectEnvReferenceIssuesFindsCyclesAndMissingRefs` `EnvHubSuiteTest.runtimeSnapshotAndLocalDiscoveryJsonParsing`
+- Node `tools/test-env-hub.mjs`
+
 ## 高频核心 Composable 未标注 @UiComposable 触发 x86_64 CI Compose IR 栈溢出
 
 2026-12-17 在 GitHub Actions `ubuntu-24.04`（x86_64 默认 `-Xss1024k`，ARM64 本机默认 `2040k` 掩盖）干净非增量编译 `:app:compileDebugKotlin` / `:app:compileReleaseKotlin` 复现：Compose 编译器 2.3.21 的 `ApplierInferencer.restartable` 在排空 `pending` 观察者队列时存在重入递归（队列长度 `N` 直接展开为 `O(N)` 层调用栈）；字母序靠后的 `SolFoundationCore.kt`（`Text` 2,874 处、`Surface` 286 处）、`UiPrimitives.kt`（`CompactActionButton` 805 处）、`SolIcon.kt`（`SolIcon` 364 处）及 `Components.kt` / 递归 SDUI 节点未声明 `@UiComposable`，在全仓首次推断解析时触发超 2,500 帧递归导致 `StackOverflowError`；此外 `test-provider-parameters.mjs` 清理临时目录前未等待子进程退出偶发 `ENOTEMPTY`。现为上述核心原语与递归 SDUI Composable 显式标注 `@UiComposable` 封闭 applier 目标，并在 `test-provider-parameters.mjs` 清理前等待子进程退出并带重试删除。

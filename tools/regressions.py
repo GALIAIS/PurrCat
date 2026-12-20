@@ -31,8 +31,14 @@ NODE = {
     "tools/test-plugin-market.mjs": "PLUGIN_MARKET_TESTS_PASSED",
     "tools/test-plugin-sandbox.mjs": "PLUGIN_SANDBOX_TESTS_PASSED",
     "tools/test-plugin-platform.mjs": "PLUGIN_PLATFORM_TESTS_PASSED",
+    "tools/test-plugin-v2-architecture.mjs": "PLUGIN_V2_ARCHITECTURE_TESTS_PASSED",
+    "tools/test-audit-batch1-m4.mjs": "PASS plugins",
+    "tools/test-audit-batch2-m2-runtime.mjs": "M2 Runtime: driver isolation, terminal handoff, image routing, transcript and native copy checks passed",
     "tools/test-audit-batch3-m1.mjs": "AUDIT_BATCH3_M1_PASSED",
+    "tools/test-audit-batch3-m5-ssh.mjs": "PASS dynamic tunnel native pin, rotation and revocation",
     "tools/test-audit-batch4-m1.mjs": "Batch 4 M1 tests passed",
+    "tools/test-provider-advanced.mjs": "Provider advanced: quirks, balance, matrix, per-key subset, diagnose, dynamic vars and self-healing passed.",
+    "tools/test-resumable-download.mjs": "ALL 5 RESUMABLE DOWNLOAD TESTS PASSED!",
     "tools/self-test.mjs": "ALL_SELF_TESTS_PASSED",
     "tools/test-self-build.mjs": "SELF_BUILD_TESTS_PASSED",
     "tools/test-keepalive.mjs": "KEEPALIVE_TESTS_PASSED",
@@ -68,12 +74,30 @@ NODE = {
     "tools/test-pre-tool-gate.mjs": "PRE_TOOL_GATE_TESTS_PASSED",
     "tools/test-network-recovery.mjs": "NETWORK_RECOVERY_TESTS_PASSED",
     "tools/test-pi-rpc-driver.mjs": "test-pi-rpc-driver: ALL PASSED",
+    "tools/test-env-hub.mjs": "ENV_HUB_TESTS_PASSED",
+    "tools/test-account-tier-model-sync-and-audit-fixes.mjs": "ACCOUNT_TIER_MODEL_SYNC_AND_AUDIT_FIXES_PASSED",
+    "tools/test-model-pinning-stability.mjs": "MODEL_PINNING_STABILITY_PASSED",
+    "tools/test-in-app-browser.mjs": "IN_APP_BROWSER_TESTS_PASSED",
 }
 SELF_TESTS = {"tools/test-agent-config.mjs", "tools/test-super-agent-maintenance.mjs", "tools/test-super-agent-worktrees.mjs",
               "tools/test-claude-turn-lifecycle.mjs", "tools/test-provider-parameters.mjs",
               "tools/test-agent-control.mjs", "tools/test-agent-cloning-and-linux-envs.mjs",
               "tools/test-desktop-parity.mjs", "tools/test-pc-usb-autodetect.mjs"}
-TAP = ["tools/test-catalog-frames.mjs", "tools/test-cli-watch.mjs", "tools/test-sol-system.mjs"]
+TAP = [
+    "tools/test-catalog-frames.mjs",
+    "tools/test-cli-watch.mjs",
+    "tools/test-sol-system.mjs",
+    "tools/test-audit-batch1-m3.mjs",
+    "tools/test-audit-batch1-m6.mjs",
+    "tools/test-audit-batch2-m3-render.mjs",
+    "tools/test-audit-batch2-m4.mjs",
+    "tools/test-audit-batch3-m5-fs.mjs",
+    "tools/test-audit-batch3-m6-debug.mjs",
+    "tools/test-audit-batch3-m6-pc.mjs",
+    "tools/test-audit-batch4-m4.mjs",
+    "tools/test-audit-batch4-m5.mjs",
+    "tools/test-audit-batch4-m6.mjs",
+]
 
 
 def git(*args):
@@ -225,7 +249,7 @@ def verify_rules():
         paths = project_files()
         gaps = plan(paths)["unmatched"]
         print("路径归类", len(paths) - len(gaps), "/", len(paths))
-        sources = [p for p in gaps if p.startswith(("app/src/", "runtime/", "pc-agent/", "pc-agent-native/"))]
+        sources = [p for p in gaps if p.startswith(("app/src/", "runtime/", "pc-agent/", "pc-agent-native/", "panel/", "panel-protocol/", "sol-core/", "plugins/", "sdk/"))]
         if sources:
             raise SystemExit(f"请为新增源码登记关联测试或人工验收入口 {sources[:8]}")
     verify_file_line_cap()
@@ -235,7 +259,7 @@ def verify_rules():
 FILE_LINE_CAP = 2000
 FILE_LINE_CAP_BASELINE = Path("tools/baselines/file-line-cap-baseline.txt")
 UI_COPY_BASELINE = Path("app/src/test/resources/ui-copy-length-baseline.json")
-LINE_CAP_EXTS = {".mjs", ".kt", ".py", ".sh", ".c"}
+LINE_CAP_EXTS = {".mjs", ".js", ".cjs", ".kt", ".py", ".sh", ".c"}
 SKIP_TEST_RE = re.compile(r"\b(?:test|it|describe)\.skip\s*\(|\{\s*skip\s*:\s*true\b")
 
 
@@ -286,7 +310,11 @@ def verify_node_no_skip():
     tools_dir = Path("tools")
     if not tools_dir.is_dir():
         return
-    for file in sorted(tools_dir.glob("test-*.mjs")):
+    candidates = list(sorted(tools_dir.glob("test-*.mjs")))
+    self_test = tools_dir / "self-test.mjs"
+    if self_test.is_file():
+        candidates.append(self_test)
+    for file in candidates:
         if SKIP_TEST_RE.search(file.read_text(errors="replace")):
             raise SystemExit(f"Node 测试禁止跳过用例 {file}")
 
@@ -434,15 +462,26 @@ def node_receipts(script, lines):
 
 
 def run_node(required):
-    ran = set()
-    for script in [*NODE, *TAP]:
+    import concurrent.futures
+    scripts = [*NODE, *TAP]
+
+    def _run_one(script):
         with tempfile.TemporaryDirectory(prefix="purrcat-tests-") as home:
-            print("运行", script, flush=True)
             cmd = ["node", *(["--test", "--test-reporter=tap"] if script in TAP else []), script]
-            process = subprocess.run(cmd, env=dict(os.environ, HOME=home), stdout=subprocess.PIPE, text=True)
-            print(process.stdout, end="", flush=True)
-            process.check_returncode()
-            ran |= node_receipts(script, process.stdout)
+            process = subprocess.run(cmd, env=dict(os.environ, HOME=home), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            return script, process.returncode, process.stdout
+
+    ran = set()
+    max_workers = max(1, min(2, os.cpu_count() or 2))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = [pool.submit(_run_one, script) for script in scripts]
+        for fut in futures:
+            script, rc, out = fut.result()
+            print("运行", script, flush=True)
+            print(out, end="", flush=True)
+            if rc != 0:
+                raise subprocess.CalledProcessError(rc, ["node", script], output=out)
+            ran |= node_receipts(script, out)
     if missing := required - ran:
         raise SystemExit(f"Node 未执行 {sorted(missing)}")
     return sorted(ran)
