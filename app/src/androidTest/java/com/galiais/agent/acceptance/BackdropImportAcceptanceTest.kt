@@ -109,7 +109,7 @@ class BackdropImportAcceptanceTest {
                                         1 -> SshScreen(app, body, onOpenEnvironmentHub = {})
                                         2 -> FilesScreen(app, body, onUseDirectory = {}, onReferenceFile = { _, _ -> })
                                         3 -> SettingsScreen(app, body, onNavigate = {}, onOpenSsh = { selected.intValue = 1 })
-                                        4 -> PluginFullTabScreen(app, HostPluginUiSlot("fixture", "tab", "nav.tab", "插件"), null, body)
+                                        4 -> PluginFullTabScreen(app, HostPluginUiSlot("fixture", "tab", "nav.tab", label = "插件"), null, body)
                                     }
                                 }
                             }
