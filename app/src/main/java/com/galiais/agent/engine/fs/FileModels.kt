@@ -64,11 +64,15 @@ data class FileRef(
         }
 }
 
-/** 规范化 POSIX 虚拟路径（允许 SAF URI 透传）。 */
+/** 规范化 POSIX 虚拟路径（允许 SAF URI 透传；保留真实 POSIX 文件名中的首尾空白与换行符）。 */
 fun normalizeVfsPath(raw: String): String {
-    val trimmed = raw.trim()
-    if (trimmed.startsWith("saf://")) return trimmed.trimEnd('/').ifEmpty { trimmed }
-    val clean = trimmed.replace('\\', '/')
+    if (raw.isEmpty()) return "/"
+    if (raw.startsWith("saf://") || raw.trimStart().startsWith("saf://")) {
+        val trimmedSaf = raw.trim()
+        return trimmedSaf.trimEnd('/').ifEmpty { trimmedSaf }
+    }
+    if (!raw.contains('/') && raw.isBlank()) return "/"
+    val clean = if (raw.startsWith('/')) raw else raw.trim().replace('\\', '/')
     if (clean.isEmpty() || clean == "/") return "/"
     val parts = ArrayList<String>()
     for (seg in clean.split('/')) {

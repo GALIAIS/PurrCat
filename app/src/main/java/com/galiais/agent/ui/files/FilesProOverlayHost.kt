@@ -353,13 +353,16 @@ private fun FilesBasicDialogsHost(
     state.deleteTargets?.let { refs ->
         val canTrash = refs.all(fm::supportsTrash)
         var moveToTrash by remember(refs) { mutableStateOf(canTrash) }
+        val singleDisplayName = remember(refs) {
+            refs.firstOrNull()?.name?.replace(Regex("[\\r\\n]+"), " ")?.take(80).orEmpty()
+        }
         GaliaisAlertDialog(
             onDismissRequest = { state.deleteTargets = null },
             title = "确认删除 · ${refs.size} 项",
             titleColor = G.danger,
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(if (refs.size == 1) "即将删除「${refs.first().name}」。" else "将删除选中的 ${refs.size} 项及其目录内容。", style = SolTheme.typography.bodySmall, color = G.ink)
+                    Text(if (refs.size == 1) "即将删除「$singleDisplayName」。" else "将删除选中的 ${refs.size} 项及其目录内容。", style = SolTheme.typography.bodySmall, color = G.ink)
                     if (canTrash) {
                         Row(Modifier.fillMaxWidth().clickable { moveToTrash = !moveToTrash }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             GaliaisCheckbox(moveToTrash)
@@ -374,10 +377,25 @@ private fun FilesBasicDialogsHost(
                 CompactActionButton(text = if (moveToTrash) "移入回收站" else "永久删除", danger = true, onClick = {
                     val toDelete = refs; val trash = moveToTrash; state.deleteTargets = null
                     scope.launch {
-                        var ok = 0; var lastErr: String? = null
-                        toDelete.forEach { r -> runCatching { fm.delete(r, moveToTrash = trash) }.onSuccess { ok++ }.onFailure { lastErr = it.message } }
-                        if (lastErr != null) app.conversations.notify("已删除 $ok 项，失败：$lastErr")
-                        else app.conversations.notify(if (trash) "已移入回收站 · $ok 项" else "已永久删除 $ok 项")
+                        var ok = 0
+                        var failed = 0
+                        var lastErr: String? = null
+                        for (r in toDelete) {
+                            try {
+                                fm.delete(r, moveToTrash = trash)
+                                ok++
+                            } catch (cancel: CancellationException) {
+                                throw cancel
+                            } catch (e: Exception) {
+                                failed++
+                                lastErr = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+                            }
+                        }
+                        when {
+                            failed > 0 && ok == 0 -> app.conversations.notify("删除失败：${lastErr ?: "未知错误"}")
+                            failed > 0 -> app.conversations.notify("已删除 $ok 项，$failed 项失败：${lastErr ?: "未知错误"}")
+                            else -> app.conversations.notify(if (trash) "已移入回收站 · $ok 项" else "已永久删除 $ok 项")
+                        }
                         onReload()
                     }
                 })
@@ -397,7 +415,7 @@ private fun FilesBasicDialogsHost(
     }
     if (state.showManualPath) {
         ProSingleInputDialog("跳转到指定路径", "输入 ${activeScope.shortLabel} 中的绝对路径", initialValue = currentPath, confirmLabel = "前往", onConfirm = { target ->
-            fm.navigate(activeScope, target)
+            fm.navigate(activeScope, target.trim())
         }) { state.showManualPath = false }
     }
 }

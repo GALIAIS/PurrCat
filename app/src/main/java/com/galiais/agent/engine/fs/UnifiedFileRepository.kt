@@ -26,11 +26,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
-import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
-import java.nio.file.SimpleFileVisitor
+import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -266,6 +266,13 @@ class UnifiedFileRepository(
 
     fun clearClipboard() { clipboardFlow.value = null }
 
+    fun removeFromClipboard(refs: Collection<FileRef>) {
+        val current = clipboardFlow.value ?: return
+        val removed = refs.mapTo(HashSet()) { it.scope to it.normalizedPath }
+        val remaining = current.items.filterNot { (it.scope to it.normalizedPath) in removed }
+        clipboardFlow.value = if (remaining.isEmpty()) null else current.copy(items = remaining)
+    }
+
     fun recordRecent(ref: FileRef) {
         recentFilesFlow.value = (listOf(ref) + recentFilesFlow.value.filterNot { it == ref }).take(24)
     }
@@ -472,7 +479,7 @@ class UnifiedFileRepository(
         FileScope.ANDROID_STORAGE -> false
     }
 
-    internal fun assertWriteAllowed(scope: FileScope, virtualPath: String) {
+    internal fun assertWriteAllowed(scope: FileScope, virtualPath: String, followLeaf: Boolean = true) {
         val norm = normalizeVfsPath(virtualPath)
         if (scope == FileScope.LINUX_WORKSPACE || scope == FileScope.LINUX_ROOT) {
             require(norm != "/mnt" && directMount(norm)?.guest != norm) { "不允许修改工作区挂载点" }
@@ -481,10 +488,14 @@ class UnifiedFileRepository(
             throw IllegalStateException("系统分区 $norm 受写保护。请先开启「允许写入系统区」")
         }
         if (linuxDomainRoot(scope, norm) != null) {
-            physicalPathFor(scope, virtualPath)
+            physicalPathFor(scope, virtualPath, followLeaf = followLeaf)
         } else if (!isSafPath(scope, norm)) {
-            val phys = File(physicalPathFor(scope, norm))
-            val canon = runCatching { phys.canonicalPath }.getOrNull()
+            val phys = File(physicalPathFor(scope, norm, followLeaf = followLeaf))
+            val canon = if (followLeaf || !Files.isSymbolicLink(phys.toPath())) {
+                runCatching { phys.canonicalPath }.getOrNull()
+            } else {
+                canonicalParentLeaf(phys)
+            }
             if (canon != null && rootDaemon.isProtectedSystemPath(canon) &&
                 !(scope == FileScope.HOST_ROOT && rootWriteUnlockedFlow.value)
             ) {
@@ -492,6 +503,12 @@ class UnifiedFileRepository(
             }
         }
     }
+
+    private fun canonicalParentLeaf(file: File): String? = runCatching {
+        val parent = file.parentFile ?: return@runCatching file.canonicalPath
+        val parentCanon = parent.canonicalPath.trimEnd('/')
+        if (parentCanon.isEmpty()) "/${file.name}" else "$parentCanon/${file.name}"
+    }.getOrNull()
 
     private fun builtInBookmarks(): List<FileBookmark> {
         val sdcard = Environment.getExternalStorageDirectory().absolutePath
@@ -1359,12 +1376,14 @@ class UnifiedFileRepository(
             return@withContext FileRef(ref.scope, "saf://${tree.id}/${Uri.encode(newDocId)}")
         }
         val dstPath = joinVfsPath(ref.parentPath, newName)
-        assertWriteAllowed(ref.scope, norm)
-        assertWriteAllowed(ref.scope, dstPath)
+        assertWriteAllowed(ref.scope, norm, followLeaf = false)
+        assertWriteAllowed(ref.scope, dstPath, followLeaf = false)
         require(!rootDaemon.isUnremovablePath(ref.scope, norm)) { "不允许重命名受保护的系统或工作区根目录" }
         val srcFile = File(physicalPathFor(ref.scope, ref.path, followLeaf = false))
         assertRemovable(ref, srcFile)
-        val srcCanon = if (ref.scope == FileScope.HOST_ROOT) srcFile.canonicalPath else null
+        val srcCanon = if (ref.scope == FileScope.HOST_ROOT) {
+            if (Files.isSymbolicLink(srcFile.toPath())) canonicalParentLeaf(srcFile) else runCatching { srcFile.canonicalPath }.getOrNull()
+        } else null
         if (srcCanon != null && ref.scope == FileScope.HOST_ROOT) {
             require(!rootDaemon.isUnremovablePath(FileScope.HOST_ROOT, srcCanon)) { "不允许重命名受保护的系统或工作区根目录" }
         }
@@ -1409,85 +1428,157 @@ class UnifiedFileRepository(
         require(!moveToTrash || supportsTrash(ref)) { "此位置不支持回收站" }
         if (isSafPath(ref.scope, norm)) {
             val (_, treeUri, docId) = parseSafRef(norm)
-            check(LocalFsHelper.deleteSafDocument(app, treeUri, docId)) { "删除外部 SAF 文档失败" }
+            check(LocalFsHelper.deleteSafDocument(app, treeUri, docId)) { "删除外部 SAF 文档失败，请检查写入权限" }
+            removeFromClipboard(listOf(ref))
             return@withContext
         }
-        assertWriteAllowed(ref.scope, norm)
+        assertWriteAllowed(ref.scope, norm, followLeaf = false)
         require(!rootDaemon.isUnremovablePath(ref.scope, norm)) { "不允许删除系统核心目录或默认工作区根目录：$norm" }
         val phys = File(physicalPathFor(ref.scope, ref.path, followLeaf = false))
         assertRemovable(ref, phys)
-        val physCanon = if (ref.scope == FileScope.HOST_ROOT) phys.canonicalPath else null
+        val physCanon = if (ref.scope == FileScope.HOST_ROOT) {
+            if (Files.isSymbolicLink(phys.toPath())) canonicalParentLeaf(phys) else runCatching { phys.canonicalPath }.getOrNull()
+        } else null
         if (physCanon != null && ref.scope == FileScope.HOST_ROOT) {
             require(!rootDaemon.isUnremovablePath(FileScope.HOST_ROOT, physCanon)) { "不允许删除系统核心目录或默认工作区根目录：$norm" }
         }
+        val root = linuxDomainRoot(ref.scope, ref.path)
+        val restrictedStorage = ref.scope == FileScope.ANDROID_STORAGE &&
+            !LocalFsHelper.hasAllFilesAccess(app) && !isAppStorageDirectory(phys.absolutePath)
+
         if (moveToTrash) {
             val base = if (ref.scope == FileScope.ANDROID_STORAGE) {
-                app.getExternalFilesDir(null) ?: error("外部存储不可用")
+                app.getExternalFilesDir(null) ?: app.filesDir
             } else app.filesDir
             val trashDir = File(base, "file-trash").apply { check(isDirectory || mkdirs()) { "无法创建回收站目录" } }
             val id = UUID.randomUUID().toString()
-            val trashTarget = File(trashDir, "${id}_${ExternalStorageBridge.sanitizeFilename(ref.name)}")
-            val attrs = Files.readAttributes(phys.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
-            val isDir = attrs.isDirectory
-            val size = if (isDir) 0L else attrs.size()
-            check(LocalFsHelper.withGuestParent(linuxDomainRoot(ref.scope, ref.path), phys) { it.renameTo(trashTarget) }) { "无法移入回收站，文件已保留" }
+            val trashTarget = File(trashDir, "${id}_${ExternalStorageBridge.sanitizeFilename(ref.name, maxUtf8Bytes = 120)}")
+            val (isDir, size) = if (restrictedStorage) {
+                if (hasRoot) {
+                    rootDaemon.moveToTrash(phys.absolutePath, trashTarget.absolutePath, root)
+                } else {
+                    throw IllegalStateException("尚未授予「所有文件访问权限」，无法删除此位置的文件。请授予权限或挂载外部 SAF 目录")
+                }
+            } else {
+                try {
+                    LocalFsHelper.withGuestParent(root, phys) { pinned ->
+                        val attrs = Files.readAttributes(pinned.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                        val dirFlag = attrs.isDirectory
+                        val byteSize = if (dirFlag) 0L else attrs.size()
+                        if (pinned.renameTo(trashTarget)) {
+                            dirFlag to byteSize
+                        } else if (hasRoot) {
+                            rootDaemon.moveToTrash(phys.absolutePath, trashTarget.absolutePath, root)
+                        } else {
+                            // Android FUSE（Android/data 边界）或跨存储卷时 POSIX rename 会返回 EXDEV/EPERM，安全回退为不跟软链复制再删除
+                            copyLocalTreeNoFollow(pinned, trashTarget)
+                            try {
+                                if (root == null) deleteLocalTreeNoFollow(pinned) else LocalFsHelper.deleteGuestTree(pinned)
+                            } catch (delError: Exception) {
+                                runCatching { deleteLocalTreeNoFollow(trashTarget, ignoreMissing = true) }
+                                throw delError
+                            }
+                            dirFlag to byteSize
+                        }
+                    }
+                } catch (error: Exception) {
+                    if (error !is IOException && error !is ErrnoException && error !is SecurityException) throw error
+                    if (hasRoot) {
+                        rootDaemon.moveToTrash(phys.absolutePath, trashTarget.absolutePath, root)
+                    } else {
+                        throw IOException("移入回收站失败：${friendlyDeleteError(error, ref.name)}", error)
+                    }
+                }
+            }
             val entry = TrashEntry(id, ref.scope, norm, ref.name, isDir, size, System.currentTimeMillis(), trashTarget.absolutePath)
             saveTrash(listOf(entry) + trashFlow.value)
+            removeFromClipboard(listOf(ref))
             return@withContext
         }
-        if (usesRootBackend(ref.scope)) {
-            rootDaemon.remove(phys.absolutePath, linuxDomainRoot(ref.scope, ref.path))
+
+        if (usesRootBackend(ref.scope) || (restrictedStorage && hasRoot)) {
+            rootDaemon.remove(phys.absolutePath, root)
+        } else if (restrictedStorage) {
+            throw IllegalStateException("尚未授予「所有文件访问权限」，无法删除此位置的文件。请授予权限或挂载外部 SAF 目录")
         } else {
             try {
-                val root = linuxDomainRoot(ref.scope, ref.path)
                 LocalFsHelper.withGuestParent(root, phys) {
-                    if (root == null) deleteLocalTree(it) else LocalFsHelper.deleteGuestTree(it)
+                    if (root == null) deleteLocalTreeNoFollow(it) else LocalFsHelper.deleteGuestTree(it)
                 }
-            } catch (error: IOException) {
-                if (hasRoot) rootDaemon.remove(phys.absolutePath, linuxDomainRoot(ref.scope, ref.path)) else throw error
+            } catch (error: Exception) {
+                if (error !is IOException && error !is ErrnoException && error !is SecurityException) throw error
+                if (hasRoot) rootDaemon.remove(phys.absolutePath, root)
+                else throw IOException("删除失败：${friendlyDeleteError(error, ref.name)}", error)
             }
         }
+        removeFromClipboard(listOf(ref))
     }
 
     internal fun supportsTrash(ref: FileRef): Boolean = !ref.scope.isRootElevated && !isSafPath(ref.scope, ref.normalizedPath) && directMount(ref.path) == null
-
-    private fun deleteLocalTree(file: File) {
-        val target = file.toPath()
-        if (Files.notExists(target, LinkOption.NOFOLLOW_LINKS)) return
-        // 不跟随软链接，避免删除目录时进入其他项目或存储位置。
-        Files.walkFileTree(target, object : SimpleFileVisitor<Path>() {
-            override fun visitFile(path: Path, attrs: BasicFileAttributes): FileVisitResult {
-                Files.delete(path)
-                return FileVisitResult.CONTINUE
-            }
-
-            override fun postVisitDirectory(path: Path, error: IOException?): FileVisitResult {
-                if (error != null) throw error
-                Files.delete(path)
-                return FileVisitResult.CONTINUE
-            }
-        })
-    }
 
     suspend fun restoreTrash(entry: TrashEntry) = withContext(Dispatchers.IO) {
         val src = File(entry.trashFilePath)
         check(Files.exists(src.toPath(), LinkOption.NOFOLLOW_LINKS)) { "回收站文件已不存在" }
         val dst = File(physicalPathFor(entry.originalScope, entry.originalPath, followLeaf = false))
         val root = linuxDomainRoot(entry.originalScope, entry.originalPath)
-        LocalFsHelper.withGuestParent(root, dst, createParents = true) { pinned ->
-            if (root == null) pinned.parentFile?.mkdirs()
-            val finalDst = ExternalStorageBridge.uniqueFile(requireNotNull(pinned.parentFile), pinned.name)
-            Files.move(src.toPath(), finalDst.toPath())
+        val restrictedStorage = entry.originalScope == FileScope.ANDROID_STORAGE &&
+            !LocalFsHelper.hasAllFilesAccess(app) && !isAppStorageDirectory(dst.absolutePath)
+        if (restrictedStorage) {
+            if (hasRoot) {
+                val finalDst = ExternalStorageBridge.uniqueFile(requireNotNull(dst.parentFile), dst.name)
+                rootDaemon.restoreFromTrash(src.absolutePath, finalDst.absolutePath, root)
+            } else {
+                throw IllegalStateException("尚未授予「所有文件访问权限」，无法还原到此目录")
+            }
+        } else {
+            try {
+                LocalFsHelper.withGuestParent(root, dst, createParents = true) { pinned ->
+                    if (root == null) pinned.parentFile?.mkdirs()
+                    val finalDst = ExternalStorageBridge.uniqueFile(requireNotNull(pinned.parentFile), pinned.name)
+                    if (!src.renameTo(finalDst)) {
+                        if (hasRoot) {
+                            val rootTarget = File(requireNotNull(dst.parentFile), finalDst.name)
+                            rootDaemon.restoreFromTrash(src.absolutePath, rootTarget.absolutePath, root)
+                        } else {
+                            copyLocalTreeNoFollow(src, finalDst)
+                            try {
+                                deleteLocalTreeNoFollow(src, ignoreMissing = true)
+                            } catch (delErr: Exception) {
+                                runCatching { deleteLocalTreeNoFollow(finalDst, ignoreMissing = true) }
+                                throw delErr
+                            }
+                        }
+                    }
+                }
+            } catch (error: Exception) {
+                if (error !is IOException && error !is ErrnoException && error !is SecurityException) throw error
+                if (hasRoot) {
+                    val finalDst = ExternalStorageBridge.uniqueFile(requireNotNull(dst.parentFile), dst.name)
+                    rootDaemon.restoreFromTrash(src.absolutePath, finalDst.absolutePath, root)
+                } else {
+                    throw IOException("从回收站还原失败：${friendlyDeleteError(error, entry.name)}", error)
+                }
+            }
         }
         saveTrash(trashFlow.value.filterNot { it.id == entry.id })
     }
 
     suspend fun emptyTrash() = withContext(Dispatchers.IO) {
         val failed = mutableListOf<TrashEntry>()
-        var failure: IOException? = null
+        var failure: Exception? = null
         trashFlow.value.forEach { entry ->
-            try { deleteLocalTree(File(entry.trashFilePath)) }
-            catch (error: IOException) { failed += entry; failure = error }
+            try {
+                deleteLocalTreeNoFollow(File(entry.trashFilePath), ignoreMissing = true)
+            } catch (error: Exception) {
+                if (error !is IOException && error !is ErrnoException && error !is SecurityException) throw error
+                if (hasRoot) {
+                    runCatching { rootDaemon.remove(entry.trashFilePath, null) }
+                        .onFailure { rootErr -> failed += entry; failure = rootErr as? Exception ?: IOException(rootErr.message, rootErr) }
+                } else {
+                    failed += entry
+                    failure = error
+                }
+            }
         }
         saveTrash(failed)
         failure?.let { throw it }
@@ -1522,7 +1613,7 @@ class UnifiedFileRepository(
     suspend fun createSymlink(scope: FileScope, dirPath: String, linkName: String, target: String) = withContext(Dispatchers.IO) {
         require(!isSafPath(scope, normalizeVfsPath(dirPath))) { "外部 SAF 目录不支持创建符号链接" }
         val linkVPath = joinVfsPath(dirPath, linkName)
-        assertWriteAllowed(scope, linkVPath)
+        assertWriteAllowed(scope, linkVPath, followLeaf = false)
         val phys = physicalPathFor(scope, linkVPath, followLeaf = false)
         if (usesRootBackend(scope)) rootDaemon.createSymlink(target, phys)
         else runCatching { android.system.Os.symlink(target, phys) }.getOrElse {
@@ -1541,5 +1632,102 @@ internal fun resolveToolDirectories(refs: List<FileRef>, resolve: (FileRef) -> F
     require(refs.none { it.path.trimStart().startsWith("saf://") }) { "此工具仅支持本地目录，请先切换目录" }
     return refs.map { ref ->
         resolve(ref).also { check(it.isDirectory) { "目录不可用，请重新选择" } }
+    }
+}
+
+/** 不跟随符号链接地递归删除本地文件/目录，自动对属主可改权的只读目录（如 0555 Go 缓存/.git）提权后删除。 */
+internal fun deleteLocalTreeNoFollow(file: File, ignoreMissing: Boolean = false) {
+    val target = file.toPath()
+    if (Files.notExists(target, LinkOption.NOFOLLOW_LINKS)) {
+        if (ignoreMissing) return
+        throw NoSuchFileException(file.path)
+    }
+    fun ensureDirWritable(dir: File) {
+        val p = dir.toPath()
+        if (!Files.isSymbolicLink(p) && Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)) {
+            dir.setReadable(true, true)
+            dir.setWritable(true, true)
+            dir.setExecutable(true, true)
+        }
+    }
+    fun deleteNode(current: Path) {
+        val attrs = Files.readAttributes(current, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        if (attrs.isDirectory) {
+            ensureDirWritable(current.toFile())
+            Files.newDirectoryStream(current).use { stream ->
+                for (child in stream) {
+                    deleteNode(child)
+                }
+            }
+        }
+        try {
+            Files.delete(current)
+        } catch (denied: java.nio.file.AccessDeniedException) {
+            val parent = current.parent?.toFile()
+            if (parent != null && !Files.isSymbolicLink(parent.toPath())) {
+                ensureDirWritable(parent)
+                Files.delete(current)
+            } else {
+                throw denied
+            }
+        }
+    }
+    deleteNode(target)
+}
+
+/** 不跟随符号链接地递归复制本地文件/目录到目标位置（用于跨卷/FUSE 回收站移动与还原回退），失败自动清理残留。 */
+internal fun copyLocalTreeNoFollow(src: File, dst: File) {
+    fun copyNode(from: Path, to: Path) {
+        val attrs = Files.readAttributes(from, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        when {
+            attrs.isSymbolicLink -> {
+                Files.createSymbolicLink(to, Files.readSymbolicLink(from))
+            }
+            attrs.isDirectory -> {
+                val fromFile = from.toFile()
+                if (!fromFile.canRead() || !fromFile.canExecute()) {
+                    fromFile.setReadable(true, true)
+                    fromFile.setExecutable(true, true)
+                }
+                Files.createDirectories(to)
+                Files.newDirectoryStream(from).use { stream ->
+                    for (child in stream) {
+                        copyNode(child, to.resolve(child.fileName))
+                    }
+                }
+            }
+            else -> {
+                to.parent?.let { Files.createDirectories(it) }
+                try {
+                    Files.copy(from, to, StandardCopyOption.COPY_ATTRIBUTES)
+                } catch (_: IOException) {
+                    // Android FUSE/Android/data 禁止复制 POSIX 扩展属性或时间戳时降级为纯内容复制
+                    Files.copy(from, to, StandardCopyOption.REPLACE_EXISTING)
+                }
+            }
+        }
+    }
+    try {
+        copyNode(src.toPath(), dst.toPath())
+    } catch (error: Exception) {
+        runCatching { deleteLocalTreeNoFollow(dst, ignoreMissing = true) }
+        throw error
+    }
+}
+
+internal fun friendlyDeleteError(error: Throwable, displayName: String): String {
+    val cleanName = displayName.replace(Regex("[\\r\\n]+"), " ").take(48)
+    return when (error) {
+        is NoSuchFileException -> "文件不存在或已被移除（$cleanName）"
+        is java.nio.file.AccessDeniedException -> "权限不足（$cleanName）"
+        is ErrnoException -> when (error.errno) {
+            OsConstants.EACCES, OsConstants.EPERM -> "权限不足（$cleanName）"
+            OsConstants.EROFS -> "目标文件系统只读（$cleanName）"
+            OsConstants.ENOENT -> "文件不存在或已被移除（$cleanName）"
+            OsConstants.ENAMETOOLONG -> "文件名过长（$cleanName）"
+            OsConstants.EBUSY -> "文件或挂载点正在被占用（$cleanName）"
+            else -> error.message?.takeIf { it.isNotBlank() } ?: "系统错误 errno=${error.errno}"
+        }
+        else -> error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
     }
 }

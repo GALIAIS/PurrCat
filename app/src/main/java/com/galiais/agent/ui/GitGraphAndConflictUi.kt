@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -111,14 +112,18 @@ internal fun GitCommitGraphList(
         border = BorderStroke(D.borderWidth, G.border),
     ) {
         Column(Modifier.fillMaxWidth()) {
+            val dotHalo = G.surface
             rows.forEachIndexed { idx, row ->
                 val nodeColor = palette[row.lane % palette.size]
                 Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 7.dp),
+                    Modifier
+                        .fillMaxWidth()
+                        .height(IntrinsicSize.Min)
+                        .padding(horizontal = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Canvas(Modifier.width(railWidth).height(44.dp)) {
+                    Canvas(Modifier.width(railWidth).fillMaxHeight().heightIn(min = 44.dp)) {
                         val step = 16.dp.toPx()
                         val cy = size.height / 2f
                         fun xOf(l: Int) = 8.dp.toPx() + l * step
@@ -141,10 +146,10 @@ internal fun GitCommitGraphList(
                                 drawPath(path, pc, style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round))
                             }
                         }
-                        drawCircle(Color.White, radius = 5.5.dp.toPx(), center = Offset(cx, cy))
+                        drawCircle(dotHalo, radius = 5.5.dp.toPx(), center = Offset(cx, cy))
                         drawCircle(nodeColor, radius = 4.dp.toPx(), center = Offset(cx, cy))
                     }
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Column(Modifier.weight(1f).padding(vertical = 7.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             TagPill(row.commit.hash, fg = nodeColor, bg = nodeColor.copy(alpha = 0.14f))
                             Text(

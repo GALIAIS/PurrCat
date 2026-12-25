@@ -90,6 +90,7 @@ import com.galiais.agent.ui.SelectableChip
 import com.galiais.agent.ui.SettingsNavRow
 import com.galiais.agent.ui.TagPill
 import com.galiais.agent.ui.galiaisTextFieldColors
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -498,17 +499,24 @@ fun FileBookmarksAndTrashSheet(
                                     SecondaryPillButton("清空回收站", danger = true, onClick = { confirmEmptyTrash = true })
                                 }
                                 trash.forEach { item ->
+                                    val displayName = item.name.replace(Regex("[\\r\\n]+"), " ")
                                     Surface(shape = D.shape(10.dp), color = G.surfaceSubtle, modifier = Modifier.fillMaxWidth()) {
                                         Row(Modifier.padding(horizontal = 12.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                             Column(Modifier.weight(1f)) {
-                                                Text(item.name, style = SolTheme.typography.titleSmall, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                Text("${item.originalPath} · ${formatFileSize(item.size)}", style = SolTextRole.CodeCaption.style(), color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                Text(displayName, style = SolTheme.typography.titleSmall, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                Text("${item.originalPath.replace(Regex("[\\r\\n]+"), " ")} · ${formatFileSize(item.size)}", style = SolTextRole.CodeCaption.style(), color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                             }
                                             CompactActionButton(text = "还原", tonal = true, onClick = {
                                                 scope.launch {
-                                                    runCatching { fm.restoreTrash(item) }
-                                                        .onSuccess { app.conversations.notify("已还原 ${item.name}"); onRestored() }
-                                                        .onFailure { app.conversations.notify("还原失败：${it.message}") }
+                                                    try {
+                                                        fm.restoreTrash(item)
+                                                        app.conversations.notify("已还原 $displayName")
+                                                        onRestored()
+                                                    } catch (cancel: CancellationException) {
+                                                        throw cancel
+                                                    } catch (e: Exception) {
+                                                        app.conversations.notify("还原失败：${e.message ?: e.javaClass.simpleName}")
+                                                    }
                                                 }
                                             })
                                         }
@@ -528,7 +536,16 @@ fun FileBookmarksAndTrashSheet(
                 danger = true,
                 onConfirm = {
                     confirmEmptyTrash = false
-                    scope.launch { fm.emptyTrash(); app.conversations.notify("已清空回收站") }
+                    scope.launch {
+                        try {
+                            fm.emptyTrash()
+                            app.conversations.notify("已清空回收站")
+                        } catch (cancel: CancellationException) {
+                            throw cancel
+                        } catch (e: Exception) {
+                            app.conversations.notify("清空回收站失败：${e.message ?: e.javaClass.simpleName}")
+                        }
+                    }
                 },
                 onDismiss = { confirmEmptyTrash = false },
             )

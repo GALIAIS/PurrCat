@@ -364,8 +364,43 @@ object ExternalStorageBridge {
         return snapshot
     }
 
-    fun sanitizeFilename(raw: String): String =
-        raw.substringAfterLast('/').substringAfterLast('\\').replace("..", "_").replace('\u0000', '_').trim().ifEmpty { "file" }
+    fun sanitizeFilename(raw: String, maxUtf8Bytes: Int = 180): String {
+        val leaf = raw.substringAfterLast('/').substringAfterLast('\\')
+        val sb = StringBuilder(leaf.length)
+        for (ch in leaf) {
+            when {
+                ch.code < 0x20 || ch.code == 0x7F -> sb.append('_')
+                ch == '"' || ch == '*' || ch == ':' || ch == '<' || ch == '>' || ch == '?' || ch == '|' -> sb.append('_')
+                else -> sb.append(ch)
+            }
+        }
+        val cleaned = sb.toString()
+            .replace("..", "_")
+            .trim()
+            .let { if (it.isEmpty() || it == ".") "file" else it }
+        val limit = maxUtf8Bytes.coerceIn(16, 200)
+        if (cleaned.toByteArray(Charsets.UTF_8).size <= limit) return cleaned
+        val dot = cleaned.lastIndexOf('.')
+        val ext = if (dot > 0 && cleaned.length - dot <= 16) cleaned.substring(dot) else ""
+        val extBytes = ext.toByteArray(Charsets.UTF_8).size
+        val stemBudget = (limit - extBytes).coerceAtLeast(8)
+        val out = StringBuilder()
+        var used = 0
+        var i = 0
+        val stemSource = if (ext.isNotEmpty()) cleaned.substring(0, dot) else cleaned
+        while (i < stemSource.length) {
+            val cp = stemSource.codePointAt(i)
+            val charCount = Character.charCount(cp)
+            val piece = stemSource.substring(i, i + charCount)
+            val bytes = piece.toByteArray(Charsets.UTF_8).size
+            if (used + bytes > stemBudget) break
+            out.append(piece)
+            used += bytes
+            i += charCount
+        }
+        val stem = out.toString().trim().let { if (it.isEmpty() || it == ".") "file" else it }
+        return "$stem$ext"
+    }
 
     fun uniqueFile(dir: File, name: String): File {
         var candidate = File(dir, name)

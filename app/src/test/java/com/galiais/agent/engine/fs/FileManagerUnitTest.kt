@@ -343,4 +343,98 @@ class FileManagerUnitTest {
         assertFalse(shouldSkipSyncFile(101L, 1_700_000_005_000L, 100L, 1_700_000_005_000L))
         assertFalse(shouldSkipSyncFile(100L, 0L, 100L, 1_700_000_005_000L))
     }
+
+    @Test
+    fun normalizeVfsPathAndSanitizeFilenamePreserveAndHandleNewlineAndLongFilenames() {
+        val multilineName = ", d.get(now)\"\n\"\"\"\nprint(\"STDERR:\", r.stderr)\n"
+        val fullPath = "/home/agent/workspace/$multilineName"
+        assertEquals(fullPath, normalizeVfsPath(fullPath))
+        assertEquals(multilineName, FileRef(FileScope.LINUX_WORKSPACE, fullPath).name)
+        assertEquals("/home/agent/workspace/ trailing space ", normalizeVfsPath("/home/agent/workspace/ trailing space "))
+
+        // Sanitized trash name must never exceed UTF-8 limit or retain control/FAT-illegal chars
+        val hugeName = "a".repeat(220) + "\n\"bad:name*?.txt"
+        val safe = ExternalStorageBridge.sanitizeFilename(hugeName, maxUtf8Bytes = 120)
+        assertTrue(safe.toByteArray(Charsets.UTF_8).size <= 120)
+        assertFalse(safe.contains('\n'))
+        assertFalse(safe.contains('"'))
+        assertFalse(safe.contains(':'))
+        assertFalse(safe.contains('*'))
+        assertFalse(safe.contains('?'))
+        assertTrue(safe.endsWith(".txt"))
+    }
+
+    @Test
+    fun rootFsListParserPreservesEmbeddedAndTrailingNewlinesInFilenames() {
+        val rec = "\u001E"
+        val sep = "\u001F"
+        val weirdName = "line1\nline2\n"
+        val statSection = buildString {
+            append(rec).append("-rw-r--r--").append(sep).append("644").append(sep)
+                .append("agent").append(sep).append("appdata").append(sep)
+                .append("0").append(sep).append("1700000000").append(sep)
+                .append("?").append(sep).append("./").append(weirdName).append('\n')
+            append(rec).append("drwxr-xr-x").append(sep).append("755").append(sep)
+                .append("agent").append(sep).append("appdata").append(sep)
+                .append("4096").append(sep).append("1700000001").append(sep)
+                .append("?").append(sep).append("./normal dir ").append('\n')
+        }
+        val nodes = RootFsDaemon.parseListDirectoryOutput(
+            statSection = statSection,
+            linkSection = "",
+            scope = FileScope.LINUX_WORKSPACE,
+            virtualDir = "/home/agent/workspace",
+        )
+        assertEquals(2, nodes.size)
+        assertEquals(weirdName, nodes[0].name)
+        assertEquals("/home/agent/workspace/$weirdName", nodes[0].path)
+        assertEquals("normal dir ", nodes[1].name)
+        assertTrue(nodes[1].isDirectory)
+    }
+
+    @Test
+    fun deleteAndCopyLocalTreeHandleReadOnlyDirsNewlineFilesAndSymlinksSafely() {
+        val root = java.nio.file.Files.createTempDirectory("galiais-del-test-").toFile()
+        val outside = java.nio.file.Files.createTempDirectory("galiais-outside-").toFile()
+        try {
+            val outsideSecret = File(outside, "keep.txt").apply { writeText("keep") }
+
+            // 1. Read-only directory tree (like Go module cache 0555)
+            val roDir = File(root, "ro-pkg").apply { mkdirs() }
+            val roSub = File(roDir, "sub").apply { mkdirs() }
+            val roFile = File(roSub, "mod.go").apply { writeText("package mod"); setReadOnly() }
+            roSub.setWritable(false)
+            roDir.setWritable(false)
+            deleteLocalTreeNoFollow(roDir)
+            assertFalse(roDir.exists())
+            assertFalse(roFile.exists())
+
+            // 2. Broken symlink + symlink pointing to outside dir (must unlink link ONLY, never touch outside)
+            val linkToOutside = File(root, "escape-link")
+            java.nio.file.Files.createSymbolicLink(linkToOutside.toPath(), outside.toPath())
+            val brokenLink = File(root, "broken-link")
+            java.nio.file.Files.createSymbolicLink(brokenLink.toPath(), java.nio.file.Paths.get("/nonexistent/target"))
+            deleteLocalTreeNoFollow(linkToOutside)
+            deleteLocalTreeNoFollow(brokenLink)
+            assertTrue(java.nio.file.Files.notExists(linkToOutside.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS))
+            assertTrue(java.nio.file.Files.notExists(brokenLink.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS))
+            assertTrue("Outside symlink target must remain untouched", outsideSecret.isFile)
+
+            // 3. Multiline trailing-newline filename copy + delete roundtrip (cross-FS trash fallback)
+            val weirdFile = File(root, "weird\nfile\n").apply { writeText("payload") }
+            val trashCopy = File(root, "trash_copy.tmp")
+            copyLocalTreeNoFollow(weirdFile, trashCopy)
+            assertEquals("payload", trashCopy.readText())
+            deleteLocalTreeNoFollow(weirdFile)
+            assertFalse(weirdFile.exists())
+
+            // 4. Missing file throws when ignoreMissing=false, succeeds when ignoreMissing=true
+            val missing = File(root, "does-not-exist")
+            assertTrue(runCatching { deleteLocalTreeNoFollow(missing, ignoreMissing = false) }.exceptionOrNull() is java.nio.file.NoSuchFileException)
+            deleteLocalTreeNoFollow(missing, ignoreMissing = true)
+        } finally {
+            deleteLocalTreeNoFollow(root, ignoreMissing = true)
+            deleteLocalTreeNoFollow(outside, ignoreMissing = true)
+        }
+    }
 }

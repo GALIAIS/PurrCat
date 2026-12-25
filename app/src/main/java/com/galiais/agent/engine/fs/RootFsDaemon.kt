@@ -122,7 +122,7 @@ internal class RootFsDaemon(
             FileScope.HOST_ROOT -> p in setOf(
                 "/data", "/data/data", "/data/user", "/data/user/0", "/data/system",
                 "/system", "/vendor", "/product", "/odm", "/apex", "/proc", "/sys", "/dev",
-                "/storage", "/storage/emulated", "/storage/emulated/0",
+                "/sdcard", "/storage", "/storage/emulated", "/storage/emulated/0",
             )
             FileScope.LINUX_WORKSPACE, FileScope.LINUX_ROOT -> p in setOf(
                 "/home", "/home/agent", "/home/agent/workspace", "/etc", "/usr", "/bin", "/lib", "/opt", "/proc", "/dev",
@@ -355,16 +355,17 @@ internal class RootFsDaemon(
         }
     }
 
-    /** 毫秒级列出任意 Root 目录（使用 find -exec stat {} + 批量系统调用，百项目录 ~20ms，支持空格/中文/软链断链与 SELinux）。 */
+    /** 毫秒级列出任意 Root 目录（使用 find -exec stat {} + 批量系统调用，百项目录 ~20ms，支持换行/空格/中文/软链断链与 SELinux）。 */
     fun listDirectory(physicalDir: String, scope: FileScope, virtualDir: String, domainRoot: File? = null): List<FileNode> {
         val qDir = if (domainRoot == null) shQuote(physicalDir) else "."
-        val sep = "\u001F"
+        val recSep = RECORD_SEP
+        val sep = FIELD_SEP
         val marker = "__RFS_LINKS_${UUID.randomUUID().toString().replace("-", "")}__"
         val script = """
             ${if (domainRoot == null) "" else enterGuestDirectory(File(physicalDir), domainRoot)}
             if [ ! -d $qDir ]; then echo "NOT_A_DIRECTORY"; exit 2; fi
             cd -- $qDir || exit 1
-            find . -maxdepth 1 -mindepth 1 -exec stat -c '%A$sep%a$sep%U$sep%G$sep%s$sep%Y$sep%C$sep%n' {} + 2>/dev/null
+            find . -maxdepth 1 -mindepth 1 -exec stat -c '$recSep%A$sep%a$sep%U$sep%G$sep%s$sep%Y$sep%C$sep%n' {} + 2>/dev/null
             printf '%s\n' '$marker'
             for __f in .* *; do
               case "${'$'}__f" in .|..) continue ;; esac
@@ -374,7 +375,7 @@ internal class RootFsDaemon(
               if [ "${domainRoot == null}" = true ]; then
                 if [ -d "${'$'}__f" ]; then __dir=1; elif [ ! -e "${'$'}__f" ]; then __broken=1; fi
               fi
-              printf '%s$sep%s$sep%s$sep%s\n' "${'$'}__dir" "${'$'}__broken" "${'$'}__tgt" "${'$'}__f"
+              printf '$recSep%s$sep%s$sep%s$sep%s\n' "${'$'}__dir" "${'$'}__broken" "${'$'}__tgt" "${'$'}__f"
             done
         """.trimIndent()
         val out = exec(script)
@@ -384,66 +385,24 @@ internal class RootFsDaemon(
         val markerIdx = out.stdout.indexOf(marker)
         val statSection = if (markerIdx >= 0) out.stdout.substring(0, markerIdx) else out.stdout
         val linkSection = if (markerIdx >= 0) out.stdout.substring(markerIdx + marker.length) else ""
-
-        // 解析软链元数据表：name -> Triple(isDir, isBroken, target)
-        val linkMeta = HashMap<String, Triple<Boolean, Boolean, String?>>()
-        for (line in linkSection.lineSequence()) {
-            if (line.isBlank()) continue
-            val p = line.split(sep)
-            if (p.size < 4) continue
-            val name = p.drop(3).joinToString(sep)
-            if (name.isNotEmpty()) {
-                linkMeta[name] = Triple(p[0] == "1", p[1] == "1", p[2].takeIf { it.isNotEmpty() })
-            }
-        }
-
-        val base = normalizeVfsPath(virtualDir)
-        val nodes = ArrayList<FileNode>()
-        for (line in statSection.lineSequence()) {
-            if (line.isBlank()) continue
-            val parts = line.split(sep)
-            if (parts.size < 8) continue
-            val perm = parts[0]
-            val octal = parts[1]
-            val owner = parts[2]
-            val group = parts[3]
-            val size = parts[4].toLongOrNull() ?: 0L
-            val mtimeSec = parts[5].toLongOrNull() ?: 0L
-            val selinux = parts[6].takeIf { it.isNotBlank() && it != "?" }
-            val name = parts.drop(7).joinToString(sep).removePrefix("./")
-            if (name.isEmpty() || name == "." || name == "..") continue
-            val firstChar = perm.firstOrNull() ?: '-'
-            val isLink = firstChar == 'l'
-            val lm = if (isLink) linkMeta[name] else null
-            val resolvedLink = if (isLink && domainRoot != null) runCatching {
-                LocalFsHelper.resolveGuestPath(domainRoot, joinVfsPath(base, name)) { guestLinkTarget(it, domainRoot) }
-            }.getOrNull() else null
-            val isDir = if (domainRoot != null && isLink) {
-                resolvedLink != null && exec(enterGuestDirectory(resolvedLink, domainRoot)).exitCode == 0
-            } else if (isLink) (lm?.first == true) else (firstChar == 'd')
-            val broken = if (domainRoot != null && isLink) resolvedLink == null || !guestTargetExists(resolvedLink, domainRoot) else lm?.second == true
-            val tgt = lm?.third
-            val vPath = if (base == "/") "/$name" else "$base/$name"
-            nodes += FileNode(
-                scope = scope,
-                path = vPath,
-                name = name,
-                isDirectory = isDir,
-                isSymlink = isLink,
-                symlinkTarget = tgt,
-                isBrokenSymlink = broken,
-                size = size,
-                lastModifiedMs = mtimeSec * 1000L,
-                permissions = perm,
-                octalMode = octal,
-                owner = owner,
-                group = group,
-                selinuxContext = selinux,
-                mimeType = if (isDir) "inode/directory" else TextCodec.guessMimeType(name),
-                isSpecialFile = firstChar in setOf('c', 'b', 'p', 's'),
-            )
-        }
-        return nodes
+        return parseListDirectoryOutput(
+            statSection = statSection,
+            linkSection = linkSection,
+            scope = scope,
+            virtualDir = virtualDir,
+            resolveGuestLink = if (domainRoot != null) { vPath ->
+                val resolved = runCatching {
+                    LocalFsHelper.resolveGuestPath(domainRoot, vPath) { guestLinkTarget(it, domainRoot) }
+                }.getOrNull()
+                if (resolved == null) {
+                    false to true
+                } else {
+                    val isDir = exec(enterGuestDirectory(resolved, domainRoot)).exitCode == 0
+                    val broken = !guestTargetExists(resolved, domainRoot)
+                    isDir to broken
+                }
+            } else null,
+        )
     }
 
     fun statNode(physicalPath: String, scope: FileScope, virtualPath: String, targetPath: String = physicalPath, domainRoot: File? = null): FileNode {
@@ -760,8 +719,13 @@ internal class RootFsDaemon(
     fun remove(physicalPath: String, domainRoot: File? = null) {
         if (domainRoot != null) {
             val file = File(physicalPath)
-            requireOk(enterGuestDirectory(requireNotNull(file.parentFile), domainRoot) +
-                "rm -rf -- " + shQuote("./" + file.name), "无法安全删除 Linux 文件")
+            val qLeaf = shQuote("./" + file.name)
+            requireOk(
+                enterGuestDirectory(requireNotNull(file.parentFile), domainRoot) +
+                    "if [ -d $qLeaf ] && [ ! -L $qLeaf ]; then chmod -R u+rwX -- $qLeaf 2>/dev/null || true; fi\n" +
+                    "rm -rf -- $qLeaf && [ ! -e $qLeaf ] && [ ! -L $qLeaf ]",
+                "无法安全删除 Linux 文件",
+            )
             return
         }
         val q = shQuote(physicalPath)
@@ -770,10 +734,108 @@ internal class RootFsDaemon(
                 ${resolveRealPathScript("__p", q, followLeafSymlink = false)}
                 ${unremovableHostShellGuard("__p")}
                 ${protectedShellGuard("__p")}
-                rm -rf -- $q
+                if [ -d $q ] && [ ! -L $q ]; then chmod -R u+rwX -- $q 2>/dev/null || true; fi
+                rm -rf -- $q && [ ! -e $q ] && [ ! -L $q ]
             """.trimIndent(),
             "删除失败",
         )
+    }
+
+    /** 以 Root 权限将目标安全移入回收站（支持跨分区/FUSE 自动回退复制再删除，并归还属主给应用以便后续恢复或清空）。 */
+    fun moveToTrash(srcPhysical: String, dstTrashPhysical: String, domainRoot: File? = null): Pair<Boolean, Long> {
+        val qDst = shQuote(dstTrashPhysical)
+        val qDstParent = shQuote(File(dstTrashPhysical).parentFile?.absolutePath ?: "/")
+        val script = if (domainRoot != null) {
+            val src = File(srcPhysical)
+            val qLeaf = shQuote("./" + src.name)
+            """
+                ${enterGuestDirectory(requireNotNull(src.parentFile), domainRoot, reportMissing = true).trimEnd()}
+                [ -e $qLeaf ] || [ -L $qLeaf ] || { echo "源文件不存在"; exit 2; }
+                __isdir=0; [ -d $qLeaf ] && [ ! -L $qLeaf ] && __isdir=1
+                __sz=0; [ "${'$'}__isdir" = 0 ] && __sz=${'$'}(stat -c '%s' -- $qLeaf 2>/dev/null || echo 0)
+                mkdir -p -- $qDstParent || exit 1
+                mv -f -- $qLeaf $qDst 2>/dev/null || {
+                  rm -rf -- $qDst 2>/dev/null || true
+                  cp -a -- $qLeaf $qDst || { rm -rf -- $qDst 2>/dev/null || true; exit 1; }
+                  if [ -d $qLeaf ] && [ ! -L $qLeaf ]; then chmod -R u+rwX -- $qLeaf 2>/dev/null || true; fi
+                  rm -rf -- $qLeaf || { rm -rf -- $qDst 2>/dev/null || true; exit 1; }
+                }
+                [ ! -e $qLeaf ] && [ ! -L $qLeaf ] || exit 1
+                if [ -L $qDst ]; then chown -h $appUid:$appUid -- $qDst 2>/dev/null || true
+                else chown -R $appUid:$appUid -- $qDst 2>/dev/null || true; fi
+                if [ -d $qDst ] && [ ! -L $qDst ]; then chmod -R u+rwX -- $qDst 2>/dev/null || true; fi
+                printf '__TRASH_META__:%s|%s\n' "${'$'}__isdir" "${'$'}__sz"
+            """.trimIndent()
+        } else {
+            val qSrc = shQuote(srcPhysical)
+            """
+                ${resolveRealPathScript("__p", qSrc, followLeafSymlink = false)}
+                ${unremovableHostShellGuard("__p")}
+                ${protectedShellGuard("__p")}
+                [ -e $qSrc ] || [ -L $qSrc ] || { echo "源文件不存在"; exit 2; }
+                __isdir=0; [ -d $qSrc ] && [ ! -L $qSrc ] && __isdir=1
+                __sz=0; [ "${'$'}__isdir" = 0 ] && __sz=${'$'}(stat -c '%s' -- $qSrc 2>/dev/null || echo 0)
+                mkdir -p -- $qDstParent || exit 1
+                mv -f -- $qSrc $qDst 2>/dev/null || {
+                  rm -rf -- $qDst 2>/dev/null || true
+                  cp -a -- $qSrc $qDst || { rm -rf -- $qDst 2>/dev/null || true; exit 1; }
+                  if [ -d $qSrc ] && [ ! -L $qSrc ]; then chmod -R u+rwX -- $qSrc 2>/dev/null || true; fi
+                  rm -rf -- $qSrc || { rm -rf -- $qDst 2>/dev/null || true; exit 1; }
+                }
+                [ ! -e $qSrc ] && [ ! -L $qSrc ] || exit 1
+                if [ -L $qDst ]; then chown -h $appUid:$appUid -- $qDst 2>/dev/null || true
+                else chown -R $appUid:$appUid -- $qDst 2>/dev/null || true; fi
+                if [ -d $qDst ] && [ ! -L $qDst ]; then chmod -R u+rwX -- $qDst 2>/dev/null || true; fi
+                printf '__TRASH_META__:%s|%s\n' "${'$'}__isdir" "${'$'}__sz"
+            """.trimIndent()
+        }
+        val out = exec(script)
+        if (out.exitCode != 0) {
+            throw IllegalStateException(out.stdout.trim().ifBlank { "无法移入回收站，文件已保留" })
+        }
+        val metaLine = out.stdout.lineSequence().lastOrNull { it.startsWith("__TRASH_META__:") }
+            ?.removePrefix("__TRASH_META__:")
+            .orEmpty()
+        val parts = metaLine.split('|')
+        val isDir = parts.getOrNull(0)?.trim() == "1"
+        val size = parts.getOrNull(1)?.trim()?.toLongOrNull() ?: 0L
+        return isDir to size
+    }
+
+    /** 以 Root 权限将回收站项目安全还原到目标位置（支持跨分区/FUSE 回退）。 */
+    fun restoreFromTrash(srcTrashPhysical: String, dstPhysical: String, domainRoot: File? = null) {
+        val qSrc = shQuote(srcTrashPhysical)
+        val script = if (domainRoot != null) {
+            val dst = File(dstPhysical)
+            val qLeaf = shQuote("./" + dst.name)
+            """
+                [ -e $qSrc ] || [ -L $qSrc ] || { echo "回收站文件已不存在"; exit 2; }
+                ${enterGuestDirectory(requireNotNull(dst.parentFile), domainRoot, create = true).trimEnd()}
+                __pug=${'$'}(stat -c '%u:%g' -- . 2>/dev/null || true)
+                mv -f -- $qSrc $qLeaf 2>/dev/null || {
+                  cp -a -- $qSrc $qLeaf || { rm -rf -- $qLeaf 2>/dev/null || true; exit 1; }
+                  rm -rf -- $qSrc
+                }
+                if [ -n "${'$'}__pug" ]; then
+                  if [ -L $qLeaf ]; then chown -h "${'$'}__pug" -- $qLeaf 2>/dev/null || true
+                  else chown -R "${'$'}__pug" -- $qLeaf 2>/dev/null || true; fi
+                fi
+            """.trimIndent()
+        } else {
+            val qDst = shQuote(dstPhysical)
+            val qDstParent = shQuote(File(dstPhysical).parentFile?.absolutePath ?: "/")
+            """
+                [ -e $qSrc ] || [ -L $qSrc ] || { echo "回收站文件已不存在"; exit 2; }
+                ${resolveRealPathScript("__dst", qDst, followLeafSymlink = false)}
+                ${protectedShellGuard("__dst")}
+                mkdir -p -- $qDstParent || exit 1
+                mv -f -- $qSrc $qDst 2>/dev/null || {
+                  cp -a -- $qSrc $qDst || { rm -rf -- $qDst 2>/dev/null || true; exit 1; }
+                  rm -rf -- $qSrc
+                }
+            """.trimIndent()
+        }
+        requireOk(script, "从回收站还原失败")
     }
 
     fun chmod(physicalPath: String, octal: String, recursive: Boolean) {
@@ -1004,6 +1066,85 @@ internal class RootFsDaemon(
         private const val HANDSHAKE_TIMEOUT_MS = 12_000L
         private const val DEFAULT_CMD_TIMEOUT_MS = 45_000L
         private const val MAX_OUTPUT_CHARS = 4 * 1024 * 1024
+        private const val RECORD_SEP = "\u001E"
+        private const val FIELD_SEP = "\u001F"
         private val PROTECTED_PREFIXES = setOf("/system", "/vendor", "/product", "/odm", "/system_ext", "/apex", "/proc", "/sys", "/dev")
+
+        /** 解析 `listDirectory` 输出（基于 `\u001E` 记录分隔符，完整保留含换行符/首尾空格的文件名）。 */
+        internal fun parseListDirectoryOutput(
+            statSection: String,
+            linkSection: String,
+            scope: FileScope,
+            virtualDir: String,
+            resolveGuestLink: ((String) -> Pair<Boolean, Boolean>)? = null,
+        ): List<FileNode> {
+            val sep = FIELD_SEP
+            fun splitRecords(section: String): List<String> = if (section.contains(RECORD_SEP)) {
+                section.split(RECORD_SEP).drop(1).map { it.removeSuffix("\n") }.filter { it.isNotEmpty() }
+            } else {
+                section.lineSequence().filter { it.isNotBlank() }.toList()
+            }
+
+            val linkMeta = HashMap<String, Triple<Boolean, Boolean, String?>>()
+            for (record in splitRecords(linkSection)) {
+                val p = record.split(sep)
+                if (p.size < 4) continue
+                val name = p.drop(3).joinToString(sep)
+                if (name.isNotEmpty()) {
+                    linkMeta[name] = Triple(p[0] == "1", p[1] == "1", p[2].takeIf { it.isNotEmpty() })
+                }
+            }
+
+            val base = normalizeVfsPath(virtualDir)
+            val nodes = ArrayList<FileNode>()
+            for (record in splitRecords(statSection)) {
+                val parts = record.split(sep)
+                if (parts.size < 8) continue
+                val perm = parts[0]
+                val octal = parts[1]
+                val owner = parts[2]
+                val group = parts[3]
+                val size = parts[4].toLongOrNull() ?: 0L
+                val mtimeSec = parts[5].toLongOrNull() ?: 0L
+                val selinux = parts[6].takeIf { it.isNotBlank() && it != "?" }
+                val name = parts.drop(7).joinToString(sep).removePrefix("./")
+                if (name.isEmpty() || name == "." || name == "..") continue
+                val firstChar = perm.firstOrNull() ?: '-'
+                val isLink = firstChar == 'l'
+                val lm = if (isLink) linkMeta[name] else null
+                val vPath = if (base == "/") "/$name" else "$base/$name"
+                val guestLinkInfo = if (isLink && resolveGuestLink != null) resolveGuestLink(vPath) else null
+                val isDir = when {
+                    guestLinkInfo != null -> guestLinkInfo.first
+                    isLink -> lm?.first == true
+                    else -> firstChar == 'd'
+                }
+                val broken = when {
+                    guestLinkInfo != null -> guestLinkInfo.second
+                    isLink -> lm?.second == true
+                    else -> false
+                }
+                val tgt = lm?.third
+                nodes += FileNode(
+                    scope = scope,
+                    path = vPath,
+                    name = name,
+                    isDirectory = isDir,
+                    isSymlink = isLink,
+                    symlinkTarget = tgt,
+                    isBrokenSymlink = broken,
+                    size = size,
+                    lastModifiedMs = mtimeSec * 1000L,
+                    permissions = perm,
+                    octalMode = octal,
+                    owner = owner,
+                    group = group,
+                    selinuxContext = selinux,
+                    mimeType = if (isDir) "inode/directory" else TextCodec.guessMimeType(name),
+                    isSpecialFile = firstChar in setOf('c', 'b', 'p', 's'),
+                )
+            }
+            return nodes
+        }
     }
 }

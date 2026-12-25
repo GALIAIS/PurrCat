@@ -146,15 +146,44 @@ internal object LocalFsHelper {
     }
 
     internal fun deleteGuestTree(entry: File) {
-        if (Files.isDirectory(entry.toPath(), LinkOption.NOFOLLOW_LINKS)) {
-            openGuestDirectory(entry).use { dir ->
-                val pinned = File("/proc/self/fd/${dir.fd}")
+        val entryPath = entry.toPath()
+        val attrs = Files.readAttributes(entryPath, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        if (attrs.isDirectory) {
+            val dir = try {
+                openGuestDirectory(entry)
+            } catch (e: ErrnoException) {
+                if (e.errno == OsConstants.EACCES) {
+                    runCatching { Os.chmod(entry.path, 0x1C0) }
+                    openGuestDirectory(entry)
+                } else {
+                    throw e
+                }
+            }
+            dir.use { opened ->
+                runCatching {
+                    val mode = Os.fstat(opened.fileDescriptor).st_mode and 0xFFF
+                    if ((mode and 0x1C0) != 0x1C0) Os.fchmod(opened.fileDescriptor, mode or 0x1C0)
+                }
+                val pinned = File("/proc/self/fd/${opened.fd}")
                 for (name in pinned.list() ?: throw java.io.IOException("无法列出 Linux 目录")) {
                     deleteGuestTree(File(pinned, name))
                 }
             }
         }
-        Files.delete(entry.toPath())
+        try {
+            Files.delete(entryPath)
+        } catch (e: java.nio.file.AccessDeniedException) {
+            val parent = entry.parentFile
+            if (parent != null && !Files.isSymbolicLink(parent.toPath())) {
+                runCatching {
+                    val mode = Os.stat(parent.path).st_mode and 0xFFF
+                    if ((mode and 0x1C0) != 0x1C0) Os.chmod(parent.path, mode or 0x1C0)
+                }
+                Files.delete(entryPath)
+            } else {
+                throw e
+            }
+        }
     }
 
     internal fun localLinkTarget(file: File): String? {
@@ -486,7 +515,14 @@ internal object LocalFsHelper {
     fun deleteSafDocument(context: Context, treeUri: Uri, docId: String): Boolean =
         runSafIo("删除外部文档") {
             val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-            DocumentsContract.deleteDocument(context.contentResolver, docUri)
+            val deleted = DocumentsContract.deleteDocument(context.contentResolver, docUri)
+            if (!deleted) {
+                val perm = context.contentResolver.persistedUriPermissions.firstOrNull { it.uri == treeUri }
+                if (perm != null && !perm.isWritePermission) {
+                    throw IllegalStateException("当前外部目录为只读授权，无法删除。请重新挂载并授予写入权限")
+                }
+            }
+            deleted
         }
 
     /**
