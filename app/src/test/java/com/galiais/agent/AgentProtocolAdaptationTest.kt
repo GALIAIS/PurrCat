@@ -1,10 +1,13 @@
 package com.galiais.agent
 
 import com.galiais.agent.engine.RateLimitSummary
-import com.galiais.agent.engine.mergeCodexSearchMetadata
-import com.galiais.agent.engine.claudeToolResultText
+import com.galiais.agent.engine.appendClaudeUsageStatsBreakdown
+import com.galiais.agent.engine.applyCodexHydratedImage
 import com.galiais.agent.engine.buildCodexGuardianAssessmentEvent
+import com.galiais.agent.engine.claudeToolResultText
+import com.galiais.agent.engine.collectCodexDeferredImageRefs
 import com.galiais.agent.engine.extractClaudeCacheWrite1h
+import com.galiais.agent.engine.formatClaudeApiRetryFocus
 import com.galiais.agent.engine.formatClaudePermissionDenials
 import com.galiais.agent.engine.formatClaudeResultNotice
 import com.galiais.agent.engine.formatClaudeStartupFailure
@@ -14,8 +17,11 @@ import com.galiais.agent.engine.formatCodexPlanType
 import com.galiais.agent.engine.formatCodexTurnError
 import com.galiais.agent.engine.inferModelContextWindow
 import com.galiais.agent.engine.isToggleableCodexFeatureName
+import com.galiais.agent.engine.mergeCodexSearchMetadata
+import com.galiais.agent.engine.mergeHydratedCodexItems
 import com.galiais.agent.engine.parseAntigravityUsageWindows
 import com.galiais.agent.engine.parseClaudeRateLimitWindows
+import com.galiais.agent.engine.parseClaudeRewindResult
 import com.galiais.agent.engine.parseCodexAccountSessionState
 import com.galiais.agent.engine.parseCodexAccountSessions
 import com.galiais.agent.engine.parseCodexBackgroundTerminals
@@ -67,9 +73,9 @@ class AgentProtocolAdaptationTest {
 
     @Test
     fun bundledVersionsReflectLatestSyncedManifest() {
-        assertEquals("0.177.3", BuildConfig.BUNDLED_CODEX_VERSION)
-        assertEquals("2.1.346", BuildConfig.BUNDLED_CLAUDE_VERSION)
-        assertEquals("1.5.29", BuildConfig.BUNDLED_ANTIGRAVITY_VERSION)
+        assertEquals("0.179.0", BuildConfig.BUNDLED_CODEX_VERSION)
+        assertEquals("2.1.354", BuildConfig.BUNDLED_CLAUDE_VERSION)
+        assertEquals("1.6.1", BuildConfig.BUNDLED_ANTIGRAVITY_VERSION)
     }
 
     @Test
@@ -510,5 +516,94 @@ class AgentProtocolAdaptationTest {
         assertEquals(setOf("codex", "claude"), com.galiais.agent.ui.HOOK_EVENT_TARGETS["Interrupt"])
         assertFalse(com.galiais.agent.ui.builtInSlashCommands(com.galiais.agent.engine.EngineKind.of("antigravity")).any { it.name == "browser" })
         assertTrue(com.galiais.agent.ui.builtInSlashCommands(com.galiais.agent.engine.EngineKind.CODEX).any { it.name == "browser" })
+    }
+
+    @Test
+    fun claudeSdk03354AndCodex0179LatestAdaptations() {
+        // Claude SDK 0.3.354: TerminalReason.conversation_ended (non-error graceful end)
+        assertEquals("会话已结束", formatClaudeTerminalReason("conversation_ended"))
+        val endedNotice = formatClaudeResultNotice(
+            JSONObject().put("terminal_reason", "conversation_ended"),
+            failed = false,
+            detail = "",
+            startupFailure = null,
+            retryCount = 0,
+            formatNetworkReason = { it },
+        )
+        assertNotNull(endedNotice)
+        assertFalse(endedNotice!!.second)
+        assertTrue(endedNotice.first.contains("会话已结束"))
+
+        // Claude SDK 0.3.354: SDKAPIRetryMessage.usage_limit formatting
+        val retryText = formatClaudeApiRetryFocus(
+            JSONObject()
+                .put("attempt", 2)
+                .put("max_retries", 5)
+                .put("retry_delay_ms", 30_000L)
+                .put("error", "rate_limit")
+                .put("usage_limit", JSONObject().put("rate_limit_type", "five_hour").put("resets_at", 1_797_920_000L)),
+        )
+        assertTrue(retryText.contains("5 小时配额已触顶"))
+        assertTrue(retryText.contains("重置于"))
+        assertTrue(retryText.contains("第 2/5 次"))
+
+        // Claude SDK 0.3.354: RewindFilesResult skippedLinks & skippedForFailedBackup
+        val rewind = parseClaudeRewindResult(
+            JSONObject()
+                .put("canRewind", true)
+                .put("filesChanged", JSONArray().put("a.kt").put("b.kt"))
+                .put("insertions", 5)
+                .put("deletions", 2)
+                .put("skippedLinks", 1)
+                .put("skippedForFailedBackup", 2),
+        )
+        assertTrue(rewind.canRewind)
+        assertEquals(2, rewind.filesChanged.size)
+        assertEquals(1, rewind.skippedLinks)
+        assertEquals(2, rewind.skippedForFailedBackup)
+
+        // Claude SDK 0.3.354: structured tool_use_result hints
+        val grepMeta = JSONObject().put("tool_use_result", JSONObject().put("stoppedByMessage", true))
+        assertTrue(claudeToolResultText("Grep", "match1", grepMeta, JSONObject()).startsWith("已因新消息提前中止检索"))
+        assertTrue(claudeToolResultText("Glob", "a.kt", grepMeta, JSONObject()).startsWith("已因新消息提前中止检索"))
+        val taskMeta = JSONObject().put("tool_use_result", JSONObject().put("openBlockers", JSONArray().put("t-1").put("t-2")))
+        assertTrue(claudeToolResultText("TaskUpdate", "updated", taskMeta, JSONObject()).contains("t-1、t-2"))
+        val exitMeta = JSONObject().put("tool_use_result", JSONObject().put("reportsToCaller", true))
+        assertTrue(claudeToolResultText("ExitPlanMode", "plan", exitMeta, JSONObject()).contains("上级调用方"))
+
+        // Claude SDK 0.3.354: readUsageStats breakdown
+        val rows = mutableListOf<Pair<String, String>>()
+        appendClaudeUsageStatsBreakdown(
+            JSONObject()
+                .put("totalSessions", 18)
+                .put("totalMessages", 240)
+                .put("activeDays", 9)
+                .put("streaks", JSONObject().put("currentStreak", 4).put("longestStreak", 7))
+                .put("modelUsage", JSONObject().put("claude-opus-4-6", JSONObject().put("inputTokens", 12000L).put("outputTokens", 4500L).put("cacheReadInputTokens", 8000L))),
+            rows,
+        )
+        assertTrue(rows.any { it.first == "历史统计" && it.second.contains("18 个会话") })
+        assertTrue(rows.any { it.first == "连续使用" && it.second.contains("4 天") })
+        assertTrue(rows.any { it.first == "claude-opus-4-6" })
+
+        // Codex 0.179.0: DeferredImageInput & imageGeneration imageRef hydration via thread/images/read
+        val userImgBlock = JSONObject().put("type", "image").put("imageRef", JSONObject().put("itemId", "u1").put("index", 0).put("sourceKey", "sk-0"))
+        val genImgItem = JSONObject().put("id", "g1").put("type", "imageGeneration").put("imageRef", JSONObject().put("itemId", "g1").put("index", 0))
+        val items = JSONArray()
+            .put(JSONObject().put("id", "u1").put("type", "userMessage").put("content", JSONArray().put(userImgBlock)))
+            .put(genImgItem)
+        val refs = collectCodexDeferredImageRefs(items, "th-1", "tu-1")
+        assertEquals(2, refs.size)
+        assertEquals("sk-0", refs[0].sourceKey)
+        applyCodexHydratedImage(items, refs[0], JSONObject().put("url", "data:image/png;base64,AAA"))
+        applyCodexHydratedImage(items, refs[1], JSONObject().put("result", "/tmp/gen.png"))
+        assertEquals("data:image/png;base64,AAA", items.getJSONObject(0).getJSONArray("content").getJSONObject(0).getString("url"))
+        assertEquals("/tmp/gen.png", items.getJSONObject(1).getString("result"))
+
+        // Codex 0.179.0: mergeHydratedCodexItems preserves timestamps
+        val existingArr = JSONArray().put(JSONObject().put("id", "i1").put("startedAtMs", 1000L))
+        mergeHydratedCodexItems(existingArr, mapOf("i1" to JSONObject().put("item", JSONObject().put("id", "i1").put("text", "full"))))
+        assertEquals(1000L, existingArr.getJSONObject(0).getLong("startedAtMs"))
+        assertEquals("full", existingArr.getJSONObject(0).getString("text"))
     }
 }

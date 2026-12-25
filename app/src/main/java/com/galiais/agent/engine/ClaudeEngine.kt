@@ -1166,14 +1166,7 @@ class ClaudeEngine(
     /** 基于官方文件检查点预览或真实回滚某条用户消息之后的工作区文件变更。 */
     suspend fun rewindFiles(key: ConversationKey, userMessageId: String, dryRun: Boolean): RewindPreviewResult {
         ensureOpen(key)
-        val res = call("session/rewindFiles", jsonOf("sessionId" to key.id, "userMessageId" to userMessageId, "dryRun" to dryRun))
-        return RewindPreviewResult(
-            canRewind = res.optBoolean("canRewind", false),
-            error = res.str("error"),
-            filesChanged = res.optJSONArray("filesChanged")?.strings().orEmpty(),
-            insertions = res.optInt("insertions", 0),
-            deletions = res.optInt("deletions", 0),
-        )
+        return parseClaudeRewindResult(call("session/rewindFiles", jsonOf("sessionId" to key.id, "userMessageId" to userMessageId, "dryRun" to dryRun)))
     }
 
     internal data class ClaudeRevertResult(
@@ -1504,6 +1497,7 @@ class ClaudeEngine(
             )
         }
         val usage = res.optJSONObject("usage") ?: JSONObject()
+        val usageStats = res.optJSONObject("usageStats")
         val acct = res.optJSONObject("account")
         val session = usage.optJSONObject("session")
         val rl = usage.optJSONObject("rate_limits")
@@ -1520,8 +1514,10 @@ class ClaudeEngine(
                 modelRows += m to String.format(java.util.Locale.ROOT, "入 %d / 出 %d · $%.4f", inT, outT, cost)
             }
         }
+        appendClaudeUsageStatsBreakdown(usageStats, modelRows)
         val plan = usage.str("subscription_type") ?: acct?.str("subscriptionType") ?: acct?.str("apiProvider")
         val account = listOfNotNull(acct?.str("email"), acct?.str("organization")).joinToString(" · ").takeIf { it.isNotBlank() }
+        val noLiveUsage = usage.length() == 0
         return EngineUsageReport(
             engine = kind,
             planLabel = plan,
@@ -1535,7 +1531,11 @@ class ClaudeEngine(
             apiDurationMs = session?.optLong("total_api_duration_ms", 0L) ?: 0L,
             totalDurationMs = session?.optLong("total_duration_ms", 0L) ?: 0L,
             modelBreakdown = modelRows,
-            note = if (!usage.optBoolean("rate_limits_available", false)) "当前为 API Key / 第三方服务商会话，无 claude.ai 订阅限额窗口。" else null,
+            note = when {
+                noLiveUsage -> "当前暂无活跃 Claude Code 会话，以下为本地历史用量统计；发送消息后可查实时配额窗口。"
+                !usage.optBoolean("rate_limits_available", false) -> "当前为 API Key / 第三方服务商会话，无 claude.ai 订阅限额窗口。"
+                else -> null
+            },
         )
     }
 
@@ -3786,14 +3786,6 @@ internal fun resolveClaudeThinkingDisplay(effectiveSummary: String?): String = w
     else -> "summarized"
 }
 
-internal fun claudeToolResultText(name: String, output: String, message: JSONObject, result: JSONObject): String {
-    val body = output.take(20_000)
-    if (name != "Monitor") return body
-    val details = result.optJSONObject("tool_use_result") ?: message.optJSONObject("tool_use_result")
-    if (details?.optBoolean("endsWithFinalResponse") != true) return body
-    return listOf("监控将在调用方发出最终回复时结束", body).filter { it.isNotBlank() }.joinToString("\n")
-}
-
 private val CLAUDE_BG_CAPABLE_TOOL_NAMES = setOf("Agent", "Task", "Bash", "BashOutput", "Subagent")
 // DECLINED is the existing cancelled/skipped card state (also used by ACP).
 private fun canonicalClaudeTaskStatus(raw: String): String = when (val status = raw.lowercase()) {
@@ -3889,28 +3881,6 @@ internal fun evictClaudeAbandonedStreamBlocks(
         if (drop) changed = true else out += item
     }
     return if (changed) out else items
-}
-
-/** 将 Claude Code `system/api_retry` 事件格式化为清晰的状态栏重试提示。 */
-internal fun formatClaudeApiRetryFocus(message: JSONObject): String {
-    val attempt = message.optInt("attempt", 1).coerceAtLeast(1)
-    val maxRetries = message.optInt("max_retries", 0)
-    val delayMs = message.optLong("retry_delay_ms", 0L).coerceAtLeast(0L)
-    val status = if (message.has("error_status") && !message.isNull("error_status")) message.optInt("error_status", 0) else 0
-    val errKind = message.str("error").orEmpty()
-    val hasNoResp = message.optJSONObject("no_response") != null
-    val reason = when {
-        hasNoResp -> "响应首字节超时"
-        errKind.equals("rate_limit", ignoreCase = true) || status == 429 -> "上游服务触发限流"
-        errKind.equals("overloaded", ignoreCase = true) || status == 529 -> "上游模型服务暂时过载"
-        status in 500..599 || errKind.equals("server_error", ignoreCase = true) ->
-            if (status > 0) "服务端暂时异常 · HTTP $status" else "服务端暂时异常"
-        errKind.isNotBlank() && errKind != "unknown" -> formatAgentNetworkReason(errKind)
-        else -> "网络连接波动"
-    }
-    val attemptText = if (maxRetries > 0) "第 $attempt/$maxRetries 次" else "第 $attempt 次"
-    val delayText = if (delayMs >= 1000L) "，${((delayMs + 500L) / 1000L).coerceAtLeast(1L)}秒后" else ""
-    return "${reason}，Claude Code 正在重试 · ${attemptText}${delayText}"
 }
 
 /** 收集一批 Claude 历史消息中被 `supersedes` / `retracted_message_uuids` / `tombstone` 显式撤回的消息 UUID。 */

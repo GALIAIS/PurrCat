@@ -12,7 +12,7 @@ import {applyClaudeProviderEnv, resolveCliInstallation, bundledCliInstallation} 
 import {readDownloadNetwork, downloadEnvironment} from "./download-network.mjs";
 import {captureFileCheckpoint, resolveSafeHomePath} from "./safe-file-io.mjs";
 import {historyWindow, historyResponse, readHistoryChunk} from "./session-history.mjs";
-import {claudeControlSession, claudeAttachmentMap, claudeAttachmentPrompts, claudeForkCheckpoint, interruptClaudeTurn, reloadClaudeMcp, applyClaudePermissionMode} from "./claude-turn-lifecycle.mjs";
+import {claudeControlSession, claudeAttachmentMap, claudeAttachmentPrompts, claudeForkCheckpoint, interruptClaudeTurn, reloadClaudeMcp, applyClaudePermissionMode, readClaudeUsageStatsSafe} from "./claude-turn-lifecycle.mjs";
 import {createClaudeCcrQuery, ClaudeRemoteTransport, NativeRemoteControlDaemonManager, RemoteEndpointStore} from "./native-remote-bridges.mjs";
 import {stripLocalOnlyToolsForRemote} from "./security-policy.mjs";
 import {evaluatePreToolUse, PreToolAction} from "./pre-tool-gate.mjs";
@@ -1777,14 +1777,19 @@ async function dispatch(method, params) {
     }
     case "session/usage": {
       const target = claudeControlSession(params, sessions, getSession);
-      if (!target?.query) throw new Error("请先打开或发送一条本地 Claude Code 会话消息后再查询实时配额");
+      const usageStats = await readClaudeUsageStatsSafe(sdk, {recent: true});
+      if (!target?.query) {
+        if (usageStats) return {usage: null, account: null, usageStats};
+        throw new Error("请先打开或发送一条本地 Claude Code 会话消息后再查询实时配额");
+      }
       const usageFn = target.query.usage ?? target.query.getUsage ?? target.query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET;
-      if (typeof usageFn !== "function") throw new Error("当前 Claude Code SDK 版本未暴露结构化配额接口");
+      if (typeof usageFn !== "function") {
+        if (usageStats) return {usage: null, account: null, usageStats};
+        throw new Error("当前 Claude Code SDK 版本未暴露结构化配额接口");
+      }
       const usage = await usageFn.call(target.query, {skipBehaviors: params.skipBehaviors !== false});
-      const account = typeof target.query.accountInfo === "function"
-        ? await target.query.accountInfo().catch(() => null)
-        : null;
-      return {usage, account};
+      const account = typeof target.query.accountInfo === "function" ? await target.query.accountInfo().catch(() => null) : null;
+      return {usage, account, ...(usageStats ? {usageStats} : {})};
     }
     case "session/backgroundTasks": {
       const target = getSession(params);

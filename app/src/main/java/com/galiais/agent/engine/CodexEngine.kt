@@ -724,18 +724,16 @@ class CodexEngine(
                         if (id.isNotBlank()) byId[id] = row
                     }
                 }
-                if (byId.isNotEmpty()) {
-                    for (i in 0 until items.length()) {
-                        val existing = items.optJSONObject(i) ?: continue
-                        val fullEntry = byId[existing.optString("id")] ?: continue
-                        val fullItem = fullEntry.optJSONObject("item") ?: fullEntry
-                        for (field in listOf("startedAtMs", "completedAtMs")) {
-                            if (!existing.isNull(field) && fullItem.isNull(field)) fullItem.put(field, existing.get(field))
-                        }
-                        items.put(i, fullItem)
-                    }
-                }
+                mergeHydratedCodexItems(items, byId)
             } catch (c: kotlinx.coroutines.CancellationException) { throw c } catch (_: Exception) {}
+        }
+        val deferredImages = collectCodexDeferredImageRefs(items, key.id, turnId)
+        for (ref in deferredImages.take(12)) {
+            runCatching {
+                val p = jsonOf("threadId" to ref.threadId, "turnId" to ref.turnId, "itemId" to ref.itemId, "index" to ref.index)
+                ref.sourceKey?.let { p.put("sourceKey", it) }
+                applyCodexHydratedImage(items, ref, call("thread/images/read", p))
+            }
         }
         turn.put("items", items)
         if (items.objects().any { it.str("type") == "webSearch" && it.isNull("results") }) {

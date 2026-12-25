@@ -234,11 +234,12 @@ internal fun formatClaudeRefusalNoFallbackNotice(message: JSONObject): String {
     }
 }
 
-/** 格式化 Claude Code SDK `TerminalReason` 枚举（覆盖 0.3.346 全部 20 项官方终止原因）。 */
+/** 格式化 Claude Code SDK `TerminalReason` 枚举（覆盖 0.3.354 全部 21 项官方终止原因）。 */
 internal fun formatClaudeTerminalReason(reason: String?): String? {
     val clean = reason?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: return null
     return when (clean) {
         "completed", "background_requested" -> null
+        "conversation_ended" -> "会话已结束"
         "five_hour_line_reached" -> "已触达 5 小时滚动配额上限"
         "rapid_refill_breaker" -> "触发短时高频消费熔断保护"
         "budget_exhausted" -> "会话预算额度已耗尽"
@@ -331,4 +332,102 @@ internal fun formatClaudeResultNotice(
         "api_error", "model_error", "malformed_tool_use_exhausted", "structured_output_retry_exhausted", "max_turns",
     )
     return ("Claude Code 本轮已结束 · " + nonErrParts.joinToString("；")) to isWarnErr
+}
+
+/** 解析 Claude Code `session/rewindFiles` 返回值（对齐 SDK 0.3.354 `skippedLinks` / `skippedForFailedBackup`）。 */
+internal fun parseClaudeRewindResult(res: JSONObject): RewindPreviewResult = RewindPreviewResult(
+    canRewind = res.optBoolean("canRewind", false),
+    error = res.str("error"),
+    filesChanged = res.optJSONArray("filesChanged")?.strings().orEmpty(),
+    insertions = res.optInt("insertions", 0),
+    deletions = res.optInt("deletions", 0),
+    skippedLinks = res.optInt("skippedLinks", 0).coerceAtLeast(0),
+    skippedForFailedBackup = res.optInt("skippedForFailedBackup", 0).coerceAtLeast(0),
+)
+
+/** 将 Claude Code `system/api_retry` 事件格式化为清晰的状态栏重试提示（支持 SDK 0.3.354 `usage_limit`）。 */
+internal fun formatClaudeApiRetryFocus(message: JSONObject): String {
+    val attempt = message.optInt("attempt", 1).coerceAtLeast(1)
+    val maxRetries = message.optInt("max_retries", 0)
+    val delayMs = message.optLong("retry_delay_ms", 0L).coerceAtLeast(0L)
+    val status = if (message.has("error_status") && !message.isNull("error_status")) message.optInt("error_status", 0) else 0
+    val errKind = message.str("error").orEmpty()
+    val hasNoResp = message.optJSONObject("no_response") != null
+    val usageLimit = message.optJSONObject("usage_limit")
+    val reason = when {
+        usageLimit != null -> {
+            val typeLabel = when (usageLimit.str("rate_limit_type")?.trim()?.lowercase(Locale.ROOT)) {
+                "five_hour" -> "5 小时配额"
+                "seven_day" -> "7 天总配额"
+                "seven_day_sonnet" -> "7 天 Sonnet 配额"
+                "seven_day_opus" -> "7 天 Opus 配额"
+                "seven_day_overage_included" -> "7 天含额外用量配额"
+                "overage" -> "额外用量额度"
+                null, "" -> "订阅配额"
+                else -> "订阅配额（${usageLimit.str("rate_limit_type")}）"
+            }
+            val resetText = formatClaudeResetTimestamp(usageLimit, "resets_at", "resetsAt")?.let { "（重置于 $it）" } ?: ""
+            "${typeLabel}已触顶，等待重置$resetText"
+        }
+        hasNoResp -> "响应首字节超时"
+        errKind.equals("rate_limit", ignoreCase = true) || status == 429 -> "上游服务触发限流"
+        errKind.equals("overloaded", ignoreCase = true) || status == 529 -> "上游模型服务暂时过载"
+        status in 500..599 || errKind.equals("server_error", ignoreCase = true) ->
+            if (status > 0) "服务端暂时异常 · HTTP $status" else "服务端暂时异常"
+        errKind.isNotBlank() && errKind != "unknown" -> formatAgentNetworkReason(errKind)
+        else -> "网络连接波动"
+    }
+    val attemptText = if (maxRetries > 0) "第 $attempt/$maxRetries 次" else "第 $attempt 次"
+    val delayText = if (delayMs >= 1000L) "，${((delayMs + 500L) / 1000L).coerceAtLeast(1L)}秒后" else ""
+    return "${reason}，Claude Code 正在重试 · ${attemptText}${delayText}"
+}
+
+/** 结合 SDK 0.3.354 结构化 `tool_use_result` 元信息格式化工具结果摘要。 */
+internal fun claudeToolResultText(name: String, output: String, message: JSONObject, result: JSONObject): String {
+    val body = output.take(20_000)
+    val details = result.optJSONObject("tool_use_result") ?: message.optJSONObject("tool_use_result") ?: return body
+    val prefix = when (name) {
+        "Monitor" -> if (details.optBoolean("endsWithFinalResponse")) "监控将在调用方发出最终回复时结束" else null
+        "Grep", "Glob" -> if (details.optBoolean("stoppedByMessage")) "已因新消息提前中止检索" else null
+        "TaskUpdate" -> details.optJSONArray("openBlockers")?.strings()?.filter { it.isNotBlank() }?.takeIf { it.isNotEmpty() }
+            ?.let { "存在未完成前置阻塞任务：${it.joinToString("、")}" }
+        "ExitPlanMode" -> if (details.optBoolean("reportsToCaller")) "方案已提交给上级调用方审阅" else null
+        "ScheduleWakeup" -> buildList {
+            if (details.optBoolean("endsTurnWhenAlone")) add("本轮将在唤醒排期后结束")
+            if (details.optBoolean("outsideLoop")) add("唤醒位于主循环外")
+        }.takeIf { it.isNotEmpty() }?.joinToString(" · ")
+        else -> null
+    } ?: return body
+    return listOf(prefix, body).filter { it.isNotBlank() }.joinToString("\n")
+}
+
+/** 格式化 Claude Code SDK 0.3.354 `readUsageStats()` 历史统计数据并追加至 `/usage` 明细。 */
+internal fun appendClaudeUsageStatsBreakdown(stats: JSONObject?, rows: MutableList<Pair<String, String>>) {
+    if (stats == null) return
+    val totalSessions = stats.optInt("totalSessions", 0)
+    val totalMessages = stats.optInt("totalMessages", 0)
+    val activeDays = stats.optInt("activeDays", 0)
+    if (totalSessions > 0 || totalMessages > 0) {
+        rows += "历史统计" to "共 $totalSessions 个会话 · $totalMessages 条消息 · 活跃 $activeDays 天"
+    }
+    stats.optJSONObject("streaks")?.let { st ->
+        val cur = st.optInt("currentStreak", 0)
+        val best = st.optInt("longestStreak", 0)
+        if (cur > 0 || best > 0) rows += "连续使用" to "当前 $cur 天 · 最长 $best 天"
+    }
+    if (rows.none { !it.first.startsWith("历史") && !it.first.startsWith("连续") }) {
+        stats.optJSONObject("modelUsage")?.let { mu ->
+            val keys = mu.keys()
+            while (keys.hasNext()) {
+                val m = keys.next()
+                val e = mu.optJSONObject(m) ?: continue
+                val inT = e.optLong("inputTokens", 0L)
+                val outT = e.optLong("outputTokens", 0L)
+                val cacheR = e.optLong("cacheReadInputTokens", 0L)
+                if (inT > 0L || outT > 0L || cacheR > 0L) {
+                    rows += m to "入 $inT / 缓存读 $cacheR / 出 $outT"
+                }
+            }
+        }
+    }
 }

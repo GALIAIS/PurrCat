@@ -3,6 +3,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import {fileURLToPath} from "node:url";
 import {computeDesktopHostShortFingerprint, splitCodexAddress} from "./native-remote-bridges.mjs";
 
 const DEFAULT_HOME = process.env.HOME || os.homedir() || "/home/agent";
@@ -163,14 +164,16 @@ function accountServiceBase(value, allowedOrigins) {
   return url.origin;
 }
 
-/** 构造官方 Claude Code CCR 请求头（对齐 claude 2.1.346）。 */
+const BUNDLED_CLAUDE_VERSION = readJsonSafe(fileURLToPath(new URL("./components.json", import.meta.url)))?.engines?.claude || "2.1.354";
+
+/** 构造官方 Claude Code CCR 请求头（自动同步 components.json 中的 Claude 版本）。 */
 export function buildClaudeCcrHeaders(token, {orgUuid = "", includeBeta = true} = {}) {
   const headers = {
     "Authorization": `Bearer ${token}`,
     "Content-Type": "application/json",
     "anthropic-version": "2023-06-01",
     "anthropic-client-platform": "cli",
-    "User-Agent": "claude-code/2.1.346",
+    "User-Agent": `claude-code/${BUNDLED_CLAUDE_VERSION}`,
   };
   if (includeBeta) headers["anthropic-beta"] = "ccr-byoc-2025-07-29";
   if (orgUuid) headers["x-organization-uuid"] = orgUuid;

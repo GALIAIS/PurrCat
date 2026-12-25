@@ -17,6 +17,7 @@ private data class CuratedCodexFeatureMeta(
 private val CURATED_CODEX_FEATURES: Map<String, CuratedCodexFeatureMeta> = linkedMapOf(
     "memories" to CuratedCodexFeatureMeta("长期记忆", "跨会话沉淀项目经验与偏好，并在新会话中自动参考"),
     "external_agent_memory_import" to CuratedCodexFeatureMeta("导入外部 Agent 记忆", "支持将 Claude Code / Antigravity 等外部 Agent 记忆导入 Codex"),
+    "chatgpt_account_switching" to CuratedCodexFeatureMeta("多账号会话切换", "支持在同一 Codex 宿主内添加并切换多个 ChatGPT 账号会话"),
     "prefer_search_mcp" to CuratedCodexFeatureMeta("优先搜索 MCP 工具", "在工具发现阶段优先检索已接入的 MCP 工具定义"),
     "multi_agent_v2" to CuratedCodexFeatureMeta("多代理协作 v2", "允许 Codex 派生并协同多个子代理并行处理复杂任务"),
     "guardian_approval" to CuratedCodexFeatureMeta("Guardian 自动审校", "由专用安全模型自动评估高风险命令与权限请求"),
@@ -783,5 +784,88 @@ internal fun formatCodexTurnError(error: JSONObject, errorMsg: String): String {
         append(errorMsg)
         if (!cleanCode.isNullOrBlank() && !errorMsg.contains(cleanCode, ignoreCase = true)) append(" [$cleanCode]")
         if (!extraDetail.isNullOrBlank() && !errorMsg.contains(extraDetail)) append(" · $extraDetail")
+    }
+}
+
+/** Codex 0.179.0 `DeferredImageInput` / 延迟图像引用描述，供 `thread/images/read` 按需水合。 */
+internal data class CodexDeferredImageRef(
+    val threadId: String,
+    val turnId: String,
+    val itemId: String,
+    val index: Int,
+    val sourceKey: String?,
+    val itemIndex: Int,
+    val contentBlockIndex: Int?,
+)
+
+/** 将 `thread/items/read` 返回的完整项写回轮次 `items` 数组，保留原有的起止时间戳。 */
+internal fun mergeHydratedCodexItems(items: JSONArray, byId: Map<String, JSONObject>) {
+    if (byId.isEmpty()) return
+    for (i in 0 until items.length()) {
+        val existing = items.optJSONObject(i) ?: continue
+        val fullEntry = byId[existing.optString("id")] ?: continue
+        val fullItem = fullEntry.optJSONObject("item") ?: fullEntry
+        for (field in listOf("startedAtMs", "completedAtMs")) {
+            if (!existing.isNull(field) && fullItem.isNull(field)) fullItem.put(field, existing.get(field))
+        }
+        items.put(i, fullItem)
+    }
+}
+
+/** 从 Codex 0.179.0 `ThreadListEntry` 轮次项中收集需要通过 `thread/images/read` 水合的 `imageRef` 引用。 */
+internal fun collectCodexDeferredImageRefs(items: JSONArray, defaultThreadId: String, defaultTurnId: String): List<CodexDeferredImageRef> {
+    val out = mutableListOf<CodexDeferredImageRef>()
+    for (i in 0 until items.length()) {
+        val item = items.optJSONObject(i) ?: continue
+        val itemId = item.optString("id")
+        when (item.optString("type")) {
+            "userMessage" -> {
+                val content = item.optJSONArray("content") ?: continue
+                for (j in 0 until content.length()) {
+                    val block = content.optJSONObject(j) ?: continue
+                    if (block.optString("type") != "image" || !block.str("url").isNullOrBlank()) continue
+                    val ref = block.optJSONObject("imageRef") ?: continue
+                    val refItemId = ref.str("itemId")?.takeIf { it.isNotBlank() } ?: itemId
+                    if (refItemId.isBlank()) continue
+                    out += CodexDeferredImageRef(
+                        threadId = ref.str("threadId")?.takeIf { it.isNotBlank() } ?: defaultThreadId,
+                        turnId = ref.str("turnId")?.takeIf { it.isNotBlank() } ?: defaultTurnId,
+                        itemId = refItemId,
+                        index = ref.optInt("index", j).coerceAtLeast(0),
+                        sourceKey = ref.str("sourceKey"),
+                        itemIndex = i,
+                        contentBlockIndex = j,
+                    )
+                }
+            }
+            "imageGeneration" -> {
+                if (!item.str("result").isNullOrBlank()) continue
+                val ref = item.optJSONObject("imageRef") ?: continue
+                val refItemId = ref.str("itemId")?.takeIf { it.isNotBlank() } ?: itemId
+                if (refItemId.isBlank()) continue
+                out += CodexDeferredImageRef(
+                    threadId = ref.str("threadId")?.takeIf { it.isNotBlank() } ?: defaultThreadId,
+                    turnId = ref.str("turnId")?.takeIf { it.isNotBlank() } ?: defaultTurnId,
+                    itemId = refItemId,
+                    index = ref.optInt("index", 0).coerceAtLeast(0),
+                    sourceKey = ref.str("sourceKey"),
+                    itemIndex = i,
+                    contentBlockIndex = null,
+                )
+            }
+        }
+    }
+    return out
+}
+
+/** 将 `thread/images/read` 返回的 `url` 或 `result` 写回对应的延迟图片节点。 */
+internal fun applyCodexHydratedImage(items: JSONArray, ref: CodexDeferredImageRef, response: JSONObject) {
+    val item = items.optJSONObject(ref.itemIndex) ?: return
+    val blockIdx = ref.contentBlockIndex
+    if (blockIdx != null) {
+        val block = item.optJSONArray("content")?.optJSONObject(blockIdx) ?: return
+        response.str("url")?.takeIf { it.isNotBlank() }?.let { block.put("url", it) }
+    } else {
+        (response.str("result") ?: response.str("url"))?.takeIf { it.isNotBlank() }?.let { item.put("result", it) }
     }
 }

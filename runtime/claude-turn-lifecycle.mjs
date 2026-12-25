@@ -157,3 +157,13 @@ export async function applyClaudePermissionMode(session, rawMode, {closeSession}
   syncFingerprint(effectiveMode);
   return {mode: effectiveMode, requestedMode: mode, downgraded: effectiveMode !== mode};
 }
+
+/** 安全调用 Claude Agent SDK 0.3.354+ 顶层 `readUsageStats()`，旧版 SDK 不存在时静默返回 null。 */
+export async function readClaudeUsageStatsSafe(sdk, options = {recent: true}) {
+  if (!sdk || typeof sdk.readUsageStats !== "function") return null;
+  try {
+    return await sdk.readUsageStats(options);
+  } catch {
+    return null;
+  }
+}

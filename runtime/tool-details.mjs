@@ -72,7 +72,14 @@ export function toolValueText(value) {
   const type = String(value.type || "").toLowerCase();
   if (type === "diff") return "";
   if (type === "terminal") return "";
-  if (type === "image" || type === "audio") return `[${type}]${value.mimeType ? ` ${value.mimeType}` : ""}`;
+  if (type === "image" || type === "audio" || type === "video") return `[${type}]${value.mimeType ? ` ${value.mimeType}` : ""}`;
+  if (typeof value.audio_uri === "string" || typeof value.video_uri === "string") {
+    const uri = value.audio_uri || value.video_uri;
+    const kind = value.audio_uri ? "音频" : "视频";
+    const meta = [value.audio_name || value.video_name, value.resolution, value.duration_seconds ? `${value.duration_seconds}s` : "", value.output_format]
+      .filter(Boolean).join(" · ");
+    return `[${kind}]${meta ? ` ${meta}` : ""}\n${uri}`;
+  }
   if (type === "content") return toolValueText(value.content ?? value.text);
   if (type === "resource") return toolValueText(value.resource?.text ?? value.resource?.uri);
   if (type === "text" && typeof value.text === "string") return value.text;

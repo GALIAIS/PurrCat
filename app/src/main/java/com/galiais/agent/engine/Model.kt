@@ -743,7 +743,7 @@ data class FuzzyMatch(val path: String, val fileName: String)
 
 data class CommandResult(val exitCode: Int, val stdout: String, val stderr: String)
 
-/** Claude Code 文件检查点回滚结果（`session/rewindFiles`）。 */
+/** Claude Code 文件检查点回滚结果（`session/rewindFiles`，对齐 SDK 0.3.354）。 */
 @Immutable
 data class RewindPreviewResult(
     val canRewind: Boolean,
@@ -751,6 +751,8 @@ data class RewindPreviewResult(
     val filesChanged: List<String> = emptyList(),
     val insertions: Int = 0,
     val deletions: Int = 0,
+    val skippedLinks: Int = 0,
+    val skippedForFailedBackup: Int = 0,
 )
 
 /** ACP 动态配置项（如 Antigravity 思考预算 / 推理强度 / 模式等）。 */
