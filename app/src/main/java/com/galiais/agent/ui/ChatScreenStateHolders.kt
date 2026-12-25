@@ -283,6 +283,8 @@ internal class ChatSessionUiState {
     var dynamicCommands by mutableStateOf<List<SlashCommand>>(emptyList())
     var showSubagentsSheet by mutableStateOf(false)
     var subagentInitialTarget by mutableStateOf<com.galiais.agent.engine.SubagentInspectTarget?>(null)
+    var showSwarmBoard by mutableStateOf(false)
+    var swarmSnapshot by mutableStateOf<com.galiais.agent.engine.SwarmSnapshot?>(null)
     var isDeletingExit by mutableStateOf(false)
     var retainedDeleteState by mutableStateOf<com.galiais.agent.engine.ConversationState?>(null)
     var stopHoldProgress by mutableFloatStateOf(0f)

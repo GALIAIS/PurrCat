@@ -1111,7 +1111,7 @@ fun FileMentionSheet(files: WorkspaceFiles, cwd: String, onSelect: (String) -> U
 }
 
 private val RUNNING_SAFE_SLASH_ACTIONS = setOf(
-    "usage", "context", "queue", "tasks", "agents", "diff", "preview",
+    "usage", "context", "queue", "tasks", "agents", "swarm-board", "diff", "preview",
     "export", "goal", "memory", "doctor", "artifact", "plan", "fast",
 )
 
@@ -1221,12 +1221,13 @@ fun builtInSlashCommands(engine: EngineKind): List<SlashCommand> = buildList {
         add(SlashCommand("grill-me", "通过问答对齐方案与关键决策"))
         add(SlashCommand("learn", "将本次经验持久化为规则或技能"))
         add(SlashCommand("swarm", "启用共享看板的多代理集群"))
+        add(SlashCommand("swarm-board", "打开多代理集群实时看板与总览", localAction = "swarm-board"))
     }
 }
 
 fun slashCommandIcon(cmd: SlashCommand): ImageVector = when {
     cmd.localAction == "usage" -> GaliaisIcons.BarChart
-    cmd.localAction == "context" -> GaliaisIcons.Layers
+    cmd.localAction == "context" || cmd.localAction == "swarm-board" -> GaliaisIcons.Layers
     cmd.localAction == "compact" -> GaliaisIcons.Compress
     cmd.localAction == "fork" -> GaliaisIcons.GitBranch
     cmd.localAction == "queue" || cmd.localAction == "tasks" -> GaliaisIcons.Terminal

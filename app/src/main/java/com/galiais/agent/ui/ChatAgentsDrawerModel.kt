@@ -178,12 +178,14 @@ internal fun buildToolCallFallbackTranscript(item: TimelineItem.ToolCall): List<
     val desc = obj?.cleanStringValue("Description", "description", "title", "brief")
     val prompt = obj?.cleanStringValue("Prompt", "prompt", "Task", "task", "Message", "message")
     val model = obj?.cleanStringValue("model", "Model")
+    val workspace = obj?.cleanStringValue("workspace")
     val recipient = obj?.cleanStringValue("Recipient", "recipient")
 
     val metaLines = buildList {
         if (!role.isNullOrBlank()) add("角色 / 类型：$role")
         if (!desc.isNullOrBlank() && desc != role && desc != prompt) add("$desc")
         if (!model.isNullOrBlank()) add("模型：$model")
+        if (!workspace.isNullOrBlank() && workspace != "inherit") add("工作区模式：$workspace")
         if (!recipient.isNullOrBlank()) add("目标代理：$recipient")
     }
     if (metaLines.isNotEmpty()) {
@@ -311,10 +313,26 @@ private fun parseCodexAgentStateMap(result: String?): Map<String, ItemStatus> {
 
 internal fun extractSubagentInspectTarget(item: TimelineItem.ToolCall): SubagentInspectTarget {
     val cleanName = item.name.trim().removePrefix("Run ").trim()
+    val lower = cleanName.lowercase()
     val obj = parseToolCallJsonObject(item.input)
-    val role = obj?.cleanStringValue("Role", "role", "subagent_type", "TypeName", "type", "name", "agent")
-    val desc = obj?.cleanStringValue("Description", "description", "title", "brief")
-    val prompt = obj?.cleanStringValue("Prompt", "prompt", "Task", "task", "Message", "message")
+    val rawName = obj?.cleanStringValue("name")
+    val role = if (lower == "swarm") {
+        obj?.cleanStringValue("model", "workspace")
+            ?.let { meta -> listOfNotNull(rawName, meta.takeIf { it != "inherit" }).joinToString(" · ").ifBlank { rawName } }
+            ?: rawName
+    } else {
+        obj?.cleanStringValue("Role", "role", "subagent_type", "TypeName", "type", "name", "agent")
+    }
+    val desc = if (lower == "swarm") {
+        val tasksLen = obj?.optJSONArray("tasks")?.length() ?: 0
+        val copyN = obj?.optInt("n", 0) ?: 0
+        val shards = if (tasksLen > 1) tasksLen else if (copyN > 1) copyN else 0
+        rawName?.let { if (shards > 1) "$it × $shards" else it }
+            ?: obj?.cleanStringValue("title", "brief")
+    } else {
+        obj?.cleanStringValue("Description", "description", "title", "brief")
+    }
+    val prompt = obj?.cleanStringValue("Prompt", "prompt", "Task", "task", "Message", "message", "brief")
         ?: item.input.trim().takeIf { it.isNotEmpty() && !it.startsWith("{") && it != "null" }
     val activityPath = codexActivityAgentPath(item)
     val title = desc ?: role ?: activityPath?.let(::codexReadablePathTitle)
@@ -405,6 +423,7 @@ internal fun aggregateNativeSubagents(
 
     val groups = linkedMapOf<String, Acc>()
     val pathToKey = hashMapOf<String, String>()
+    val swarmNameToKey = hashMapOf<String, String>()
     val lastUserIdx = items.indexOfLast { it is TimelineItem.UserMessage }
 
     fun isGenericTitle(title: String): Boolean = title.trim().lowercase() in CODEX_GENERIC_SUBAGENT_TITLES
@@ -421,6 +440,8 @@ internal fun aggregateNativeSubagents(
         return when {
             cleanName == "子代理完成" -> ItemStatus.COMPLETED to true
             cleanName == "子代理中断" -> ItemStatus.FAILED to true
+            cleanName.equals("swarm", ignoreCase = true) && item.status == ItemStatus.COMPLETED ->
+                (if (liveForTurn) ItemStatus.RUNNING else ItemStatus.COMPLETED) to !liveForTurn
             tail in setOf("close_agent", "closeagent") && item.status != ItemStatus.RUNNING ->
                 (if (item.status == ItemStatus.FAILED) ItemStatus.FAILED else ItemStatus.COMPLETED) to true
             isCodexSubagentActivityName(cleanName) -> {
@@ -492,10 +513,36 @@ internal fun aggregateNativeSubagents(
 
     items.forEachIndexed { idx, raw ->
         val item = raw as? TimelineItem.ToolCall ?: return@forEachIndexed
-        val entry = extractNativeSubagent(item, engine) ?: return@forEachIndexed
         val cleanName = item.name.trim().removePrefix("Run ").trim()
+        val lowerName = cleanName.lowercase()
+        // 处理 Swarm `kill` 控制动作：将已登记成员置为终态而不派生新条目
+        if (lowerName == "swarm") {
+            val swarmObj = parseToolCallJsonObject(item.input)
+            val swarmAct = swarmObj?.optString("action")?.trim()?.lowercase().orEmpty()
+            if (swarmAct == "kill") {
+                val targetName = swarmObj?.optString("name")?.trim()?.lowercase().orEmpty()
+                if (targetName.isNotEmpty()) {
+                    val matchedKeys = swarmNameToKey.entries
+                        .filter { (k, _) -> k == targetName || k.startsWith("$targetName-") }
+                        .map { it.value }
+                        .distinct()
+                    for (mk in matchedKeys) {
+                        groups[mk]?.let { acc ->
+                            acc.status = if (item.status == ItemStatus.FAILED) ItemStatus.FAILED else ItemStatus.COMPLETED
+                            acc.hasExplicitTerminal = true
+                            if (!item.result.isNullOrBlank()) acc.entry = acc.entry.copy(result = item.result)
+                        }
+                    }
+                }
+                return@forEachIndexed
+            }
+        }
+        val entry = extractNativeSubagent(item, engine) ?: return@forEachIndexed
         val activityPath = codexActivityAgentPath(item)
         val inCurrentTurn = lastUserIdx < 0 || idx > lastUserIdx
+        val swarmMemberName = if (lowerName == "swarm") {
+            parseToolCallJsonObject(item.input)?.cleanStringValue("name")?.lowercase()
+        } else null
 
         // Codex wait / sendInput / closeAgent 若已命中现有子代理分组，直接更新其状态而不派生重复卡片
         if (entry.source == NativeSubagentSource.CODEX && isCodexSubagentControlTool(cleanName)) {
@@ -516,7 +563,13 @@ internal fun aggregateNativeSubagents(
                     }
                     pathToKey[activityPath] = idKey
                 }
+                if (swarmMemberName != null) swarmNameToKey[swarmMemberName] = idKey
                 idKey
+            }
+            swarmMemberName != null -> {
+                val sKey = "${NativeSubagentSource.ANTIGRAVITY.name}:swarm:$swarmMemberName"
+                swarmNameToKey[swarmMemberName] = sKey
+                sKey
             }
             activityPath != null -> pathToKey[activityPath] ?: "${NativeSubagentSource.CODEX.name}:path:$activityPath".also {
                 pathToKey[activityPath] = it

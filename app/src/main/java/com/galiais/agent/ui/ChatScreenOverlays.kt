@@ -597,6 +597,23 @@ internal fun ChatScreenSecondarySheets(
             },
         )
     }
+    if (sessionUi.showSwarmBoard) {
+        SwarmBoardSheet(
+            app = app,
+            key = key,
+            initialSnapshot = sessionUi.swarmSnapshot,
+            onInspectMember = { target ->
+                sessionUi.showSwarmBoard = false
+                sessionUi.subagentInitialTarget = target
+                sessionUi.showSubagentsSheet = true
+            },
+            onInsertDraft = { text ->
+                onReplaceDraft(text)
+                composerFocus.requestFocus()
+            },
+            onDismiss = { sessionUi.showSwarmBoard = false },
+        )
+    }
     if (ui.showClaudeReloadSheet) {
         ClaudeSessionControlSheet(
             app = app,

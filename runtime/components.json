@@ -246,6 +246,7 @@
     "native-remote-bridges.mjs",
     "remote-desktop-discovery.mjs",
     "history-search.mjs",
+    "agy-swarm-reader.mjs",
     "subagent-history.mjs",
     "oci-pull.mjs",
     "distro-ops.mjs",

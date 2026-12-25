@@ -1990,6 +1990,7 @@ fun ChatScreen(
                 sessionUi.subagentInitialTarget = null
                 sessionUi.showSubagentsSheet = true
             }
+            "swarm-board" -> sessionUi.showSwarmBoard = true
             "reload-tools" -> {
                 app.conversations.cliUpdates.schedule(com.galiais.agent.engine.ReloadRequest(
                     key.engine.id, com.galiais.agent.engine.ReloadAction.Tools, key, cwd,
@@ -2174,9 +2175,7 @@ fun ChatScreen(
                             SolIcon(GaliaisIcons.ArrowBack, contentDescription = "返回", tint = G.ink, modifier = Modifier.size(20.dp))
                         }
                         Column(
-                            Modifier.weight(1f).clip(D.shape(8.dp))
-                                .clickable(role = Role.Button, onClickLabel = "查看会话详情") { ui.showInfo = true }
-                                .padding(vertical = 3.dp),
+                            Modifier.weight(1f).padding(vertical = 3.dp),
                             verticalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
                             Text(
@@ -2329,6 +2328,24 @@ fun ChatScreen(
                     },
                     onManage = { agentsDrawerState.open() },
                 )
+            }
+            if (key.engine.isAntigravityFamily) {
+                SwarmSessionProbe(
+                    app = app,
+                    key = key,
+                    runtimeReady = runtime.ready,
+                    sessionRunning = state?.running == true,
+                    hasSwarmToolSignal = state?.items?.any { item ->
+                        item is TimelineItem.ToolCall && item.name.trim().removePrefix("Run ").trim().lowercase() in setOf("swarm", "post_message", "read_board", "swarm_wait")
+                    } == true,
+                    sessionUi = sessionUi,
+                )
+                sessionUi.swarmSnapshot?.let { swarmSnap ->
+                    SwarmActiveTopBanner(
+                        snapshot = swarmSnap,
+                        onOpenBoard = { sessionUi.showSwarmBoard = true },
+                    )
+                }
             }
             if (!runtime.ready) {
                 Surface(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp), shape = D.shape(10.dp), color = G.dangerTint) {
@@ -4084,6 +4101,8 @@ fun ChatScreen(
                 sessionUi.subagentInitialTarget = target
                 sessionUi.showSubagentsSheet = true
             },
+            swarmSnapshot = sessionUi.swarmSnapshot,
+            onOpenSwarmBoard = if (key.engine.isAntigravityFamily) ({ sessionUi.showSwarmBoard = true }) else null,
         )
     }
     }

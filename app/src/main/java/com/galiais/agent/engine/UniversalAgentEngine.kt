@@ -3503,6 +3503,37 @@ class AgentHubController(val repo: ConversationRepository) {
         }
     }
 
+    /** 读取当前 Antigravity 会话关联的多代理集群实时快照（花名册、消息看板、总览视图、交互图与异常告警）。 */
+    suspend fun agySwarm(
+        key: ConversationKey,
+        tail: Int = 200,
+        channel: String? = null,
+    ): SwarmSnapshot? {
+        val remoteId = repo.state(key)?.remoteSessionId
+        val params = jsonOf(
+            "agentId" to key.engine.id,
+            "sessionId" to key.id,
+            "remoteSessionId" to remoteId,
+            "tail" to tail.coerceIn(20, 1000),
+        )
+        channel?.trim()?.takeIf(String::isNotBlank)?.let { params.put("channel", it) }
+        val res = runtime.hubRequest("agy/swarm", params, timeoutMs = 15_000)
+        return parseSwarmSnapshot(res)
+    }
+
+    /** 列举本地近期活跃或历史多代理集群列表。 */
+    suspend fun agySwarmList(
+        agentId: String = "antigravity",
+        limit: Int = 20,
+    ): List<SwarmListItem> {
+        val res = runtime.hubRequest(
+            "agy/swarmList",
+            jsonOf("agentId" to agentId, "limit" to limit.coerceIn(1, 50)),
+            timeoutMs = 15_000,
+        )
+        return parseSwarmListItems(res.optJSONArray("swarms"))
+    }
+
     /** 列举 OpenCode / OMP 等 ACP Agent 的原生子代理会话（含克隆 Agent 的隔离目录）。 */
     suspend fun listNativeSubagentDescriptors(key: ConversationKey): List<SubagentDescriptor> {
         val remoteId = repo.state(key)?.remoteSessionId

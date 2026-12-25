@@ -199,6 +199,8 @@ internal fun ChatAgentsDrawerOverlay(
     onConfigurePendingDelegation: (PendingRequest.Delegation) -> Unit,
     onOpenDelegationConfig: () -> Unit,
     onOpenClaudeSubagents: (com.galiais.agent.engine.SubagentInspectTarget?) -> Unit,
+    swarmSnapshot: SwarmSnapshot? = null,
+    onOpenSwarmBoard: (() -> Unit)? = null,
 ) {
     val density = LocalDensity.current
     val containerWidthPx = LocalWindowInfo.current.containerSize.width.toFloat().coerceAtLeast(320f)
@@ -281,6 +283,19 @@ internal fun ChatAgentsDrawerOverlay(
                     contentPadding = PaddingValues(14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    // Antigravity 多代理集群实时摘要卡
+                    if (swarmSnapshot != null && onOpenSwarmBoard != null) {
+                        item(key = "swarm-summary-card", contentType = "swarm-card") {
+                            SwarmDrawerSummaryCard(
+                                snapshot = swarmSnapshot,
+                                onOpenBoard = {
+                                    drawerState.close()
+                                    onOpenSwarmBoard()
+                                },
+                            )
+                        }
+                    }
+
                     // 子会话返回父会话快捷卡
                     snapshot.parentKey?.let { parent ->
                         item(key = "return-parent") {
@@ -432,6 +447,19 @@ internal fun ChatAgentsDrawerOverlay(
                                     drawerState.close()
                                     onOpenClaudeSubagents(target)
                                 },
+                            )
+                        }
+                    }
+
+                    if (onOpenSwarmBoard != null && swarmSnapshot == null) {
+                        item(key = "swarm-board-btn", contentType = "footer-action") {
+                            SecondaryPillButton(
+                                text = "打开多代理集群看板",
+                                onClick = {
+                                    drawerState.close()
+                                    onOpenSwarmBoard()
+                                },
+                                modifier = Modifier.fillMaxWidth(),
                             )
                         }
                     }

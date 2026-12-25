@@ -34,6 +34,7 @@ import {
   resolveAntigravitySubagentByHint,
   readAntigravityNativeTranscript,
 } from "./history-search.mjs";
+import {readSwarmForConversation, listLocalSwarms} from "./agy-swarm-reader.mjs";
 import {
   listOpenCodeSubagents,
   readOpenCodeSubagentTranscript,
@@ -1132,6 +1133,40 @@ export function createOpsRpcDispatcher(ctx) {
             messages: Array.isArray(res?.messages) ? res.messages : [],
           },
         };
+      }
+
+      case "agy/swarm": {
+        const targetAgent = isAgyEngine(params?.agentId) ? String(params.agentId) : "antigravity";
+        const convIds = [];
+        const pushId = v => {
+          const s = String(v || "").trim();
+          if (s && !convIds.includes(s)) convIds.push(s);
+        };
+        pushId(params?.remoteSessionId);
+        if (params?.sessionId) {
+          const rec = await loadStoredSession(targetAgent, String(params.sessionId)).catch(() => null);
+          pushId(rec?.remoteSessionId);
+          if (Array.isArray(rec?.previousRemoteSessionIds)) {
+            for (const prev of rec.previousRemoteSessionIds) pushId(prev);
+          }
+          pushId(params.sessionId);
+        }
+        const snap = await readSwarmForConversation({
+          home: homeForAgent(targetAgent),
+          conversationIds: convIds,
+          tail: Number(params?.tail) || 200,
+          channel: typeof params?.channel === "string" ? params.channel : "",
+        });
+        return {handled: true, value: snap};
+      }
+
+      case "agy/swarmList": {
+        const targetAgent = isAgyEngine(params?.agentId) ? String(params.agentId) : "antigravity";
+        const swarms = await listLocalSwarms({
+          home: homeForAgent(targetAgent),
+          limit: Number(params?.limit) || 20,
+        });
+        return {handled: true, value: {swarms}};
       }
 
       case "agy/grantsList": {

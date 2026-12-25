@@ -1,6 +1,6 @@
 // 跨三引擎统一历史全文检索引擎：
 // 1) Antigravity: Node 22 内置 node:sqlite 只读查询 conversation_summaries.db FTS5 索引（无表时安全降级 LIKE）
-// 2) Claude Code: 对齐 Claude Desktop transcript-search-worker 的 64 KiB -> 512 KiB 两阶段流式读取 + O_NOFOLLOW 防符号链接劫持
+// 2) Claude Code: 64 KiB -> 512 KiB 两阶段流式读取 + O_NOFOLLOW 防符号链接劫持
 // 3) Codex: 遍历 ~/.codex/sessions/**/*.jsonl 流式检索并按匹配度与最近更新时间综合排序
 import {legacyName} from "./agent-migration.mjs";
 import fs from "node:fs";
@@ -8,7 +8,8 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {createInterface} from "node:readline";
-import {isSyntheticInterruptMessageText, isSyntheticNonUserMessageText} from "./acp-driver.mjs";
+import {isSyntheticInterruptMessageText, isSyntheticNonUserMessageText, stripSyntheticTurnBleed} from "./acp-driver.mjs";
+import {listSwarmRosterMembersForParent} from "./agy-swarm-reader.mjs";
 import {
   inverseDocumentFrequency,
   lexicalEvidence,
@@ -1626,6 +1627,25 @@ export async function listAntigravitySubagents({
     }
   }
 
+  const swarmRoster = await listSwarmRosterMembersForParent(brainRoot, pids).catch(() => []);
+  for (const sm of swarmRoster) {
+    const existing = byId.get(sm.id);
+    if (!existing) {
+      byId.set(sm.id, {
+        id: sm.id,
+        parentId: sm.parentId,
+        dbTitle: sm.role || sm.name,
+        agentName: sm.agentName || "swarm",
+        status: sm.status || "",
+        stepCount: 0,
+        updatedAt: sm.updatedAt || 0,
+        preview: "",
+      });
+    } else if (!existing.dbTitle && sm.role) {
+      existing.dbTitle = sm.role;
+    }
+  }
+
   const out = [];
   for (const item of byId.values()) {
     const firstPrompt = await readAntigravitySubagentFirstPrompt(brainRoot, item.id);
@@ -1855,7 +1875,7 @@ export async function readAntigravityNativeTranscript(home, targetId, opts = {})
         if (opts.includeThoughts && typeof obj.thinking === "string" && obj.thinking.trim()) {
           messages.push({role: "thought", name: "推理摘要", text: obj.thinking.trim().slice(0, 3000), ts});
         }
-        const txt = String(obj.response || obj.content || obj.text || "").trim();
+        const txt = stripSyntheticTurnBleed(String(obj.response || obj.content || obj.text || "")).trim();
         if (txt) messages.push({role: "assistant", text: copying ? txt : txt.slice(0, 4000), ts});
         if (opts.includeTools && Array.isArray(obj.tool_calls)) {
           for (const tc of obj.tool_calls) {
