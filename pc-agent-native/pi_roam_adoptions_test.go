@@ -352,3 +352,19 @@ func TestOutboxBackupAndSanitizedRestore(t *testing.T) {
 		}
 	}
 }
+
+func TestOnlyAdvertiseImplementedMigrationOperations(t *testing.T) {
+	agent := newDesktopAgent(&AgentConfig{PermissionLevel: "operate"}, t.TempDir(), true, &fakeBackend{})
+	defer agent.keptPty.CloseAll()
+	code, result, err := agent.dispatchRPC("agent/capabilities", nil)
+	if err != nil || code != 200 {
+		t.Fatalf("capabilities unavailable: %d %v", code, err)
+	}
+	if result.(map[string]any)["outboxRestore"] == true {
+		t.Fatal("restore is not exposed by pc/migration")
+	}
+	code, _, err = agent.dispatchRPC("pc/migration", map[string]any{"action": "status"})
+	if err != nil || code != 200 {
+		t.Fatalf("backup status unavailable: %d %v", code, err)
+	}
+}

@@ -305,7 +305,6 @@ func (a *DesktopAgent) dispatchRPC(method string, params map[string]any) (int, a
 			"keptPty":          true,
 			"secretVault":      true,
 			"muxFlowControl":   true,
-			"outboxRestore":    true,
 			"fineControl":      true,
 			"multiScreenPeek":  true,
 			"uiTreePrune":      true,
