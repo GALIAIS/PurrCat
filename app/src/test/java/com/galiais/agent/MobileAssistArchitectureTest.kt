@@ -9,13 +9,8 @@ import com.galiais.agent.engine.decodeCustomProtocolsJson
 import com.galiais.agent.engine.encodeCustomProtocolsJson
 import com.galiais.agent.engine.exportProvidersBundleJson
 import com.galiais.agent.engine.mobile.MobileUseConfig
-import com.galiais.agent.engine.mobile.SKYDIVE_BACKEND_OPENAI
-import com.galiais.agent.engine.mobile.SKYDIVE_MODE_HYBRID
-import com.galiais.agent.engine.mobile.SKYDIVE_ROLE_BOTH
-import com.galiais.agent.engine.mobile.SkydiveConfig
-import com.galiais.agent.engine.mobile.SkydiveDecisionModelConfig
-import com.galiais.agent.engine.mobile.SkydiveInputGuard
-import com.galiais.agent.engine.mobile.SkydiveUiPruner
+import com.galiais.agent.engine.mobile.MobileInputGuard
+import com.galiais.agent.engine.mobile.MobileUiTreePruner
 import com.galiais.agent.engine.mobile.UiTreeNode
 import com.galiais.agent.engine.parseCustomProtocolsFromBundleJson
 import com.galiais.agent.engine.parseProvidersBundleJson
@@ -26,7 +21,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-class SkydiveMobileArchitectureTest {
+class MobileAssistArchitectureTest {
 
     @Test
     fun uiPrunerAppliesAllPassesAndDetectsPrivateContext() {
@@ -46,7 +41,7 @@ class SkydiveMobileArchitectureTest {
             UiTreeNode(index = 11, hintText = "输入密码", className = "android.widget.EditText", editable = true, focused = true, isPassword = true, left = 40, top = 1100, right = 1000, bottom = 1200),
         )
 
-        val result = SkydiveUiPruner.prune(raw, "com.android.chrome")
+        val result = MobileUiTreePruner.prune(raw, "com.android.chrome")
         assertTrue("Expected pruned count > 0", result.prunedCount > 0)
         assertTrue("Labeled disabled button kept", result.nodes.any { it.text == "提交中" && !it.enabled })
         assertTrue("Switch inherited adjacent label", result.nodes.any { it.className.endsWith("Switch") && it.contentDesc.contains("飞行模式") })
@@ -64,76 +59,55 @@ class SkydiveMobileArchitectureTest {
         val incognitoNodes = listOf(
             UiTreeNode(index = 1, text = "You've gone Incognito", left = 40, top = 200, right = 800, bottom = 280),
         )
-        assertNotNull(SkydiveUiPruner.detectPrivateScreen("com.android.chrome", incognitoNodes))
-        assertNull(SkydiveUiPruner.detectPrivateScreen("com.android.settings", listOf(UiTreeNode(index = 1, text = "WLAN", left = 0, top = 0, right = 100, bottom = 50))))
+        assertNotNull(MobileUiTreePruner.detectPrivateScreen("com.android.chrome", incognitoNodes))
+        assertNull(MobileUiTreePruner.detectPrivateScreen("com.android.settings", listOf(UiTreeNode(index = 1, text = "WLAN", left = 0, top = 0, right = 100, bottom = 50))))
     }
 
     @Test
     fun inputGuardSuppressesSelfInjectionAndNacksRealUserTouch() {
-        SkydiveInputGuard.resetForTest()
-        val rev1 = SkydiveInputGuard.markObservation("com.android.settings", nowMs = 1_000L)
-        assertTrue(SkydiveInputGuard.checkFreshness(rev1).fresh)
+        MobileInputGuard.resetForTest()
+        val rev1 = MobileInputGuard.markObservation("com.android.settings", nowMs = 1_000L)
+        assertTrue(MobileInputGuard.checkFreshness(rev1).fresh)
 
-        SkydiveInputGuard.beginInjecting()
-        assertFalse(SkydiveInputGuard.recordPhysicalUserEvent(SkydiveInputGuard.Scope.POINTER, "com.android.settings", nowMs = 1_050L))
-        SkydiveInputGuard.endInjecting(settleEchoMs = 300L, nowMs = 1_100L)
-        assertFalse(SkydiveInputGuard.recordPhysicalUserEvent(SkydiveInputGuard.Scope.POINTER, "com.android.settings", nowMs = 1_250L))
-        assertTrue(SkydiveInputGuard.checkFreshness(rev1).fresh)
+        MobileInputGuard.beginInjecting()
+        assertFalse(MobileInputGuard.recordPhysicalUserEvent(MobileInputGuard.Scope.POINTER, "com.android.settings", nowMs = 1_050L))
+        MobileInputGuard.endInjecting(settleEchoMs = 300L, nowMs = 1_100L)
+        assertFalse(MobileInputGuard.recordPhysicalUserEvent(MobileInputGuard.Scope.POINTER, "com.android.settings", nowMs = 1_250L))
+        assertTrue(MobileInputGuard.checkFreshness(rev1).fresh)
 
-        assertTrue(SkydiveInputGuard.recordPhysicalUserEvent(SkydiveInputGuard.Scope.POINTER, "com.android.settings", nowMs = 1_500L))
-        val check = SkydiveInputGuard.checkFreshness(rev1)
+        assertTrue(MobileInputGuard.recordPhysicalUserEvent(MobileInputGuard.Scope.POINTER, "com.android.settings", nowMs = 1_500L))
+        val check = MobileInputGuard.checkFreshness(rev1)
         assertTrue(check.nacked)
         assertFalse(check.fresh)
         assertEquals("pointer", check.lastUserEventScope)
 
-        val rev2 = SkydiveInputGuard.markObservation("com.android.settings", nowMs = 1_600L)
+        val rev2 = MobileInputGuard.markObservation("com.android.settings", nowMs = 1_600L)
         assertTrue(rev2 > rev1)
-        assertTrue(SkydiveInputGuard.checkFreshness(rev2).fresh)
-        assertTrue(SkydiveInputGuard.checkFreshness(rev1).nacked)
+        assertTrue(MobileInputGuard.checkFreshness(rev2).fresh)
+        assertTrue(MobileInputGuard.checkFreshness(rev1).nacked)
     }
 
     @Test
-    fun mobileUseConfigSkydiveDefaultsOffAndRoundTrips() {
-        assertFalse(SkydiveConfig().enabled)
-        assertFalse(MobileUseConfig().skydive.enabled)
-        assertEquals("", SkydiveDecisionModelConfig().model)
+    fun mobileUseConfigEnhancementTogglesRoundTrip() {
+        val defaults = MobileUseConfig()
+        assertTrue(defaults.pruneUiTree)
+        assertTrue(defaults.pauseOnUserTouch)
+        assertTrue(defaults.showActionOverlay)
 
-        val original = MobileUseConfig(
-            skydive = SkydiveConfig(
-                enabled = true,
-                defaultMode = SKYDIVE_MODE_HYBRID,
-                showVirtualCursor = true,
-                enableGuideOverlay = true,
-                pauseOnUserTouch = true,
-                clickPacingConfirm = true,
-                clickPacingTimeoutMs = 15_000,
-                pruneUiTree = true,
-                detectPrivateScreens = true,
-                maxAutonomousSteps = 20,
-                decisionModel = SkydiveDecisionModelConfig(
-                    enabled = true,
-                    backend = SKYDIVE_BACKEND_OPENAI,
-                    role = SKYDIVE_ROLE_BOTH,
-                    model = "gpt-5-mini",
-                    endpointUrl = "https://api.example.com/v1/",
-                    apiKey = "sk_unit_test_only",
-                    confidenceThreshold = 0.80,
-                    useJsonSchema = true,
-                ),
-            ),
+        val custom = MobileUseConfig(
+            pruneUiTree = false,
+            pauseOnUserTouch = true,
+            showActionOverlay = false,
         ).validated()
-
-        assertEquals("https://api.example.com/v1", original.skydive.decisionModel.endpointUrl)
-        val redacted = original.skydive.toJson(redactSecret = true).getJSONObject("decisionModel")
-        assertEquals("***", redacted.getString("apiKey"))
-        assertTrue(redacted.getBoolean("hasApiKey"))
-
-        val roundTripped = MobileUseConfig.fromJson(original.toJson().toString())
-        assertEquals(original.skydive, roundTripped.skydive)
+        val roundTripped = MobileUseConfig.fromJson(custom.toJson().toString())
+        assertEquals(custom.pruneUiTree, roundTripped.pruneUiTree)
+        assertEquals(custom.pauseOnUserTouch, roundTripped.pauseOnUserTouch)
+        assertEquals(custom.showActionOverlay, roundTripped.showActionOverlay)
 
         val legacy = MobileUseConfig.fromJson("""{"enabled":true,"safetyMode":"balanced"}""")
-        assertFalse(legacy.skydive.enabled)
-        assertFalse(legacy.skydive.decisionModel.enabled)
+        assertTrue(legacy.pruneUiTree)
+        assertTrue(legacy.pauseOnUserTouch)
+        assertTrue(legacy.showActionOverlay)
     }
 
     @Test

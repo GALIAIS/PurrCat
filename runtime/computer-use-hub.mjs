@@ -14,6 +14,7 @@ import {createHash, createHmac, randomBytes, randomUUID, timingSafeEqual} from "
 import {resolveSafeHomePath} from "./safe-file-io.mjs";
 import {writeJsonAtomicFsync} from "./fs-atomic.mjs";
 import {AxBaselineStore} from "./ui-tree-diff.mjs";
+import {MultiCursorSwarmStore} from "./multicursor-swarm.mjs";
 import {evaluateAppTier, HmacPolicyStore, HOME_SENSITIVE_PATHS, PathDisposition, classifyPathDisposition} from "./security-policy.mjs";
 import {redactAndClip, redactDeep} from "./credential-redactor.mjs";
 import {SecurityEventLog} from "./security-event-log.mjs";
@@ -96,6 +97,7 @@ export function classifyPcActionPolicy(toolAction, params = {}) {
   const act = String(params?.action || "").trim().toLowerCase();
   switch (toolAction) {
     case "screenshot":
+    case "observe":
     case "ui_tree":
       return {
         tier: params?.clickNodeId || params?.clickName ? "operate" : "observe",
@@ -106,8 +108,25 @@ export function classifyPcActionPolicy(toolAction, params = {}) {
       if (act === "close") return {tier: "operate", highRisk: false};
       return {tier: "operate", highRisk: false};
     case "mouse":
+      if (act === "cursor_pos") return {tier: "observe", highRisk: false};
+      return {tier: "operate", highRisk: false};
     case "keyboard":
       return {tier: "operate", highRisk: false};
+    case "overlay": {
+      const op = String(params?.operation || act || "status").trim().toLowerCase();
+      if (!op || ["status", "clear", "clear_annotations", "hide_cursor"].includes(op)) return {tier: "observe", highRisk: false};
+      return {tier: "operate", highRisk: false};
+    }
+    case "input_guard": {
+      const op = String(params?.operation || act || "status").trim().toLowerCase();
+      if (!op || op === "status") return {tier: "observe", highRisk: false};
+      return {tier: "operate", highRisk: false};
+    }
+    case "multicursor": {
+      const op = String(params?.action || params?.operation || "status").trim().toLowerCase();
+      if (!op || ["status", "list", "swarm_status"].includes(op)) return {tier: "observe", highRisk: false};
+      return {tier: "operate", highRisk: false};
+    }
     case "clipboard":
       return {tier: act === "set" ? "operate" : "observe", highRisk: false};
     case "process":
@@ -577,6 +596,7 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
   const sshTunnelStarting = new Map(); // hostId -> Promise<number>
   const usbFastPath = new Map(); // hostId -> { port, tls, tlsFingerprint, verifiedAt }
   const axBaselines = new AxBaselineStore();
+  const swarmStore = new MultiCursorSwarmStore({filePath: path.join(rootDir, "swarm-config.json")});
   let stateCache = null;
   let stopGeneration = 0;
   let stateWrite = Promise.resolve();
@@ -1539,8 +1559,8 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
 
     const host = await resolveHost(params.hostId);
     const background = origin === "mcp" && host.allowForeground !== true;
-    const dedicated = background && ["screenshot", "ui_tree", "window", "mouse", "keyboard"].includes(toolAction);
-    if (background && !dedicated && !["browser", "files", "shell", "system", "process", "clipboard"].includes(toolAction)) {
+    const dedicated = background && ["screenshot", "ui_tree", "window", "mouse", "keyboard", "observe"].includes(toolAction);
+    if (background && !dedicated && !["browser", "files", "shell", "system", "process", "clipboard", "multicursor"].includes(toolAction)) {
       throw new Error("此主机仅允许后台操作。请使用后台浏览器、命令或文件通道，或在主机设置中开启「允许 Agent 控制当前桌面」。");
     }
     const policy = classifyPcActionPolicy(toolAction, params);
@@ -1743,22 +1763,152 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
       return {ok: true, hostId: host.id, via, localPath, remotePath, bytes: stat.size, chunked: true};
     }
 
+    if (toolAction === "multicursor") {
+      const mcOp = String(effectiveParams.action || effectiveParams.operation || "status").trim().toLowerCase();
+      const syncDesktopBestEffort = async (rpcParams, timeoutMs = 3500) => {
+        try {
+          const res = await callPcRpc(host, "pc/multicursor", rpcParams, timeoutMs, assertControlActive);
+          return {synced: true, via: res.via, data: res.data};
+        } catch (err) {
+          return {synced: false, via: "hub", error: err?.message || String(err), data: null};
+        }
+      };
+      if (mcOp === "swarm_status") {
+        const synced = await syncDesktopBestEffort({action: "status"}, 3000);
+        return {...swarmStore.snapshot(host.id, synced.data), desktopSynced: synced.synced, via: synced.via};
+      }
+      if (mcOp === "configure") {
+        const snap = swarmStore.configure(host.id, {
+          totalCursors: effectiveParams.totalCursors,
+          concurrencyLimit: effectiveParams.concurrencyLimit,
+        });
+        const synced = await syncDesktopBestEffort({action: "configure", maxAgents: 0, concurrencyLimit: snap.concurrencyLimit});
+        await appendAudit({action: "multicursor.configure", hostId: host.id, totalCursors: snap.totalCursors, concurrencyLimit: snap.concurrencyLimit, ok: true});
+        return {...snap, desktopSynced: synced.synced, via: synced.via};
+      }
+      if (mcOp === "allocate") {
+        const snap = swarmStore.allocate(host.id, effectiveParams.allocations || [], {strategy: effectiveParams.strategy || "exact"});
+        await appendAudit({action: "multicursor.allocate", hostId: host.id, count: snap.allocations.length, ok: true});
+        return {...snap, desktopSynced: false, via: "hub"};
+      }
+      if (mcOp === "rebalance" || mcOp === "group_rebalance") {
+        const snap = swarmStore.rebalance(host.id, {strategy: effectiveParams.strategy || "proportional"});
+        await appendAudit({action: `multicursor.${mcOp}`, hostId: host.id, ok: true});
+        return {...snap, desktopSynced: false, via: "hub"};
+      }
+      if (mcOp === "group_create" || mcOp === "group_update") {
+        const rawGrp = effectiveParams.group && typeof effectiveParams.group === "object" ? effectiveParams.group : effectiveParams;
+        const res = swarmStore.upsertGroup(host.id, rawGrp);
+        await appendAudit({action: `multicursor.${mcOp}`, hostId: host.id, groupId: res.group.groupId, ok: true});
+        return {ok: true, ...res, via: "hub"};
+      }
+      if (mcOp === "group_delete") {
+        const snap = swarmStore.deleteGroup(host.id, effectiveParams.groupId);
+        await appendAudit({action: "multicursor.group_delete", hostId: host.id, groupId: effectiveParams.groupId, ok: true});
+        return {...snap, via: "hub"};
+      }
+      if (mcOp === "group_pause" || mcOp === "group_resume") {
+        const res = swarmStore.setGroupPaused(host.id, effectiveParams.groupId, mcOp === "group_pause");
+        const synced = await syncDesktopBestEffort({action: mcOp, groupId: effectiveParams.groupId || ""});
+        await appendAudit({action: `multicursor.${mcOp}`, hostId: host.id, groupId: effectiveParams.groupId || "", ok: true});
+        return {ok: true, ...res, desktopSynced: synced.synced, via: synced.via};
+      }
+      if (mcOp === "group_clear") {
+        const synced = await syncDesktopBestEffort({action: "group_clear", groupId: effectiveParams.groupId || ""});
+        await appendAudit({action: "multicursor.group_clear", hostId: host.id, groupId: effectiveParams.groupId || "", ok: true});
+        return {ok: true, ...(synced.data || {}), swarm: swarmStore.snapshot(host.id), desktopSynced: synced.synced, via: synced.via};
+      }
+      if (mcOp === "assign") {
+        const res = swarmStore.assignCursors(host.id, effectiveParams);
+        await appendAudit({action: "multicursor.assign", hostId: host.id, updated: res.updated, ok: true});
+        return {ok: true, ...res, via: "hub"};
+      }
+      if (mcOp === "cursor_update" || mcOp === "cursor_pause" || mcOp === "cursor_resume") {
+        const patch = {...effectiveParams};
+        if (mcOp === "cursor_pause") patch.paused = true;
+        if (mcOp === "cursor_resume") patch.paused = false;
+        const res = swarmStore.updateCursor(host.id, effectiveParams.agentId, patch);
+        const synced = await syncDesktopBestEffort({
+          action: mcOp,
+          agentId: res.cursor.agentId,
+          label: res.cursor.label,
+          color: res.cursor.color,
+          groupId: res.cursor.groupId,
+          providerId: res.cursor.providerId,
+          engine: res.cursor.engine,
+          model: res.cursor.model,
+          role: res.cursor.role,
+          priority: res.cursor.priority,
+          paused: res.cursor.paused,
+          speed: res.cursor.speed,
+          badgeStyle: res.cursor.badgeStyle,
+        });
+        await appendAudit({action: `multicursor.${mcOp}`, hostId: host.id, agentId: res.cursor.agentId, ok: true});
+        return {ok: true, ...res, desktopSynced: synced.synced, via: synced.via};
+      }
+      if (mcOp === "batch" && Array.isArray(effectiveParams.steps)) {
+        const enrichedSteps = [];
+        for (const step of effectiveParams.steps) {
+          if (step && typeof step === "object" && step.agentId) {
+            const chk = swarmStore.checkExecutionAllowed(host.id, step.agentId);
+            if (!chk.allowed) throw new Error(chk.reason);
+            enrichedSteps.push(swarmStore.enrichParamsForCursor(host.id, step));
+          } else {
+            enrichedSteps.push(step);
+          }
+        }
+        effectiveParams = {...effectiveParams, steps: enrichedSteps};
+      } else if (effectiveParams.agentId && !["status", "list", "clear", "remove", "release"].includes(mcOp)) {
+        const chk = swarmStore.checkExecutionAllowed(host.id, effectiveParams.agentId);
+        if (!chk.allowed) throw new Error(chk.reason);
+        effectiveParams = swarmStore.enrichParamsForCursor(host.id, effectiveParams);
+      }
+    }
+
     const rpcTimeout = toolAction === "shell"
       ? Math.max(15_000, Math.min(180, Number(effectiveParams.timeoutSec) || 30) * 1000 + 5_000)
       : 45_000;
     try {
       const {hostId: _hid, ...forwardParams} = effectiveParams || {};
       const rpc = dedicated ? `workspace/${toolAction}` : background && toolAction === "browser" ? "pc/background_browser" : `pc/${toolAction}`;
-      const {via, data} = await callPcRpc(host, rpc, forwardParams, rpcTimeout, assertControlActive);
+      let via = "";
+      let data = null;
+      try {
+        const res = await callPcRpc(host, rpc, forwardParams, rpcTimeout, assertControlActive);
+        via = res.via;
+        data = res.data;
+      } catch (rpcErr) {
+        // Legacy PC agent fallback: synthesize `observe` using core screenshot + ui_tree + monitors RPCs
+        const isNotFound = /404|未知电脑代理方法/.test(String(rpcErr?.message || ""));
+        if (!isNotFound || toolAction !== "observe") throw rpcErr;
+        const shot = forwardParams.includeScreenshot !== false
+          ? await callPcRpc(host, "pc/screenshot", {maxWidth: forwardParams.maxWidth || 1080, quality: forwardParams.quality || 68, monitor: forwardParams.monitor ?? 0}, rpcTimeout, assertControlActive)
+          : {via: "fallback", data: {}};
+        const tree = forwardParams.includeUiTree !== false
+          ? await callPcRpc(host, "pc/ui_tree", {maxNodes: 100}, rpcTimeout, assertControlActive).catch(() => ({data: {nodes: []}}))
+          : {data: null};
+        const mons = await callPcRpc(host, "pc/system", {action: "monitors"}, 10_000, assertControlActive).catch(() => ({data: {monitors: []}}));
+        via = shot.via || "legacy";
+        data = {
+          ok: true,
+          target: "pc",
+          legacyFallback: true,
+          observationRevision: Date.now(),
+          monitors: mons.data?.monitors || [],
+          uiTree: tree.data,
+          ...(shot.data || {}),
+        };
+      }
       await appendAudit({action: toolAction, hostId: host.id, via, params: redactParamsForAudit(forwardParams), ms: Date.now() - started, ok: true});
-      if (data && typeof data === "object" && typeof data.imageBase64 === "string" && data.imageBase64.length > 0) {
-        const {imageBase64, mimeType, ...rest} = data;
+      const rawImg = data && typeof data === "object" ? (data.imageBase64 || data.base64) : "";
+      if (data && typeof data === "object" && typeof rawImg === "string" && rawImg.length > 0) {
+        const {imageBase64: _ib, base64: _b64, mimeType, mime, ...rest} = data;
         return {
           ...rest,
           hostId: host.id,
           via,
-          _mcpImageBase64: imageBase64,
-          _mcpMimeType: mimeType || "image/jpeg",
+          _mcpImageBase64: rawImg,
+          _mcpMimeType: mimeType || mime || "image/jpeg",
         };
       }
       if (toolAction === "ui_tree" && effectiveParams.diff === true && data && typeof data === "object") {
@@ -1782,6 +1932,7 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
   return {
     hosts: hostsAction,
     execute,
+    swarm: swarmStore,
     getGuardPolicy: async () => serializeGuardPolicy((await loadState()).guardPolicy),
     wake: params => execute("wake", params),
     dispose: () => {

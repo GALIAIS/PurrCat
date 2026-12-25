@@ -1344,10 +1344,10 @@ async function testSelfEvolvingPluginPipeline() {
     const initResp = await rpc("initialize", {protocolVersion: "2025-06-18"});
     assert.equal(initResp.result.serverInfo.name, "galiais-plugin-ctl");
     const listTools = await rpc("tools/list");
-    assert.equal(listTools.result.tools.length, 78);
-    assert.equal(new Set(listTools.result.tools.map(t => t.name)).size, 78);
+    assert.equal(listTools.result.tools.length, 74);
+    assert.equal(new Set(listTools.result.tools.map(t => t.name)).size, 74);
+    assert.ok(listTools.result.tools.some(t => t.name === "galiais_pc_observe") && listTools.result.tools.some(t => t.name === "galiais_pc_overlay") && listTools.result.tools.some(t => t.name === "galiais_pc_multicursor"));
     assert.ok(listTools.result.tools.some(t => t.name === "galiais_plugin_patch") && listTools.result.tools.some(t => t.name === "galiais_browser_tabs"));
-    assert.ok(listTools.result.tools.some(t => t.name === "galiais_skydive_run") && listTools.result.tools.some(t => t.name === "galiais_skydive_decide"));
     assert.deepEqual(listTools.result.tools.find(t => t.name === "galiais_plugin_metrics").inputSchema.required, ["pluginId"]);
     assert.ok(listTools.result.tools.some(t => t.name === "galiais_host_health"));
     assert.ok(listTools.result.tools.some(t => t.name === "galiais_ctl"));

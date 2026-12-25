@@ -80,6 +80,7 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
     val auditIntegrity by app.computerUse.auditIntegrity.collectAsState()
     var verifyingAudit by remember { mutableStateOf(false) }
     val liveFrame by app.computerUse.liveFrame.collectAsState()
+    val swarmStates by app.computerUse.swarmStates.collectAsState()
     val discoveredHosts by app.computerUse.discoveredHosts.collectAsState()
     val usbDetectedHosts by app.computerUse.usbDetectedHosts.collectAsState()
     val sshHosts by app.envSsh.sshHosts.collectAsState()
@@ -100,9 +101,12 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
     var pendingDelete by remember { mutableStateOf<PcHostInfo?>(null) }
     var filesSheetHost by remember { mutableStateOf<PcHostInfo?>(null) }
     var sysSheetHost by remember { mutableStateOf<PcHostInfo?>(null) }
+    var swarmSheetHost by remember { mutableStateOf<PcHostInfo?>(null) }
+    var swarmCardExpanded by rememberSaveable { mutableStateOf(false) }
 
-    var tapMode by rememberSaveable { mutableStateOf("click") } // "click" | "double_click" | "right_click" | "drag"
+    var tapMode by rememberSaveable { mutableStateOf("click") } // "click" | "double_click" | "triple_click" | "right_click" | "drag"
     var showCoordGrid by rememberSaveable { mutableStateOf(false) }
+    var includePeek by rememberSaveable { mutableStateOf(false) }
     var refreshMode by rememberSaveable { mutableStateOf("manual") } // "manual" | "auto2s" | "stream"
     var selectedMonitor by rememberSaveable { mutableIntStateOf(0) } // 0..N or -1 (all)
     var zoom by remember { mutableFloatStateOf(1f) }
@@ -134,18 +138,24 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
     }
 
     val lifecycleOwner = LocalLifecycleOwner.current
-    LaunchedEffect(section, refreshMode, selectedMonitor, activeHost?.id, runtime.ready, emergencyStop, lifecycleOwner) {
+    LaunchedEffect(section, refreshMode, selectedMonitor, includePeek, activeHost?.id, runtime.ready, emergencyStop, lifecycleOwner) {
         if (section == "remote" && refreshMode != "manual" && activeHost != null && runtime.ready && !emergencyStop) {
-            val intervalMs = if (refreshMode == "stream") 400L else 2000L
+            val intervalMs = when (refreshMode) { "stream" -> 400L; else -> 2000L }
             val mw = if (refreshMode == "stream") 960 else 1080
-            val q = if (refreshMode == "stream") 58 else 68
+            val q = if (refreshMode == "stream") 60 else 68
             // 绑定前台 RESUMED 生命周期：熄屏或切到后台时自动暂停远程截屏拉流，杜绝后台 2.5fps 耗电与流量浪费
             lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
                 while (true) {
                     if (!capturing) {
                         capturing = true
                         try {
-                            app.computerUse.captureScreenshot(activeHost.id, maxWidth = mw, quality = q, monitor = selectedMonitor)
+                            app.computerUse.captureScreenshot(
+                                activeHost.id,
+                                maxWidth = mw,
+                                quality = q,
+                                monitor = selectedMonitor,
+                                includePeek = includePeek && selectedMonitor >= 0,
+                            )
                             remoteError = null
                         } catch (cancel: CancellationException) {
                             throw cancel
@@ -161,13 +171,19 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
         }
     }
 
-    fun refreshFrameOnce(hostId: String, mon: Int = selectedMonitor) {
+    fun refreshFrameOnce(hostId: String, mon: Int = selectedMonitor, peek: Boolean = includePeek) {
         if (capturing || !runtime.ready) return
         scope.launch {
             capturing = true
             remoteError = null
             try {
-                app.computerUse.captureScreenshot(hostId, maxWidth = 1080, quality = 72, monitor = mon)
+                app.computerUse.captureScreenshot(
+                    hostId,
+                    maxWidth = 1080,
+                    quality = 72,
+                    monitor = mon,
+                    includePeek = peek && mon >= 0,
+                )
             } catch (c: CancellationException) {
                 throw c
             } catch (e: Exception) {
@@ -526,10 +542,20 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                                         SelectableChip(
                                             if (m.primary) "主屏 ${m.index + 1}" else "显示器 ${m.index + 1}",
                                             selected = selectedMonitor == m.index,
-                                            onClick = { selectedMonitor = m.index; refreshFrameOnce(activeHost.id, m.index) },
+                                            onClick = {
+                                                selectedMonitor = m.index
+                                                refreshFrameOnce(activeHost.id, m.index)
+                                            },
                                         )
                                     }
-                                    SelectableChip("全部屏幕", selected = selectedMonitor == -1, onClick = { selectedMonitor = -1; refreshFrameOnce(activeHost.id, -1) })
+                                    SelectableChip("全部屏幕", selected = selectedMonitor == -1, onClick = { selectedMonitor = -1; refreshFrameOnce(activeHost.id, -1, false) })
+                                    if (selectedMonitor >= 0) {
+                                        SelectableChip("副屏画中画", selected = includePeek, onClick = {
+                                            val next = !includePeek
+                                            includePeek = next
+                                            refreshFrameOnce(activeHost.id, selectedMonitor, next)
+                                        })
+                                    }
                                 }
                             }
                             if (remoteError != null) {
@@ -565,7 +591,7 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                                             }
                                         }
                                     }
-                                    .pointerInput(activeHost.id, tapMode, runtime.ready, emergencyStop, zoom, pan, dragOrigin) {
+                                    .pointerInput(activeHost.id, tapMode, selectedMonitor, frameForHost, runtime.ready, emergencyStop, zoom, pan, dragOrigin) {
                                         detectTapGestures { offset ->
                                             if (!runtime.ready || emergencyStop || size.width <= 0 || size.height <= 0) return@detectTapGestures
                                             val cx = size.width / 2f
@@ -574,6 +600,20 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                                             val uy = cy + (offset.y - cy - pan.y) / zoom
                                             val nx = (ux / size.width.toFloat()).coerceIn(0f, 1f)
                                             val ny = (uy / size.height.toFloat()).coerceIn(0f, 1f)
+                                            // 点击右下角多屏画中画缩略图时，直接切换目标显示器
+                                            val hitPeek = frameForHost?.takeIf { it.peekTiles.isNotEmpty() && it.screenWidth > 0 && it.screenHeight > 0 }?.let { f ->
+                                                val physX = f.originX + (nx * f.screenWidth).toInt()
+                                                val physY = f.originY + (ny * f.screenHeight).toInt()
+                                                f.peekTiles.firstOrNull { t ->
+                                                    t.monitorIndex >= 0 && physX in t.x..(t.x + t.width) && physY in t.y..(t.y + t.height)
+                                                }
+                                            }
+                                            if (hitPeek != null) {
+                                                selectedMonitor = hitPeek.monitorIndex
+                                                refreshFrameOnce(activeHost.id, hitPeek.monitorIndex)
+                                                return@detectTapGestures
+                                            }
+                                            val targetMon = selectedMonitor.takeIf { it >= 0 }
                                             if (tapMode == "drag") {
                                                 val start = dragOrigin
                                                 if (start == null) {
@@ -584,7 +624,7 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                                                     lastTapMarker = nx to ny
                                                     scope.launch {
                                                         try {
-                                                            app.computerUse.mouseDragNormalized(activeHost.id, start.first, start.second, nx, ny)
+                                                            app.computerUse.mouseDragNormalized(activeHost.id, start.first, start.second, nx, ny, monitor = targetMon)
                                                             delay(350L)
                                                             refreshFrameOnce(activeHost.id)
                                                         } catch (c: CancellationException) {
@@ -599,7 +639,7 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                                             lastTapMarker = nx to ny
                                             scope.launch {
                                                 try {
-                                                    app.computerUse.mouseNormalized(activeHost.id, tapMode, nx, ny)
+                                                    app.computerUse.mouseNormalized(activeHost.id, tapMode, nx, ny, monitor = targetMon)
                                                     delay(350L)
                                                     refreshFrameOnce(activeHost.id)
                                                 } catch (c: CancellationException) {
@@ -636,6 +676,21 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                                                     val y = size.height * k / 10f
                                                     drawLine(lineCol, Offset(x, 0f), Offset(x, size.height), strokeWidth = 1f / zoom)
                                                     drawLine(lineCol, Offset(0f, y), Offset(size.width, y), strokeWidth = 1f / zoom)
+                                                }
+                                            }
+                                        }
+                                        val activeSwarm = swarmStates[activeHost.id]
+                                        val onlineSwarmCursors = activeSwarm?.cursors?.filter { it.online } ?: emptyList()
+                                        val sw = frameForHost?.let { if (it.screenWidth > 0) it.screenWidth else it.width } ?: 0
+                                        val sh = frameForHost?.let { if (it.screenHeight > 0) it.screenHeight else it.height } ?: 0
+                                        if (onlineSwarmCursors.isNotEmpty() && frameForHost != null && sw > 0 && sh > 0) {
+                                            Canvas(Modifier.fillMaxSize()) {
+                                                onlineSwarmCursors.forEach { cur ->
+                                                    val cx = ((cur.x - frameForHost.originX).toFloat() / sw.toFloat()).coerceIn(0f, 1f) * size.width
+                                                    val cy = ((cur.y - frameForHost.originY).toFloat() / sh.toFloat()).coerceIn(0f, 1f) * size.height
+                                                    val col = parseSwarmColor(cur.color)
+                                                    drawCircle(col.copy(alpha = if (cur.paused) 0.35f else 0.92f), radius = 8f / zoom, center = Offset(cx, cy))
+                                                    drawCircle(Color.White, radius = 8f / zoom, center = Offset(cx, cy), style = Stroke(width = 2f / zoom))
                                                 }
                                             }
                                         }
@@ -685,12 +740,90 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Box(Modifier.weight(1f)) {
                                     SegmentedPillBar(
-                                        options = listOf("click" to "单击", "double_click" to "双击", "right_click" to "右键", "drag" to "拖拽"),
+                                        options = listOf("click" to "单击", "double_click" to "双击", "triple_click" to "三击", "right_click" to "右键", "drag" to "拖拽"),
                                         selected = tapMode,
                                         onSelect = { tapMode = it; dragOrigin = null },
                                     )
                                 }
                                 SelectableChip(text = "坐标网格", selected = showCoordGrid, onClick = { showCoordGrid = !showCoordGrid })
+                            }
+                        }
+                    }
+
+                    val hostSwarm = swarmStates[activeHost.id]
+                    LaunchedEffect(section, activeHost.id, runtime.ready) {
+                        if (section == "remote" && runtime.ready && hostSwarm == null) {
+                            runCatching { app.computerUse.refreshSwarm(activeHost.id) }
+                        }
+                    }
+                    CrispCard(padding = PaddingValues(12.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().clickable { swarmCardExpanded = !swarmCardExpanded },
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("多光标并发集群", style = SolTheme.typography.titleSmall, color = G.ink, fontWeight = FontWeight.SemiBold)
+                                    val total = hostSwarm?.totalCursors ?: 16
+                                    val activeCnt = hostSwarm?.activeCursors ?: 0
+                                    val grpCnt = hostSwarm?.groups?.size ?: 0
+                                    val allocCnt = hostSwarm?.allocations?.size ?: 0
+                                    Text(
+                                        "容量 $total（无上限）· 在线 $activeCnt · 服务商配额 $allocCnt · 编队 $grpCnt",
+                                        style = SolTextRole.CodeCaption.style(),
+                                        color = G.inkMuted,
+                                    )
+                                }
+                                TagPill(
+                                    text = if (swarmCardExpanded) "收起" else "展开",
+                                    fg = G.accent,
+                                    bg = G.accentContainer,
+                                )
+                            }
+                            if (swarmCardExpanded) {
+                                if (!hostSwarm?.groups.isNullOrEmpty()) {
+                                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        hostSwarm.groups.forEach { g ->
+                                            TagPill(
+                                                text = "${g.groupName}(${g.memberCount})${if (g.paused) "·停" else ""}",
+                                                fg = Color.White,
+                                                bg = parseSwarmColor(g.groupColor).copy(alpha = if (g.paused) 0.45f else 1f),
+                                                onClick = {
+                                                    val act = if (g.paused) "group_resume" else "group_pause"
+                                                    scope.launch {
+                                                        runCatching { app.computerUse.controlSwarmGroup(activeHost.id, act, g.groupId) }
+                                                            .onFailure { app.conversations.notify("切换编队失败：${it.message}") }
+                                                    }
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    CompactActionButton(text = "集群配置 / 服务商配额", primary = true, onClick = { swarmSheetHost = activeHost })
+                                    CompactActionButton(text = "暂停全部", onClick = {
+                                        scope.launch {
+                                            runCatching { app.computerUse.controlSwarmGroup(activeHost.id, "group_pause", "") }
+                                                .onSuccess { app.conversations.notify("已暂停全部多光标") }
+                                                .onFailure { app.conversations.notify("暂停失败：${it.message}") }
+                                        }
+                                    })
+                                    CompactActionButton(text = "恢复全部", tonal = true, onClick = {
+                                        scope.launch {
+                                            runCatching { app.computerUse.controlSwarmGroup(activeHost.id, "group_resume", "") }
+                                                .onSuccess { app.conversations.notify("已恢复全部多光标") }
+                                                .onFailure { app.conversations.notify("恢复失败：${it.message}") }
+                                        }
+                                    })
+                                    CompactActionButton(text = "清空桌面光标", danger = true, onClick = {
+                                        scope.launch {
+                                            runCatching { app.computerUse.clearSwarmDesktop(activeHost.id) }
+                                                .onSuccess { app.conversations.notify("已清空桌面虚拟光标") }
+                                                .onFailure { app.conversations.notify("清空失败：${it.message}") }
+                                        }
+                                    })
+                                }
                             }
                         }
                     }
@@ -738,6 +871,21 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                                 CompactActionButton(text = "向下滚动", onClick = {
                                     scope.launch { runCatching { app.computerUse.scrollDesktop(activeHost.id, -360) } }
                                 })
+                                CompactActionButton(text = "向左滚动", onClick = {
+                                    scope.launch { runCatching { app.computerUse.scrollDesktop(activeHost.id, 0, deltaX = -240) } }
+                                })
+                                CompactActionButton(text = "向右滚动", onClick = {
+                                    scope.launch { runCatching { app.computerUse.scrollDesktop(activeHost.id, 0, deltaX = 240) } }
+                                })
+                                if (activeHost.os.equals("windows", ignoreCase = true) || activeHost.os.equals("auto", ignoreCase = true)) {
+                                    CompactActionButton(text = "清空浮层", onClick = {
+                                        scope.launch {
+                                            runCatching { app.computerUse.clearDesktopOverlay(activeHost.id) }
+                                                .onSuccess { app.conversations.notify("已清空桌面标注浮层") }
+                                                .onFailure { app.conversations.notify("清空浮层失败：${it.message}") }
+                                        }
+                                    })
+                                }
                                 CompactActionButton(text = "窗口列表", tonal = true, onClick = {
                                     windowsSheetOpen = true
                                     windowsLoading = true
@@ -750,6 +898,10 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                                 })
                                 CompactActionButton(text = "远程文件", tonal = true, onClick = { filesSheetHost = activeHost })
                                 CompactActionButton(text = "进程与系统", tonal = true, onClick = { sysSheetHost = activeHost })
+                                CompactActionButton(text = "多光标集群", primary = true, onClick = {
+                                    swarmSheetHost = activeHost
+                                    scope.launch { runCatching { app.computerUse.refreshSwarm(activeHost.id) } }
+                                })
                             }
                             Hairline()
                             GaliaisTextField(
@@ -972,6 +1124,16 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
             app = app,
             host = host,
             onDismiss = { sysSheetHost = null },
+        )
+    }
+
+    swarmSheetHost?.let { host ->
+        PcSwarmControlSheet(
+            app = app,
+            host = host,
+            swarm = swarmStates[host.id] ?: com.galiais.agent.engine.PcSwarmState(hostId = host.id),
+            providers = settings.providers,
+            onDismiss = { swarmSheetHost = null },
         )
     }
 

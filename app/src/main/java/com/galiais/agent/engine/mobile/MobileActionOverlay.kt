@@ -30,16 +30,16 @@ import kotlin.math.hypot
 import kotlin.math.sin
 
 /**
- * 吸收 Codex Skydive 屏幕引导浮层（Vector/Ink Annotations + AI Virtual Cursor + ClickPacing 原地确认环）：
+ * 屏幕操作引导与视觉反馈浮层（矢量/墨迹标注、AI 虚拟光标与原地倒计时确认卡片）：
  * - 默认完全穿透点击（FLAG_NOT_TOUCHABLE），绝不阻挡用户操作；
  * - 截屏前通过 `withHiddenForCapture` 临时隐身，避免自污染视觉观测；
- * - 仅在弹出 ClickPacing 原地倒计时确认卡片时启用局部可交互窗口，超时默认 fail-closed 取消。
+ * - 仅在弹出原地倒计时确认卡片时启用局部可交互窗口，超时默认 fail-closed 取消。
  */
-internal object SkydiveDrawingOverlay {
+internal object MobileActionOverlay {
 
     data class ShapeSpec(
         val id: String,
-        val kind: String, // box | rect | circle | line | arrow | polyline | ink | label | platter
+        val kind: String, // box | rect | fill | circle | arc | line | arrow | polyline | ink | eraser | selection | label | platter
         val x: Float = 0f,
         val y: Float = 0f,
         val width: Float = 0f,
@@ -47,8 +47,11 @@ internal object SkydiveDrawingOverlay {
         val x2: Float = 0f,
         val y2: Float = 0f,
         val radius: Float = 36f,
+        val startAngle: Float = 0f,
+        val sweepAngle: Float = 270f,
         val points: List<PointF> = emptyList(),
         val label: String = "",
+        val brush: String = "pen", // pen | pen1..pen7 | highlighter | bg | eraser | selection | text1
         val color: Int = 0xFF38BDF8.toInt(),
         val strokeWidth: Float = 5f,
         val fillAlpha: Int = 34,
@@ -58,7 +61,7 @@ internal object SkydiveDrawingOverlay {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var wm: WindowManager? = null
-    private var canvasView: SkydiveCanvasView? = null
+    private var canvasView: MobileActionCanvasView? = null
     private var confirmRoot: View? = null
     private var autoClearRunnable: Runnable? = null
     private var hiddenCount = 0
@@ -72,11 +75,11 @@ internal object SkydiveDrawingOverlay {
         return null
     }
 
-    private fun ensureCanvas(appContext: Context): SkydiveCanvasView? {
+    private fun ensureCanvas(appContext: Context): MobileActionCanvasView? {
         canvasView?.let { return it }
         val (hostCtx, winType) = resolveOverlayHost(appContext) ?: return null
         val manager = hostCtx.getSystemService(WindowManager::class.java) ?: return null
-        val view = SkydiveCanvasView(hostCtx)
+        val view = MobileActionCanvasView(hostCtx)
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -137,7 +140,18 @@ internal object SkydiveDrawingOverlay {
                     }
                 }
             }
-            val defaultColor = if (kind == "ink" && o.optBoolean("highlighter", false)) 0xFFFACC15.toInt() else 0xFF38BDF8.toInt()
+            val brush = o.optString("brush", o.optString("tool", if (o.optBoolean("highlighter", false)) "highlighter" else "pen")).trim().lowercase()
+            val isHighlighter = o.optBoolean("highlighter", false) || brush == "highlighter" || brush == "bg"
+            val defaultColor = when (brush) {
+                "highlighter", "bg" -> 0xFFFACC15.toInt()
+                "pen2" -> 0xFF22C55E.toInt()
+                "pen3" -> 0xFFF97316.toInt()
+                "pen4" -> 0xFFEF4444.toInt()
+                "pen5" -> 0xFFA855F7.toInt()
+                "pen6" -> 0xFFEC4899.toInt()
+                "pen7" -> 0xFFF8FAFC.toInt()
+                else -> 0xFF38BDF8.toInt()
+            }
             out += ShapeSpec(
                 id = o.optString("id", "shape_${i}_${now}"),
                 kind = kind,
@@ -148,12 +162,15 @@ internal object SkydiveDrawingOverlay {
                 x2 = o.optDouble("x2", o.optDouble("endX", 0.0)).toFloat(),
                 y2 = o.optDouble("y2", o.optDouble("endY", 0.0)).toFloat(),
                 radius = o.optDouble("radius", o.optDouble("r", 38.0)).toFloat().coerceAtLeast(8f),
+                startAngle = o.optDouble("startAngle", 0.0).toFloat(),
+                sweepAngle = o.optDouble("sweepAngle", 270.0).toFloat(),
                 points = pts,
                 label = o.optString("label", o.optString("text", "")).trim().take(120),
+                brush = brush,
                 color = parseColor(o.optString("color", ""), defaultColor),
-                strokeWidth = o.optDouble("strokeWidth", 5.0).toFloat().coerceIn(2f, 28f),
-                fillAlpha = o.optInt("fillAlpha", if (o.optBoolean("highlighter", false)) 72 else 34).coerceIn(0, 220),
-                highlighter = o.optBoolean("highlighter", false),
+                strokeWidth = o.optDouble("strokeWidth", if (isHighlighter) 14.0 else 5.0).toFloat().coerceIn(2f, 36f),
+                fillAlpha = o.optInt("fillAlpha", if (isHighlighter) 78 else 34).coerceIn(0, 220),
+                highlighter = isHighlighter,
                 expiresAtMs = now + ttl,
             )
         }
@@ -236,8 +253,8 @@ internal object SkydiveDrawingOverlay {
     }
 
     /**
-     * 吸收 Codex Skydive `ClickPacing` 原地确认倒计时浮层：
-     * 在目标操作坐标 `(x, y)` 附近弹出紧凑卡片与进度环，用户可点击「继续」/「取消」，超时默认取消（fail-closed）。
+     * 原地操作确认倒计时浮层：
+     * 在目标操作坐标 `(x, y)` 附近弹出紧凑卡片与高亮圆环，用户可点击「继续」/「取消」，超时默认取消（fail-closed）。
      */
     suspend fun confirmInPlace(
         appContext: Context,
@@ -266,7 +283,7 @@ internal object SkydiveDrawingOverlay {
         ensureCanvas(appContext)?.setAnnotations(
             listOf(
                 ShapeSpec(
-                    id = "click_pacing_target",
+                    id = "confirm_inplace_target",
                     kind = "circle",
                     x = x.toFloat(),
                     y = y.toFloat(),
@@ -290,7 +307,7 @@ internal object SkydiveDrawingOverlay {
                 settled = true
                 timerAnim?.cancel()
                 dismissConfirmLocked()
-                canvasView?.removeById("click_pacing_target")
+                canvasView?.removeById("confirm_inplace_target")
                 maybeDetachCanvasLocked()
                 if (cont.isActive) {
                     cont.resume(
@@ -316,7 +333,7 @@ internal object SkydiveDrawingOverlay {
             }
 
             val titleTv = TextView(hostCtx).apply {
-                text = title.ifBlank { "Skydive 操作确认" }.take(64)
+                text = title.ifBlank { "操作确认" }.take(64)
                 setTextColor(0xFFFAFAFA.toInt())
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                 typeface = Typeface.DEFAULT_BOLD
@@ -396,7 +413,7 @@ internal object SkydiveDrawingOverlay {
                 addUpdateListener { a ->
                     val remSec = ((a.animatedValue as Int) + 999) / 1000
                     val suffix = if (autoApproveOnTimeout) "秒后自动继续" else "秒后默认取消"
-                    countdownTv.text = "ClickPacing · $remSec $suffix"
+                    countdownTv.text = "倒计时 · $remSec $suffix"
                 }
                 addListener(object : android.animation.AnimatorListenerAdapter() {
                     override fun onAnimationEnd(animation: android.animation.Animator) {
@@ -438,8 +455,8 @@ internal object SkydiveDrawingOverlay {
     }
 }
 
-private class SkydiveCanvasView(context: Context) : View(context) {
-    private val shapes = ArrayList<SkydiveDrawingOverlay.ShapeSpec>()
+private class MobileActionCanvasView(context: Context) : View(context) {
+    private val shapes = ArrayList<MobileActionOverlay.ShapeSpec>()
     private var bannerText: String = ""
     private var cursorVisible = false
     private var cursorX = 0f
@@ -462,7 +479,7 @@ private class SkydiveCanvasView(context: Context) : View(context) {
 
     fun hasActiveVisuals(): Boolean = shapes.isNotEmpty() || bannerText.isNotBlank() || cursorVisible
 
-    fun setAnnotations(next: List<SkydiveDrawingOverlay.ShapeSpec>, replace: Boolean, banner: String) {
+    fun setAnnotations(next: List<MobileActionOverlay.ShapeSpec>, replace: Boolean, banner: String) {
         if (replace) shapes.clear()
         shapes.addAll(next)
         if (replace || banner.isNotBlank()) bannerText = banner
@@ -547,7 +564,7 @@ private class SkydiveCanvasView(context: Context) : View(context) {
         if (cursorVisible) drawCursor(canvas, dp)
     }
 
-    private fun drawShape(canvas: Canvas, s: SkydiveDrawingOverlay.ShapeSpec, dp: Float) {
+    private fun drawShape(canvas: Canvas, s: MobileActionOverlay.ShapeSpec, dp: Float) {
         strokePaint.color = s.color
         strokePaint.strokeWidth = s.strokeWidth * (if (s.highlighter) 3.2f else 1f)
         strokePaint.alpha = if (s.highlighter) 96 else 240
@@ -555,16 +572,20 @@ private class SkydiveCanvasView(context: Context) : View(context) {
         fillPaint.alpha = s.fillAlpha
 
         when (s.kind) {
-            "box", "rect" -> {
+            "box", "rect", "fill", "selection" -> {
                 val rect = RectF(s.x, s.y, s.x + s.width.coerceAtLeast(16f), s.y + s.height.coerceAtLeast(16f))
-                if (s.fillAlpha > 0) canvas.drawRoundRect(rect, dp * 10f, dp * 10f, fillPaint)
-                canvas.drawRoundRect(rect, dp * 10f, dp * 10f, strokePaint)
+                if (s.fillAlpha > 0 || s.kind == "fill") canvas.drawRoundRect(rect, dp * 10f, dp * 10f, fillPaint)
+                if (s.kind != "fill") canvas.drawRoundRect(rect, dp * 10f, dp * 10f, strokePaint)
                 if (s.label.isNotBlank()) drawPill(canvas, rect.left, (rect.top - dp * 28f).coerceAtLeast(dp * 12f), s.label, 0xDD0F172A.toInt(), s.color, center = false)
             }
             "circle", "ring" -> {
                 if (s.fillAlpha > 0) canvas.drawCircle(s.x, s.y, s.radius, fillPaint)
                 canvas.drawCircle(s.x, s.y, s.radius, strokePaint)
                 if (s.label.isNotBlank()) drawPill(canvas, s.x, (s.y - s.radius - dp * 26f).coerceAtLeast(dp * 12f), s.label, 0xDD0F172A.toInt(), s.color, center = true)
+            }
+            "arc" -> {
+                val oval = RectF(s.x - s.radius, s.y - s.radius, s.x + s.radius, s.y + s.radius)
+                canvas.drawArc(oval, s.startAngle, s.sweepAngle, false, strokePaint)
             }
             "line", "arrow" -> {
                 canvas.drawLine(s.x, s.y, s.x2, s.y2, strokePaint)
@@ -579,9 +600,15 @@ private class SkydiveCanvasView(context: Context) : View(context) {
                 if (s.label.isNotBlank()) drawPill(canvas, (s.x + s.x2) / 2f, (s.y + s.y2) / 2f - dp * 20f, s.label, 0xDD0F172A.toInt(), s.color, center = true)
             }
             "polyline", "ink" -> if (s.points.size >= 2) {
+                // Smooth quadratic Bezier raster ink path
                 val path = Path().apply {
                     moveTo(s.points[0].x, s.points[0].y)
-                    for (i in 1 until s.points.size) lineTo(s.points[i].x, s.points[i].y)
+                    for (i in 1 until s.points.size - 1) {
+                        val midX = (s.points[i].x + s.points[i + 1].x) / 2f
+                        val midY = (s.points[i].y + s.points[i + 1].y) / 2f
+                        quadTo(s.points[i].x, s.points[i].y, midX, midY)
+                    }
+                    lineTo(s.points.last().x, s.points.last().y)
                 }
                 canvas.drawPath(path, strokePaint)
             }

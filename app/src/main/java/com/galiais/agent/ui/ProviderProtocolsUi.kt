@@ -447,7 +447,7 @@ internal fun CustomProtocolEditorDialog(
                 Hairline()
                 SettingsToggleRow(title = "支持流式响应（SSE）", subtitle = "对话流式输出协议开启", checked = supportsStreaming, onCheckedChange = { supportsStreaming = it })
                 SettingsToggleRow(title = "支持多模态图像输入", subtitle = "允许携带屏幕截图或图片", checked = supportsVision, onCheckedChange = { supportsVision = it })
-                SettingsToggleRow(title = "可用于 Skydive 决策模型", subtitle = "在 Skydive 决策模型配置中作为可选服务商协议展示", checked = isDecisionProtocol, onCheckedChange = { isDecisionProtocol = it })
+                SettingsToggleRow(title = "可用于自动化决策模型", subtitle = "在自动化决策场景中作为可选服务商协议展示", checked = isDecisionProtocol, onCheckedChange = { isDecisionProtocol = it })
             }
         }
     }

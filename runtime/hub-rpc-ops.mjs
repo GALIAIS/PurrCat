@@ -42,7 +42,6 @@ import {
   resolveNativeSubagentDescriptor,
 } from "./subagent-history.mjs";
 import {reviewToolAction} from "./ai-reviewer.mjs";
-import {dispatchSkydiveAction} from "./skydive-control-ops.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -278,7 +277,7 @@ export function createOpsRpcDispatcher(ctx) {
         if (data && typeof data === "object" && typeof data._mcpImageBase64 === "string" && data._mcpImageBase64.length > 0) {
           const saved = saveScreenshotArtifact(data._mcpImageBase64, {
             mimeType: data._mcpMimeType || "image/jpeg",
-            prefix: action === "pcScreenshot" ? "pc" : "mobile",
+            prefix: (action === "pcScreenshot" || action === "pcObserve") ? "pc" : "mobile",
             home: HOME,
           });
           const {_mcpImageBase64, _mcpMimeType, ...rest} = data;
@@ -1167,35 +1166,6 @@ export function createOpsRpcDispatcher(ctx) {
             params?.params && typeof params.params === "object" ? params.params : {},
             {allowLlm: params?.allowLlm === true, policy: pcPolicy},
           ),
-        };
-      }
-
-      case "skydive/status":
-      case "skydive/getConfig":
-      case "skydive/setConfig":
-      case "skydive/testDecisionModel":
-      case "skydive/decide":
-      case "skydive/run":
-      case "skydive/task": {
-        const rpcMap = {
-          "skydive/status": ["skydiveStatus", params || {}],
-          "skydive/getConfig": ["skydiveConfig", {operation: "get"}],
-          "skydive/setConfig": ["skydiveConfig", {operation: "set", config: params?.config || params || {}}],
-          "skydive/testDecisionModel": ["skydiveConfig", {operation: "test", config: params?.config || params}],
-          "skydive/decide": ["skydiveDecide", params || {}],
-          "skydive/run": ["skydiveRun", params || {}],
-          "skydive/task": ["skydiveTask", params || {}],
-        };
-        const [actName, actParams] = rpcMap[method];
-        return {
-          handled: true,
-          value: await dispatchSkydiveAction(actName, actParams, {
-            home: HOME,
-            getGatewayPort: () => gatewayConfig.port,
-            getGatewayToken: () => gatewayConfig.token || "",
-            onMobileUse: (a, p = {}) => askClient("mobileUse/execute", {action: a, params: p}),
-            onComputerUse: (a, p = {}) => computerUseHub.execute(a, p, {origin: "rpc"}),
-          }),
         };
       }
 

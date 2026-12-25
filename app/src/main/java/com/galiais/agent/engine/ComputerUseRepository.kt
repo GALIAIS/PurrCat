@@ -234,6 +234,7 @@ data class PcPingResult(
 @Immutable
 data class PcMonitorInfo(
     val index: Int,
+    val name: String = "",
     val primary: Boolean,
     val x: Int,
     val y: Int,
@@ -243,7 +244,29 @@ data class PcMonitorInfo(
     companion object {
         fun fromJson(o: JSONObject) = PcMonitorInfo(
             index = o.optInt("index"),
+            name = o.optString("name"),
             primary = o.optBoolean("primary"),
+            x = o.optInt("x"),
+            y = o.optInt("y"),
+            width = o.optInt("width"),
+            height = o.optInt("height"),
+        )
+    }
+}
+
+@Immutable
+data class PcPeekTile(
+    val monitorIndex: Int,
+    val name: String = "",
+    val x: Int,
+    val y: Int,
+    val width: Int,
+    val height: Int,
+) {
+    companion object {
+        fun fromJson(o: JSONObject) = PcPeekTile(
+            monitorIndex = o.optInt("monitorIndex", -1),
+            name = o.optString("name"),
             x = o.optInt("x"),
             y = o.optInt("y"),
             width = o.optInt("width"),
@@ -260,7 +283,10 @@ data class PcScreenFrame(
     val screenWidth: Int,
     val screenHeight: Int,
     val via: String,
+    val originX: Int = 0,
+    val originY: Int = 0,
     val monitors: List<PcMonitorInfo> = emptyList(),
+    val peekTiles: List<PcPeekTile> = emptyList(),
     val capturedAtMs: Long = System.currentTimeMillis(),
 )
 
@@ -750,6 +776,190 @@ data class PcGuardTestResult(
     }
 }
 
+@Immutable
+data class PcSwarmAllocation(
+    val providerId: String = "",
+    val providerName: String = "",
+    val engine: String = "",
+    val model: String = "",
+    val count: Int = 0,
+    val weight: Double = 1.0,
+    val groupId: String = "",
+    val role: String = "",
+    val assignedCount: Int = 0,
+) {
+    fun toJson(): JSONObject = jsonOf(
+        "providerId" to providerId,
+        "providerName" to providerName,
+        "engine" to engine,
+        "model" to model,
+        "count" to count,
+        "weight" to weight,
+        "groupId" to groupId,
+        "role" to role,
+    )
+
+    companion object {
+        fun fromJson(o: JSONObject) = PcSwarmAllocation(
+            providerId = o.optString("providerId"),
+            providerName = o.optString("providerName"),
+            engine = o.optString("engine"),
+            model = o.optString("model"),
+            count = o.optInt("count", 0),
+            weight = o.optDouble("weight", 1.0),
+            groupId = o.optString("groupId"),
+            role = o.optString("role"),
+            assignedCount = o.optInt("assignedCount", o.optInt("count", 0)),
+        )
+    }
+}
+
+@Immutable
+data class PcSwarmGroupPolicy(
+    val concurrency: Int = 0,
+    val leaseMs: Int = 60_000,
+    val speedMultiplier: Double = 1.0,
+    val isolation: String = "window",
+    val targetPool: List<String> = emptyList(),
+    val autoRebalance: Boolean = true,
+) {
+    fun toJson(): JSONObject = jsonOf(
+        "concurrency" to concurrency,
+        "leaseMs" to leaseMs,
+        "speedMultiplier" to speedMultiplier,
+        "isolation" to isolation,
+        "targetPool" to JSONArray(targetPool),
+        "autoRebalance" to autoRebalance,
+    )
+
+    companion object {
+        fun fromJson(o: JSONObject?) = if (o == null) PcSwarmGroupPolicy() else PcSwarmGroupPolicy(
+            concurrency = o.optInt("concurrency", 0),
+            leaseMs = o.optInt("leaseMs", 60_000),
+            speedMultiplier = o.optDouble("speedMultiplier", 1.0),
+            isolation = o.optString("isolation", "window"),
+            targetPool = o.optJSONArray("targetPool")?.let { arr ->
+                (0 until arr.length()).mapNotNull { arr.optString(it).takeIf(String::isNotBlank) }
+            } ?: emptyList(),
+            autoRebalance = o.optBoolean("autoRebalance", true),
+        )
+    }
+}
+
+@Immutable
+data class PcSwarmGroup(
+    val groupId: String,
+    val groupName: String,
+    val groupColor: String = "#38BDF8",
+    val paused: Boolean = false,
+    val memberCount: Int = 0,
+    val groupPolicy: PcSwarmGroupPolicy = PcSwarmGroupPolicy(),
+) {
+    fun toJson(): JSONObject = jsonOf(
+        "groupId" to groupId,
+        "groupName" to groupName,
+        "groupColor" to groupColor,
+        "paused" to paused,
+        "groupPolicy" to groupPolicy.toJson(),
+    )
+
+    companion object {
+        fun fromJson(o: JSONObject) = PcSwarmGroup(
+            groupId = o.optString("groupId"),
+            groupName = o.optString("groupName", o.optString("groupId")),
+            groupColor = o.optString("groupColor", "#38BDF8"),
+            paused = o.optBoolean("paused", false),
+            memberCount = o.optInt("memberCount", 0),
+            groupPolicy = PcSwarmGroupPolicy.fromJson(o.optJSONObject("groupPolicy")),
+        )
+    }
+}
+
+@Immutable
+data class PcSwarmCursor(
+    val agentId: String,
+    val label: String,
+    val color: String = "#38BDF8",
+    val groupId: String = "",
+    val providerId: String = "",
+    val providerName: String = "",
+    val engine: String = "",
+    val model: String = "",
+    val role: String = "",
+    val priority: Int = 0,
+    val paused: Boolean = false,
+    val speed: Double = 1.0,
+    val badgeStyle: String = "pill",
+    val targetPool: List<String> = emptyList(),
+    val online: Boolean = false,
+    val x: Int = 0,
+    val y: Int = 0,
+    val actionState: String = "idle",
+    val targetTitle: String = "",
+) {
+    companion object {
+        fun fromJson(o: JSONObject) = PcSwarmCursor(
+            agentId = o.optString("agentId"),
+            label = o.optString("label", o.optString("agentId")),
+            color = o.optString("color", "#38BDF8"),
+            groupId = o.optString("groupId"),
+            providerId = o.optString("providerId"),
+            providerName = o.optString("providerName"),
+            engine = o.optString("engine"),
+            model = o.optString("model"),
+            role = o.optString("role"),
+            priority = o.optInt("priority", 0),
+            paused = o.optBoolean("paused", false),
+            speed = o.optDouble("speed", 1.0),
+            badgeStyle = o.optString("badgeStyle", "pill"),
+            targetPool = o.optJSONArray("targetPool")?.let { arr ->
+                (0 until arr.length()).mapNotNull { arr.optString(it).takeIf(String::isNotBlank) }
+            } ?: emptyList(),
+            online = o.optBoolean("online", false),
+            x = o.optInt("x", 0),
+            y = o.optInt("y", 0),
+            actionState = o.optString("actionState", "idle"),
+            targetTitle = o.optString("targetTitle"),
+        )
+    }
+}
+
+@Immutable
+data class PcSwarmState(
+    val hostId: String = "",
+    val defaultCursors: Int = 16,
+    val totalCursors: Int = 16,
+    val unlimited: Boolean = true,
+    val concurrencyLimit: Int = 16,
+    val allocations: List<PcSwarmAllocation> = emptyList(),
+    val groups: List<PcSwarmGroup> = emptyList(),
+    val cursors: List<PcSwarmCursor> = emptyList(),
+    val activeCursors: Int = 0,
+    val focuslessMode: String = "unknown",
+    val overlaySupported: Boolean = false,
+    val desktopSynced: Boolean = false,
+) {
+    companion object {
+        fun fromJson(o: JSONObject): PcSwarmState {
+            val root = o.optJSONObject("swarm") ?: o
+            return PcSwarmState(
+                hostId = root.optString("hostId"),
+                defaultCursors = root.optInt("defaultCursors", 16),
+                totalCursors = root.optInt("totalCursors", 16).coerceAtLeast(1),
+                unlimited = root.optBoolean("unlimited", true),
+                concurrencyLimit = root.optInt("concurrencyLimit", 16).coerceAtLeast(0),
+                allocations = root.arr("allocations").objects().map(PcSwarmAllocation::fromJson),
+                groups = root.arr("groups").objects().map(PcSwarmGroup::fromJson),
+                cursors = root.arr("cursors").objects().map(PcSwarmCursor::fromJson),
+                activeCursors = root.optInt("activeCursors", 0),
+                focuslessMode = root.optString("focuslessMode", "unknown"),
+                overlaySupported = root.optBoolean("overlaySupported", false),
+                desktopSynced = o.optBoolean("desktopSynced", false),
+            )
+        }
+    }
+}
+
 /** Computer Use Android 原生状态仓库（chroot / PRoot 通用，经 Agent Hub RPC 驱动 computer-use-hub.mjs）。 */
 class ComputerUseRepository(
     private val runtime: RuntimeClient,
@@ -805,6 +1015,9 @@ class ComputerUseRepository(
 
     private val buildProgressFlow = MutableStateFlow<PcBuildProgress?>(null)
     val buildProgress: StateFlow<PcBuildProgress?> = buildProgressFlow.asStateFlow()
+
+    private val swarmStatesFlow = MutableStateFlow<Map<String, PcSwarmState>>(emptyMap())
+    val swarmStates: StateFlow<Map<String, PcSwarmState>> = swarmStatesFlow.asStateFlow()
 
     fun onBuildProgress(o: JSONObject) {
         buildProgressFlow.value = PcBuildProgress(
@@ -937,6 +1150,7 @@ class ComputerUseRepository(
 
     private fun clearHostStatus(hostId: String) {
         pingsFlow.value = pingsFlow.value - hostId
+        swarmStatesFlow.value = swarmStatesFlow.value - hostId
         if (liveFrameFlow.value?.hostId == hostId) liveFrameFlow.value = null
         usbDetectedFlow.value = usbDetectedFlow.value.filterNot { it.matchedHostId == hostId }
     }
@@ -975,6 +1189,7 @@ class ComputerUseRepository(
         if (enabled) {
             liveFrameFlow.value = null
             pingsFlow.value = emptyMap()
+            swarmStatesFlow.value = emptyMap()
             usbDetectedFlow.value = emptyList()
             approvalWaiters.values.toList().forEach { it.complete(false) }
             approvalWaiters.clear()
@@ -1054,10 +1269,17 @@ class ComputerUseRepository(
         }
     }
 
-    suspend fun captureScreenshot(hostId: String, maxWidth: Int = 1080, quality: Int = 70, monitor: Int? = null): PcScreenFrame {
+    suspend fun captureScreenshot(
+        hostId: String,
+        maxWidth: Int = 1080,
+        quality: Int = 70,
+        monitor: Int? = null,
+        includePeek: Boolean = false,
+    ): PcScreenFrame {
         check(runtime.hubAvailable) { "请先启动本地运行环境" }
         val p = jsonOf("hostId" to hostId, "maxWidth" to maxWidth, "quality" to quality)
         if (monitor != null) p.put("monitor", monitor)
+        if (includePeek) p.put("includePeek", true)
         val raw = runtime.hubRequest(
             "computerUse/execute",
             jsonOf("action" to "screenshot", "params" to p),
@@ -1076,30 +1298,35 @@ class ComputerUseRepository(
             screenWidth = raw.optInt("screenWidth", raw.optInt("width", 1920)),
             screenHeight = raw.optInt("screenHeight", raw.optInt("height", 1080)),
             via = raw.optString("via"),
+            originX = raw.optInt("originX", 0),
+            originY = raw.optInt("originY", 0),
             monitors = raw.arr("monitors").objects().map(PcMonitorInfo::fromJson),
+            peekTiles = raw.arr("peekTiles").objects().map(PcPeekTile::fromJson),
         )
         liveFrameFlow.value = frame
         return frame
     }
 
-    suspend fun mouseDragNormalized(hostId: String, fromX: Float, fromY: Float, toX: Float, toY: Float) {
+    suspend fun mouseDragNormalized(
+        hostId: String,
+        fromX: Float,
+        fromY: Float,
+        toX: Float,
+        toY: Float,
+        monitor: Int? = null,
+    ) {
         check(runtime.hubAvailable) { "请先启动本地运行环境" }
-        runtime.hubRequest(
-            "computerUse/execute",
-            jsonOf(
-                "action" to "mouse",
-                "params" to jsonOf(
-                    "hostId" to hostId,
-                    "action" to "drag",
-                    "x" to (fromX.coerceIn(0f, 1f) * 1000f).toInt(),
-                    "y" to (fromY.coerceIn(0f, 1f) * 1000f).toInt(),
-                    "toX" to (toX.coerceIn(0f, 1f) * 1000f).toInt(),
-                    "toY" to (toY.coerceIn(0f, 1f) * 1000f).toInt(),
-                    "normalized" to true,
-                ),
-            ),
-            timeoutMs = 15_000,
+        val params = jsonOf(
+            "hostId" to hostId,
+            "action" to "drag",
+            "x" to (fromX.coerceIn(0f, 1f) * 1000f).toInt(),
+            "y" to (fromY.coerceIn(0f, 1f) * 1000f).toInt(),
+            "toX" to (toX.coerceIn(0f, 1f) * 1000f).toInt(),
+            "toY" to (toY.coerceIn(0f, 1f) * 1000f).toInt(),
+            "normalized" to true,
         )
+        if (monitor != null && monitor >= 0) params.put("monitor", monitor)
+        runtime.hubRequest("computerUse/execute", jsonOf("action" to "mouse", "params" to params), timeoutMs = 15_000)
     }
 
     suspend fun discoverLanHosts(timeoutMs: Int = 1800): List<PcDiscoveredHost> {
@@ -1385,31 +1612,132 @@ class ComputerUseRepository(
         )
     }
 
-    suspend fun mouseNormalized(hostId: String, action: String, normX: Float, normY: Float) {
+    suspend fun mouseNormalized(
+        hostId: String,
+        action: String,
+        normX: Float,
+        normY: Float,
+        monitor: Int? = null,
+    ) {
+        check(runtime.hubAvailable) { "请先启动本地运行环境" }
+        val params = jsonOf(
+            "hostId" to hostId,
+            "action" to action,
+            "x" to (normX.coerceIn(0f, 1f) * 1000f).toInt(),
+            "y" to (normY.coerceIn(0f, 1f) * 1000f).toInt(),
+            "normalized" to true,
+        )
+        if (monitor != null && monitor >= 0) params.put("monitor", monitor)
+        runtime.hubRequest("computerUse/execute", jsonOf("action" to "mouse", "params" to params), timeoutMs = 15_000)
+    }
+
+    suspend fun scrollDesktop(hostId: String, deltaY: Int, deltaX: Int = 0) {
+        check(runtime.hubAvailable) { "请先启动本地运行环境" }
+        val params = jsonOf("hostId" to hostId, "action" to "scroll", "deltaY" to deltaY)
+        if (deltaX != 0) params.put("deltaX", deltaX)
+        runtime.hubRequest("computerUse/execute", jsonOf("action" to "mouse", "params" to params), timeoutMs = 12_000)
+    }
+
+    suspend fun clearDesktopOverlay(hostId: String) {
         check(runtime.hubAvailable) { "请先启动本地运行环境" }
         runtime.hubRequest(
             "computerUse/execute",
-            jsonOf(
-                "action" to "mouse",
-                "params" to jsonOf(
-                    "hostId" to hostId,
-                    "action" to action,
-                    "x" to (normX.coerceIn(0f, 1f) * 1000f).toInt(),
-                    "y" to (normY.coerceIn(0f, 1f) * 1000f).toInt(),
-                    "normalized" to true,
-                ),
-            ),
-            timeoutMs = 15_000,
+            jsonOf("action" to "overlay", "params" to jsonOf("hostId" to hostId, "operation" to "clear")),
+            timeoutMs = 10_000,
         )
     }
 
-    suspend fun scrollDesktop(hostId: String, deltaY: Int) {
+    private suspend fun executeSwarmRpc(hostId: String, params: JSONObject): PcSwarmState {
+        check(runtime.hubAvailable) { "请先启动本地运行环境" }
+        params.put("hostId", hostId)
+        val res = runtime.hubRequest(
+            "computerUse/execute",
+            jsonOf("action" to "multicursor", "params" to params),
+            timeoutMs = 15_000,
+        )
+        val parsed = PcSwarmState.fromJson(res)
+        val resolved = if (parsed.hostId.isBlank()) parsed.copy(hostId = hostId) else parsed
+        swarmStatesFlow.value = swarmStatesFlow.value + (hostId to resolved)
+        return resolved
+    }
+
+    suspend fun refreshSwarm(hostId: String): PcSwarmState =
+        executeSwarmRpc(hostId, jsonOf("action" to "swarm_status"))
+
+    suspend fun configureSwarm(hostId: String, totalCursors: Int? = null, concurrencyLimit: Int? = null): PcSwarmState {
+        val params = jsonOf("action" to "configure")
+        if (totalCursors != null && totalCursors >= 1) params.put("totalCursors", totalCursors)
+        if (concurrencyLimit != null && concurrencyLimit >= 0) params.put("concurrencyLimit", concurrencyLimit)
+        return executeSwarmRpc(hostId, params)
+    }
+
+    suspend fun setSwarmAllocations(
+        hostId: String,
+        allocations: List<PcSwarmAllocation>,
+        strategy: String = "exact",
+    ): PcSwarmState = executeSwarmRpc(
+        hostId,
+        jsonOf(
+            "action" to "allocate",
+            "strategy" to strategy,
+            "allocations" to JSONArray(allocations.map(PcSwarmAllocation::toJson)),
+        ),
+    )
+
+    suspend fun rebalanceSwarm(hostId: String, strategy: String = "proportional"): PcSwarmState =
+        executeSwarmRpc(hostId, jsonOf("action" to "rebalance", "strategy" to strategy))
+
+    suspend fun upsertSwarmGroup(hostId: String, group: PcSwarmGroup): PcSwarmState =
+        executeSwarmRpc(hostId, jsonOf("action" to "group_update", "group" to group.toJson()))
+
+    suspend fun deleteSwarmGroup(hostId: String, groupId: String): PcSwarmState =
+        executeSwarmRpc(hostId, jsonOf("action" to "group_delete", "groupId" to groupId))
+
+    suspend fun controlSwarmGroup(hostId: String, action: String, groupId: String = ""): PcSwarmState =
+        executeSwarmRpc(hostId, jsonOf("action" to action, "groupId" to groupId))
+
+    suspend fun updateSwarmCursor(
+        hostId: String,
+        agentId: String,
+        label: String? = null,
+        color: String? = null,
+        groupId: String? = null,
+        providerId: String? = null,
+        providerName: String? = null,
+        engine: String? = null,
+        model: String? = null,
+        role: String? = null,
+        priority: Int? = null,
+        paused: Boolean? = null,
+        speed: Double? = null,
+        badgeStyle: String? = null,
+        targetPool: List<String>? = null,
+    ): PcSwarmState {
+        val params = jsonOf("action" to "cursor_update", "agentId" to agentId)
+        label?.let { params.put("label", it) }
+        color?.let { params.put("color", it) }
+        groupId?.let { params.put("groupId", it) }
+        providerId?.let { params.put("providerId", it) }
+        providerName?.let { params.put("providerName", it) }
+        engine?.let { params.put("engine", it) }
+        model?.let { params.put("model", it) }
+        role?.let { params.put("role", it) }
+        priority?.let { params.put("priority", it) }
+        paused?.let { params.put("paused", it) }
+        speed?.let { params.put("speed", it) }
+        badgeStyle?.let { params.put("badgeStyle", it) }
+        targetPool?.let { params.put("targetPool", JSONArray(it)) }
+        return executeSwarmRpc(hostId, params)
+    }
+
+    suspend fun clearSwarmDesktop(hostId: String) {
         check(runtime.hubAvailable) { "请先启动本地运行环境" }
         runtime.hubRequest(
             "computerUse/execute",
-            jsonOf("action" to "mouse", "params" to jsonOf("hostId" to hostId, "action" to "scroll", "deltaY" to deltaY)),
-            timeoutMs = 12_000,
+            jsonOf("action" to "multicursor", "params" to jsonOf("hostId" to hostId, "action" to "clear")),
+            timeoutMs = 10_000,
         )
+        runCatching { refreshSwarm(hostId) }
     }
 
     suspend fun sendText(hostId: String, text: String, pressEnter: Boolean = false) {
@@ -1491,7 +1819,7 @@ class ComputerUseRepository(
         approvalWaiters[req.id] = deferred
         pendingApprovalFlow.value = req
         try {
-            val approved = withTimeoutOrNull(60_000L) { deferred.await() } ?: false
+            val approved = deferred.await()
             JSONObject().put("approved", approved)
         } finally {
             approvalWaiters.remove(req.id)

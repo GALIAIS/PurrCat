@@ -194,8 +194,8 @@
     "手机与桌面桥接": {
       "paths": [
         "engine/mobile/*", "engine/*Computer*", "engine/*Remote*", "engine/*Usb*", "ui/*Mobile*",
-        "ui/*Computer*", "ui/*Remote*", "ui/*Skydive*", "pc-agent/*", "pc-agent-native/*", "runtime/*computer*",
-        "runtime/*ctl*", "runtime/*skydive*", "tools/test-native-ctl.mjs", "tools/test-skydive-engine.mjs", "runtime/*ui-tree*",
+        "ui/*Computer*", "ui/*Remote*", "pc-agent/*", "pc-agent-native/*", "runtime/*computer*",
+        "runtime/*ctl*", "tools/test-native-ctl.mjs", "runtime/*ui-tree*",
         "runtime/galiais-cli.mjs", "runtime/plugin-kernel.mjs", "runtime/plugin-mcp.mjs",
         "runtime/extension-sync.mjs", "runtime/agent-hub.mjs", "engine/CodexEngine.kt",
         "app/src/main/aidl/*", "engine/server/*", "ui/QrScannerDialog.kt", "runtime/*remote-*", "tools/test-desktop-parity.mjs", "tools/test-pc-usb-autodetect.mjs", "tools/test-computer-use-guard.mjs",
@@ -204,7 +204,7 @@
         "app/src/androidTest/*/IsolatedTestDisplay.kt", "app/src/catalogBenchmark/*/AcceptanceIme.kt"
       ],
       "jvm": [
-        "MobileUseAndParityTest", "DesktopParityAndRemoteTest", "ComputerUseModelTest", "MobileServerAndMcpTest", "SkydiveMobileArchitectureTest"
+        "MobileUseAndParityTest", "DesktopParityAndRemoteTest", "ComputerUseModelTest", "MobileServerAndMcpTest", "MobileAssistArchitectureTest"
       ],
       "device": ["MobileUseImeTest", "ChatAcceptanceTest", "AsyncQuestionAcceptanceTest", "DesktopConnectTest"]
     },

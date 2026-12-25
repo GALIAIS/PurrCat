@@ -5,13 +5,13 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * 吸收 Codex Skydive `PhysicalInputMonitor` + `UserInputInterruption` + `computer.input.nack` 机制：
+ * 物理输入抢占监测与画面观测新鲜度守护器：
  * - 追踪单调递增的画面观测版本（observationRevision）与真实用户物理输入版本（userInputRevision）；
  * - 宿主注入手势/按键/输入期间屏蔽自身回声（含短静默窗），绝不误判自注入事件为用户抢占；
  * - 一旦检测到用户在 Agent 观测之后手动触屏、滚动、编辑或切窗，立刻返回结构化 NACK，
  *   阻断过期坐标批量执行并要求模型重新感知新画面后再决策。
  */
-internal object SkydiveInputGuard {
+internal object MobileInputGuard {
 
     enum class Scope(val wireName: String) {
         POINTER("pointer"),
@@ -55,6 +55,11 @@ internal object SkydiveInputGuard {
     @Volatile private var lastUserEventPackage: String = ""
     @Volatile private var lastObservedPackage: String = ""
     @Volatile private var lastObservedAtMs: Long = 0L
+    private val nackLock = Any()
+    private val advertisedNackTimes = ArrayDeque<Long>()
+    private val acknowledgedNackTimes = LinkedHashSet<Long>()
+    @Volatile private var escapeInterruptionCount: Int = 0
+    @Volatile private var steeringInterruptionCount: Int = 0
 
     fun beginInjecting() {
         activeInjectionDepth.incrementAndGet()
@@ -98,7 +103,43 @@ internal object SkydiveInputGuard {
         lastUserEventScope = scope.wireName
         if (pkg.isNotEmpty()) lastUserEventPackage = pkg
         userInputRev.incrementAndGet()
+        advertiseNack(scope.wireName, nowMs)
         return true
+    }
+
+    /** 登记单调时间戳 NACK 水印。 */
+    fun advertiseNack(reason: String = "pointer", nowMs: Long = System.currentTimeMillis()): Long = synchronized(nackLock) {
+        val prev = advertisedNackTimes.lastOrNull() ?: 0L
+        val ts = maxOf(nowMs, prev + 1L)
+        advertisedNackTimes.addLast(ts)
+        while (advertisedNackTimes.size > 64) advertisedNackTimes.removeFirst()
+        if (reason.contains("escape", ignoreCase = true) || reason.contains("back", ignoreCase = true)) {
+            escapeInterruptionCount++
+        } else {
+            steeringInterruptionCount++
+        }
+        ts
+    }
+
+    /** 确认服务端已观测到打断后的新帧，放行早于该时间戳的 NACK 水印。 */
+    fun acknowledgeNack(nackTimeMs: Long) = synchronized(nackLock) {
+        if (nackTimeMs <= 0L) return@synchronized
+        for (adv in advertisedNackTimes) {
+            if (adv <= nackTimeMs) acknowledgedNackTimes.add(adv)
+        }
+        while (acknowledgedNackTimes.size > 128) {
+            acknowledgedNackTimes.remove(acknowledgedNackTimes.first())
+        }
+    }
+
+    /** 检查某条云端指令所依据的视频帧 NTP 时间戳是否早于未确认的用户打断水印。 */
+    fun isFrameStaleAgainstNack(frameCaptureNtpMs: Long): Boolean = synchronized(nackLock) {
+        val pending = advertisedNackTimes.lastOrNull { it !in acknowledgedNackTimes } ?: return false
+        if (frameCaptureNtpMs > pending) {
+            acknowledgeNack(pending)
+            return false
+        }
+        true
     }
 
     /** 校验在执行下一动作前，自上次观测以来是否发生了真实用户物理抢占。 */
@@ -127,17 +168,23 @@ internal object SkydiveInputGuard {
         )
     }
 
-    fun statusJson(): JSONObject = JSONObject()
-        .put("observationRevision", observationRev.get())
-        .put("userInputRevision", userInputRev.get())
-        .put("acknowledgedUserRevision", acknowledgedUserRevAtObserve.get())
-        .put("interruptedSinceLastObservation", userInputRev.get() > acknowledgedUserRevAtObserve.get())
-        .put("injecting", activeInjectionDepth.get() > 0)
-        .put("lastUserEventScope", lastUserEventScope)
-        .put("lastUserEventAtMs", lastUserEventAtMs)
-        .put("lastUserEventPackage", lastUserEventPackage)
-        .put("lastObservedPackage", lastObservedPackage)
-        .put("lastObservedAtMs", lastObservedAtMs)
+    fun statusJson(): JSONObject = synchronized(nackLock) {
+        val latestUnacked = advertisedNackTimes.lastOrNull { it !in acknowledgedNackTimes } ?: 0L
+        JSONObject()
+            .put("observationRevision", observationRev.get())
+            .put("userInputRevision", userInputRev.get())
+            .put("acknowledgedUserRevision", acknowledgedUserRevAtObserve.get())
+            .put("interruptedSinceLastObservation", userInputRev.get() > acknowledgedUserRevAtObserve.get())
+            .put("injecting", activeInjectionDepth.get() > 0)
+            .put("lastUserEventScope", lastUserEventScope)
+            .put("lastUserEventAtMs", lastUserEventAtMs)
+            .put("lastUserEventPackage", lastUserEventPackage)
+            .put("lastObservedPackage", lastObservedPackage)
+            .put("lastObservedAtMs", lastObservedAtMs)
+            .put("latestUnacknowledgedNackMs", latestUnacked)
+            .put("escapeInterruptionCount", escapeInterruptionCount)
+            .put("steeringInterruptionCount", steeringInterruptionCount)
+    }
 
     fun currentObservationRevision(): Long = observationRev.get()
 
@@ -160,5 +207,11 @@ internal object SkydiveInputGuard {
         lastUserEventPackage = ""
         lastObservedPackage = ""
         lastObservedAtMs = 0L
+        synchronized(nackLock) {
+            advertisedNackTimes.clear()
+            acknowledgedNackTimes.clear()
+            escapeInterruptionCount = 0
+            steeringInterruptionCount = 0
+        }
     }
 }

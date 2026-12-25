@@ -1010,7 +1010,7 @@ class MobileUseEngine(
         shizuku.cancelCurrent()
         activeJob?.cancel(CancellationException("用户已紧急停止手机操控"))
         approvalDecision?.complete(false)
-        SkydiveDrawingOverlay.releaseAll()
+        MobileActionOverlay.releaseAll()
         refreshStatus()
         selfBuildScope.launch {
             driverStop.awaitExit {
@@ -1031,13 +1031,13 @@ class MobileUseEngine(
         if (approvalFlow.value?.id == id) approvalDecision?.complete(allow)
     }
 
-    private suspend fun requestUserConfirmation(request: Approval, timeoutMs: Long = 120_000L) {
+    private suspend fun requestUserConfirmation(request: Approval, timeoutMs: Long = 0L) {
         val decision = CompletableDeferred<Boolean>()
         approvalDecision = decision
         approvalFlow.value = request
         guardUi.showActive("等待操作确认，请打开 $APP_NAME", showPill = config.showOverlayPill, mode = MobileStopMode.APPROVAL)
         try {
-            val allowed = withTimeoutOrNull(timeoutMs) { decision.await() }
+            val allowed = if (timeoutMs > 0L) withTimeoutOrNull(timeoutMs) { decision.await() } else decision.await()
             check(allowed == true) { if (allowed == null) "操作确认已超时" else "用户拒绝了本次操作" }
         } finally {
             approvalFlow.value = null
@@ -1136,7 +1136,7 @@ class MobileUseEngine(
         }
 
         if (act == "batch") return@withContext stopGeneration.run(generation) { doBatch(params, generation) }
-        if (act == "skydive") return@withContext stopGeneration.run(generation) { SkydiveMobileOps.execute(app, cfg, params) }
+        if (act == "assist" || act == "overlay") return@withContext stopGeneration.run(generation) { MobileAssistOps.execute(app, cfg, params) }
 
         // 剪贴板、设备遥测/硬件、Intent、通知、文件与部分应用操作可由 Android 原生 API 零依赖执行
         val opLower = params.optString("operation", "").trim().lowercase()
@@ -1376,16 +1376,16 @@ class MobileUseEngine(
                     }
                 }
                 verifyReadForeground()
-                SkydiveMobileOps.guardFreshnessBeforeMutation(liveConfig, act, params)?.let { return@withActiveDriver it }
+                MobileAssistOps.guardFreshnessBeforeMutation(liveConfig, act, params)?.let { return@withActiveDriver it }
                 val out = try {
                     when (act) {
                     "screenshot" -> doScreenshot(backend, liveConfig, params)
                     "ui_tree" -> doUiTree(backend, liveConfig, params)
                     "observe" -> doObserve(backend, liveConfig, params)
-                    "tap" -> SkydiveMobileOps.runInjectedGesture(app, liveConfig, act, params) { doTap(backend, params) }
-                    "swipe" -> SkydiveMobileOps.runInjectedGesture(app, liveConfig, act, params) { doSwipe(backend, params) }
-                    "type" -> SkydiveMobileOps.runInjectedGesture(app, liveConfig, act, params) { doType(backend, params) }
-                    "key" -> SkydiveMobileOps.runInjectedGesture(app, liveConfig, act, params) { doKey(backend, params) }
+                    "tap" -> MobileAssistOps.runInjectedGesture(app, liveConfig, act, params) { doTap(backend, params) }
+                    "swipe" -> MobileAssistOps.runInjectedGesture(app, liveConfig, act, params) { doSwipe(backend, params) }
+                    "type" -> MobileAssistOps.runInjectedGesture(app, liveConfig, act, params) { doType(backend, params) }
+                    "key" -> MobileAssistOps.runInjectedGesture(app, liveConfig, act, params) { doKey(backend, params) }
                     "app" -> doApp(backend, params)
                     "clipboard" -> {
                         if (isMutating && operationForeground) ensureMutationAllowed(backend)
@@ -1944,7 +1944,7 @@ class MobileUseEngine(
         }
 
         var daemonFastShot: DaemonScreenshotResult? = null
-        val (decodedBitmap, origW, origH) = SkydiveMobileOps.withOverlayHidden {
+        val (decodedBitmap, origW, origH) = MobileAssistOps.withOverlayHidden {
             if (!operationForeground) {
                 val bmp = requireNotNull(privateDisplay).screenshot(); Triple(bmp, bmp.width, bmp.height)
             } else when (backend) {
@@ -2264,7 +2264,7 @@ class MobileUseEngine(
             .put("screenWidth", sw).put("screenHeight", sh).put("nodeCount", nodes.size).put("elapsedMs", System.currentTimeMillis() - startMs)
             .apply { if (waitFor != null || waitGone != null) put("waitMatched", waitMatched); if (diffPayload != null) put("uiTreeDiff", diffPayload) }
             .put("nodes", if (diffPayload?.optString("mode") == "diff") JSONArray() else arr)
-        SkydiveMobileOps.applyUiTreePruningAndMeta(cfg, params, pkg, nodes, res)
+        MobileAssistOps.applyUiTreePruningAndMeta(cfg, params, pkg, nodes, res)
         return res
     }
 
@@ -2365,13 +2365,13 @@ class MobileUseEngine(
             .put("screenHeight", sh)
         if (includeTree) {
             val treeParams = JSONObject().put("maxNodes", maxNodes).put("diff", useDiff).put("forceFull", params.optBoolean("forceFull", false))
-                .put("allWindows", params.optBoolean("allWindows", false)).put("prune", params.optBoolean("prune", cfg.skydive.enabled && cfg.skydive.pruneUiTree))
+                .put("allWindows", params.optBoolean("allWindows", false)).put("prune", params.optBoolean("prune", cfg.pruneUiTree))
             val tree = doUiTree(backend, cfg, treeParams)
             out.put("uiTree", tree).put("observationRevision", tree.optLong("observationRevision", 0L))
                 .put("userInputRevision", tree.optLong("userInputRevision", 0L))
                 .put("privateContextDetected", tree.optBoolean("privateContextDetected", false))
         } else {
-            out.put("observationRevision", SkydiveInputGuard.markObservation(fgPkg))
+            out.put("observationRevision", MobileInputGuard.markObservation(fgPkg))
         }
         if (includeShot) {
             val shotParams = JSONObject()

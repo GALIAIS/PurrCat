@@ -14,7 +14,6 @@ import {handleExtendedControlAction} from "./hub-extensions.mjs";
 import {unknownActionMessage} from "./galiais-ctl-client.mjs";
 import {createSelfBuildService} from "./self-build-service.mjs";
 import {createStudioOverrideService} from "./studio-overrides.mjs";
-import {dispatchSkydiveAction} from "./skydive-control-ops.mjs";
 
 const MAX_CONTROL_FRAME_BYTES = 32 * 1024 * 1024;
 
@@ -320,10 +319,14 @@ export async function startPluginControlServer(kernel, options = {}) {
       }
       case "pcHosts":
       case "pcScreenshot":
+      case "pcObserve":
       case "pcUiTree":
       case "pcWindow":
       case "pcMouse":
       case "pcKeyboard":
+      case "pcOverlay":
+      case "pcInputGuard":
+      case "pcMultiCursor":
       case "pcShell":
       case "pcProcess":
       case "pcSystem":
@@ -335,8 +338,9 @@ export async function startPluginControlServer(kernel, options = {}) {
           throw new Error("Computer Use 控制通道未就绪，请确认 agent-hub 已初始化 computer-use-hub");
         }
         const pcActionMap = {
-          pcHosts: "hosts", pcScreenshot: "screenshot", pcUiTree: "ui_tree", pcWindow: "window",
-          pcMouse: "mouse", pcKeyboard: "keyboard", pcShell: "shell", pcProcess: "process",
+          pcHosts: "hosts", pcScreenshot: "screenshot", pcObserve: "observe", pcUiTree: "ui_tree", pcWindow: "window",
+          pcMouse: "mouse", pcKeyboard: "keyboard", pcOverlay: "overlay", pcInputGuard: "input_guard", pcMultiCursor: "multicursor",
+          pcShell: "shell", pcProcess: "process",
           pcSystem: "system", pcFiles: "files", pcClipboard: "clipboard", pcBrowser: "browser", pcWake: "wake",
         };
         return await options.onComputerUse(pcActionMap[action], params || {});
@@ -390,22 +394,6 @@ export async function startPluginControlServer(kernel, options = {}) {
       case "sessionRead": {
         if (typeof options.onSessionControl !== "function") throw new Error("跨会话读取控制通道未就绪，请确认 agent-hub 已初始化");
         return await options.onSessionControl(action, params || {});
-      }
-      case "skydiveStatus":
-      case "skydiveConfig":
-      case "skydiveGuide":
-      case "skydiveConfirm":
-      case "skydiveDecide":
-      case "skydiveRun":
-      case "skydiveTask": {
-        const runSkydive = () => dispatchSkydiveAction(action, params || {}, {
-          home: kernel.home,
-          getGatewayPort: options.getGatewayPort,
-          getGatewayToken: options.getGatewayToken,
-          onMobileUse: options.onMobileUse,
-          onComputerUse: options.onComputerUse,
-        });
-        return action === "skydiveRun" ? await serialize("skydive", runSkydive, connSignal) : await runSkydive();
       }
       case "jobStart": {
         const targetAction = String(params.action || "").trim();

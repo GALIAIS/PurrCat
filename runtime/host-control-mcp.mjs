@@ -9,7 +9,6 @@ import {MCP_MOBILE_TOOLS, MCP_MOBILE_ACTIONS} from "./mcp-tools-mobile.mjs";
 import {MCP_PC_TOOLS, MCP_PC_ACTIONS} from "./mcp-tools-pc.mjs";
 import {MCP_OPS_TOOLS, MCP_OPS_ACTIONS} from "./mcp-tools-ops.mjs";
 import {MCP_BROWSER_TOOLS, MCP_BROWSER_ACTIONS} from "./mcp-tools-browser.mjs";
-import {MCP_SKYDIVE_TOOLS, MCP_SKYDIVE_ACTIONS} from "./mcp-tools-skydive.mjs";
 
 export const HOST_CONTROL_MCP_TOOLS = Object.freeze([
   ...MCP_PLUGIN_TOOLS,
@@ -17,7 +16,6 @@ export const HOST_CONTROL_MCP_TOOLS = Object.freeze([
   ...MCP_PC_TOOLS,
   ...MCP_OPS_TOOLS,
   ...MCP_BROWSER_TOOLS,
-  ...MCP_SKYDIVE_TOOLS,
 ]);
 
 export const PLUGIN_MCP_TOOLS = HOST_CONTROL_MCP_TOOLS;
@@ -28,7 +26,6 @@ export const TOOL_ACTION_MAP = Object.freeze({
   ...MCP_PC_ACTIONS,
   ...MCP_OPS_ACTIONS,
   ...MCP_BROWSER_ACTIONS,
-  ...MCP_SKYDIVE_ACTIONS,
 });
 
 /**

@@ -34,7 +34,6 @@ const USAGE = `PurrCat 宿主控制命令
       Root 驱动可直接运行 Android Root 命令。Shizuku 使用授权 UID，Linux 权限独立。
   galiais pc <hosts|screenshot|ui-tree|window|mouse|keyboard|shell|process|system|files|clipboard|browser|wake> [--json '{...}']
   galiais browser <tabs|navigate|observe|act|eval> [--json '{...}']
-  galiais skydive <status|config|test|guide|confirm|decide|run|task> [--json '{...}']
   galiais toolchain|deps|compile [--json '{...}']
   galiais file <read|edit|create|search|revert> [--json '{...}']
   galiais job <start|wait|status|list> [<action>] [--job <jobId>] [--json '{...}'] [--timeout <秒，0=无上限>]
@@ -143,10 +142,14 @@ const MOBILE_SUB_MAP = Object.freeze({
 const PC_SUB_MAP = Object.freeze({
   hosts: "pcHosts",
   screenshot: "pcScreenshot",
+  observe: "pcObserve",
   "ui-tree": "pcUiTree",
   window: "pcWindow",
   mouse: "pcMouse",
   keyboard: "pcKeyboard",
+  overlay: "pcOverlay",
+  "input-guard": "pcInputGuard",
+  multicursor: "pcMultiCursor",
   shell: "pcShell",
   process: "pcProcess",
   system: "pcSystem",
@@ -162,17 +165,6 @@ const BROWSER_SUB_MAP = Object.freeze({
   observe: "browserObserve",
   act: "browserAct",
   eval: "browserEval",
-});
-
-const SKYDIVE_SUB_MAP = Object.freeze({
-  status: "skydiveStatus",
-  config: "skydiveConfig",
-  test: "skydiveConfig",
-  guide: "skydiveGuide",
-  confirm: "skydiveConfirm",
-  decide: "skydiveDecide",
-  run: "skydiveRun",
-  task: "skydiveTask",
 });
 
 const FILE_SUB_MAP = Object.freeze({
@@ -456,20 +448,6 @@ export async function runGaliaisCli(argv = process.argv.slice(2), env = process.
     }
     if (flags.tab && !payload.tabId) payload.tabId = String(flags.tab).trim();
     if (flags.url && !payload.url) payload.url = String(flags.url).trim();
-    const reply = await callHostControl(action, payload, callOpts);
-    return emitOutput(reply, rawMode, action);
-  }
-
-  if (group === "skydive") {
-    const sub = String(positional[1] || "status").trim().toLowerCase();
-    const action = Object.hasOwn(SKYDIVE_SUB_MAP, sub) ? SKYDIVE_SUB_MAP[sub] : null;
-    if (!action) throw new Error(`未知 skydive 子命令：${sub}，支持 status | config | test | guide | confirm | decide | run | task`);
-    const payload = await parseJsonPayload(flags);
-    if (sub === "test" && !payload.operation) payload.operation = "test";
-    if (sub === "config" && !payload.operation && positional[2]) payload.operation = String(positional[2]).trim().toLowerCase();
-    if (sub === "task" && !payload.operation && positional[2]) payload.operation = String(positional[2]).trim().toLowerCase();
-    if (flags.goal && !payload.goal) payload.goal = String(flags.goal).trim();
-    if (flags.mode && !payload.mode) payload.mode = String(flags.mode).trim();
     const reply = await callHostControl(action, payload, callOpts);
     return emitOutput(reply, rawMode, action);
   }

@@ -68,15 +68,15 @@ class GaliaisAccessibilityService : AccessibilityService() {
             val scope = when (event.eventType) {
                 AccessibilityEvent.TYPE_VIEW_CLICKED,
                 AccessibilityEvent.TYPE_VIEW_LONG_CLICKED,
-                AccessibilityEvent.TYPE_TOUCH_INTERACTION_START -> SkydiveInputGuard.Scope.POINTER
+                AccessibilityEvent.TYPE_TOUCH_INTERACTION_START -> MobileInputGuard.Scope.POINTER
                 AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED,
-                AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED -> SkydiveInputGuard.Scope.KEYBOARD
-                AccessibilityEvent.TYPE_VIEW_SCROLLED -> SkydiveInputGuard.Scope.SCROLL
-                AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> SkydiveInputGuard.Scope.WINDOW
+                AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED -> MobileInputGuard.Scope.KEYBOARD
+                AccessibilityEvent.TYPE_VIEW_SCROLLED -> MobileInputGuard.Scope.SCROLL
+                AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> MobileInputGuard.Scope.WINDOW
                 else -> null
             }
             if (scope != null) {
-                SkydiveInputGuard.recordPhysicalUserEvent(scope, pkg.orEmpty())
+                MobileInputGuard.recordPhysicalUserEvent(scope, pkg.orEmpty())
             }
         }
     }
@@ -85,7 +85,7 @@ class GaliaisAccessibilityService : AccessibilityService() {
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
         stopOverlay.hide()
-        SkydiveDrawingOverlay.releaseAll()
+        MobileActionOverlay.releaseAll()
         if (instance === this) instance = null
         connectedFlow.value = false
         return super.onUnbind(intent)
@@ -93,7 +93,7 @@ class GaliaisAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         stopOverlay.hide()
-        SkydiveDrawingOverlay.releaseAll()
+        MobileActionOverlay.releaseAll()
         if (instance === this) instance = null
         connectedFlow.value = false
         super.onDestroy()

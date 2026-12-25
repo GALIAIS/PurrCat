@@ -5,7 +5,7 @@ import org.json.JSONObject
 import kotlin.math.abs
 
 /**
- * 吸收 Codex Skydive `ComputerUseCore.UIElementTreeTransformation` 的 9 道移动端无障碍 UI 树语义裁剪与焦点提取器：
+ * 9 阶段移动端无障碍 UI 树语义裁剪与焦点提取器：
  * 1. 剔除不可见/零尺寸且无语义包装容器；
  * 2. 剔除无描述的禁用装饰节点（保留带文案的禁用按钮，让模型感知不可点状态）；
  * 3. 关联相邻标题与无文案交互控件（如开关/输入框）；
@@ -14,9 +14,9 @@ import kotlin.math.abs
  * 6. 折叠连续重复静态装饰文案；
  * 7. 合并同行相邻纯文本片段；
  * 8. 缩短超长 URL（保留域名与主路径，避免单条链接吞噬大量 Token）；
- * 9. 提取焦点元素、选中/编辑状态及隐私密码框摘要（对齐 `FocusedUIElementContext`）。
+ * 9. 提取焦点元素、选中/编辑状态及隐私密码框摘要。
  */
-internal object SkydiveUiPruner {
+internal object MobileUiTreePruner {
 
     private val URL_RE = Regex("""https?://[^\s"'<>()]{49,}""", RegexOption.IGNORE_CASE)
 

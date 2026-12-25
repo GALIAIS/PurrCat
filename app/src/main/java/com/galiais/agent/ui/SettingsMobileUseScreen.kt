@@ -160,15 +160,6 @@ fun MobileUseSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
             val validated = next.validated()
             app.settings.setMobileUseConfig(validated)
             app.mobileUse.refreshStatus()
-            scope.launch {
-                runCatching {
-                    app.runtime.hubRequest(
-                        "skydive/setConfig",
-                        JSONObject().put("config", validated.skydive.toJson(redactSecret = false)),
-                        timeoutMs = 8_000L,
-                    )
-                }
-            }
             if (!toast.isNullOrBlank()) app.conversations.notify(toast)
         }.onFailure {
             app.conversations.notify("保存失败：${it.message}")
@@ -776,6 +767,25 @@ fun MobileUseSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                     )
                 }
                 Hairline()
+                SettingsToggleRow(
+                    title = "UI 树语义裁剪",
+                    subtitle = "9 步去噪合并控件树并压缩超长链接，大幅减少上下文消耗",
+                    checked = cfg.pruneUiTree,
+                    onCheckedChange = { updateCfg(cfg.copy(pruneUiTree = it)) },
+                )
+                SettingsToggleRow(
+                    title = "人工触控让权与隐私屏保护",
+                    subtitle = "检测到手动触屏或切窗时自动中断过期坐标，并标记密码框/无痕屏",
+                    checked = cfg.pauseOnUserTouch,
+                    onCheckedChange = { updateCfg(cfg.copy(pauseOnUserTouch = it)) },
+                )
+                SettingsToggleRow(
+                    title = "操作引导标注与点击反馈",
+                    subtitle = "允许在屏幕绘制引导框与 AI 点击位置动效（截屏时自动隐藏）",
+                    checked = cfg.showActionOverlay,
+                    onCheckedChange = { updateCfg(cfg.copy(showActionOverlay = it)) },
+                )
+                Hairline()
                 Text("截屏最大宽度", style = SolTheme.typography.labelMedium, color = G.ink)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf(540 to "540px · 省流", 720 to "720px · 均衡", 1080 to "1080px · 高清").forEach { (w, lbl) ->
@@ -788,12 +798,6 @@ fun MobileUseSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                 }
             }
         }
-        SkydiveSettingsSection(
-            app = app,
-            cfg = cfg,
-            providers = settings.providers,
-            onUpdateConfig = { next, toast -> updateCfg(next, toast) },
-        )
     }, third = {
         SectionLabel("连接检查", Modifier.settingsAnchor(SettingsTarget.CHECK))
         CrispCard {
