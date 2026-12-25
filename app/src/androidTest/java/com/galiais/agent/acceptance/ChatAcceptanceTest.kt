@@ -554,7 +554,7 @@ internal class ProtocolFixture(private val app: GaliaisApplication, private val 
         val connection = when {
             method.startsWith("providers/") -> connections.last()
             method.startsWith("session/") || method.startsWith("mcp/") -> connections[1]
-            method.startsWith("hostControl/") || method.startsWith("sessions/") || method.startsWith("maintenance/") || method.startsWith("agentConfig/") -> connections[2]
+            method.startsWith("git/") || method.startsWith("hostControl/") || method.startsWith("sessions/") || method.startsWith("maintenance/") || method.startsWith("agentConfig/") -> connections[2]
             else -> connections.first()
         }
         CliRpcConnection::class.java.getDeclaredMethod("receive", JSONObject::class.java).apply { isAccessible = true }

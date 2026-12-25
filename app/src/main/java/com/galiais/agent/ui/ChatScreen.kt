@@ -166,6 +166,8 @@ import com.galiais.agent.engine.PendingClaudeDocument
 import com.galiais.agent.engine.restoreMessageDocumentsSafe
 import com.galiais.agent.engine.MessageImage
 import com.galiais.agent.engine.FileDiff
+import com.galiais.agent.engine.splitMultiFileDiff
+import com.galiais.agent.engine.withTurnEdits
 import com.galiais.agent.engine.FuzzyMatch
 import com.galiais.agent.engine.ImageAttachment
 import com.galiais.agent.engine.ModelOption
@@ -671,8 +673,15 @@ fun ChatScreen(
     val firstVisible = remember(items, timelineUi.visibleTurnLimit, sessionUi.showMessageSearch) {
         ChatTimelinePrepCache.computeFirstVisibleIndex(items, timelineUi.visibleTurnLimit, sessionUi.showMessageSearch)
     }
-    val visibleSlice = remember(items, firstVisible) {
-        if (firstVisible == 0) items else items.subList(firstVisible, items.size)
+    // A running Codex turn may have only a cumulative patch. Project missing paths for display,
+    // without writing a second tool event into history or using this preview for undo.
+    val livePatch = state?.turnDiff?.takeIf { key.engine.isCodexFamily && state.running && it.isNotBlank() }
+    val preview = if (livePatch == null) emptyList()
+        else if (livePatch.length <= 48_000) remember(livePatch) { splitMultiFileDiff(livePatch) }
+        else androidx.compose.runtime.key(key, livePatch) { rememberBackgroundValue(emptyList<FileDiff>(), livePatch) { splitMultiFileDiff(livePatch) }.value }
+    val visibleSlice = remember(items, firstVisible, preview, cwd) {
+        val slice = if (firstVisible == 0) items else items.subList(firstVisible, items.size)
+        slice.withTurnEdits(preview, null, cwd, preview = true)
     }
     val turnDurations = state?.turnDurations.orEmpty()
     val turnRunning = state?.running == true

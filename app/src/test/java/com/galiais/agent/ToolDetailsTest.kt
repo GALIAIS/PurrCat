@@ -8,6 +8,93 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ToolDetailsTest {
+    @Test fun codexFinalEditsMergeOnlyConfirmedItemsFromThisTurn() {
+        val pending = TimelineItem.FileEdit("e", listOf(FileDiff("a.kt", "update", "-old\n+new")), ItemStatus.RUNNING)
+        val denied = pending.copy(id = "denied", status = ItemStatus.DECLINED)
+        val user = TimelineItem.UserMessage("u", "修改", turnId = "t")
+        val answer = TimelineItem.AgentMessage("a", "完成", phase = "final_answer")
+        val old = listOf(user, pending, denied, answer)
+        val done = pending.copy(status = ItemStatus.COMPLETED)
+        val extra = done.copy(id = "other", changes = listOf(FileDiff("b.kt", "add", "+ok")))
+        val items = listOf(done.copy(changes = emptyList()), done.copy(id = "denied"), extra, extra, pending.copy(id = "running"))
+        assertSame(old, old.withFinalEdits(items, "different"))
+        val merged = old.withFinalEdits(items, "t")
+        assertEquals(listOf(user, done, denied, extra, answer), merged)
+        assertEquals(merged, merged.withFinalEdits(items, "t"))
+    }
+
+    @Test fun claudeResultWithoutStartNeedsUnambiguousEvidence() {
+        val create = JSONObject("""{"tool_use_result":{"type":"create","filePath":"src/f.kt","content":"ok","originalFile":null}}""")
+        val read = JSONObject("""{"toolUseResult":{"filePath":"file.kt","content":"example"}}""")
+        fun recover(message: JSONObject, status: ItemStatus = ItemStatus.COMPLETED, single: Boolean = true) =
+            missingClaudeEdit("tool", status, message, JSONObject(), single)
+        assertNull(recover(read))
+        assertNull(recover(create, ItemStatus.FAILED))
+        assertNull(recover(create, single = false))
+        val file = checkNotNull(recover(create)).changes.single()
+        assertEquals("src/f.kt", file.path)
+        assertEquals("add", file.kind)
+        assertTrue(file.diff.contains("+ok"))
+    }
+
+    @Test fun onlySuccessfulShellPathsSelectSubprojects() {
+        val projects = listOf("app", "app2", "项目 A", "other")
+        val command = TimelineItem.CommandRun("cmd", "cd '项目 A' && python fix.py", "/workspace/app2", "other/", 0, ItemStatus.COMPLETED)
+        val failed = command.copy(exitCode = 1)
+        val tool = TimelineItem.ToolCall("tool", "functions.exec", """{"code":"write('app/f.kt')"}""", null, ItemStatus.COMPLETED)
+        assertEquals(listOf("app2", "项目 A"), completedShellProjects(listOf(command), projects))
+        assertNull(completedShellProjects(listOf(failed, tool.copy(status = ItemStatus.FAILED)), projects))
+        assertEquals(listOf("app"), completedShellProjects(listOf(failed, tool), projects))
+        assertTrue(completedShellProjects(listOf(command), emptyList())!!.isEmpty())
+    }
+
+    @Test fun toolPatchesNeedConfirmationAndRespectTheActualResult() {
+        val patch = "*** Begin Patch\n*** Update File: a.kt\n@@\n-before\n+after\n*** Add File: b.kt\n+new\n*** End Patch"
+        val call = TimelineItem.ToolCall("tool", "functions.apply_patch", jsonOf("input" to patch).toString(), null, ItemStatus.COMPLETED)
+        val edit = call.confirmedEdit() as TimelineItem.FileEdit
+        assertEquals(listOf("a.kt", "b.kt"), edit.changes.map { it.path })
+        assertEquals(listOf(1 to 1, 1 to 0), groupIntoTurnBlocks(listOf(edit), emptyMap(), false).single().editedFiles.map { it.added to it.removed })
+        for (unconfirmed in listOf(call.copy(input = patch.dropLast(2)), call.copy(status = ItemStatus.FAILED),
+            call.copy(name = "read"), call.copy(status = ItemStatus.DECLINED), call.copy(status = ItemStatus.RUNNING),
+            call.copy(result = """{"isError":true}"""), call.copy(input = jsonOf("input" to patch, "dryRun" to true).toString()))) {
+            assertSame(unconfirmed, unconfirmed.confirmedEdit())
+        }
+        val large = jsonOf("path" to "old.kt", "oldText" to "x", "newText" to "y".repeat(5000))
+        val mcp = call.copy(name = "mcp__galiais__galiais_file_edit", input = editToolInput("galiais_file_edit", large))
+        assertEquals(5000, JSONObject(mcp.input).getString("newText").length)
+        val diff = "@@ -1 +1 @@\n-old\n+new\n"
+        val result = jsonOf("ok" to true, "data" to jsonOf("path" to "/repo/old.kt", "diff" to diff, "edited" to true))
+        assertEquals(FileDiff("/repo/old.kt", "update", diff), (mcp.confirmedEdit(result.toString()) as TimelineItem.FileEdit).changes.single())
+        assertSame(mcp, mcp.confirmedEdit("""{"edited":false,"unchanged":true}"""))
+    }
+
+    @Test fun traceKeepsOneExpandableRowPerFileAndPerOperation() {
+        val user = TimelineItem.UserMessage("u", "更新")
+        val a = FileDiff("src/a.kt", "update", "@@ -1 +1,2 @@\n-old\n+new\n+extra\n")
+        val b = FileDiff("test/b.kt", "add", "@@ -0,0 +1 @@\n+test\n")
+        val next = a.copy(diff = "@@ -2 +2 @@\n-extra\n+final\n")
+        val batch = TimelineItem.FileEdit("batch", listOf(a, b, next), ItemStatus.COMPLETED)
+        val marker = TimelineItem.CommandRun("check", "ls", null, "", 0, ItemStatus.COMPLETED)
+        val again = batch.copy(id = "again", changes = listOf(next))
+        val input = listOf(user, batch, marker, again)
+        for (active in listOf(true, false)) {
+            val block = groupIntoTurnBlocks(input, emptyMap(), active).single()
+            val rows = block.traceItems.filterIsInstance<TimelineItem.FileEdit>()
+            assertEquals(listOf(listOf(a, next), listOf(b), listOf(next)), rows.map { it.changes })
+            assertEquals(marker, block.traceItems[2])
+            assertEquals(4, block.traceItems.map { it.id }.distinct().size)
+            assertEquals(listOf("src/a.kt", "test/b.kt"), block.editedFiles.map { it.path })
+            assertEquals(listOf(4 to 3, 1 to 0), block.editedFiles.map { it.added to it.removed })
+        }
+        assertEquals(3, batch.changes.size)
+    }
+
+    @Test fun lateClaudeAnnouncementDoesNotReplaceConfirmedPatchWithInputEstimate() {
+        val input = TimelineItem.FileEdit("edit", listOf(FileDiff("/repo/f", "update", "-old\n+new")), ItemStatus.RUNNING)
+        val applied = input.copy(status = ItemStatus.COMPLETED, changes = listOf(FileDiff("/repo/f", "update", "-old\n-old\n+new\n+new")))
+        assertEquals(applied, input.preserveToolDetails(applied, preserveStatus = true))
+    }
+
     @Test fun reloadingHistoryKeepsLocalFileSummaryOnlyForTheSameTurn() {
         val user = TimelineItem.UserMessage("local", "修改", turnId = "t1")
         val reply = TimelineItem.AgentMessage("m", "完成")

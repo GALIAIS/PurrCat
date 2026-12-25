@@ -474,13 +474,17 @@ class ClaudeEngine(
                             if (tasks.toolResult(toolUseId, output, result.optBoolean("is_error"))) {
                                 planExplanation = if (tasks.steps.isEmpty()) null else "Claude Code 任务清单"
                             }
-                            val existingIdx = idToIdx[toolUseId] ?: continue
+                            val existingIdx = idToIdx[toolUseId]
+                            if (existingIdx == null) {
+                                missingClaudeEdit(toolUseId, status, message, result, results.size == 1)?.let(::upsertLocal)
+                                continue
+                            }
                             val existing = items[existingIdx]
                             items[existingIdx] = when (existing) {
                                 is TimelineItem.CommandRun -> existing.copy(output = output.takeLast(200_000), status = existing.status.afterClaudeResult(status), exitCode = result.str("exit_code")?.toIntOrNull() ?: existing.exitCode)
                                 is TimelineItem.FileEdit -> existing.claudeResult(status, message, result, results.size == 1)
                                 is TimelineItem.ToolCall -> existing.copy(result = claudeToolResultText(existing.name, output, message, result),
-                                    status = existing.status.afterClaudeResult(status))
+                                    status = existing.status.afterClaudeResult(status)).confirmedEdit(output)
                                 is TimelineItem.Delegation -> existing.copy(result = output.take(20_000), status = status)
                                 else -> existing
                             }
@@ -2219,7 +2223,7 @@ class ClaudeEngine(
             "Edit", "MultiEdit", "Write", "NotebookEdit" -> TimelineItem.FileEdit(id, fileDiffs(block.optString("name"), input), ItemStatus.RUNNING)
             "show_widget", "visualize", "render_artifact", "create_artifact", "Artifact" ->
                 TimelineItem.ToolCall(id, block.optString("name"), input.toString(), null, ItemStatus.RUNNING)
-            else -> TimelineItem.ToolCall(id, block.optString("name"), input.pretty(), null, ItemStatus.RUNNING)
+            else -> TimelineItem.ToolCall(id, block.optString("name"), editToolInput(block.optString("name"), input), null, ItemStatus.RUNNING)
         }
     }
 
@@ -2845,7 +2849,11 @@ class ClaudeEngine(
                     if (tasks?.toolResult(toolUseId, output, result.optBoolean("is_error")) == true) {
                         repo.update(key) { it.copy(plan = tasks.steps, planExplanation = if (tasks.steps.isEmpty()) null else "Claude Code 任务清单") }
                     }
-                    val existing = repo.findItem(key, toolUseId) ?: continue
+                    val existing = repo.findItem(key, toolUseId)
+                    if (existing == null) {
+                        missingClaudeEdit(toolUseId, status, message, result, results.size == 1)?.let { repo.upsertItem(key, it) }
+                        continue
+                    }
                     repo.upsertItem(key, when (existing) {
                         is TimelineItem.CommandRun -> {
                             val dur = commandStartedAt.remove(existing.id)?.let { (System.currentTimeMillis() - it).coerceAtLeast(0L) }
@@ -2858,7 +2866,7 @@ class ClaudeEngine(
                         }
                         is TimelineItem.FileEdit -> existing.claudeResult(status, message, result, results.size == 1)
                         is TimelineItem.ToolCall -> existing.copy(result = claudeToolResultText(existing.name, output, message, result),
-                            status = existing.status.afterClaudeResult(status))
+                            status = existing.status.afterClaudeResult(status)).confirmedEdit(output)
                         is TimelineItem.Delegation -> existing.copy(result = output.take(20_000), status = status)
                         else -> existing
                     })

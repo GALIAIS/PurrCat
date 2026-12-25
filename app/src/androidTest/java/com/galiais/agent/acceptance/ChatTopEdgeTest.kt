@@ -10,6 +10,7 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
 import androidx.test.platform.app.InstrumentationRegistry
 import com.galiais.agent.GaliaisApplication
@@ -21,6 +22,8 @@ import java.io.ByteArrayOutputStream
 import java.util.UUID
 import kotlin.math.abs
 import kotlinx.coroutines.flow.MutableStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Rule
 import org.junit.Test
 
@@ -34,8 +37,16 @@ class ChatTopEdgeTest {
     @Test fun codexEditedFilesShowAfterStreaming() = checkEdge(dark = false, edits = EngineKind.CODEX)
     @Test fun claudeEditedFilesShowAfterStreaming() = checkEdge(dark = true, edits = EngineKind.CLAUDE)
 
+    @Test fun codexLiveEditRowsFromProtocol() = checkEdge(false, true, EngineKind.CODEX)
+    @Test fun claudeLiveEditRowsFromProtocol() = checkEdge(true, true, EngineKind.CLAUDE)
+
+    @Test fun codexFinalItemRestoresEditSummary() = checkEdge(false, true, EngineKind.CODEX, shell = false)
+    @Test fun claudeResultRestoresEditSummary() = checkEdge(true, true, EngineKind.CLAUDE, shell = false)
+    @Test fun codexShellEditShowsProjectSummary() = checkEdge(false, true, EngineKind.CODEX, shell = true)
+    @Test fun claudeShellEditShowsProjectSummary() = checkEdge(true, true, EngineKind.CLAUDE, shell = true)
+
     @Suppress("UNCHECKED_CAST")
-    private fun checkEdge(dark: Boolean, running: Boolean = false, edits: EngineKind? = null) {
+    private fun checkEdge(dark: Boolean, running: Boolean = false, edits: EngineKind? = null, shell: Boolean? = null) {
         val inst = InstrumentationRegistry.getInstrumentation()
         check(inst.targetContext.packageName == "com.galiais.agent.acceptance")
         check(InstrumentationRegistry.getArguments().getString("liveRuntime") != "true")
@@ -44,7 +55,8 @@ class ChatTopEdgeTest {
         val original = app.settings.state.value.progressiveGlassChrome
         val snapshot = getField(app.runtime, "snapshotFlow") as MutableStateFlow<RuntimeSnapshot>
         val previous = snapshot.value
-        val history = if (edits != null) listOf(
+        val history = if (edits != null && running) listOf(TimelineItem.UserMessage("request", "更新文件", turnId = "t"))
+        else if (edits != null) listOf(
             TimelineItem.UserMessage("request", "更新文件"),
             TimelineItem.FileEdit("edit", listOf(FileDiff("sample.txt", "update", "@@ -1 +1 @@\n-old\n+new\n")), ItemStatus.COMPLETED),
             TimelineItem.FileEdit("denied", listOf(FileDiff("other.txt", "add", "+other")), ItemStatus.DECLINED),
@@ -60,11 +72,12 @@ class ChatTopEdgeTest {
             IsolatedTestDisplay().use { display ->
                 val started = android.os.SystemClock.elapsedRealtime()
                 inst.runOnMainSync {
-                    fixture = ProtocolFixture(app)
+                    fixture = ProtocolFixture(app, ready = shell == true)
+                    if (shell == true) snapshot.value = snapshot.value.copy(engineInfo = jsonOf("agentHub" to JSONObject()))
                     app.settings.setProgressiveGlassChrome(false)
                     app.conversations.update(key) { it.copy(
                         summary = it.summary.copy(title = "聊天边缘", cwd = app.settings.state.value.defaultCwd),
-                        loaded = true, items = history, running = running,
+                        loaded = true, items = history, running = running, activeTurnId = "t".takeIf { edits != null && running },
                     ) }
                     display.activity.setContent {
                         GaliaisTheme(ThemeConfig.DEFAULT.copy(fontScale = if (dark) 1.3f else 1f), dark = dark) {
@@ -72,12 +85,15 @@ class ChatTopEdgeTest {
                         }
                     }
                 }
-                if (edits == null) verifyTimeline(app, dark, running) else {
+                if (edits == null) verifyTimeline(app, dark, running)
+                else if (shell != null) verifyTurnSummary(app, key, checkNotNull(fixture), shell)
+                else if (running) verifyLiveEdits(app, key, checkNotNull(fixture))
+                else {
                     val label = "已编辑 1 个文件"
                     compose.waitUntil(12_000) {
                         compose.onAllNodesWithText(label, useUnmergedTree = true).fetchSemanticsNodes(false).isNotEmpty()
                     }
-                    compose.onNodeWithText(label, useUnmergedTree = true).assertIsDisplayed()
+                    assertFullSummary(label)
                     val elapsed = android.os.SystemClock.elapsedRealtime() - started
                     val pss = android.os.Debug.getPss()
                     DeviceEvidence.write("chat-${edits.id}.txt", "elapsedMs=$elapsed pssKiB=$pss".toByteArray(), "text/plain")
@@ -91,6 +107,138 @@ class ChatTopEdgeTest {
                 snapshot.value = previous
             }
         }
+    }
+
+    private fun assertFullSummary(label: String) {
+        val layouts = mutableListOf<TextLayoutResult>()
+        compose.onNodeWithText(label, useUnmergedTree = true).assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        val title = layouts.single()
+        val metrics = "$label ${title.size} lines=${title.lineCount} overflow=${title.didOverflowWidth}/${title.didOverflowHeight}"
+        check(!title.hasVisualOverflow && (0 until title.lineCount).none { title.isLineEllipsized(it) }) { metrics }
+        check(title.lineCount == 1 && title.getLineEnd(0) == label.length) { metrics }
+    }
+
+    private fun verifyTurnSummary(app: GaliaisApplication, key: ConversationKey, fixture: ProtocolFixture, shell: Boolean) {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        fun emit(method: String, fields: JSONObject) = inst.runOnMainSync {
+            fixture.emit(key.engine, jsonOf("method" to method, "params" to fields))
+        }
+        fun claude(message: JSONObject) = emit("claude/message", jsonOf("sessionId" to key.id, "message" to message))
+        fun commandRequest(index: Int): JSONObject {
+            compose.waitUntil(4_000) { fixture.sent("git/turnFiles").size > index }
+            return fixture.sent("git/turnFiles")[index]
+        }
+        val file = "Project/sample.kt"
+        val diff = "@@ -1 +1 @@\n-before\n+after\n"
+        if (shell) {
+            val start = commandRequest(0)
+            check(start.getJSONObject("params").getBoolean("capture"))
+            fixture.complete(start, jsonOf("token" to "turn", "projects" to JSONArray(listOf("Project", "Other"))))
+            val cmd = "cd Project && python fix.py"
+            if (key.engine == EngineKind.CODEX) {
+                emit("item/completed", jsonOf("threadId" to key.id, "item" to jsonOf("id" to "sh", "type" to "commandExecution",
+                    "command" to cmd, "status" to "completed", "exitCode" to 0)))
+            } else {
+                claude(jsonOf("type" to "assistant", "message" to jsonOf("id" to "m", "content" to JSONArray().put(
+                    jsonOf("type" to "tool_use", "id" to "sh", "name" to "Bash", "input" to jsonOf("command" to cmd))))))
+                claude(jsonOf("type" to "user", "message" to jsonOf("content" to JSONArray().put(
+                    jsonOf("type" to "tool_result", "tool_use_id" to "sh", "content" to "ok")))))
+            }
+        }
+        if (key.engine == EngineKind.CODEX) {
+            val items = JSONArray()
+            if (!shell) items.put(jsonOf("type" to "fileChange", "status" to "completed", "id" to "end",
+                "changes" to JSONArray().put(jsonOf("path" to file, "diff" to diff))))
+            emit("turn/completed", jsonOf("threadId" to key.id, "turn" to jsonOf("id" to "t", "status" to "completed", "items" to items)))
+        } else {
+            if (!shell) claude(jsonOf("type" to "user", "tool_use_result" to jsonOf("filePath" to file, "structuredPatch" to
+                JSONArray().put(jsonOf("oldStart" to 1, "oldLines" to 1, "newStart" to 1, "newLines" to 1,
+                    "lines" to JSONArray(listOf("-before", "+after"))))),
+                "message" to jsonOf("content" to JSONArray().put(jsonOf("type" to "tool_result", "tool_use_id" to "end", "content" to "ok")))))
+            claude(jsonOf("type" to "result", "subtype" to "success", "is_error" to false, "result" to "完成"))
+        }
+        if (shell) {
+            val end = commandRequest(1)
+            val args = end.getJSONObject("params")
+            check(args.getJSONObject("before").getString("token") == "turn")
+            check(args.getJSONArray("projects").strings() == listOf("Project"))
+            fixture.complete(end, jsonOf("diff" to "diff --git a/$file b/$file\n$diff"))
+        }
+        val label = "已编辑 1 个文件"
+        compose.waitUntil(8_000) {
+            compose.onAllNodesWithText(label, useUnmergedTree = true).fetchSemanticsNodes(false).isNotEmpty()
+        }
+        assertFullSummary(label)
+        val edits = checkNotNull(app.conversations.state(key)).items.filterIsInstance<TimelineItem.FileEdit>()
+        check(edits.single().changes.single().path == file)
+        check(edits.single().changes.single().diff.contains("-before\n+after"))
+        val bitmap = compose.onNodeWithTag("chat-timeline").captureToImage().asAndroidBitmap()
+        val bytes = ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
+        DeviceEvidence.write("summary-${key.engine.id}-$shell.png", bytes, "image/png")
+    }
+
+    private fun verifyLiveEdits(app: GaliaisApplication, key: ConversationKey, fixture: ProtocolFixture) {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        fun emit(method: String, params: JSONObject) = inst.runOnMainSync {
+            fixture.emit(key.engine, jsonOf("method" to method, "params" to params))
+        }
+        fun claude(type: String, block: JSONObject, details: JSONObject? = null) {
+            emit("claude/message", jsonOf("sessionId" to key.id, "message" to jsonOf(
+                "type" to type, "tool_use_result" to details, "uuid" to UUID.randomUUID().toString(),
+                "message" to jsonOf("id" to UUID.randomUUID().toString(), "content" to JSONArray().put(block)))))
+        }
+        fun waitForRow(name: String) = compose.waitUntil(8_000) {
+            compose.onAllNodesWithText(name, useUnmergedTree = true).fetchSemanticsNodes(false).isNotEmpty()
+        }
+        val first = "ConversationRepository.kt"
+        val second = "ClaudeEngine.kt"
+        val diff = "@@ -1 +1,2 @@\n-old\n+new\n+extra\n"
+        if (key.engine == EngineKind.CODEX) {
+            val patch = "diff --git a/$first b/$first\n$diff" +
+                "diff --git a/$second b/$second\nnew file mode 100644\n@@ -0,0 +1 @@\n+created\n"
+            emit("turn/diff/updated", jsonOf("threadId" to key.id, "turnId" to "t", "diff" to patch))
+            waitForRow(first)
+            val changes = JSONArray().put(jsonOf("path" to first, "kind" to jsonOf("type" to "update"), "diff" to diff))
+                .put(jsonOf("path" to second, "kind" to jsonOf("type" to "add"), "diff" to "created\n"))
+            emit("item/fileChange/patchUpdated", jsonOf("threadId" to key.id, "itemId" to "native", "changes" to changes))
+            emit("item/completed", jsonOf("threadId" to key.id, "item" to jsonOf(
+                "type" to "fileChange", "id" to "native", "status" to "completed")))
+        } else {
+            val use = jsonOf("type" to "tool_use", "id" to "native", "name" to "Edit", "input" to
+                jsonOf("file_path" to first, "old_string" to "old", "new_string" to "new"))
+            claude("assistant", use)
+            claude("user", jsonOf("type" to "tool_result", "tool_use_id" to "native", "content" to "Updated"),
+                jsonOf("filePath" to first, "structuredPatch" to JSONArray().put(jsonOf("oldStart" to 1, "oldLines" to 1,
+                    "newStart" to 1, "newLines" to 2, "lines" to JSONArray(listOf("-old", "+new", "+extra"))))))
+            claude("assistant", use)
+            claude("assistant", jsonOf("type" to "tool_use", "id" to "create", "name" to "mcp__galiais__galiais_file_create",
+                "input" to jsonOf("path" to second, "content" to "created\n")))
+            claude("user", jsonOf("type" to "tool_result", "tool_use_id" to "create", "content" to
+                jsonOf("created" to true, "path" to second).toString()))
+        }
+        waitForRow(second)
+        compose.waitUntil(8_000) {
+            app.conversations.state(key)?.items?.any { it is TimelineItem.FileEdit && it.id == "native" && it.status == ItemStatus.COMPLETED } == true
+        }
+        val row = compose.onNodeWithTag("activity-toggle-native")
+        row.assertIsDisplayed().assert(hasText(first) and hasText("+2") and hasText("-1"))
+        compose.onNode(hasText(second) and hasClickAction() and hasText("+1")).assertIsDisplayed()
+        compose.onAllNodesWithText(first, useUnmergedTree = true).assertCountEquals(1)
+        compose.onAllNodesWithText(second, useUnmergedTree = true).assertCountEquals(1)
+        val bitmap = compose.onNodeWithTag("chat-timeline").captureToImage().asAndroidBitmap()
+        val bytes = ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
+        DeviceEvidence.write("inline-${key.engine.id}.png", bytes, "image/png")
+        row.performClick()
+        compose.onNodeWithTag("activity-details-native", useUnmergedTree = true).assertIsDisplayed()
+        compose.onAllNodesWithText(second, useUnmergedTree = true).assertCountEquals(1)
+        row.performClick()
+        compose.onNodeWithTag("activity-details-native", useUnmergedTree = true).assertDoesNotExist()
+        inst.runOnMainSync {
+            app.conversations.update(key) { it.copy(running = false, activeTurnId = null,
+                items = it.items + TimelineItem.AgentMessage("done", "完成", phase = "final_answer")) }
+        }
+        waitForRow("已编辑 2 个文件")
     }
 
     private fun verifyTimeline(app: GaliaisApplication, dark: Boolean, running: Boolean) {

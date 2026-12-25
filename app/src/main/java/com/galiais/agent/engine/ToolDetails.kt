@@ -295,6 +295,9 @@ internal fun TimelineItem.preserveToolDetails(previous: TimelineItem?, preserveS
             durationMs = durationMs ?: previous.durationMs,
             status = statusOrPrevious(status, previous.status),
         )
+        // A replayed tool_use or late start only describes the proposed input, never the applied hunks.
+        preserveStatus && previous is TimelineItem.FileEdit && previous.status != ItemStatus.RUNNING &&
+            (this is TimelineItem.ToolCall || this is TimelineItem.FileEdit && status == ItemStatus.RUNNING) -> previous
         this is TimelineItem.FileEdit && previous is TimelineItem.FileEdit -> copy(
             changes = changes.ifEmpty { previous.changes }.map { change ->
                 if (change.diff.isNotBlank()) change else previous.changes.find { it.path == change.path } ?: change

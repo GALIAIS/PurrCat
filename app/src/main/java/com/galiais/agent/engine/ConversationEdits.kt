@@ -1,11 +1,12 @@
 package com.galiais.agent.engine
 
 import kotlinx.coroutines.*
+import org.json.JSONArray
 import org.json.JSONObject
 
 /** Put the turn's patch before its reply. A native file item already contains that file's edits. */
 internal fun List<TimelineItem>.withTurnEdits(
-    changes: List<FileDiff>, userId: String?, cwd: String?, fallbackOnly: Boolean = false,
+    changes: List<FileDiff>, userId: String?, cwd: String?, fallbackOnly: Boolean = false, preview: Boolean = false,
 ): List<TimelineItem> {
     if (changes.isEmpty()) return this
     val range = resolveTurnSliceRange(this, userId)
@@ -20,13 +21,18 @@ internal fun List<TimelineItem>.withTurnEdits(
     var result: MutableList<TimelineItem>? = null
     for (i in range.startIdx until range.endExclusive) {
         val item = this[i]
-        if (item is TimelineItem.AgentMessage) insertAt = i
-        if (item !is TimelineItem.FileEdit || item.status != ItemStatus.COMPLETED) continue
+        if (item is TimelineItem.AgentMessage && (!preview || item.phase == "final_answer")) insertAt = i
+        if (item !is TimelineItem.FileEdit) continue
+        if (item.status != ItemStatus.COMPLETED) {
+            if (preview && item.status == ItemStatus.RUNNING) item.changes.forEach { missing.remove(local(it.path)) }
+            continue
+        }
         if (item.id == id) oldIndex = i
         for (file in item.changes) {
             if (fallbackOnly && file.path.isNotBlank()) return this
             val supplement = missing.remove(local(file.path)) ?: continue
-            if (file.diff.isBlank() && supplement.diff.isNotBlank()) {
+            if ((file.diff.isBlank() || item.id == id && !preview && !fallbackOnly) &&
+                supplement.diff.isNotBlank() && file.diff != supplement.diff) {
                 val list = result ?: toMutableList().also { result = it }
                 val prior = list[i] as TimelineItem.FileEdit
                 list[i] = prior.copy(changes = prior.changes.map { if (it === file) supplement.copy(path = file.path) else it })
@@ -89,10 +95,42 @@ internal fun ConversationState.receiveCodexDiff(turnId: String?, raw: String?): 
     return copy(turnDiff = diff, items = items.withTurnEdits(splitMultiFileDiff(diff.orEmpty()), user.id, summary.cwd))
 }
 
+/** A completed turn can carry edits whose individual completion events never arrived. */
+internal fun List<TimelineItem>.withFinalEdits(items: List<TimelineItem>, turnId: String?): List<TimelineItem> {
+    if (items.isEmpty()) return this
+    val range = resolveTurnSliceRange(this)
+    val user = getOrNull(range.userIdx) as? TimelineItem.UserMessage ?: return this
+    if (user.turnId != null && turnId != null && user.turnId != turnId) return this
+    val indexes = indices.associateBy { this[it].id }
+    val result = toMutableList()
+    val extra = linkedMapOf<String, TimelineItem.FileEdit>()
+    for (item in items) {
+        if (item.id.isBlank()) continue
+        val index = indexes[item.id]
+        if (index != null && index < range.startIdx) continue
+        val old = index?.let { result[it] } ?: extra[item.id]
+        val merged = item.preserveToolDetails(old, preserveStatus = true)
+        val edit = (if (merged is TimelineItem.ToolCall) merged.confirmedEdit() else merged) as? TimelineItem.FileEdit ?: continue
+        if (edit.status != ItemStatus.COMPLETED || edit.changes.isEmpty()) continue
+        if (index == null) extra[item.id] = edit
+        else if (old is TimelineItem.FileEdit || old is TimelineItem.ToolCall) result[index] = edit
+    }
+    val reply = result.indexOfLast { it is TimelineItem.AgentMessage }
+    result.addAll(if (reply >= range.startIdx) reply else size, extra.values)
+    return result
+}
+
+internal fun missingClaudeEdit(id: String, status: ItemStatus, message: JSONObject, result: JSONObject, single: Boolean): TimelineItem.FileEdit? {
+    if (status != ItemStatus.COMPLETED || id.isBlank() || id == "null") return null
+    val edit = TimelineItem.FileEdit(id, emptyList(), ItemStatus.RUNNING).claudeResult(status, message, result, single)
+    return edit.takeIf { it.changes.any { file -> file.diff.contains("\n@@ ") } }
+}
+
 /** The SDK reports the applied hunks with the result, including repeated replacements. */
 internal fun TimelineItem.FileEdit.claudeResult(
     status: ItemStatus, message: JSONObject, result: JSONObject, singleResult: Boolean,
 ): TimelineItem.FileEdit {
+    if (this.status == ItemStatus.DECLINED) return this
     val finished = copy(status = status)
     if (status != ItemStatus.COMPLETED) return finished
     val details = result.obj("tool_use_result") ?: result.obj("toolUseResult")
@@ -109,11 +147,33 @@ internal fun TimelineItem.FileEdit.claudeResult(
             append("@@ -${h.optInt("oldStart")},${h.optInt("oldLines")} +${h.optInt("newStart")},${h.optInt("newLines")} @@\n")
             for (line in lines) append(line).append('\n')
         }
+    } else if (details.str("type") == "create" && details.isNull("originalFile") && details.opt("content") is String) {
+        unifiedDiff(path, "", details.getString("content"))
     } else if (details.opt("originalFile") is String && details.opt("content") is String) {
         unifiedDiff(path, details.getString("originalFile"), details.getString("content"))
     } else return finished
     val kind = if (details.str("type") == "create" || hunks.singleOrNull()?.optInt("oldStart") == 0) "add" else "update"
     return finished.copy(changes = listOf(FileDiff(path, kind, diff)))
+}
+
+/** Match only a complete path component in a successful command, never a tool output or a user message. */
+internal fun completedShellProjects(items: List<TimelineItem>, projects: List<String>): List<String>? {
+    val commands = items.mapNotNull { item ->
+        when (item) {
+            is TimelineItem.CommandRun -> if (item.status == ItemStatus.COMPLETED && (item.exitCode ?: 0) == 0)
+                item.cwd.orEmpty() + "\n" + item.command else null
+            is TimelineItem.ToolCall -> item.input.takeIf {
+                item.status == ItemStatus.COMPLETED && item.name.substringAfterLast("__").substringAfterLast('.').lowercase() in
+                    setOf("exec_command", "exec", "bash", "shell", "apply_patch", "galiais_file_edit", "galiais_file_create")
+            }
+            else -> null
+        }
+    }
+    if (commands.isEmpty()) return null
+    return projects.filter { project ->
+        val segment = Regex("""(?:^|[/\s'":=])${Regex.escape(project)}(?=$|[/\s'";&|])""")
+        commands.any { segment.containsMatchIn(it) }
+    }
 }
 
 /** Shell writes have no file event. Compare only the same local project and only for an unambiguous turn. */
@@ -123,8 +183,11 @@ internal class ShellTurnEdits(private val repo: ConversationRepository) {
 
     fun clear(key: ConversationKey) { starts.remove(key)?.baseline?.cancel() }
 
-    private suspend fun request(cwd: String, before: JSONObject? = null) = try {
-        repo.runtime.hubRequest("git/turnFiles", jsonOf("cwd" to cwd, "before" to before), 5_000)
+    private suspend fun request(cwd: String, before: JSONObject? = null, projects: List<String>? = null) = try {
+        repo.runtime.hubRequest("git/turnFiles", jsonOf(
+            "cwd" to cwd, "before" to before, "capture" to (before == null),
+            "projects" to projects?.let { JSONArray(it) }, "discard" to (before != null && projects == null),
+        ), 5_000)
     } catch (cancel: CancellationException) {
         throw cancel
     } catch (_: Exception) {
@@ -151,15 +214,13 @@ internal class ShellTurnEdits(private val repo: ConversationRepository) {
         if (start == null || restoring || start.cwd != cwd || repo.orchestrationEnv != start.env) return
         val range = resolveTurnSliceRange(state.items)
         val user = state.items.getOrNull(range.userIdx) as? TimelineItem.UserMessage ?: return
-        if (state.items.subList(range.startIdx, range.endExclusive).none {
-            (it is TimelineItem.CommandRun && it.status == ItemStatus.COMPLETED) ||
-                (it is TimelineItem.ToolCall && it.status == ItemStatus.COMPLETED &&
-                    it.name.substringAfterLast('.') in setOf("exec_command", "exec", "apply_patch", "galiais_file_edit"))
-        }) return
+        val actions = state.items.subList(range.startIdx, range.endExclusive)
         repo.scope.launch {
             val before = start.baseline.await() ?: return@launch
-            if (repo.orchestrationEnv != start.env) return@launch
-            val raw = request(cwd, before)?.str("diff")?.takeIf { it.isNotBlank() } ?: return@launch
+            if (repo.orchestrationEnv != start.env || before.length() == 0) return@launch
+            val projects = completedShellProjects(actions, before.arr("projects").strings())
+            if (projects == null && !before.has("token")) return@launch
+            val raw = request(cwd, before, projects)?.str("diff")?.takeIf { projects != null && it.isNotBlank() } ?: return@launch
             val changes = withContext(Dispatchers.Default) { splitMultiFileDiff(raw) }
             val current = repo.state(key) ?: return@launch
             if (shared() || current.running || current.desktop != null || current.summary.cwd != cwd || repo.orchestrationEnv != start.env ||

@@ -1,4 +1,6 @@
 import fs from "node:fs/promises";
+import {constants} from "node:fs";
+import {computeUnifiedDiff} from "./safe-file-io.mjs";
 import net from "node:net";
 import path from "node:path";
 import {randomUUID} from "node:crypto";
@@ -246,12 +248,86 @@ export function createDevToolsHub({home, baseEnv, notify, prepareSshPtyLaunch = 
     return {ok: true};
   }
 
-  // Only paths clean at turn start are eligible. The caller keeps the baseline, never file contents.
-  async function turnFiles({cwd, before}) {
+  // The app receives only a one-use handle. Never send pre-existing worktree contents in a baseline.
+  const captures = new Map();
+  function discardCapture(id) {
+    clearTimeout(captures.get(id)?.timer);
+    captures.delete(id);
+  }
+
+  async function turnFiles({cwd, before, capture = false, projects = [], discard = false}) {
+    // Leave time for the reply inside the Android client's five-second RPC limit.
+    const deadline = Date.now() + 4000;
+    if (before?.token) {
+      const entry = captures.get(before.token);
+      if (!entry || entry.cwd !== cwd) return {diff: ""};
+      discardCapture(before.token);
+      if (discard) return {diff: ""};
+      let diff = "";
+      for (const [project, saved] of entry.repos) {
+        if (Date.now() >= deadline) break;
+        if (project && (!Array.isArray(projects) || !projects.includes(project))) continue;
+        const dir = path.join(cwd, project);
+        if (await fs.realpath(dir).catch(() => null) !== dir) continue;
+        const part = await repoFiles(dir, saved, project, null, deadline).catch(() => null);
+        if (part?.diff && diff.length + part.diff.length <= 200000) diff += part.diff;
+      }
+      return {diff};
+    }
+    if (!capture || before) return repoFiles(cwd, before);
+    if (cwd === home) return {};
+    const repos = new Map();
+    const budget = {remaining: 4 * 1024 * 1024, files: 512};
+    try {
+      repos.set("", await repoFiles(cwd, null, "", budget, deadline));
+    } catch (error) {
+      // A workspace may contain several repositories. Never recurse into arbitrary directories.
+      if (error.code !== 128 || !error.stderr?.includes("not a git repository")) throw error;
+      const dirs = (await fs.readdir(cwd, {withFileTypes: true})).filter(d => d.isDirectory() && !d.name.startsWith("."));
+      for (const {name} of dirs.slice(0, 48)) {
+        if (repos.size >= 8 || Date.now() >= deadline) break;
+        const dir = path.join(cwd, name);
+        if (!await fs.lstat(path.join(dir, ".git")).then(s => s.isDirectory(), () => false)) continue;
+        if (await fs.realpath(dir).catch(() => null) !== dir) continue;
+        const saved = await repoFiles(dir, null, name, budget, deadline).catch(() => null);
+        if (saved) repos.set(name, saved);
+      }
+    }
+    if (!repos.size) return {};
+    const token = randomUUID();
+    if (captures.size >= 4) discardCapture(captures.keys().next().value);
+    const timer = setTimeout(() => discardCapture(token), 30 * 60_000).unref();
+    captures.set(token, {cwd, repos, timer});
+    return {token, projects: [...repos.keys()].filter(Boolean)};
+  }
+
+  async function localText(cwd, rel, limit, prior) {
+    const file = path.join(cwd, rel);
+    try {
+      const check = assertPathAccess(file, "read", {homeDir: home, allowedRoot: cwd, rejectHardlinks: true});
+      if (check.realPath !== file) return null;
+      const stat = await fs.lstat(file);
+      if (!stat.isFile() || stat.nlink !== 1 || stat.size > limit) return null;
+      const stamp = [stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(":");
+      if (prior?.stamp === stamp) return prior;
+      const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const opened = await handle.stat();
+        if (opened.dev !== stat.dev || opened.ino !== stat.ino || opened.nlink !== 1) return null;
+        const bytes = Buffer.alloc(stat.size + 1);
+        const {bytesRead} = await handle.read(bytes, 0, bytes.length, 0);
+        if (bytesRead !== stat.size || bytes.subarray(0, bytesRead).includes(0)) return null;
+        const text = bytes.toString("utf8", 0, bytesRead);
+        return text.includes("\uFFFD") ? null : {text, stamp, size: stat.size};
+      } finally { await handle.close(); }
+    } catch { return null; }
+  }
+
+  async function repoFiles(cwd, before, project = "", budget = null, deadline = Infinity) {
     const git = async args => (await execFileAsync("/usr/bin/git", [
       "--no-optional-locks", "--literal-pathspecs", "-c", "core.quotepath=false",
       "-c", "core.fsmonitor=false", ...args,
-    ], {cwd, timeout: 2500, maxBuffer: 256 * 1024})).stdout;
+    ], {cwd, env: {...process.env, LC_ALL: "C"}, timeout: Math.max(1, Math.min(2500, deadline - Date.now())), maxBuffer: 256 * 1024})).stdout;
     const status = await git(["status", "--porcelain=v2", "--branch", "--no-renames", "-z",
       "--untracked-files=all", "--ignore-submodules=all", "--", "."]);
     const rows = status.split("\0");
@@ -262,24 +338,54 @@ export function createDevToolsHub({home, baseEnv, notify, prepareSshPtyLaunch = 
       else if (row.startsWith("1 ")) dirty.set(row.split(" ").slice(8).join(" "), false);
       else if (row.startsWith("u ")) dirty.set(row.split(" ").slice(10).join(" "), false);
     }
-    if (!before) return {head, paths: [...dirty.keys()]};
+    const prefix = (await git(["rev-parse", "--show-prefix"])).replace(/\n$/, "");
+    const base = project ? project + "/" : "";
+    if (!before) {
+      const saved = {head, paths: [...dirty.keys()]};
+      if (!budget) return saved;
+      saved.local = new Map();
+      // A dirty path cannot be diffed against HEAD. Save bounded source text only in this process.
+      for (const [name, fresh] of dirty) {
+        if (!budget.remaining || !budget.files || Date.now() >= deadline) break;
+        const rel = name.slice(prefix.length);
+        if (!name.startsWith(prefix) || !/\.(?:[cm]?[jt]sx?|kts?|java|go|py|rb|rs|sh|c|cpp|h|cs|php|swift|vue|css|html|md|txt|xml|gradle|dart|sql)$/i.test(rel)
+            || /(?:^|\/)\.|[\r\n\uFFFD]|(?:secret|credential|password|private[-_]?key)/i.test(rel)) continue;
+        budget.files--;
+        const prior = await localText(cwd, rel, Math.min(budget.remaining, fresh ? 65536 : 256 * 1024));
+        if (prior) { saved.local.set(rel, prior); budget.remaining -= prior.size; }
+      }
+      return saved;
+    }
     if (!head || before.head !== head || !Array.isArray(before.paths)) return {diff: ""};
     for (const name of before.paths) dirty.delete(name);
-    if (!dirty.size || dirty.size > 100) return {diff: ""};
-    const prefix = (await git(["rev-parse", "--show-prefix"])).replace(/\n$/, "");
+    if (dirty.size > 100) return {diff: ""};
+    let localDiff = "";
+    if (before.local instanceof Map) for (const [rel, prior] of before.local) {
+      if (Date.now() >= deadline) break;
+      const after = await localText(cwd, rel, 256 * 1024, prior);
+      if (!after || prior.text === after.text) continue;
+      const file = base + rel;
+      const patch = computeUnifiedDiff(file, prior.text, after.text, 3, 200000);
+      if (!patch.includes("\n@@ ") || patch.includes("@@ ...")) continue;
+      const part = `diff --git a/${file} b/${file}\n` + patch;
+      if (localDiff.length + part.length <= 200000) localDiff += part;
+    }
+    if (!dirty.size) return {diff: localDiff};
     const tracked = [], added = [];
     for (const [name, fresh] of dirty) {
       if (!name.startsWith(prefix) || /[\r\n\uFFFD]/.test(name)) continue;
       const rel = name.slice(prefix.length);
       if (!rel || rel !== rel.trim() || rel.startsWith("/") || rel.split("/").includes("..")) continue;
-      try { assertPathAccess(path.join(cwd, rel), "read", {homeDir: home, allowedRoot: cwd}); } catch { continue; }
+      if (before.local && /(?:^|\/)\.|(?:secret|credential|password|private[-_]?key)/i.test(rel)) continue;
+      try { assertPathAccess(path.join(cwd, rel), "read", {homeDir: home, allowedRoot: cwd, rejectHardlinks: true}); } catch { continue; }
       (fresh ? added : tracked).push(rel);
     }
-    const opts = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color"];
+    const opts = ["diff", `--src-prefix=a/${base}`, `--dst-prefix=b/${base}`, "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color"];
     let diff = tracked.length && head !== "(initial)"
-      ? await git([...opts, "--relative", head, "--", ...tracked]) : "";
+      ? await git([...opts, "--relative", head, "--", ...tracked]).catch(() => "") : "";
     // git diff --no-index exits with 1 on a difference. Never read link targets or binary previews.
     for (const rel of added.slice(0, 12)) {
+      if (Date.now() >= deadline) break;
       const stat = await fs.lstat(path.join(cwd, rel)).catch(() => null);
       if (!stat?.isFile() || stat.size > 65536) continue;
       const patch = await git([...opts, "--no-index", "--", "/dev/null", rel])
@@ -288,7 +394,7 @@ export function createDevToolsHub({home, baseEnv, notify, prepareSshPtyLaunch = 
       if (diff.length + patch.length > 200000) break;
       diff += patch;
     }
-    return {diff: diff.length <= 200000 ? diff : ""};
+    return {diff: localDiff + (diff.length + localDiff.length <= 200000 ? diff : "")};
   }
 
   async function captureGitDiff(cwd) {
@@ -397,6 +503,7 @@ export function createDevToolsHub({home, baseEnv, notify, prepareSshPtyLaunch = 
   }
 
   async function closeAll() {
+    for (const token of captures.keys()) discardCapture(token);
     for (const entry of tcpConns.values()) { try { entry.socket?.destroy(); } catch {} }
     tcpConns.clear();
     for (const child of clones) {

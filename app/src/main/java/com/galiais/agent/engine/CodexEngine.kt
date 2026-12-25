@@ -770,7 +770,7 @@ class CodexEngine(
                 val turnItems = turn.arr("items").objects()
                 turnItems.forEachIndexed { index, raw ->
                     val liveOutput = codexHistoryItemIsStreaming(turn.optString("status"), raw, index == turnItems.lastIndex)
-                    val mapped = mapItem(key, raw, live = liveOutput)?.let { repo.restoreHistoryMessage(key, it) } ?: return@forEachIndexed
+                    val mapped = mapItem(key, raw, live = liveOutput)?.let { repo.restoreHistoryMessage(key, if (it is TimelineItem.ToolCall) it.confirmedEdit() else it) } ?: return@forEachIndexed
                     if (mapped is TimelineItem.UserMessage && tid != null) {
                         val withDur = if (!attachedDur && durMs != null) {
                             attachedDur = true; durs[mapped.id] = durMs
@@ -2569,9 +2569,10 @@ class CodexEngine(
             )
             "fileChange" -> TimelineItem.FileEdit(id, item.codexChanges(),
                 status(item.str("status") ?: if (live) "inProgress" else "completed"))
-            "mcpToolCall" -> TimelineItem.ToolCall(id, item.optString("server") + "." + item.optString("tool"), item.opt("arguments").pretty(),
+            "mcpToolCall" -> TimelineItem.ToolCall(id, item.optString("server") + "." + item.optString("tool"), editToolInput(item.optString("tool"), item.opt("arguments")),
                 toolOutputText(item.opt("result")) ?: toolOutputText(item.opt("error")),
-                status(item.str("status")))
+                if (item.obj("result")?.optBoolean("isError") == true || !item.isNull("error")) ItemStatus.FAILED
+                else status(item.str("status") ?: if (!live && !item.isNull("result")) "completed" else null))
             "dynamicToolCall" -> if (item.optString("tool") in setOf(DELEGATE_TO_CLAUDE, DELEGATE_TO_AGENT)) {
                 val args = item.obj("arguments")
                 val resultText = item.optJSONArray("contentItems")?.objects()?.joinToString("\n") { it.optString("text") }
@@ -2592,7 +2593,7 @@ class CodexEngine(
                     resumed = !args?.str("resume_session_id").isNullOrBlank(),
                 )
             } else TimelineItem.ToolCall(id, item.optString("tool"),
-                item.opt("arguments").pretty(), toolOutputText(item.optJSONArray("contentItems")), dynamicToolStatus(item, status(item.str("status"))))
+                editToolInput(item.optString("tool"), item.opt("arguments")), toolOutputText(item.optJSONArray("contentItems")), dynamicToolStatus(item, status(item.str("status"))))
             "webSearch" -> {
                 val action = item.obj("action")
                 val actionType = action?.str("type")
@@ -3043,7 +3044,12 @@ class CodexEngine(
                     } else state.turnDurations
                     val lastUserIdx = state.items.indexOfLast { it is TimelineItem.UserMessage }
                     val turnEndedWithError = error != null || turn.optString("status") in setOf("interrupted", "failed")
-                    val settledItems = state.items.mapIndexedNotNull { idx, it ->
+                    val finalEdits = turn.arr("items").objects().mapNotNull { raw ->
+                        if (raw.optString("type") !in setOf("fileChange", "mcpToolCall", "dynamicToolCall") ||
+                            raw.cleanStr("id") == null) return@mapNotNull null
+                        mapItem(key, raw, live = true)
+                    }
+                    val settledItems = state.items.withFinalEdits(finalEdits, turnId).mapIndexedNotNull { idx, it ->
                         when {
                             it is TimelineItem.AgentMessage -> it.copy(streaming = false)
                             it is TimelineItem.Reasoning -> {
@@ -3068,7 +3074,7 @@ class CodexEngine(
                         focusText = null,
                         turnDurations = nextDurations,
                         items = normalizeSoftErrorTimelineItems(deduplicateTurnReasoningAndReplies(settledItems))
-                            .withTurnEdits(splitMultiFileDiff(turn.str("diff") ?: state.turnDiff.orEmpty()), lastUser?.id, state.summary.cwd),
+                            .withTurnEdits(splitMultiFileDiff(turn.str("diff")?.takeIf(String::isNotBlank) ?: state.turnDiff.orEmpty()), lastUser?.id, state.summary.cwd),
                     )
                 }
                 turnWaiters.remove(key.id)?.let { waiter ->
@@ -3231,7 +3237,10 @@ class CodexEngine(
                         )
                     }
                     mapped is TimelineItem.FileEdit -> mapped.preserveToolDetails(previous, preserveStatus = event.method == "item/started")
-                    mapped is TimelineItem.ToolCall -> mapped.preserveToolDetails(previous)
+                    mapped is TimelineItem.ToolCall -> {
+                        val call = mapped.preserveToolDetails(previous, preserveStatus = event.method == "item/started")
+                        if (call is TimelineItem.ToolCall) call.confirmedEdit() else call
+                    }
                     mapped is TimelineItem.CommandRun && previous is TimelineItem.CommandRun && mapped.output.length < previous.output.length ->
                         mapped.copy(output = previous.output)
                     mapped is TimelineItem.UserMessage -> {

@@ -9,7 +9,6 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -50,7 +49,6 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.toClipEntry
 import androidx.compose.ui.semantics.Role
@@ -385,7 +383,22 @@ private fun buildSingleTurnBlock(
         addAll(nonTraceIds)
         receipts.forEach { add(it.id) }
     }
-    val traceItems = cleaned.filterNot { it.id in excludedIds }
+    // Split the display only. Keep the protocol item intact for tool updates, history and undo.
+    val traceItems = buildList {
+        for (item in cleaned) {
+            if (item.id in excludedIds) continue
+            if (item !is TimelineItem.FileEdit || item.changes.size < 2) {
+                add(item)
+                continue
+            }
+            val files = item.changes.groupBy { it.path }
+            if (files.size == 1) add(item)
+            else files.entries.forEachIndexed { index, (path, hunks) ->
+                val id = if (index == 0) item.id else "${item.id}#file:$path"
+                add(item.copy(id = id, changes = hunks))
+            }
+        }
+    }
 
     val byPath = linkedMapOf<String, MutableList<FileDiff>>()
     for (it in cleaned) {
@@ -397,13 +410,7 @@ private fun buildSingleTurnBlock(
         }
     }
     val editedFiles = byPath.map { (path, diffs) ->
-        var add = 0
-        var rem = 0
-        for (d in diffs) {
-            val (a, r) = diffStats(d.diff)
-            add += a
-            rem += r
-        }
+        val (add, rem) = editTotals(diffs)
         FileChangeSummary(path = path, added = add, removed = rem, diffs = diffs)
     }
 
@@ -1032,25 +1039,26 @@ private fun CompactCommandRow(item: TimelineItem.CommandRun, sessionCwd: String?
     }
 }
 
+private fun editTotals(changes: List<FileDiff>): Pair<Int, Int> {
+    var added = 0
+    var removed = 0
+    for (change in changes) {
+        val (a, r) = diffStats(change.diff)
+        added += a
+        removed += r
+    }
+    return added to removed
+}
+
 @Composable
 private fun CompactFileEditRow(item: TimelineItem.FileEdit, cwd: String?) {
-    var open by rememberSaveable(item.id) { mutableStateOf(false) }
-    val names = remember(item.changes, cwd) {
-        item.changes.joinToString("、") { stripCwdPrefix(it.path, cwd).substringAfterLast('/') }.ifBlank { "文件修改" }
-    }
-    val syncStats = remember(item.changes) {
-        val totalLen = item.changes.sumOf { it.diff.length }
-        if (totalLen <= 48_000) {
-            var a = 0; var r = 0
-            for (c in item.changes) { val (ca, cr) = diffStats(c.diff); a += ca; r += cr }
-            a to r
-        } else null
-    }
-    val stats = syncStats ?: rememberBackgroundValue(0 to 0, item.changes) {
-        var a = 0; var r = 0
-        for (c in item.changes) { val (ca, cr) = diffStats(c.diff); a += ca; r += cr }
-        a to r
-    }.value
+    val file = item.changes.firstOrNull()
+    var open by rememberSaveable(item.id, file?.path) { mutableStateOf(false) }
+    val name = stripCwdPrefix(file?.path.orEmpty(), cwd).substringAfterLast('/').ifBlank { "文件修改" }
+    val stats = if (item.status == ItemStatus.DECLINED || item.status == ItemStatus.FAILED) 0 to 0
+        else if (item.changes.sumOf { it.diff.length } <= 48_000) {
+            remember(item.changes) { editTotals(item.changes) }
+        } else rememberBackgroundValue(0 to 0, item.changes) { editTotals(item.changes) }.value
     Column(Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
@@ -1061,7 +1069,7 @@ private fun CompactFileEditRow(item: TimelineItem.FileEdit, cwd: String?) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            val rowIcon = if (item.changes.size == 1) fileDiffIcon(item.changes.first().kind) else GaliaisIcons.FilePen
+            val rowIcon = fileDiffIcon(file?.kind.orEmpty())
             if (item.status == ItemStatus.RUNNING) PulsingDot(G.warning, size = 6.dp)
             SolIcon(
                 rowIcon,
@@ -1069,9 +1077,10 @@ private fun CompactFileEditRow(item: TimelineItem.FileEdit, cwd: String?) {
                 tint = if (item.status == ItemStatus.FAILED) G.danger else if (item.status == ItemStatus.RUNNING) G.warning else G.accent,
                 modifier = Modifier.size(13.5.dp),
             )
-            Text(names, style = SolTextRole.Code.style(), color = if (open) G.ink else G.inkMuted, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+            Text(name, style = SolTextRole.Code.style(), color = if (open) G.ink else G.inkMuted, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
             AnimatedChevron(expanded = open, tint = G.inkSubtle, size = 12.5.dp)
             if (item.isFailedExecution()) TagPill("失败", fg = G.danger, bg = G.dangerTint)
+            if (item.status == ItemStatus.DECLINED) TagPill("已拒绝", fg = G.inkMuted, bg = G.surface)
             if (stats.first > 0) {
                 Text("+${stats.first}", style = SolTextRole.CodeCaption.style(), fontWeight = FontWeight.SemiBold, color = G.diffAddedInk, maxLines = 1, softWrap = false, modifier = Modifier.clip(D.shape(4.dp)).background(G.diffAddedBg).padding(horizontal = 4.dp, vertical = 1.dp))
             }
@@ -1176,7 +1185,7 @@ private fun CompactToolRow(
     }
 }
 
-/** 图 1 风格的轮末「已编辑 N 个文件 +A -B」汇总卡，内置撤销与查看变更直达入口；长路径优先保留完整文件名。 */
+/** 轮末「已编辑 N 个文件 +A -B」汇总卡，内置撤销与查看变更直达入口；长路径优先保留完整文件名。 */
 @Composable
 fun EditedFilesSummaryCard(
     files: List<FileChangeSummary>,
@@ -1191,29 +1200,19 @@ fun EditedFilesSummaryCard(
     val partition = remember(files) { partitionEditedFiles(files) }
 
     CrispCard(padding = PaddingValues(0.dp)) {
-        // 顶栏：± 图标盒 + 已编辑 N 个文件 +A -B + 撤销 + 查看变更
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .clip(D.shape(9.dp))
-                    .background(G.surfaceSubtle)
-                    .border(0.75.dp, G.border, D.shape(9.dp)),
-                contentAlignment = Alignment.Center,
-            ) {
-                SolIcon(GaliaisIcons.FileDiff, contentDescription = null, tint = G.inkMuted, modifier = Modifier.size(17.dp))
-            }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                 Text(
                     "已编辑 ${files.size} 个文件",
+                    modifier = Modifier.fillMaxWidth(),
                     style = SolTheme.typography.titleSmall,
                     color = G.ink,
                     fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {

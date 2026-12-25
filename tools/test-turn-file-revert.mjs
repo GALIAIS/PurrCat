@@ -59,6 +59,63 @@ try {
     await hub.closeAll();
   });
 
+  await runTest("a shell turn can edit an already modified file without attributing earlier changes", async () => {
+    const dir = path.join(tmpRoot, "dirty");
+    await fs.mkdir(dir);
+    const git = (...args) => execFileSync("git", args, {cwd: dir, env: {...process.env, GIT_CONFIG_NOSYSTEM: "1"}});
+    git("init", "-q");
+    const file = path.join(dir, "index.kt");
+    await fs.writeFile(file, "base\n");
+    git("add", ".");
+    git("-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-qm", "sample");
+    await fs.writeFile(file, "prior\n");
+    await fs.writeFile(path.join(dir, "draft.kt"), "local\n");
+    await fs.writeFile(path.join(dir, ".env"), "private\n");
+    const hub = createDevToolsHub({home: tmpRoot});
+    try {
+      const before = await hub.turnFiles({cwd: dir, capture: true});
+      assert.doesNotMatch(JSON.stringify(before), /prior|local|private/);
+      await fs.writeFile(file, "final\n");
+      await fs.writeFile(path.join(dir, "draft.kt"), "local\nextra\n");
+      await fs.writeFile(path.join(dir, ".env"), "other\n");
+      const {diff} = await hub.turnFiles({cwd: dir, before});
+      assert.match(diff, /-prior\n\+final/);
+      assert.match(diff, /draft.kt[\s\S]*\+extra/);
+      assert.doesNotMatch(diff, /-base|\+local|private|\.env/);
+      assert.equal((await hub.turnFiles({cwd: dir, before})).diff, "");
+    } finally { await hub.closeAll(); }
+  });
+
+  await runTest("parent workspace reports only projects identified by completed commands", async () => {
+    const parent = path.join(tmpRoot, "parent");
+    await fs.mkdir(parent);
+    const hub = createDevToolsHub({home: tmpRoot});
+    try {
+      for (const name of ["test project", "sibling"]) {
+        const dir = path.join(parent, name);
+        await fs.mkdir(dir);
+        execFileSync("git", ["init", "-q"], {cwd: dir});
+        await fs.writeFile(path.join(dir, "existing.kt"), "before\n");
+      }
+      await fs.symlink(path.join(parent, "sibling"), path.join(parent, "alias"));
+      assert.deepEqual(await hub.turnFiles({cwd: tmpRoot, capture: true}), {});
+      const abandoned = await hub.turnFiles({cwd: parent, capture: true});
+      const before = await hub.turnFiles({cwd: parent, capture: true});
+      assert.deepEqual(before.projects.sort(), ["sibling", "test project"]);
+      await fs.writeFile(path.join(parent, "sibling", "noise.kt"), "private\n");
+      await fs.writeFile(path.join(parent, "test project", "existing.kt"), "changed\n");
+      await fs.writeFile(path.join(parent, "test project", "新.kt"), "new\n");
+      await fs.writeFile(path.join(parent, "test project", "credentials.txt"), "sensitive\n");
+      assert.equal((await hub.turnFiles({cwd: parent, before: abandoned, discard: true})).diff, "");
+      assert.equal((await hub.turnFiles({cwd: parent, before: abandoned, projects: ["sibling"]})).diff, "");
+      const {diff} = await hub.turnFiles({cwd: parent, before, projects: ["test project", "../dirty", "alias"]});
+      assert.match(diff, /diff --git a\/test project\/existing.kt b\/test project\/existing.kt/);
+      assert.match(diff, /-before\n\+changed/);
+      assert.match(diff, /diff --git a\/test project\/新.kt b\/test project\/新.kt/);
+      assert.doesNotMatch(diff, /sibling|private|alias|dirty|sensitive/);
+    } finally { await hub.closeAll(); }
+  });
+
   await runTest("forceNotExisted checkpoint deletes newly created file and saves undo backup", async () => {
     const file = path.join(cwd, "brand-new.txt");
     await fs.writeFile(file, "created by agent\n", "utf8");
