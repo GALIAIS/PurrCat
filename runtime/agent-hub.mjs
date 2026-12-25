@@ -8,7 +8,8 @@ import {
   normalizeStoredHubMessages,
   upsertTurnPlan,
   recordTurnPlanUpdate,
-  recordTurnToolUpdate,
+  recordAcpToolEvent,
+  persistPartialTurn,
   isVisibleHubUserMessage,
   buildContextBridgedPrompt,
 } from "./hub-turn-timeline.mjs";
@@ -53,7 +54,6 @@ import {
   AcpDriver,
   computeStallTimeoutMs,
   normalizeAcpMetaToolName,
-  isAcpMetaToolName,
   isAgyModelCatalogError,
   isHttp2OrStreamEofError,
   isSocketPermissionOrNetworkBlocked,
@@ -62,10 +62,8 @@ import {
   isSyntheticInterruptMessageText,
   stripSyntheticTurnBleed,
   createAssistantTurnBleedFilter,
-  isDuplicateErrorAgentText,
   stripSoftErrorPrefix,
   extractHttpStatusFromSoftError,
-  splitTrailingSoftAgentError,
   isRetryableAcpError,
   formatAcpNetworkReason,
   deduplicateTimelineThoughts,
@@ -1297,6 +1295,60 @@ async function desktopForLaunch(agentId, options, provider, apiKey) {
   return await remoteEndpointStore.requireActive(agentId, options.remoteEndpointId, options.remoteUpdatedAt);
 }
 
+function appendTurnText(turn, chunk, now) {
+  if (!turn.currentMessage) {
+    const seq = turn.nextAgentSeq || 0;
+    turn.nextAgentSeq = seq + 1;
+    const msgBuf = new RopeSafeTextBuffer();
+    const msgObj = {
+      id: `agent-${turn.turnId || now}-${seq}`,
+      ts: now,
+      get text() { return msgBuf.toString(); },
+      set text(v) {
+        msgBuf.drain();
+        if (v) msgBuf.append(String(v));
+      },
+    };
+    Object.defineProperty(msgObj, "_appendChunk", {
+      value: chunk => msgBuf.append(chunk),
+      enumerable: false,
+    });
+    turn.currentMessage = msgObj;
+    turn.timelineOrder.push({type: "agent", ref: turn.currentMessage});
+  }
+  if (typeof turn.currentMessage._appendChunk === "function") {
+    turn.currentMessage._appendChunk(chunk);
+  } else {
+    turn.currentMessage.text += chunk;
+  }
+  if (!turn._turnTextBuf) {
+    const tb = new RopeSafeTextBuffer(turn.text || "");
+    Object.defineProperty(turn, "_turnTextBuf", {value: tb, enumerable: false});
+    Object.defineProperty(turn, "text", {
+      enumerable: true,
+      configurable: true,
+      get() { return tb.toString(); },
+      set(v) { tb.drain(); if (v) tb.append(String(v)); },
+    });
+  }
+  turn._turnTextBuf.append(chunk);
+  turn.hasStreamedAgent = true;
+}
+
+function flushAgentText(turn, key, agentId, sessionId) {
+  if (!turn?.currentMessageFilter) return;
+  const tail = turn.currentMessageFilter.flush();
+  turn.currentMessageFilter = null;
+  if (!tail) return;
+  appendTurnText(turn, tail, Date.now());
+  if (!deletedSessions.has(key)) {
+    notify("agent/event", {
+      agentId, sessionId, turnId: turn.turnId, kind: "acp-update",
+      update: {sessionUpdate: "agent_message_chunk", itemId: turn.currentMessage.id, content: {type: "text", text: tail}},
+    });
+  }
+}
+
 async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = null, launchOverrides = null) {
   const id = manifest.id;
   const key = `${id}:${sessionId}`;
@@ -1529,47 +1581,13 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
     const upd = evt.update;
     let activeItemId = null;
     let overrideAgentText = null;
-    const flushActiveAgentMessageFilter = () => {
-      if (!turn?.currentMessageFilter) return;
-      const tail = turn.currentMessageFilter.flush();
-      turn.currentMessageFilter = null;
-      if (tail) {
-        const flushNow = Date.now();
-        if (!turn.currentMessage) {
-          const seq = turn.nextAgentSeq || 0;
-          turn.nextAgentSeq = seq + 1;
-          turn.currentMessage = {
-            id: `agent-${turn.turnId || flushNow}-${seq}`,
-            text: "",
-            ts: flushNow,
-          };
-          turn.timelineOrder.push({type: "agent", ref: turn.currentMessage});
-        }
-        turn.currentMessage.text += tail;
-        turn.text += tail;
-        turn.hasStreamedAgent = true;
-        if (!deletedSessions.has(key)) {
-          notify("agent/event", {
-            agentId: id,
-            sessionId,
-            ...(turn?.turnId ? {turnId: turn.turnId} : {}),
-            kind: "acp-update",
-            update: {
-              sessionUpdate: "agent_message_chunk",
-              itemId: turn.currentMessage.id,
-              content: {type: "text", text: tail},
-            },
-          });
-        }
-      }
-    };
     if (turn && upd) {
       if (upd.sessionUpdate === "agent_thought_chunk") {
         const chunk = typeof upd.content?.text === "string" ? upd.content.text : (typeof upd.text === "string" ? upd.text : "");
         if (chunk) {
           const now = Date.now();
           turn.serverAccepted = true;
-          flushActiveAgentMessageFilter();
+          flushAgentText(turn, key, id, sessionId);
           turn.currentMessage = null;
           if (!turn.firstTokenAt) turn.firstTokenAt = now;
           turn.lastTokenAt = now;
@@ -1598,7 +1616,7 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
           turn.currentThought = null;
         }
       } else if (upd.sessionUpdate === "agent_message_complete") {
-        flushActiveAgentMessageFilter();
+        flushAgentText(turn, key, id, sessionId);
         turn.currentMessage = null;
       } else if (upd.sessionUpdate === "agent_message_chunk") {
         const now = Date.now();
@@ -1635,124 +1653,24 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
           if (!turn.stepFirstTokenAt) turn.stepFirstTokenAt = now;
           turn.stepLastTokenAt = now;
           turn.stepOutChars = (turn.stepOutChars || 0) + filteredText.length;
-          if (!turn.currentMessage) {
-            const seq = turn.nextAgentSeq || 0;
-            turn.nextAgentSeq = seq + 1;
-            const msgBuf = new RopeSafeTextBuffer();
-            const msgObj = {
-              id: `agent-${turn.turnId || now}-${seq}`,
-              ts: now,
-              get text() { return msgBuf.toString(); },
-              set text(v) {
-                msgBuf.drain();
-                if (v) msgBuf.append(String(v));
-              },
-            };
-            Object.defineProperty(msgObj, "_appendChunk", {
-              value: chunk => msgBuf.append(chunk),
-              enumerable: false,
-            });
-            turn.currentMessage = msgObj;
-            turn.timelineOrder.push({type: "agent", ref: turn.currentMessage});
-          }
-          if (typeof turn.currentMessage._appendChunk === "function") {
-            turn.currentMessage._appendChunk(filteredText);
-          } else {
-            turn.currentMessage.text += filteredText;
-          }
-          if (!turn._turnTextBuf) {
-            const tb = new RopeSafeTextBuffer(turn.text || "");
-            Object.defineProperty(turn, "_turnTextBuf", {value: tb, enumerable: false});
-            Object.defineProperty(turn, "text", {
-              enumerable: true,
-              configurable: true,
-              get() { return tb.toString(); },
-              set(v) { tb.drain(); if (v) tb.append(String(v)); },
-            });
-          }
-          turn._turnTextBuf.append(filteredText);
-          turn.hasStreamedAgent = true;
+          appendTurnText(turn, filteredText, now);
           activeItemId = turn.currentMessage.id;
           overrideAgentText = filteredText;
         }
       } else if (upd.sessionUpdate === "tool_call" || upd.sessionUpdate === "tool_call_update") {
         const now = Date.now();
         turn.serverAccepted = true;
-        const isStart = upd.sessionUpdate === "tool_call";
-        const tid = String(upd.toolCallId || `anon-${turn.toolMap.size}`);
-        if (!turn.metaToolIds) turn.metaToolIds = new Set();
-        const isMetaTool = turn.metaToolIds.has(tid) || isAcpMetaToolName(upd.title);
-        if (isMetaTool) {
-          // 元工具（update_steps / update_focus / task_boundary）闭合当前思考与正文气泡避免跨步粘连，
-          // 但绝不调用 commitTurnStep，确保单步断连重试时仍能完整回滚未提交思考。
-          if (isStart) {
-            if (turn.currentThought) {
-              turn.currentThought.completedAtMs ||= now;
-              turn.currentThought = null;
-            }
-            flushActiveAgentMessageFilter();
-            turn.currentMessage = null;
+        if (upd.sessionUpdate === "tool_call") {
+          if (turn.currentThought) {
+            turn.currentThought.completedAtMs ||= now;
+            turn.currentThought = null;
           }
-          turn.metaToolIds.add(tid);
-          recordTurnToolUpdate(turn, tid, upd, now);
-          if (turn.focusText && normalizeAcpMetaToolName(turn.metaToolNames?.get(tid) || upd.title) === "update_focus") {
-            notify("agent/event", {agentId: id, sessionId, ...(turn?.turnId ? {turnId: turn.turnId} : {}), kind: "acp-update", update: {sessionUpdate: "focus_update", focus: turn.focusText}});
-          }
-        } else {
-          if (isStart) {
-            if (turn.currentThought) {
-              turn.currentThought.completedAtMs ||= now;
-              turn.currentThought = null;
-            }
-            flushActiveAgentMessageFilter();
-            turn.currentMessage = null;
-          }
-          const st = String(upd.status || (isStart ? "in_progress" : "")).toLowerCase();
-          if (isStart) {
-            if (turn.activeTools.size === 0 && !turn.toolActiveSince) turn.toolActiveSince = now;
-            turn.activeTools.add(tid);
-            if (turn.durableTurnKey) {
-              try {
-                durableTurnGuard.commitToolIntent(turn.durableTurnKey, tid, {
-                  name: upd.toolName || upd.name || upd.title || "",
-                  input: upd.rawInput ?? null,
-                });
-              } catch {}
-            }
-          }
-          if (st === "completed" || st === "failed") {
-            if (upd.toolCallId) turn.activeTools.delete(String(upd.toolCallId));
-            else turn.activeTools.clear();
-            if (turn.durableTurnKey) {
-              try {
-                durableTurnGuard.settleToolIntent(turn.durableTurnKey, tid, {
-                  status: st === "failed" ? "failed" : "completed",
-                  ok: st !== "failed",
-                });
-              } catch {}
-            }
-            if (turn.activeTools.size === 0 && turn.toolActiveSince > 0) {
-              const deltaToolMs = Math.max(0, Date.now() - turn.toolActiveSince);
-              turn.toolElapsedMs += deltaToolMs;
-              turn.stepToolElapsedMs = (turn.stepToolElapsedMs || 0) + deltaToolMs;
-              turn.toolActiveSince = 0;
-              // 工具执行完毕后下一轮 LLM API 请求即将发出，更新步骤起始时间基准
-              if (turn.awaitingNextStepStart) {
-                turn.stepStartedAt = Date.now();
-                turn.stepToolElapsedMs = 0;
-                turn.awaitingNextStepStart = false;
-              }
-            }
-          }
-          // 记录工具调用轨迹、实时步骤与焦点状态，确保重开会话后完整还原时间线
-          recordTurnToolUpdate(turn, tid, upd, now);
-          commitTurnStep(turn);
-          if (isStart && typeof turn.syncAgyDbUsageLive === "function") {
-            void turn.syncAgyDbUsageLive();
-          }
-          if (!isStart && (st === "completed" || st === "failed") && typeof turn.scanBrainArtifacts === "function") {
-            void turn.scanBrainArtifacts();
-          }
+          flushAgentText(turn, key, id, sessionId);
+          turn.currentMessage = null;
+        }
+        const status = recordAcpToolEvent(turn, upd, now, durableTurnGuard);
+        if (!status && turn.focusText && normalizeAcpMetaToolName(turn.metaToolNames?.get(String(upd.toolCallId)) || upd.title) === "update_focus") {
+          notify("agent/event", {agentId: id, sessionId, turnId: turn.turnId, kind: "acp-update", update: {sessionUpdate: "focus_update", focus: turn.focusText}});
         }
       } else if (upd.sessionUpdate === "plan") {
         recordTurnPlanUpdate(turn, upd);
@@ -5730,33 +5648,10 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
             ? {used: record.lastContextUsed ?? -1, size: effectiveWindow}
             : null;
           const doneAt = Date.now();
-          if (turn.currentMessageFilter) {
-            const tail = turn.currentMessageFilter.flush();
-            turn.currentMessageFilter = null;
-            if (tail) {
-              if (!turn.currentMessage) {
-                const seq = turn.nextAgentSeq || 0;
-                turn.nextAgentSeq = seq + 1;
-                turn.currentMessage = {id: `agent-${turn.turnId || doneAt}-${seq}`, text: "", ts: doneAt};
-                turn.timelineOrder.push({type: "agent", ref: turn.currentMessage});
-              }
-              turn.currentMessage.text += tail;
-              turn.text += tail;
-              turn.hasStreamedAgent = true;
-              if (!deletedSessions.has(key)) {
-                notify("agent/event", {
-                  agentId: m.id,
-                  sessionId: record.id,
-                  turnId,
-                  kind: "acp-update",
-                  update: {sessionUpdate: "agent_message_chunk", itemId: turn.currentMessage.id, content: {type: "text", text: tail}},
-                });
-              }
-            }
-          }
+          flushAgentText(turn, key, m.id, record.id);
           replyText = stripSyntheticTurnBleed(replyText);
-          const isTurnCancelledCompletion = Boolean(turn.cancelled || stopReason === "cancelled");
-          const persisted = persistTurnTimelineEntries(record, turn, doneAt, turnStartMs, {cancelled: isTurnCancelledCompletion});
+          const isTurnCancelled = Boolean(turn.cancelled || stopReason === "cancelled");
+          const persisted = persistTurnTimelineEntries(record, turn, doneAt, turnStartMs, {cancelled: isTurnCancelled});
           replySaved = persisted.replySaved;
           const committedTurnAgentTexts = persisted.committedTurnAgentTexts;
           if (replySaved && committedTurnAgentTexts.length > 0) {
@@ -5815,7 +5710,6 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           // 直连账号（未经过本地 provider-gateway）在此等待进行中的实时记账队列收尾，并做精确守恒对账（替换临时估算行，零重复）
           if (!params.provider?.id) {
             await turn.liveUsageQueue?.catch(() => {});
-            const isTurnCancelled = Boolean(turn.cancelled || stopReason === "cancelled");
             if ((isAgyPrompt || isPiEngine(m.id) || isOpenCodeEngine(m.id) || isOmpEngine(m.id)) && record.remoteSessionId && !(isAgyPrompt && record.launchOpts?.remoteEndpointId)) {
               const reconciled = await reconcileSessionTelemetryToLedger({
                 agentId: m.id,
@@ -5986,19 +5880,10 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
             });
           }
           const failAt = Date.now();
+          const cleanErrMsg = turn.cancelled ? "" : stripSoftErrorPrefix(error?.message || "") || "执行失败";
+          if (!replySaved) persistPartialTurn(record, turn, failAt, turnStartMs, cleanErrMsg);
+          record.updatedAt = failAt;
           if (turn.cancelled) {
-            if (!replySaved && Array.isArray(turn.timelineOrder) && turn.timelineOrder.length > 0) {
-              const persistedPartial = persistTurnTimelineEntries(record, turn, failAt, turnStartMs, {cancelled: true});
-              replySaved = persistedPartial.replySaved;
-            } else if (turn.text && !replySaved && !isSoftAgentErrorReply(turn.text) && !isSyntheticInterruptMessageText(turn.text)) {
-              const cleanPartialRaw = stripSyntheticTurnBleed(turn.text);
-              const splitPartial = splitTrailingSoftAgentError(cleanPartialRaw);
-              const partialText = splitPartial ? splitPartial.body : cleanPartialRaw;
-              if (partialText.trim() && !isSyntheticInterruptMessageText(partialText)) {
-                record.messages.push({id: `agent-${failAt}`, role: "agent", text: partialText, ts: failAt});
-              }
-            }
-            record.updatedAt = failAt;
             try { await saveSession(record); } catch {}
             terminalEvent = ["sessions/completed", {
               agentId: m.id,
@@ -6016,20 +5901,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
             }];
             return {stopReason: "cancelled", text: "", turnDiff: null, usage: null, contextUsage: null, remoteSessionId: record.remoteSessionId};
           }
-          const cleanErrMsg = stripSoftErrorPrefix(error?.message || "") || "执行失败";
-          if (!replySaved && Array.isArray(turn.timelineOrder) && turn.timelineOrder.length > 0) {
-            const persistedPartial = persistTurnTimelineEntries(record, turn, failAt, turnStartMs, {errorMessage: cleanErrMsg});
-            replySaved = persistedPartial.replySaved;
-          } else if (turn.text && !replySaved && !isSoftAgentErrorReply(turn.text) && !isSyntheticInterruptMessageText(turn.text) && !isDuplicateErrorAgentText(turn.text, cleanErrMsg)) {
-            const cleanPartialRaw = stripSyntheticTurnBleed(turn.text);
-            const splitPartial = splitTrailingSoftAgentError(cleanPartialRaw);
-            const partialText = splitPartial ? splitPartial.body : cleanPartialRaw;
-            if (partialText.trim() && !isSyntheticInterruptMessageText(partialText) && !isDuplicateErrorAgentText(partialText, cleanErrMsg)) {
-              record.messages.push({id: `agent-${failAt}`, role: "agent", text: partialText, ts: failAt});
-            }
-          }
           record.messages.push({id: `error-${failAt}`, role: "notice", text: cleanErrMsg, error: true, ts: failAt});
-          record.updatedAt = failAt;
           if (!record.botSession) pluginKernel.emitObserve("session.failed", {agentId: m.id, sessionId: record.id, message: cleanErrMsg});
           let failureMessage = cleanErrMsg;
           try { await saveSession(record); }
@@ -6042,7 +5914,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
             try {
               const termType = terminalEvent?.[0] || "sessions/failed";
               const settleStatus = termType === "sessions/completed"
-                ? (turn.cancelled ? "cancelled" : "completed")
+                ? (turn.cancelled || terminalEvent[1].stopReason === "cancelled" ? "cancelled" : "completed")
                 : "failed";
               durableTurnGuard.settleTurn(turn.durableTurnKey, {status: settleStatus});
             } catch {}

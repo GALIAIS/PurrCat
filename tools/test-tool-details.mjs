@@ -1,4 +1,4 @@
-import {recordTurnToolUpdate as record} from "../runtime/hub-turn-timeline.mjs";
+import {recordTurnToolUpdate as record, serializeTurnTimelineEntries, persistTurnTimelineEntries, recordAcpToolEvent, persistPartialTurn} from "../runtime/hub-turn-timeline.mjs";
 import assert from "node:assert/strict";
 import path from "node:path";
 import {fileURLToPath} from "node:url";
@@ -6,6 +6,35 @@ import {agyFailureMessage, agyToolDetails, derivedToolDiffBlocks, toolInputObjec
 
 export async function testToolDetails() {
   const turn = {toolMap: new Map(), timelineOrder: []};
+  for (const [outcome, expected] of [[{cancelled: true}, "declined"], [{errorMessage: "offline"}, "failed"], [{}, "completed"]]) {
+    const live = {toolMap: new Map(), timelineOrder: []};
+    record(live, "busy", {title: "shell", status: "in_progress"}, 1);
+    const history = {messages: []};
+    assert.equal(serializeTurnTimelineEntries(live, 2, 1, {settleStatus: false}).entries[0].status, "running");
+    persistTurnTimelineEntries(history, live, 3, 1, outcome);
+    persistTurnTimelineEntries(history, live, 4, 1);
+    assert.deepEqual(history.messages.map(m => m.status), [expected]);
+  }
+  const timed = {activeTools: new Set(), toolElapsedMs: 0, toolMap: new Map(), timelineOrder: []};
+  const event = (id, status, now, start = false) => recordAcpToolEvent(timed, {
+    toolCallId: id, sessionUpdate: start ? "tool_call" : "tool_call_update", title: id, status,
+  }, now);
+  event("update_focus", "completed", 1, true);
+  assert.equal(timed.committedTimelineLength, undefined);
+  event("a", "in_progress", 10, true);
+  event("b", "in_progress", 12, true);
+  event("b", "cancelled", 15);
+  assert.deepEqual([...timed.activeTools], ["a"]);
+  event("a", "completed", 21);
+  event("a", "completed", 30);
+  assert.equal(timed.activeTools.size, 0);
+  assert.equal(timed.toolElapsedMs, 11);
+  assert.equal(timed.toolMap.get("a").durationMs, 11);
+  const partial = {messages: []};
+  const cli = {text: "partial output"};
+  persistPartialTurn(partial, cli, 10, 1, "");
+  persistPartialTurn(partial, cli, 11, 1, "");
+  assert.deepEqual(partial.messages.map(m => m.text), ["partial output"]);
   // Native agy 1.5.18 event shapes, captured against an isolated local model.
   const steps = [
     {step_type: "tool", state: "ACTIVE", tool_name: "read_file", tool_info: {name: "read_file", parameters: {Path: "/workspace/sample.txt", StartLine: 1, EndLine: 2}}},

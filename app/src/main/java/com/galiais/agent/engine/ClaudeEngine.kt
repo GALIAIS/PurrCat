@@ -3050,30 +3050,7 @@ class ClaudeEngine(
                     streamToolIdsByBlock.remove(key.id)
                     streamToolPreviews.remove(key.id)
                     val durMs = message.optLong("duration_ms", -1L).takeIf { it > 0L }
-                    val endedAt = System.currentTimeMillis()
-                    repo.update(key) { state ->
-                        val resolvedDur = durMs ?: state.turnStartedAt?.let { (endedAt - it).coerceAtLeast(0L) }
-                        val lastUser = state.items.lastOrNull { it is TimelineItem.UserMessage } as? TimelineItem.UserMessage
-                        val nextDurs = if (resolvedDur != null && lastUser != null) state.turnDurations + (lastUser.id to resolvedDur) else state.turnDurations
-                        state.copy(
-                            running = false,
-                            turnStartedAt = null,
-                            focusText = null,
-                            claudeBackgroundedToolIds = emptySet(),
-                            turnDurations = nextDurs,
-                            items = normalizeSoftErrorTimelineItems(deduplicateTurnReasoningAndReplies(state.items.map {
-                                when {
-                                    it is TimelineItem.AgentMessage -> it.copy(streaming = false)
-                                    it is TimelineItem.Reasoning -> it.copy(streaming = false, completedAtMs = it.completedAtMs ?: endedAt)
-                                    it is TimelineItem.UserMessage && lastUser != null && it.id == lastUser.id && resolvedDur != null -> it.copy(durationMs = resolvedDur)
-                                    it is TimelineItem.ToolCall && it.status == ItemStatus.RUNNING -> it.copy(status = if (failed || isInterrupted) ItemStatus.FAILED else ItemStatus.COMPLETED)
-                                    it is TimelineItem.CommandRun && it.status == ItemStatus.RUNNING -> it.copy(status = if (failed || isInterrupted) ItemStatus.FAILED else ItemStatus.COMPLETED)
-                                    it is TimelineItem.FileEdit && it.status == ItemStatus.RUNNING -> it.copy(status = if (failed || isInterrupted) ItemStatus.FAILED else ItemStatus.COMPLETED)
-                                    else -> it
-                                }
-                            })),
-                        )
-                    }
+                    repo.update(key) { it.settleNativeTurn(durMs, failed || isInterrupted) }
                     turnWaiters.remove(key.id)?.let { waiter ->
                         if (failed || isInterrupted) waiter.completeExceptionally(IllegalStateException(if (isInterrupted) "Claude Code 任务已中断" else "Claude Code 任务失败"))
                         else waiter.complete(message.optString("result").ifBlank { latestTaskReply(repo.state(key)?.items.orEmpty()) })

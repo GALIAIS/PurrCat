@@ -529,6 +529,17 @@ createInterface({input: process.stdin}).on("line", async line => {
   const supportsNativeSteer = promptText.startsWith("native:");
   const run = {id: m.id, cancelled: false, finished: false, supportsNativeSteer, onCancel: null, onNativeSteer: null};
   runs.set(sessionId, run);
+  if (promptText === "tool-settlement") {
+    for (const status of ["completed", "failed", "declined", "cancelled", "canceled"]) {
+      update({sessionUpdate: "tool_call", toolCallId: status, title: "inspect", status: "in_progress"});
+      update({sessionUpdate: "tool_call_update", toolCallId: status, status});
+    }
+    update({sessionUpdate: "tool_call_update", toolCallId: "completed", status: "completed", rawOutput: "late output"});
+    update({sessionUpdate: "agent_message_chunk", content: {type: "text", text: "settled"}});
+    send({id: m.id, result: {stopReason: "end_turn"}});
+    runs.delete(sessionId);
+    return;
+  }
   if (promptText === "multi-seg-turn1") {
     update({sessionUpdate: "agent_thought_chunk", content: {type: "text", text: "turn1-thought-0"}});
     update({sessionUpdate: "tool_call", toolCallId: "t1-tool-1", title: "check_nodes", status: "in_progress"});
@@ -598,6 +609,22 @@ async function testHubSteerOrdering(fixtureHome) {
         launch: {command: process.execPath, args: ["--input-type=module", "-e", steerAcpFixture]},
       }],
     });
+
+    // A successful turn can contain refused tools. History and the restart ledger must agree.
+    const agent = {agentId: steerAgentId};
+    const {session} = await hub.rpc("sessions/create", {...agent, cwd});
+    const request = {...agent, sessionId: session.id, clientMessageId: "tool-request", text: "tool-settlement", async: true};
+    const accepted = await hub.rpc("sessions/prompt", request);
+    await findEvent("sessions/completed", p => p.turnId === accepted.turnId);
+    const loaded = await hub.rpc("sessions/load", request);
+    const tools = loaded.session.messages.filter(m => m.role === "tool");
+    assert.deepEqual(tools.map(t => t.status), ["completed", "failed", "declined", "declined", "declined"]);
+    assert.equal(tools[0].result, "late output");
+    const ledger = JSON.parse(await fs.readFile(path.join(steerHome, ".galiais", "durable-turns.json"), "utf8"));
+    const settled = ledger.turns[steerAgentId + ":" + session.id + "#" + accepted.turnId];
+    assert.deepEqual(tools.map(t => settled.tools[t.id].outcome.ok), [true, false, false, false, false]);
+    assert.equal(ledger.commitSeq, 12, "one accept, five tool starts and ends, one turn settlement");
+    assert.equal((await hub.rpc("sessions/prompt", request)).duplicate, true);
 
     // 1) interrupt_continue steer (Antigravity / generic ACP fallback):
     // Multi-segment Turn 1 is superseded mid-turn by steered User 2.

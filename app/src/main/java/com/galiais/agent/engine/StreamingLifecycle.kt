@@ -30,6 +30,49 @@ internal fun TimelineItem.finishStreaming(endedAt: Long): TimelineItem = when {
     else -> this
 }
 
+/** Both native protocols close one turn. Codex file previews need a confirmed receipt or patch. */
+internal fun ConversationState.settleNativeTurn(
+    durationMs: Long?,
+    failed: Boolean,
+    endedAt: Long = System.currentTimeMillis(),
+    turnId: String? = null,
+    finalEdits: List<TimelineItem> = emptyList(),
+    patch: String? = null,
+): ConversationState {
+    val codex = summary.key.engine.isCodexFamily
+    val duration = durationMs ?: turnStartedAt?.let { (endedAt - it).coerceAtLeast(0L) }
+    val source = items.withFinalEdits(finalEdits, turnId)
+    val userIndex = source.indexOfLast { it is TimelineItem.UserMessage }
+    val user = source.getOrNull(userIndex) as? TimelineItem.UserMessage
+    val durations = if (duration == null || (user == null && turnId == null)) turnDurations else buildMap {
+        putAll(turnDurations)
+        if (turnId != null) put(turnId, duration)
+        if (user != null) put(user.id, duration)
+    }
+    val status = if (failed) ItemStatus.FAILED else ItemStatus.COMPLETED
+    val closed = source.mapIndexedNotNull { index, item ->
+        when {
+            index == userIndex && user != null && duration != null -> user.copy(durationMs = duration)
+            item is TimelineItem.ToolCall && item.status == ItemStatus.RUNNING -> item.copy(status = status)
+            !codex && item is TimelineItem.CommandRun && item.status == ItemStatus.RUNNING -> item.copy(status = status)
+            !codex && item is TimelineItem.FileEdit && item.status == ItemStatus.RUNNING -> item.copy(status = status)
+            codex && item is TimelineItem.Plan -> item.copy(
+                streaming = false, title = extractPlanTitle(item.text, item.filePath),
+                status = if (item.requestFeedback) ItemStatus.RUNNING else ItemStatus.COMPLETED,
+            )
+            codex && item is TimelineItem.Reasoning && index > userIndex && item.summaryText.isBlank() && item.text.isBlank() -> null
+            !codex && item is TimelineItem.Reasoning && item.completedAtMs == null -> item.copy(streaming = false, completedAtMs = endedAt)
+            else -> item.finishStreaming(endedAt)
+        }
+    }
+    val normalized = normalizeSoftErrorTimelineItems(deduplicateTurnReasoningAndReplies(closed))
+    return copy(
+        running = false, activeTurnId = null, turnStartedAt = null, focusText = null,
+        claudeBackgroundedToolIds = emptySet(), turnDurations = durations,
+        items = if (patch.isNullOrBlank()) normalized else normalized.withTurnEdits(splitMultiFileDiff(patch), user?.id, summary.cwd),
+    )
+}
+
 /** Anthropic indices are scoped to a message; a tool block also ends preceding text. */
 internal fun claudeStreamBoundaryMatches(
     itemId: String,

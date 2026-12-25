@@ -2964,7 +2964,6 @@ class CodexEngine(
                 val activeId = repo.state(key)?.activeTurnId
                 if (!activeId.isNullOrBlank() && !turnId.isNullOrBlank() && activeId != turnId) return@let
                 pendingSteerUserIds.remove(key.id)
-                finishTextItems(key)
                 recentlyEndedTurns[key.id] = System.currentTimeMillis()
                 val error = turn.obj("error")
                 val errorMsg = error?.optString("message").orEmpty()
@@ -2976,6 +2975,7 @@ class CodexEngine(
                     isRetryableAgentNetworkError(errorMsg) &&
                     currentRetryCount < MAX_AGENT_NETWORK_RETRIES
                 if (shouldAutoRetry) {
+                    finishTextItems(key)
                     val transientErrorId = "error-${turn.optString("id")}"
                     repo.update(key) { st ->
                         val cleaned = stripCurrentTurnSoftErrorAgentMessages(st.items.filterNot { it.id == transientErrorId }, errorMsg)
@@ -3034,48 +3034,17 @@ class CodexEngine(
                         )
                     }
                 }
+                val finalEdits = turn.arr("items").objects().mapNotNull { raw ->
+                    if (raw.optString("type") !in setOf("fileChange", "mcpToolCall", "dynamicToolCall") ||
+                        raw.cleanStr("id") == null) return@mapNotNull null
+                    mapItem(key, raw, live = true)
+                }
                 repo.update(key) { state ->
-                    val durMs = (if (turn.has("durationMs") && !turn.isNull("durationMs")) turn.optLong("durationMs", -1L).takeIf { it >= 0L } else null)
-                        ?: state.turnStartedAt?.let { (System.currentTimeMillis() - it).coerceAtLeast(0L) }
-                    val lastUser = state.items.lastOrNull { it is TimelineItem.UserMessage } as? TimelineItem.UserMessage
-                    val nextDurations = if (durMs != null) buildMap {
-                        putAll(state.turnDurations)
-                        if (turnId != null) put(turnId, durMs)
-                        if (lastUser != null) put(lastUser.id, durMs)
-                    } else state.turnDurations
-                    val lastUserIdx = state.items.indexOfLast { it is TimelineItem.UserMessage }
-                    val turnEndedWithError = error != null || turn.optString("status") in setOf("interrupted", "failed")
-                    val finalEdits = turn.arr("items").objects().mapNotNull { raw ->
-                        if (raw.optString("type") !in setOf("fileChange", "mcpToolCall", "dynamicToolCall") ||
-                            raw.cleanStr("id") == null) return@mapNotNull null
-                        mapItem(key, raw, live = true)
-                    }
-                    val settledItems = state.items.withFinalEdits(finalEdits, turnId).mapIndexedNotNull { idx, it ->
-                        when {
-                            it is TimelineItem.AgentMessage -> it.copy(streaming = false)
-                            it is TimelineItem.Reasoning -> {
-                                if (idx > lastUserIdx && it.summaryText.isBlank() && it.text.isBlank()) null else it.copy(streaming = false)
-                            }
-                            it is TimelineItem.Plan -> it.copy(
-                                streaming = false,
-                                title = extractPlanTitle(it.text, it.filePath),
-                                status = if (it.requestFeedback) ItemStatus.RUNNING else ItemStatus.COMPLETED,
-                            )
-                            it is TimelineItem.ToolCall && it.status == ItemStatus.RUNNING -> it.copy(
-                                status = if (turnEndedWithError) ItemStatus.FAILED else ItemStatus.COMPLETED,
-                            )
-                            it is TimelineItem.UserMessage && lastUser != null && it.id == lastUser.id && durMs != null -> it.copy(durationMs = durMs)
-                            else -> it
-                        }
-                    }
-                    state.copy(
-                        running = false,
-                        activeTurnId = null,
-                        turnStartedAt = null,
-                        focusText = null,
-                        turnDurations = nextDurations,
-                        items = normalizeSoftErrorTimelineItems(deduplicateTurnReasoningAndReplies(settledItems))
-                            .withTurnEdits(splitMultiFileDiff(turn.str("diff")?.takeIf(String::isNotBlank) ?: state.turnDiff.orEmpty()), lastUser?.id, state.summary.cwd),
+                    state.settleNativeTurn(
+                        durationMs = turn.optLong("durationMs", -1L).takeIf { it >= 0L },
+                        failed = error != null || turn.optString("status") in setOf("interrupted", "failed"),
+                        turnId = turnId, finalEdits = finalEdits,
+                        patch = turn.str("diff")?.takeIf(String::isNotBlank) ?: state.turnDiff,
                     )
                 }
                 turnWaiters.remove(key.id)?.let { waiter ->

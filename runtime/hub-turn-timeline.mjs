@@ -4,6 +4,7 @@ import {normalizePlanStepStatus, parsePlanSteps, parsePlanChecklist, advancePlan
 import {derivedToolDiffBlocks, toolInputEchoTexts, toolInputObject, toolOutputTextWithoutEchoTexts} from "./tool-details.mjs";
 import {
   normalizeAcpMetaToolName,
+  terminalToolStatus,
   isAcpMetaToolName,
   isSoftNetworkReply,
   isSoftAgentErrorReply,
@@ -139,6 +140,7 @@ export function serializeTurnTimelineEntries(turn, doneAt, turnStartMs, {errorMe
   let thoughtIdx = 0;
   let agentIdx = 0;
   let replySaved = false;
+  const unfinishedStatus = cancelled ? "declined" : errorMessage ? "failed" : "completed";
   const cleanedTimeline = deduplicateTimelineThoughts(turn?.timelineOrder || []);
   let committedTurnAgentTexts = [];
   const entries = [];
@@ -180,7 +182,7 @@ export function serializeTurnTimelineEntries(turn, doneAt, turnStartMs, {errorMe
         isSoftAgentErrorReply(deduped) ||
         isSyntheticInterruptMessageText(deduped) ||
         (errorMessage && isDuplicateErrorAgentText(deduped, errorMessage));
-      if (!isNoise && !(cancelled && isSoftAgentErrorReply(deduped))) {
+      if (!isNoise) {
         committedTurnAgentTexts.push(deduped);
         entries.push({
           id: ag?.id || entry.id || `agent-${doneAt}-${agentIdx++}`,
@@ -203,7 +205,7 @@ export function serializeTurnTimelineEntries(turn, doneAt, turnStartMs, {errorMe
         result: t.result || "",
         diffs: Array.isArray(t.diffs) && t.diffs.length ? t.diffs : undefined,
         exitCode: typeof t.exitCode === "number" ? t.exitCode : undefined,
-        status: settleStatus && t.status === "running" ? "completed" : t.status,
+        status: settleStatus && t.status === "running" ? unfinishedStatus : t.status,
         durationMs: t.durationMs,
         ts: t.ts || doneAt,
       });
@@ -269,6 +271,25 @@ export function persistTurnTimelineEntries(record, turn, doneAt, turnStartMs, {e
     turn.persistedCommittedAgentTexts = committedTurnAgentTexts;
   }
   return {replySaved, committedTurnAgentTexts};
+}
+
+/** Failure and cancellation share the same timeline. Some CLI drivers only provide a text buffer. */
+export function persistPartialTurn(record, turn, now, startedAt, errorMessage) {
+  if (turn.timelinePersisted) return;
+  if (turn.timelineOrder?.length) {
+    persistTurnTimelineEntries(record, turn, now, startedAt, {cancelled: !errorMessage, errorMessage});
+    return;
+  }
+  const usable = text => text && !isSyntheticInterruptMessageText(text) &&
+    !(errorMessage && isDuplicateErrorAgentText(text, errorMessage));
+  if (!usable(turn.text) || isSoftAgentErrorReply(turn.text)) return;
+  const raw = stripSyntheticTurnBleed(turn.text);
+  const text = splitTrailingSoftAgentError(raw)?.body ?? raw;
+  if (text.trim() && usable(text)) {
+    record.messages.push({id: `agent-${now}`, role: "agent", text, ts: now});
+    turn.timelinePersisted = true;
+    turn.hasPersistedReply = true;
+  }
 }
 
 /** 原生轮内引导成功时关闭当前流式思考/正文气泡、将引导用户消息按严格时间顺序写入 timelineOrder，并广播 `steer-applied` 边界事件。 */
@@ -486,6 +507,50 @@ function cachedToolInputEchoes(rawInput) {
   return toolInputEchoTexts(rawInput).map(echo => echo.slice(0, TOOL_ECHO_CACHE_CHARS));
 }
 
+/** Only real tools commit a retry boundary. A repeated receipt may enrich the row without another journal write. */
+export function recordAcpToolEvent(turn, upd, now, guard) {
+  const tid = String(upd.toolCallId || `anon-${turn.toolMap.size}`);
+  const start = upd.sessionUpdate === "tool_call";
+  const previous = turn.toolMap.get(tid)?.status;
+  const status = recordTurnToolUpdate(turn, tid, upd, now);
+  if (!status) return; // Plan and focus updates remain rollbackable.
+  if (start && !previous) {
+    if (!turn.activeTools.size) turn.toolActiveSince = now;
+    turn.activeTools.add(tid);
+    if (turn.durableTurnKey) {
+      try {
+        guard.commitToolIntent(turn.durableTurnKey, tid, {
+          name: upd.toolName || upd.name || upd.title || "", input: upd.rawInput ?? null,
+        });
+      } catch {}
+    }
+    void turn.syncAgyDbUsageLive?.();
+  }
+  if (status !== "running" && (!previous || previous === "running")) {
+    if (upd.toolCallId) turn.activeTools.delete(tid);
+    else turn.activeTools.clear();
+    if (turn.durableTurnKey) {
+      try {
+        guard.settleToolIntent(turn.durableTurnKey, tid, {status, ok: status === "completed"});
+      } catch {}
+    }
+    if (!turn.activeTools.size && turn.toolActiveSince) {
+      const elapsed = Math.max(0, now - turn.toolActiveSince);
+      turn.toolElapsedMs += elapsed;
+      turn.stepToolElapsedMs = (turn.stepToolElapsedMs || 0) + elapsed;
+      turn.toolActiveSince = 0;
+      if (turn.awaitingNextStepStart) {
+        turn.stepStartedAt = now;
+        turn.stepToolElapsedMs = 0;
+        turn.awaitingNextStepStart = false;
+      }
+    }
+    if (!start && status !== "declined") void turn.scanBrainArtifacts?.();
+  }
+  commitTurnStep(turn);
+  return status;
+}
+
 export function recordTurnToolUpdate(turn, tid, upd, now) {
   attachDerivedToolDiffs(upd, turn, tid);
   if (!turn.metaToolNames) turn.metaToolNames = new Map();
@@ -528,11 +593,8 @@ export function recordTurnToolUpdate(turn, tid, upd, now) {
   }
   const existing = turn.toolMap.get(tid);
   const kindStr = String(upd.kind || existing?.kind || "").toLowerCase();
-  const statusValue = String(upd.status || "").toLowerCase();
-  const status = statusValue === "failed" ? "failed"
-    : statusValue === "completed" ? "completed"
-    : ["cancelled", "canceled", "declined"].includes(statusValue) ? "declined"
-    : statusValue ? "running" : existing?.status || "running";
+  const status = existing && existing.status !== "running"
+    ? existing.status : terminalToolStatus(upd.status) || "running";
   const contentBlocks = Array.isArray(upd.content) ? upd.content : [];
   const meta = upd._meta && typeof upd._meta === "object" ? upd._meta : {};
   const terminalInfo = meta.terminal_info && typeof meta.terminal_info === "object" ? meta.terminal_info : null;
@@ -586,7 +648,7 @@ export function recordTurnToolUpdate(turn, tid, upd, now) {
     if (terminalOutput) existing.result = `${existing.result || ""}${terminalOutput}`.slice(0, 24_000);
     if (diffs.length) existing.diffs = diffs;
     existing.status = status;
-    if (status === "completed" || status === "failed") {
+    if (status !== "running" && existing.durationMs == null) {
       existing.durationMs = Math.max(0, now - (existing.startedAtMs || now));
     }
     if (upd.rawOutput && typeof upd.rawOutput === "object") {
@@ -613,7 +675,8 @@ export function recordTurnToolUpdate(turn, tid, upd, now) {
     turn.toolMap.set(tid, rec);
     turn.timelineOrder.push({type: "tool", ref: rec});
   }
-  if (status === "completed" || status === "failed" || status === "declined") turn.terminalToolIds.delete(tid);
+  if (status !== "running") turn.terminalToolIds.delete(tid);
+  return status;
 }
 
 const GENERIC_COMMAND_TITLES = new Set([

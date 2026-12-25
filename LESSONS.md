@@ -4,6 +4,14 @@
 
 每节的 JVM 和设备行列出相对 `com.galiais.agent` 和 `com.galiais.agent.acceptance` 的测试方法。Node 行列出脚本路径，Python 行列出维护工具测试类和方法。设备行只代表必须验收的入口。
 
+## 轮次结束掩盖拒绝记录并残留活动标识
+
+2026-12-25 真实 Hub 的 ACP 样本中，一轮成功结束后，5 个工具里 3 个被拒绝或取消的在恢复记录中也显示成功。中断时尚未结束的工具在历史里同样显示完成。现在等待监测、历史和恢复记录共用工具终态判断，重复回执只能补充详情。另在独立验收包对两个原生引擎注入相同的活动轮次，Claude Code 结束后仍保留活动 ID。原生引擎共用轮末清理、耗时和工具状态处理，Codex 文件预览仍需回执或补丁确认。
+
+- Node `tools/self-test.mjs` `tools/test-tool-details.mjs`
+- JVM `ToolDetailsTest.nativeTurnSettlementKeepsDenialsDurationsAndUnconfirmedCodexPreviews`
+- 设备 `TurnHubTest.mixedWritesSurviveReopenAndUndo`
+
 ## 编辑重发被拒绝后草稿丢失文档
 
 2026-12-25 在独立验收包里离开聊天页，模拟 Codex 回退成功、首次提交被拒绝，1 份文档恢复了 0 份。编辑重发曾只暂存图片。现在图片与文档一起暂存，编辑时保留普通草稿，明确失败后按会话恢复。重开后只有手动发送才会再次提交，核对目标会话和文档内容。未知结果继续等待历史回执。

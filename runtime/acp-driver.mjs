@@ -825,10 +825,14 @@ export function buildPerStepUsageRecords({
  * 标准 ACP（Agent Client Protocol，JSON-RPC 2.0 over stdio）客户端驱动。
  * 兼容 Antigravity CLI (`agy acp`)、Gemini CLI (`gemini --acp`)、OpenCode (`opencode acp`)、Goose 及所有 ACP Agent。
  */
-const TERMINAL_TOOL_STATUSES = new Set([
-  "completed", "failed", "cancelled", "canceled", "declined",
-  "error", "errored", "rejected", "aborted", "done",
-]);
+export function terminalToolStatus(status) {
+  switch (String(status || "").toLowerCase()) {
+    case "completed": case "done": return "completed";
+    case "failed": case "error": case "errored": return "failed";
+    case "cancelled": case "canceled": case "declined": case "rejected": case "aborted": return "declined";
+    default: return null;
+  }
+}
 
 export class AcpDriver {
   constructor({agentId, manifest, env, cwd, sessionId = "", checkpointRoot = "", readOnly = false, bypassPermissions = false, sel = null, onEvent, onPermissionRequest, onUserInputRequest, onElicitationRequest, onExit}) {
@@ -1091,15 +1095,13 @@ export class AcpDriver {
       if (update && typeof update === "object") {
         const su = update.sessionUpdate;
         if (su === "tool_call" && update.toolCallId && !isAcpMetaToolName(update.title)) {
-          const st = String(update.status || "").toLowerCase();
-          if (TERMINAL_TOOL_STATUSES.has(st)) {
+          if (terminalToolStatus(update.status)) {
             watcher.activeTools.delete(String(update.toolCallId));
           } else {
             watcher.activeTools.add(String(update.toolCallId));
           }
         } else if (su === "tool_call_update") {
-          const st = String(update.status || "").toLowerCase();
-          if (TERMINAL_TOOL_STATUSES.has(st)) {
+          if (terminalToolStatus(update.status)) {
             if (update.toolCallId) watcher.activeTools.delete(String(update.toolCallId));
             else watcher.activeTools.clear();
           }

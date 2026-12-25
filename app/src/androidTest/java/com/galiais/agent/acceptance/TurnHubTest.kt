@@ -99,7 +99,7 @@ class TurnHubTest {
                     emit("item/completed", jsonOf("threadId" to key.id, "item" to jsonOf("type" to "commandExecution",
                         "id" to "sh", "command" to command, "status" to "completed", "exitCode" to 0)))
                     emit("turn/completed", jsonOf("threadId" to key.id, "turn" to
-                        jsonOf("id" to "t", "status" to "completed", "items" to JSONArray().put(edit))))
+                        jsonOf("id" to "t", "status" to "completed", "durationMs" to 754, "items" to JSONArray().put(edit))))
                 } else {
                     val result = jsonOf("type" to "user", "tool_use_result" to jsonOf("filePath" to path,
                         "originalFile" to "prior\n", "content" to "native\n"), "message" to jsonOf("content" to
@@ -109,11 +109,16 @@ class TurnHubTest {
                         jsonOf("type" to "tool_use", "id" to "sh", "name" to "Bash", "input" to jsonOf("command" to command))))))
                     claude(jsonOf("type" to "user", "message" to jsonOf("content" to JSONArray().put(
                         jsonOf("type" to "tool_result", "tool_use_id" to "sh", "content" to "ok")))))
-                    claude(jsonOf("type" to "result", "subtype" to "success", "is_error" to false, "result" to "完成"))
+                    claude(jsonOf("type" to "result", "subtype" to "success", "duration_ms" to 754, "is_error" to false, "result" to "完成"))
                 }
                 relay("git/turnFiles", 1)
                 summary()
                 val state = checkNotNull(repo.state(key))
+                check(!state.running && state.activeTurnId == null && state.turnStartedAt == null) {
+                    "${key.engine} ended with activeTurnId=${state.activeTurnId}"
+                }
+                check(state.turnDurations[user.id] == 754L)
+                check(state.items.filterIsInstance<TimelineItem.UserMessage>().single().durationMs == 754L)
                 val edited = files(state)
                 check(cache.save(key, state))
                 inst.runOnMainSync { display.activity.setContent {}; repo.remove(key) }

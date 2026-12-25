@@ -8,6 +8,35 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ToolDetailsTest {
+    @Test fun nativeTurnSettlementKeepsDenialsDurationsAndUnconfirmedCodexPreviews() {
+        val user = TimelineItem.UserMessage("q", "edit")
+        val denied = TimelineItem.ToolCall("denied", "write", "{}", null, ItemStatus.DECLINED)
+        val tool = denied.copy(id = "run", status = ItemStatus.RUNNING)
+        val edit = TimelineItem.FileEdit("preview", listOf(FileDiff("a.kt", "update", "-a\n+b")), ItemStatus.RUNNING)
+        val reply = TimelineItem.AgentMessage("answer", "done", streaming = true)
+        for (engine in listOf(EngineKind.CODEX, EngineKind.CLAUDE)) {
+            val state = ConversationState(
+                summary = ConversationSummary(ConversationKey(engine, "s"), "demo", "", null, 0),
+                items = listOf(user, denied, tool, edit, reply),
+                activeTurnId = "t", running = true, turnStartedAt = 10L, focusText = "busy",
+            )
+            for (failure in listOf(true, false)) {
+                val id = "t".takeIf { engine == EngineKind.CODEX }
+                val settled = state.settleNativeTurn(null, failure, endedAt = 60, turnId = id)
+                val expected = if (failure) ItemStatus.FAILED else ItemStatus.COMPLETED
+                assertEquals(50L, settled.turnDurations[user.id])
+                if (id != null) assertEquals(50L, settled.turnDurations[id])
+                assertEquals(denied, settled.items[1])
+                assertEquals(tool.copy(status = expected), settled.items[2])
+                assertEquals(if (id == null) edit.copy(status = expected) else edit, settled.items[3])
+                assertFalse((settled.items.last() as TimelineItem.AgentMessage).streaming)
+                assertNull(settled.activeTurnId)
+                assertFalse(settled.running)
+                assertEquals(settled, settled.settleNativeTurn(null, failure, endedAt = 80, turnId = id))
+            }
+        }
+    }
+
     @Test fun worktreeTotalSurvivesReplayWithoutCountingNativeRowsTwice() {
         val user = TimelineItem.UserMessage("u", "修改", turnId = "t")
         val native = FileDiff("/repo/a.kt", "update", "@@ -1 +1 @@\n-prior\n+native\n")
