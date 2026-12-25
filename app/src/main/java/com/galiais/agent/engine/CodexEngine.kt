@@ -142,7 +142,7 @@ class CodexEngine(
         val title = if (rawTitle == "新会话" && (nickname != null || role != null)) {
             listOfNotNull(nickname, role).joinToString(" · ")
         } else rawTitle
-        val nativeSubagentParent = thread.str("parentThreadId")?.let(::key)
+        val nativeSubagentParent = thread.codexParentThreadId()?.let(::key)
         val resolvedParent = nativeSubagentParent ?: parent
         val resolvedParentKind = when {
             resolvedParent == null -> null
@@ -339,8 +339,8 @@ class CodexEngine(
             }
             for (thread in page.arr("data").objects()) {
                 val tid = thread.str("id")?.trim()?.takeIf(String::isNotBlank) ?: continue
-                val parentTid = thread.str("parentThreadId")?.trim()
-                if (parentTid != parentKey.id && tid !in referencedIds) continue
+                val parentTid = thread.codexParentThreadId()
+                if (parentTid?.let { it != parentKey.id } ?: (tid !in referencedIds)) continue
                 val preview = com.galiais.agent.engine.browser.InAppBrowserPromptFormatter.stripAmbientContext(thread.optString("preview")).trim()
                 val nickname = thread.str("agentNickname")?.trim()?.takeIf(String::isNotBlank)
                 val role = thread.str("agentRole")?.trim()?.takeIf(String::isNotBlank)
@@ -377,6 +377,7 @@ class CodexEngine(
             } catch (_: Exception) {
                 null
             } ?: continue
+            if (thread.codexParentThreadId()?.let { it != parentKey.id } == true) continue
             val preview = com.galiais.agent.engine.browser.InAppBrowserPromptFormatter.stripAmbientContext(thread.optString("preview")).trim()
             val nickname = thread.str("agentNickname")?.trim()?.takeIf(String::isNotBlank)
             val role = thread.str("agentRole")?.trim()?.takeIf(String::isNotBlank)
@@ -493,7 +494,7 @@ class CodexEngine(
         val thread = metadata ?: readThread(key)
         submission?.checkPreparing()
         val wireProvider = thread.str("modelProvider")
-        val binding = if (isGatewayWire(wireProvider)) routeFor(key, thread.str("parentThreadId")) else null
+        val binding = if (isGatewayWire(wireProvider)) routeFor(key, thread.codexParentThreadId()) else null
         val id = binding?.providerId ?: CustomProvider.fromCodexProviderId(wireProvider)
         if (wireProvider != null && isGatewayWire(wireProvider)) {
             require(settings.provider(id)?.enabled == true) { "此会话的服务商不可用，请选择其他服务商" }
@@ -590,7 +591,7 @@ class CodexEngine(
         val thread = readThread(key)
         check(key.id !in newEmptyThreads || thread.str("path") != null) { "请先发送一条消息，待 Codex 保存会话后再打开原生 CLI" }
         val wire = thread.getString("modelProvider")
-        val binding = if (isGatewayWire(wire)) routeFor(key, thread.str("parentThreadId")) else null
+        val binding = if (isGatewayWire(wire)) routeFor(key, thread.codexParentThreadId()) else null
         if (isGatewayWire(wire)) {
             val id = binding?.providerId ?: CustomProvider.fromCodexProviderId(wire)
             require(settings.provider(id)?.enabled == true) { "请先选择可用的服务商" }
@@ -627,7 +628,7 @@ class CodexEngine(
             metadata.await() to history.await()
         }
         val wire = thread.str("modelProvider")
-        val binding = if (isGatewayWire(wire)) routeFor(key, thread.str("parentThreadId")) else null
+        val binding = if (isGatewayWire(wire)) routeFor(key, thread.codexParentThreadId()) else null
         val providerId = binding?.providerId ?: CustomProvider.fromCodexProviderId(wire)
             ?: missingRoute.takeIf { wire == gatewayWire || wire == PREVIOUS_NAMESPACE }
         if (providerId != null) threadProviderIds[key.id] = providerId else threadProviderIds.remove(key.id)
@@ -1396,7 +1397,7 @@ class CodexEngine(
             repo.settings.conversationOptions(key)?.applyTo(state) ?: state
         }
         val wire = metadata?.str("modelProvider")
-        val sourceRoute = if (isGatewayWire(wire)) routeFor(key, metadata?.str("parentThreadId")) else null
+        val sourceRoute = if (isGatewayWire(wire)) routeFor(key, metadata?.codexParentThreadId()) else null
         val sourceProvider = when {
             isGatewayWire(wire) -> sourceRoute?.providerId ?: CustomProvider.fromCodexProviderId(wire)
                 ?: error("此会话的服务商不可用，请选择其他服务商")
@@ -2765,7 +2766,7 @@ class CodexEngine(
             "thread/started" -> params.obj("thread")?.let { thread ->
                 val tid = thread.getString("id")
                 val key = key(tid)
-                val parentKey = thread.str("parentThreadId")?.let(::key)
+                val parentKey = thread.codexParentThreadId()?.let(::key)
                 val wire = thread.str("modelProvider")
                 val startedProvider = if (wire == null || isGatewayWire(wire)) {
                     threadProviderIds[tid] ?: repo.state(key)?.providerId

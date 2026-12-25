@@ -90,6 +90,7 @@ import com.galiais.agent.ui.ds.solLazyListEdgeFade
 import com.galiais.agent.engine.ConversationKey
 import com.galiais.agent.engine.ConversationParentKind
 import com.galiais.agent.engine.ConversationSummary
+import com.galiais.agent.engine.visibleInInbox
 import com.galiais.agent.engine.CreateOptions
 import com.galiais.agent.engine.DEFAULT_WORKSPACE
 import com.galiais.agent.engine.RemoteEndpointConfig
@@ -204,11 +205,6 @@ fun ConversationListScreen(
     val activeFilterOrSearch = query.isNotBlank() || selectedFilter != FILTER_ALL
     var expandedLists by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
     val trees = LocalExternalTrees.current
-    val duplicateProjectNames = remember(summaries, settings.projects, trees) {
-        (settings.projects.asSequence() + summaries.asSequence().mapNotNull { it.cwd })
-            .map { it.trim().trimEnd('/').ifEmpty { "/" } }.distinct()
-            .groupingBy { projectDisplayName(it, trees) }.eachCount().filterValues { it > 1 }.keys
-    }
     var fullTextHits by remember { mutableStateOf<List<com.galiais.agent.engine.HistorySearchHit>>(emptyList()) }
     var historySearchTruncated by remember { mutableStateOf(false) }
     var codexSearchHits by remember { mutableStateOf<List<ConversationSummary>>(emptyList()) }
@@ -312,8 +308,8 @@ fun ConversationListScreen(
         if (activeFilterOrSearch || botSessions.isEmpty() || onOpenBots == null) all
         else all.filterNot { it.key in botSessions && it.key !in pendingKeys }
     }
-    val filterChips = remember(scopedSummaries, pendingKeys, selectedFilter) {
-        ensureSelectedFilterChip(buildConversationFilterChips(scopedSummaries, pendingKeys, selectedFilter), selectedFilter)
+    val filterChips = remember(scopedSummaries, pendingKeys, selectedFilter, query.isNotBlank()) {
+        ensureSelectedFilterChip(buildConversationFilterChips(scopedSummaries, pendingKeys, selectedFilter, searching = query.isNotBlank()), selectedFilter)
     }
     val syncProjection = remember(scopedSummaries, selectedFilter, query, pendingKeys, settings.projects, activeFilterOrSearch) {
         if (shouldComputeConversationProjectionSync(scopedSummaries.size, query)) {
@@ -350,6 +346,11 @@ fun ConversationListScreen(
     }.value
     val filtered = projection.filtered
     val projectGroups = projection.projectGroups
+    val duplicateProjectNames = remember(projectGroups, trees) {
+        projectGroups.asSequence().map { it.first }.filter { it != UNASSIGNED_PROJECT }
+            .map { it.trim().trimEnd('/').ifEmpty { "/" } }.distinct()
+            .groupingBy { projectDisplayName(it, trees) }.eachCount().filterValues { it > 1 }.keys
+    }
     val extraHistorySearchHits by rememberRetainedBackgroundValue(
         emptyList<Pair<ConversationSummary, com.galiais.agent.engine.HistorySearchHit?>>(),
         Unit,
@@ -391,7 +392,7 @@ fun ConversationListScreen(
                 merged.values.map { it.first },
                 selectedFilter,
                 query = "",
-                pendingKeys = pendingKeys,
+                pendingKeys = pendingKeys, historyResults = true,
             ).map { it.key.route }.toSet()
             merged.values.filter { it.first.key.route in allowedRoutes }
         }
@@ -811,7 +812,7 @@ fun ConversationListScreen(
                     runtime.ready &&
                     initialSyncDone &&
                     !loading &&
-                    summaries.isEmpty() && available.isNotEmpty() &&
+                    filterChips.first().count == 0 && available.isNotEmpty() &&
                     query.isBlank() &&
                     selectedFilter == FILTER_ALL &&
                     settings.projects.size <= 1 &&
@@ -1514,7 +1515,7 @@ internal fun DesktopSessionSheet(
     var limit by remember(endpoint) { mutableStateOf(6) }
     LaunchedEffect(endpoint.id, endpoint.updatedAt) { app.conversations.refresh() }
     val recent = remember(endpoint, summaries) {
-        summaries.filter { it.key.engine.id == endpoint.engine && !it.archived &&
+        summaries.filter { it.key.engine.id == endpoint.engine && !it.archived && it.visibleInInbox(emptySet()) &&
             app.conversations.state(it.key)?.desktop?.matches(endpoint) == true }
     }
     GaliaisSheet(onDismissRequest = { if (!busy) onDismiss() }) {

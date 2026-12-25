@@ -148,6 +148,11 @@ data class ConversationSummary(
     }
 }
 
+/** 原生 Codex 子线程留在父会话中。审批必须在独立面板和主列表都可达。 */
+internal fun ConversationSummary.visibleInInbox(approvals: Set<ConversationKey>): Boolean =
+    parentKind != ConversationParentKind.SUBAGENT || !key.engine.isCodexFamily ||
+        parent == null || parent.id.isBlank() || parent.engine != key.engine || parent == key || key in approvals
+
 internal fun defaultForkTitle(source: String?, limit: Int): String? {
     val base = source.orEmpty().trim().removeSuffix("（分支）").removeSuffix(" · 分支").trimEnd()
     if (base.isEmpty() || base == "新会话" || base == "分支会话") return null

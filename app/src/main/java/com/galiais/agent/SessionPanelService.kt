@@ -12,6 +12,7 @@ import android.os.RemoteException
 import com.galiais.agent.engine.ConversationState
 import com.galiais.agent.engine.TimelineItem
 import com.galiais.agent.engine.blocksAgentReload
+import com.galiais.agent.engine.visibleInInbox
 import com.galiais.bridge.PanelProtocol as Wire
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.combine
@@ -176,7 +177,7 @@ internal fun panelSnapshot(
         return true
     }
     if (route.isEmpty()) {
-        for (state in states.filter { !it.summary.archived || it.running }
+        for (state in states.filter { (!it.summary.archived || it.running) && it.summary.visibleInInbox(approvals) }
             .sortedWith(compareByDescending<ConversationState> { it.running }.thenByDescending { it.summary.updatedAt })) {
             val s = state.summary
             if (s.key.route.length > 2048) continue

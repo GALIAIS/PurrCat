@@ -3,6 +3,7 @@ package com.galiais.agent.ui
 import com.galiais.agent.engine.ConversationKey
 import com.galiais.agent.engine.ConversationSummary
 import com.galiais.agent.engine.EngineKind
+import com.galiais.agent.engine.visibleInInbox
 
 internal const val FILTER_ALL = "all"
 internal const val FILTER_ACTIVE = "active"
@@ -42,8 +43,10 @@ internal fun buildConversationFilterChips(
     summaries: List<ConversationSummary>,
     pendingKeys: Set<ConversationKey>,
     selectedFilter: String = FILTER_ALL,
+    searching: Boolean = false,
 ): List<ConversationFilterChip> {
-    val unique = summaries.distinctBy { it.key.route }
+    val unique = summaries.asSequence().filter { searching || it.visibleInInbox(pendingKeys) }
+        .distinctBy { it.key.route }.toList()
     val activeCount = unique.count { it.running || it.key in pendingKeys }
     val pendingCount = unique.count { it.key in pendingKeys }
     val engineCounts = unique.groupingBy { it.key.engine }.eachCount()
@@ -77,9 +80,11 @@ internal fun filterConversations(
     filterKey: String,
     query: String,
     pendingKeys: Set<ConversationKey>,
+    historyResults: Boolean = false,
 ): List<ConversationSummary> {
     val term = query.trim()
     return summaries.distinctBy { it.key.route }.filter { summary ->
+        if (!historyResults && term.isEmpty() && !summary.visibleInInbox(pendingKeys)) return@filter false
         val matchesFilter = when {
             filterKey == FILTER_ACTIVE -> summary.running || summary.key in pendingKeys
             filterKey.startsWith("engine:") -> summary.key.engine.id == filterKey.removePrefix("engine:")

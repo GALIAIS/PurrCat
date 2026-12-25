@@ -1,8 +1,12 @@
 package com.galiais.agent
 
 import com.galiais.agent.engine.ConversationKey
+import com.galiais.agent.engine.ConversationParentKind
+import com.galiais.agent.engine.ConversationState
 import com.galiais.agent.engine.ConversationSummary
+import org.json.JSONObject
 import com.galiais.agent.engine.preserveUserImages
+import com.galiais.agent.engine.codexParentThreadId
 import com.galiais.agent.engine.EngineKind
 import com.galiais.agent.ui.ConversationFilterChip
 import com.galiais.agent.ui.FILTER_ACTIVE
@@ -20,6 +24,58 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ConversationListFilterTest {
+    @Test
+    fun nativeCodexChildrenStayOutOfInboxCountsAndProjectsButRemainSearchable() {
+        val root = summary("parent")
+        val worker = summary("worker", running = true, cwd = "/worker").copy(
+            parent = root.key, parentKind = ConversationParentKind.SUBAGENT,
+        )
+        val fork = summary("fork").copy(parent = root.key, parentKind = ConversationParentKind.FORK)
+        val delegated = summary("delegation").copy(parent = root.key, parentKind = ConversationParentKind.DELEGATION)
+        val sessions = listOf(root, worker, fork, delegated)
+        val visible = listOf(root, fork, delegated)
+        assertEquals(visible, filterConversations(sessions, FILTER_ALL, "", emptySet()))
+        assertEquals(visible, filterConversations(sessions, engineFilterKey("codex"), "  ", emptySet()))
+        assertEquals(emptyList<ConversationSummary>(), filterConversations(sessions, FILTER_ACTIVE, "", emptySet()))
+        assertEquals(listOf(ConversationFilterChip(FILTER_ALL, "全部", 3)), buildConversationFilterChips(sessions, emptySet()))
+        assertEquals(listOf(worker), filterConversations(sessions, FILTER_ALL, "worker", emptySet()))
+        assertEquals(listOf(worker), filterConversations(sessions, FILTER_ACTIVE, "", setOf(worker.key)))
+        assertEquals(4, buildConversationFilterChips(sessions, setOf(worker.key)).first().count)
+        assertEquals(listOf("/workspace"), com.galiais.agent.ui.buildConversationListProjection(
+            sessions, FILTER_ALL, "", emptySet(), emptyList(), false, UNASSIGNED,
+        ).projectGroups.map { it.first })
+    }
+
+    @Test
+    fun codexSpawnMetadataRecognizesClonesWithoutConfusingCopiesOrOtherAgents() {
+        val nested = JSONObject("""{"id":"child","source":{"subAgent":{"thread_spawn":{"parent_thread_id":"parent","depth":1}}}}""")
+        assertEquals("parent", nested.codexParentThreadId())
+        assertEquals("direct", nested.put("parentThreadId", "direct").codexParentThreadId())
+        assertEquals(null, JSONObject("""{"id":"child","forkedFromId":"parent"}""").codexParentThreadId())
+        assertEquals(null, JSONObject("""{"id":"child","parentThreadId":"child"}""").codexParentThreadId())
+        val clone = EngineKind("cx_example", "Codex clone")
+        val child = summary("child", clone).copy(parent = ConversationKey(clone, "parent"), parentKind = ConversationParentKind.SUBAGENT)
+        val other = summary("child", EngineKind.CLAUDE).copy(
+            parent = ConversationKey(EngineKind.CLAUDE, "parent"), parentKind = ConversationParentKind.SUBAGENT,
+        )
+        assertEquals(listOf(other), filterConversations(listOf(child, other), FILTER_ALL, "", emptySet()))
+        for (invalid in listOf(null, child.key, ConversationKey(clone, " "), ConversationKey(EngineKind.CODEX, "parent"))) {
+            val orphan = child.copy(parent = invalid)
+            assertEquals(listOf(orphan), filterConversations(listOf(orphan), FILTER_ALL, "", emptySet()))
+        }
+        assertEquals(listOf(child), filterConversations(listOf(child), FILTER_ALL, "", emptySet(), historyResults = true))
+    }
+
+    @Test
+    fun panelHidesCodexWorkersButKeepsApprovalAndExplicitDetail() {
+        val worker = summary("worker").copy(parent = summary("parent").key, parentKind = ConversationParentKind.SUBAGENT)
+        val states = listOf(ConversationState(worker).copy(running = true))
+        fun rows(pending: Set<ConversationKey>) = JSONObject(panelSnapshot(states, "", true, pending)).getJSONArray("rows")
+        assertEquals(0, rows(emptySet()).length())
+        assertTrue(rows(setOf(worker.key)).getJSONObject(0).getBoolean("approval"))
+        assertEquals(worker.title, JSONObject(panelSnapshot(states, worker.key.route, true, emptySet())).getString("title"))
+    }
+
     @Test
     fun emptyWorkspaceAlwaysHasOnlyAllChip() {
         assertEquals(

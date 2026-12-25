@@ -6,6 +6,14 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+/** Codex v2 同时提供顶层父 ID 和 source 中的原生派生信息。用户复制的 forkedFromId 不代表子代理。 */
+internal fun JSONObject.codexParentThreadId(): String? {
+    val spawn = obj("source")?.obj("subAgent")?.obj("thread_spawn")
+    val parent = (opt("parentThreadId") as? String)?.takeIf { it.isNotBlank() }
+        ?: (spawn?.opt("parent_thread_id") as? String)
+    return parent?.trim()?.takeIf { it.isNotEmpty() && it != str("id") }
+}
+
 private val REMOVED_CODEX_FEATURES = setOf("js_repl", "undo", "defer_environment_context")
 private val DESKTOP_ONLY_CODEX_FEATURES = setOf("respect_system_proxy", "elevated_windows_sandbox", "windows_sandbox")
 
