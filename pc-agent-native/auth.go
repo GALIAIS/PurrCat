@@ -4,6 +4,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"math"
@@ -210,10 +211,27 @@ func requiredPolicyFor(method string, params map[string]any) actionPolicy {
 		}
 		return actionPolicy{Tier: "operate"}
 	case "pc/shell":
-		if paramBool(params, "elevated", false) || highRiskShellRe.MatchString(paramStr(params, "command", "")) {
+		if act == "pty_list" || act == "pty_read" {
+			return actionPolicy{Tier: "observe"}
+		}
+		shellText := paramStr(params, "command", "") + "\n" + paramStr(params, "input", "")
+		if b64 := paramStr(params, "inputBase64", ""); b64 != "" {
+			if dec, err := base64.StdEncoding.DecodeString(b64); err == nil {
+				shellText += "\n" + string(dec)
+			} else {
+				// 无法解码的 base64 输入按高危拒绝，防止绕过审计
+				return actionPolicy{Tier: "admin", HighRisk: true}
+			}
+		}
+		if paramBool(params, "elevated", false) || highRiskShellRe.MatchString(shellText) {
 			return actionPolicy{Tier: "admin", HighRisk: true}
 		}
 		return actionPolicy{Tier: "operate"}
+	case "pc/vault", "pc/migration":
+		if act == "" || act == "status" {
+			return actionPolicy{Tier: "observe"}
+		}
+		return actionPolicy{Tier: "admin", HighRisk: true}
 	case "pc/browser", "pc/background_browser":
 		if act == "" || act == "tabs" || act == "read" || act == "snapshot" || act == "wait_for" || act == "screenshot" || act == "webmcp_list" {
 			return actionPolicy{Tier: "observe"}

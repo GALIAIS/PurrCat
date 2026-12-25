@@ -78,21 +78,41 @@ func isWithinDir(target, dir string) bool {
 	return rel == "." || (!strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != "..")
 }
 
-func isProtectedAgentConfigPath(p string, writeOp bool) bool {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return false
-	}
+func isProtectedAgentConfigPath(p string, writeOp bool, extraCfgDirs ...string) bool {
 	canonTarget := resolveCanonicalPath(p)
-	agentDir := resolveCanonicalPath(filepath.Join(home, desktopDir))
-	if !isWithinDir(canonTarget, agentDir) && !isWithinDir(canonTarget, resolveCanonicalPath(filepath.Join(home, previousDesktop))) {
+	protectedDirs := make([]string, 0, 2+len(extraCfgDirs))
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		protectedDirs = append(protectedDirs,
+			resolveCanonicalPath(filepath.Join(home, desktopDir)),
+			resolveCanonicalPath(filepath.Join(home, previousDesktop)),
+		)
+	}
+	for _, d := range extraCfgDirs {
+		if strings.TrimSpace(d) != "" {
+			protectedDirs = append(protectedDirs, resolveCanonicalPath(d))
+		}
+	}
+	inProtected := false
+	for _, dir := range protectedDirs {
+		if isWithinDir(canonTarget, dir) {
+			inProtected = true
+			break
+		}
+	}
+	if !inProtected {
 		return false
 	}
 	if writeOp {
 		return true
 	}
 	base := strings.ToLower(filepath.Base(canonTarget))
-	return base == "config.json" || base == "server.key"
+	return base == "config.json" ||
+		base == "server.key" ||
+		base == "vault.key" ||
+		base == "ui.url" ||
+		strings.HasPrefix(base, ".vault.key.tmp.") ||
+		strings.HasPrefix(base, ".config.json.tmp.") ||
+		strings.HasSuffix(base, ".key")
 }
 
 func isDangerousDeleteTarget(p string) bool {
@@ -108,15 +128,15 @@ func isDangerousDeleteTarget(p string) bool {
 	return false
 }
 
-func handleFilesAction(params map[string]any) (map[string]any, error) {
+func handleFilesAction(params map[string]any, cfgDirs ...string) (map[string]any, error) {
 	act := strings.ToLower(strings.TrimSpace(paramStr(params, "action", "list")))
 	target := expandPath(paramStr(params, "path", "~"))
 	if target == "" {
 		return nil, fmt.Errorf("缺少 path 参数")
 	}
 	isWriteAct := act == "write" || act == "write_base64" || act == "write_chunk" || act == "write_chunk_atomic" || act == "mkdir" || act == "move" || act == "delete"
-	if isProtectedAgentConfigPath(target, isWriteAct) {
-		return nil, fmt.Errorf("文件接口禁止访问电脑代理的配置目录 ~/.galiais-pc-agent")
+	if isProtectedAgentConfigPath(target, isWriteAct, cfgDirs...) {
+		return nil, fmt.Errorf("文件接口禁止访问电脑代理的配置目录或敏感密钥文件")
 	}
 
 	switch act {

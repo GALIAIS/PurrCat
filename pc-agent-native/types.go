@@ -21,22 +21,24 @@ var (
 
 // AgentConfig holds runtime configuration persisted in config.json.
 type AgentConfig struct {
-	Host            string `json:"host"`
-	Port            int    `json:"port"`
-	Token           string `json:"token"`
-	PermissionLevel string `json:"permissionLevel"`
-	PairID          string `json:"pairId"`
-	CDPPort         int    `json:"cdpPort"`
-	RelayURL        string `json:"relayUrl"`
-	RelaySecret     string `json:"relaySecret,omitempty"`
-	TLS             bool   `json:"tls"`
-	AutoTLS         bool   `json:"autoTls,omitempty"`
-	CertFile        string `json:"certFile,omitempty"`
-	KeyFile         string `json:"keyFile,omitempty"`
-	DiscoveryPort   int    `json:"discoveryPort,omitempty"`
-	DisableDiscover    bool   `json:"disableDiscovery,omitempty"`
-	DisableUsbWatch    bool   `json:"disableUsbWatch,omitempty"`
-	DisableUsbAutoPair bool   `json:"disableUsbAutoPair,omitempty"`
+	Host               string         `json:"host"`
+	Port               int            `json:"port"`
+	Token              string         `json:"token,omitempty"`
+	TokenSealed        *VaultEnvelope `json:"tokenSealed,omitempty"`
+	PermissionLevel    string         `json:"permissionLevel"`
+	PairID             string         `json:"pairId"`
+	CDPPort            int            `json:"cdpPort"`
+	RelayURL           string         `json:"relayUrl"`
+	RelaySecret        string         `json:"relaySecret,omitempty"`
+	RelaySecretSealed  *VaultEnvelope `json:"relaySecretSealed,omitempty"`
+	TLS                bool           `json:"tls"`
+	AutoTLS            bool           `json:"autoTls,omitempty"`
+	CertFile           string         `json:"certFile,omitempty"`
+	KeyFile            string         `json:"keyFile,omitempty"`
+	DiscoveryPort      int            `json:"discoveryPort,omitempty"`
+	DisableDiscover    bool           `json:"disableDiscovery,omitempty"`
+	DisableUsbWatch    bool           `json:"disableUsbWatch,omitempty"`
+	DisableUsbAutoPair bool           `json:"disableUsbAutoPair,omitempty"`
 }
 
 // MonitorInfo describes an attached desktop monitor in virtual screen coordinates.

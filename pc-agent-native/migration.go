@@ -97,3 +97,98 @@ func copyDesktopSetting(source, target string) error {
 	}
 	return nil
 }
+
+// assertNoSymlinkSegments ensures targetDir and every intermediate segment under it is symlink-free.
+func assertNoSymlinkSegments(baseDir, relPath string) error {
+	baseInfo, err := os.Lstat(baseDir)
+	if err != nil {
+		return err
+	}
+	if baseInfo.Mode()&os.ModeSymlink != 0 || !baseInfo.IsDir() {
+		return fmt.Errorf("恢复目标目录拒绝符号链接: %s", baseDir)
+	}
+	cur := baseDir
+	for _, part := range splitRelSegments(relPath) {
+		cur = filepath.Join(cur, part)
+		if info, err := os.Lstat(cur); err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("恢复路径拒绝符号链接目标: %s", cur)
+			}
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+func splitRelSegments(cleanRel string) []string {
+	var out []string
+	for cur := cleanRel; cur != "" && cur != "."; {
+		dir, file := filepath.Split(cur)
+		if file != "" {
+			out = append(out, file)
+		}
+		dir = filepath.Clean(dir)
+		if dir == cur || dir == "." {
+			break
+		}
+		cur = dir
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out
+}
+
+// restoreDesktopStateSanitized restores backup config & auxiliary files while stripping
+// source device identity/secrets, rejecting symlink traversal, and sealing RestoreCarryOvers via Vault.
+func restoreDesktopStateSanitized(targetDir string, rawConfig []byte, files map[string][]byte, carry RestoreCarryOvers) (*SanitizedRestoreResult, error) {
+	sanitized, err := SanitizeDesktopRestore(rawConfig, files, carry)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(targetDir, 0o700); err != nil {
+		return nil, err
+	}
+	if err := assertNoSymlinkSegments(targetDir, ""); err != nil {
+		return nil, err
+	}
+	for rel, content := range sanitized.Files {
+		cleanRel := filepath.Clean(filepath.FromSlash(rel))
+		if cleanRel == "." || filepath.IsAbs(cleanRel) || filepath.VolumeName(cleanRel) != "" || cleanRel == ".." || (len(cleanRel) >= 3 && cleanRel[:3] == ".."+string(filepath.Separator)) {
+			continue
+		}
+		if err := assertNoSymlinkSegments(targetDir, cleanRel); err != nil {
+			return nil, err
+		}
+		dst := filepath.Join(targetDir, cleanRel)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+			return nil, err
+		}
+		tmp, err := os.CreateTemp(filepath.Dir(dst), ".restore-*")
+		if err != nil {
+			return nil, err
+		}
+		tmpName := tmp.Name()
+		_, wErr := tmp.Write(content)
+		_ = tmp.Sync()
+		cErr := tmp.Close()
+		if wErr != nil || cErr != nil {
+			_ = os.Remove(tmpName)
+			if wErr != nil {
+				return nil, wErr
+			}
+			return nil, cErr
+		}
+		_ = os.Chmod(tmpName, 0o600)
+		if err := os.Rename(tmpName, dst); err != nil {
+			_ = os.Remove(tmpName)
+			return nil, err
+		}
+	}
+	// Write sealed carry-over config LAST so auxiliary files can never overwrite config.json.
+	if err := writeAgentConfigSealed(targetDir, &sanitized.Config); err != nil {
+		return nil, err
+	}
+	return sanitized, nil
+}

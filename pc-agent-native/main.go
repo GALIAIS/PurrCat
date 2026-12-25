@@ -45,6 +45,10 @@ type DesktopAgent struct {
 	uiDiff           *DesktopUITreeDiffStore
 	overlay          DesktopOverlay
 	multiCursor      *MultiCursorManager
+	keptPty          *KeptPtyManager
+	vault            *SecretVault
+	outbox           *OutboxBackupStream
+	relayTakeover    *RelayTakeoverCoordinator
 	quitFn           func()
 	auditMu          sync.Mutex
 	streamSem        chan struct{}
@@ -67,6 +71,10 @@ func newDesktopAgent(cfg *AgentConfig, cfgDir string, ephemeral bool, backend OS
 		uiDiff:        NewDesktopUITreeDiffStore(),
 		overlay:       ov,
 		multiCursor:   NewMultiCursorManager(ov),
+		keptPty:       NewKeptPtyManager(),
+		vault:         NewSecretVault(cfgDir),
+		outbox:        NewOutboxBackupStream(256 * 1024),
+		relayTakeover: NewRelayTakeoverCoordinator(),
 		streamSem:     make(chan struct{}, 4),
 	}
 }
@@ -84,14 +92,56 @@ func (a *DesktopAgent) saveConfigLocked() error {
 	if a.ephemeral || a.cfgDir == "" || a.cfg == nil {
 		return nil
 	}
-	if err := os.MkdirAll(a.cfgDir, 0o700); err != nil {
+	return writeAgentConfigSealed(a.cfgDir, a.cfg)
+}
+
+func writeAgentConfigSealed(cfgDir string, cfg *AgentConfig) error {
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
 		return err
 	}
-	raw, err := json.MarshalIndent(a.cfg, "", "  ")
+	diskCfg := *cfg
+	v := NewSecretVault(cfgDir)
+	if diskCfg.Token != "" {
+		env, err := v.SealString(diskCfg.Token, "pair-token", diskCfg.PairID)
+		if err != nil {
+			return fmt.Errorf("加密保存配对令牌失败（拒绝降级为明文）: %w", err)
+		}
+		diskCfg.TokenSealed = env
+		diskCfg.Token = ""
+	}
+	if diskCfg.RelaySecret != "" {
+		env, err := v.SealString(diskCfg.RelaySecret, "relay-secret", diskCfg.PairID)
+		if err != nil {
+			return fmt.Errorf("加密保存中继密钥失败（拒绝降级为明文）: %w", err)
+		}
+		diskCfg.RelaySecretSealed = env
+		diskCfg.RelaySecret = ""
+	}
+	raw, err := json.MarshalIndent(&diskCfg, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(a.cfgDir, "config.json"), append(raw, '\n'), 0o600)
+	raw = append(raw, '\n')
+	tmpPath := filepath.Join(cfgDir, ".config.json.tmp."+randomHex(6))
+	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	_ = f.Sync()
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, filepath.Join(cfgDir, "config.json")); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 func (a *DesktopAgent) toggleEmergencyStop() (bool, error) {
@@ -113,6 +163,9 @@ func (a *DesktopAgent) toggleEmergencyStop() (bool, error) {
 	}
 	if a.overlay != nil {
 		a.overlay.Clear()
+	}
+	if a.keptPty != nil {
+		a.keptPty.CloseAll()
 	}
 	go a.logAudit(map[string]any{"method": "console/emergency_stop", "active": true, "ok": true})
 	return true, nil
@@ -224,6 +277,9 @@ func (a *DesktopAgent) dispatchRPC(method string, params map[string]any) (int, a
 			"codexBridge":         a.agentBridge.CodexState(false),
 			"trayActive":          a.tray != nil && a.tray.Active(),
 			"autostart":           isAutostartInstalled(),
+			"keptPty":             true,
+			"secretVault":         true,
+			"muxFlowControl":      true,
 			"fineControl":         true,
 			"multiScreenPeek":     true,
 			"uiTreePrune":         true,
@@ -246,6 +302,10 @@ func (a *DesktopAgent) dispatchRPC(method string, params map[string]any) (int, a
 			"webmcp":           true,
 			"cdpPipe":          runtime.GOOS != "windows",
 			"appTierGuard":     true,
+			"keptPty":          true,
+			"secretVault":      true,
+			"muxFlowControl":   true,
+			"outboxRestore":    true,
 			"fineControl":      true,
 			"multiScreenPeek":  true,
 			"uiTreePrune":      true,
@@ -342,8 +402,26 @@ func (a *DesktopAgent) dispatchRPC(method string, params map[string]any) (int, a
 		res, err := a.handleMultiCursorRPC(params)
 		return statusFromErr(res, err)
 	case "pc/shell":
-		res, err := runShellCommand(params)
-		return statusFromErr(res, err)
+		act := strings.ToLower(strings.TrimSpace(paramStr(params, "action", "")))
+		switch act {
+		case "pty_open":
+			res, err := a.keptPty.Open(params)
+			return statusFromErr(res, err)
+		case "pty_write":
+			res, err := a.keptPty.Write(params)
+			return statusFromErr(res, err)
+		case "pty_read":
+			res, err := a.keptPty.Read(params)
+			return statusFromErr(res, err)
+		case "pty_close":
+			res, err := a.keptPty.CloseSession(params)
+			return statusFromErr(res, err)
+		case "pty_list":
+			return http.StatusOK, a.keptPty.List(), nil
+		default:
+			res, err := runShellCommand(params)
+			return statusFromErr(res, err)
+		}
 	case "pc/process":
 		res, err := a.backend.ProcessAction(params)
 		return statusFromErr(res, err)
@@ -351,8 +429,61 @@ func (a *DesktopAgent) dispatchRPC(method string, params map[string]any) (int, a
 		res, err := a.backend.SystemAction(params)
 		return statusFromErr(res, err)
 	case "pc/files":
-		res, err := handleFilesAction(params)
+		res, err := handleFilesAction(params, a.cfgDir)
 		return statusFromErr(res, err)
+	case "pc/vault":
+		act := strings.ToLower(strings.TrimSpace(paramStr(params, "action", "status")))
+		switch act {
+		case "status":
+			vid, key, err := a.vault.loadMasterReadOnly()
+			hasKey := err == nil
+			if key != nil {
+				zeroBytes(key)
+			}
+			return http.StatusOK, map[string]any{"ok": true, "hasKey": hasKey, "vaultId": vid}, nil
+		case "export_recovery_key":
+			vid, code, err := a.vault.ExportRecoveryKey(paramBool(params, "grouped", true))
+			if err != nil {
+				return http.StatusInternalServerError, nil, err
+			}
+			return http.StatusOK, map[string]any{"ok": true, "vaultId": vid, "recoveryKey": code}, nil
+		case "rotate":
+			vid, code, err := a.vault.RotateMasterKey()
+			if err != nil {
+				return http.StatusInternalServerError, nil, err
+			}
+			a.cfgMu.Lock()
+			saveErr := a.saveConfigLocked()
+			a.cfgMu.Unlock()
+			if saveErr != nil {
+				return http.StatusInternalServerError, nil, saveErr
+			}
+			return http.StatusOK, map[string]any{"ok": true, "vaultId": vid, "recoveryKey": code}, nil
+		default:
+			return http.StatusBadRequest, nil, fmt.Errorf("未知 pc/vault 操作: %s", act)
+		}
+	case "pc/migration":
+		act := strings.ToLower(strings.TrimSpace(paramStr(params, "action", "status")))
+		switch act {
+		case "status":
+			return http.StatusOK, map[string]any{"ok": true, "outbox": a.outbox.Stats()}, nil
+		case "enqueue":
+			key := paramStr(params, "key", "")
+			data := []byte(paramStr(params, "data", ""))
+			op := paramStr(params, "op", "put")
+			seq, err := a.outbox.Enqueue(key, data, op)
+			if err != nil {
+				return http.StatusBadRequest, nil, err
+			}
+			return http.StatusOK, map[string]any{"ok": true, "seq": seq, "outbox": a.outbox.Stats()}, nil
+		case "next_chunk":
+			return http.StatusOK, map[string]any{"ok": true, "chunk": a.outbox.NextChunk()}, nil
+		case "ack":
+			ok := a.outbox.Ack(paramStr(params, "chunkId", ""), int64(paramInt(params, "checkpointSeq", 0)))
+			return http.StatusOK, map[string]any{"ok": ok, "outbox": a.outbox.Stats()}, nil
+		default:
+			return http.StatusBadRequest, nil, fmt.Errorf("未知 pc/migration 操作: %s", act)
+		}
 	case "pc/clipboard":
 		res, err := a.backend.ClipboardAction(params)
 		return statusFromErr(res, err)
@@ -604,6 +735,24 @@ func loadOrInitConfig(cfgDir string, cli map[string]any, ephemeral bool) (*Agent
 		if err := json.Unmarshal(raw, cfg); err != nil {
 			return nil, fmt.Errorf("电脑端配置格式无效: %w", err)
 		}
+		storedPairID := cfg.PairID
+		v := NewSecretVault(cfgDir)
+		cliToken, _ := cli["token"].(string)
+		cliRelaySec, _ := cli["relaySecret"].(string)
+		if cfg.Token == "" && cfg.TokenSealed != nil && cliToken == "" {
+			tok, err := v.OpenString(cfg.TokenSealed, "pair-token", storedPairID)
+			if err != nil {
+				return nil, fmt.Errorf("无法解封已加密的配对令牌（已保护原密文不被覆盖，请检查 vault.key 或使用 52 位恢复码恢复）: %w", err)
+			}
+			cfg.Token = tok
+		}
+		if cfg.RelaySecret == "" && cfg.RelaySecretSealed != nil && cliRelaySec == "" {
+			sec, err := v.OpenString(cfg.RelaySecretSealed, "relay-secret", storedPairID)
+			if err != nil {
+				return nil, fmt.Errorf("无法解封已加密的中继密钥（已保护原密文不被覆盖，请检查 vault.key 或使用 52 位恢复码恢复）: %w", err)
+			}
+			cfg.RelaySecret = sec
+		}
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
@@ -661,8 +810,9 @@ func loadOrInitConfig(cfgDir string, cli map[string]any, ephemeral bool) (*Agent
 		cfg.DisableUsbAutoPair = true
 	}
 	if !ephemeral {
-		raw, _ := json.MarshalIndent(cfg, "", "  ")
-		_ = os.WriteFile(cfgFile, append(raw, '\n'), 0o600)
+		if err := writeAgentConfigSealed(cfgDir, cfg); err != nil {
+			return nil, err
+		}
 	}
 	return cfg, nil
 }
@@ -1153,6 +1303,9 @@ running:
 		}
 	}
 	cancel()
+	if agent.keptPty != nil {
+		agent.keptPty.CloseAll()
+	}
 	if agent.multiCursor != nil {
 		agent.multiCursor.Clear()
 	}
