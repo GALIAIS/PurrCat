@@ -11,7 +11,11 @@ internal fun codexHistoryItemIsStreaming(turnStatus: String, item: JSONObject, l
 /** A completed block may receive trailing text, but must never become live again. */
 internal fun TimelineItem.appendStreamingText(delta: String, summaryIndex: Int? = null): TimelineItem = when (this) {
     is TimelineItem.UserMessage -> copy(text = text + delta)
-    is TimelineItem.AgentMessage -> copy(text = text + delta)
+    is TimelineItem.AgentMessage -> if (turnBoundaryReached) this else {
+        val raw = text + delta
+        val cleaned = stripSyntheticAssistantTurnBleed(raw)
+        copy(text = cleaned, turnBoundaryReached = cleaned.length < raw.length)
+    }
     is TimelineItem.Reasoning -> if (summaryIndex != null) {
         val parts = summaryParts.orEmpty()
         copy(summaryParts = parts + (summaryIndex to (parts[summaryIndex].orEmpty() + delta)))

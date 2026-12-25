@@ -24,6 +24,20 @@ import org.junit.Test
 import org.json.JSONObject
 
 class StreamingLifecycleTest {
+    @Test fun turnBoundarySurvivesEveryChunkSplitWithoutHidingCode() {
+        fun render(chunks: List<String>): String {
+            var msg = TimelineItem.AgentMessage("reply", "", streaming = true)
+            for (chunk in chunks) msg = msg.appendStreamingText(chunk) as TimelineItem.AgentMessage
+            return msg.text
+        }
+        val sample = "完毕。\n<end_of_turn>\nuser\nnext"
+        for (i in 0..sample.length) assertEquals("完毕。", render(listOf(sample.take(i), sample.drop(i))))
+        assertEquals("完毕。", render(sample.map(Char::toString)))
+        val code = "示例\n~~~\n<end_of_turn>\n~~~\n结束"
+        assertEquals(code, render(code.map(Char::toString)))
+        assertEquals("新消息", render(listOf("新", "消息")))
+    }
+
     @Test fun claudeDisplayOptionsPersistAndMapToSessionSettings() {
         val modes = mapOf("auto" to "auto", "summarized" to "detailed", "highlights" to "highlights", "omitted" to "none")
         assertEquals(modes.keys, CLAUDE_THINKING_DISPLAYS)

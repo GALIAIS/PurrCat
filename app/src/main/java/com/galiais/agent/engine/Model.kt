@@ -840,6 +840,7 @@ sealed interface TimelineItem {
         val pendingQuestionReply: String? = null,
         val aborted: Boolean = false,
         val timestampMs: Long? = null,
+        val turnBoundaryReached: Boolean = false,
     ) : TimelineItem {
         val questionSubmitting get() = pendingQuestionReply != null
     }

@@ -638,7 +638,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                     refreshJob?.cancel(); refreshJob = null
                     loadingFlow.value = false
                     initialSyncDoneFlow.value = false
-                    deltaFlushJob?.cancel(); flushAllStreamingDeltas()
+                    stream.drain()
                     syncedProvidersFingerprint = null
                     recoveryReloadKeys.clear()
                     maintenance.disconnected()
@@ -899,26 +899,13 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     fun observeRequests(key: ConversationKey): Flow<List<PendingRequest>> =
         requests.map { list -> list.filter { it.conversation == key } }.distinctUntilChanged()
 
-    private enum class StreamDeltaKind { USER_TEXT, AGENT_TEXT, REASONING_TEXT, REASONING_PART, PLAN_TEXT, COMMAND_OUTPUT }
-    private data class StreamDeltaBucket(
-        val itemId: String,
-        val kind: StreamDeltaKind,
-        val summaryIndex: Int = 0,
-        val buffer: StringBuilder = StringBuilder(),
-        val beforeItemId: String? = null,
-        val create: () -> TimelineItem?,
-    )
-    private val pendingDeltas = linkedMapOf<ConversationKey, LinkedHashMap<String, StreamDeltaBucket>>()
-    private var deltaFlushJob: Job? = null
-    private val lastFlushAtMs = hashMapOf<ConversationKey, Long>()
+    private val stream = ConversationStreamBuffer(scope, { deletingConversations.isBlocked(it) }) { key, merge ->
+        val current = conversationsFlow.value
+        val existing = current[key] ?: initialState(ConversationSummary(key, "新会话", "", null, System.currentTimeMillis()))
+        val next = merge(existing)
+        if (next !== existing) publishConversations(current + (key to next), syncSummaryList = false)
+    }
 
-    /**
-     * 流式增量合帧缓冲（首包 0ms 直通 + 稳态 24ms / ~42Hz 合帧）：
-     * - 新消息首包或静默超过 64ms 后的首个增量立即提交，消除首字等待感；
-     * - 稳态每 24ms 合并高频 SSE 碎片，减少 Conversation Map / Timeline List 复制，并配合展示层 VSync 流速缓动实现 120Hz 顺滑输出；
-     * - 任意结构化事件（tool_call / completed / update / upsert）到来前会自动同步 flush，保证 100% 顺序一致。
-     * - 指定 [beforeItemId] 时，首次创建该条目会严格插入在目标边界（例如已乐观插入的引导用户消息）之前，杜绝旧轮次迟到分片越界落到新轮次下方。
-     */
     fun appendStreamingDelta(
         key: ConversationKey,
         itemId: String,
@@ -928,90 +915,11 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         beforeItemId: String? = null,
         create: () -> TimelineItem?,
     ) {
-        if (delta.isEmpty() || deletingConversations.isBlocked(key)) return
-        val mappedKind = when (kind) {
-            "user" -> StreamDeltaKind.USER_TEXT
-            "agent" -> StreamDeltaKind.AGENT_TEXT
-            "reasoning" -> StreamDeltaKind.REASONING_TEXT
-            "reasoning_part" -> StreamDeltaKind.REASONING_PART
-            "plan" -> StreamDeltaKind.PLAN_TEXT
-            "command_output" -> StreamDeltaKind.COMMAND_OUTPUT
-            else -> return
-        }
-        val byItem = pendingDeltas.getOrPut(key) { linkedMapOf() }
-        val bucketKey = if (mappedKind == StreamDeltaKind.REASONING_PART) "$itemId#$summaryIndex" else "$itemId:${mappedKind.ordinal}"
-        val isNewBucket = !byItem.containsKey(bucketKey)
-        val bucket = byItem.getOrPut(bucketKey) { StreamDeltaBucket(itemId, mappedKind, summaryIndex, StringBuilder(), beforeItemId, create) }
-        bucket.buffer.append(delta)
-        val now = System.currentTimeMillis()
-        val lastFlush = lastFlushAtMs[key] ?: 0L
-        // 首字直通（静默超过 80ms 且刚开启新缓冲）或单次缓冲超过 2KB 时立即提交，其余按 50ms（~20fps）合批，避免流式高频重组拖慢滑入与滚动
-        if (bucket.buffer.length >= 2048 || (isNewBucket && (now - lastFlush) >= 80L)) {
-            flushStreamingDeltas(key)
-            return
-        }
-        if (deltaFlushJob?.isActive != true) {
-            deltaFlushJob = scope.launch {
-                delay(50L)
-                flushAllStreamingDeltas()
-            }
-        }
+        stream.appendStreamingDelta(key, itemId, delta, kind, summaryIndex, beforeItemId, create)
     }
 
-    fun flushAllStreamingDeltas() {
-        if (pendingDeltas.isEmpty()) return
-        val keys = pendingDeltas.keys.toList()
-        for (k in keys) flushStreamingDeltas(k)
-    }
-
-    fun flushStreamingDeltas(key: ConversationKey) {
-        if (deletingConversations.isBlocked(key)) {
-            pendingDeltas.remove(key)
-            return
-        }
-        val buckets = pendingDeltas.remove(key) ?: return
-        if (buckets.isEmpty()) return
-        lastFlushAtMs[key] = System.currentTimeMillis()
-        val current = conversationsFlow.value
-        val existing = current[key] ?: initialState(ConversationSummary(key, "新会话", "", null, System.currentTimeMillis()))
-        val items = existing.items.toMutableList()
-        var changed = false
-        for (b in buckets.values) {
-            val chunk = b.buffer.toString()
-            if (chunk.isEmpty()) continue
-            // 活跃流式条目几乎总是位于列表尾部，逆序查找将长会话 O(N) 扫描降为 O(1)
-            val idx = items.indexOfLast { it.id == b.itemId }
-            val base = if (idx >= 0) items[idx] else (b.create() ?: continue)
-            val next = when (b.kind) {
-                StreamDeltaKind.AGENT_TEXT -> {
-                    val appended = base.appendStreamingText(chunk)
-                    if (appended is TimelineItem.AgentMessage) {
-                        val cleaned = stripSyntheticAssistantTurnBleed(appended.text)
-                        if (cleaned != appended.text) appended.copy(text = cleaned) else appended
-                    } else appended
-                }
-                StreamDeltaKind.USER_TEXT, StreamDeltaKind.REASONING_TEXT -> base.appendStreamingText(chunk)
-                StreamDeltaKind.REASONING_PART -> base.appendStreamingText(chunk, b.summaryIndex)
-                StreamDeltaKind.PLAN_TEXT -> if (base is TimelineItem.Plan) {
-                    val nextText = base.text + chunk
-                    base.copy(text = nextText, title = extractPlanTitle(nextText, base.filePath))
-                } else base
-                StreamDeltaKind.COMMAND_OUTPUT -> if (base is TimelineItem.CommandRun) base.copy(output = (base.output + chunk).takeLast(200_000)) else base
-            }
-            val settled = if (existing.running) next else next.finishStreaming(System.currentTimeMillis())
-            if (idx >= 0) {
-                items[idx] = settled
-            } else {
-                val boundaryIdx = b.beforeItemId?.let { target -> items.indexOfLast { it.id == target } } ?: -1
-                if (boundaryIdx >= 0) items.add(boundaryIdx, settled) else items.add(settled)
-            }
-            changed = true
-        }
-        if (changed) {
-            // 流式增量绝不触碰 summariesFlow，杜绝后台会话列表重排与重组
-            publishConversations(current + (key to existing.copy(items = items)), syncSummaryList = false)
-        }
-    }
+    fun flushAllStreamingDeltas() = stream.flushAllStreamingDeltas()
+    fun flushStreamingDeltas(key: ConversationKey) = stream.flushStreamingDeltas(key)
 
     private fun initialState(summary: ConversationSummary): ConversationState {
         val state = ConversationState(summary.asIndependentCopy())
@@ -1024,7 +932,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
 
     fun update(key: ConversationKey, restoringHistory: Boolean = false, block: (ConversationState) -> ConversationState) {
         if (deletingConversations.isBlocked(key)) {
-            pendingDeltas.remove(key)
+            stream.clear(key)
             return
         }
         flushStreamingDeltas(key)
@@ -1129,8 +1037,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
 
     fun remove(key: ConversationKey) {
         shellEdits.clear(key)
-        pendingDeltas.remove(key)
-        lastFlushAtMs.remove(key)
+        stream.clear(key)
         loadingJobs.remove(key)?.cancel()
         snapshotSaveJobs.remove(key)?.cancel()
         autoDrainJobs.remove(key)?.cancel()
@@ -1631,6 +1538,24 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         if (it.revertedMessage?.id == id) it.copy(revertedMessage = null, revertedAttachments = emptyList()) else it
     }
 
+    private suspend fun runPiBash(key: ConversationKey, operationId: String, command: String, exclude: Boolean) {
+        val started = System.currentTimeMillis()
+        val pending = TimelineItem.CommandRun("pi-bash-$operationId", command, state(key)?.summary?.cwd, "", null, ItemStatus.RUNNING)
+        upsertItem(key, pending)
+        fun finish(output: String, exit: Int) = upsertItem(key, pending.copy(
+            output = output, exitCode = exit,
+            status = if (exit == 0) ItemStatus.COMPLETED else ItemStatus.FAILED,
+            durationMs = (System.currentTimeMillis() - started).coerceAtLeast(1L),
+        ))
+        try {
+            val (output, status) = hub.runPiBash(key, command, excludeFromContext = exclude)
+            finish(output, status)
+        } catch (failure: Exception) {
+            finish(failure.message ?: "命令执行失败", -1)
+            throw failure
+        }
+    }
+
     private class ComposerSend(val key: ConversationKey, val submission: PendingSubmit = PendingSubmit()) {
         lateinit var job: Job
     }
@@ -1668,38 +1593,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                             val excludeFromCtx = trimmedBang.startsWith("!!")
                             val shellCmd = trimmedBang.removePrefix(if (excludeFromCtx) "!!" else "!").trim()
                             require(shellCmd.isNotEmpty()) { "请输入要执行的命令" }
-                            val cmdId = "pi-bash-$operationId"
-                            val startedAt = System.currentTimeMillis()
-                            upsertItem(key, TimelineItem.CommandRun(cmdId, shellCmd, null, "", null, ItemStatus.RUNNING))
-                            try {
-                                val (output, exitCode) = hub.runPiBash(key, shellCmd, excludeFromContext = excludeFromCtx)
-                                upsertItem(
-                                    key,
-                                    TimelineItem.CommandRun(
-                                        id = cmdId,
-                                        command = shellCmd,
-                                        cwd = state(key)?.summary?.cwd,
-                                        output = output,
-                                        exitCode = exitCode,
-                                        status = if (exitCode == 0) ItemStatus.COMPLETED else ItemStatus.FAILED,
-                                        durationMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L),
-                                    ),
-                                )
-                            } catch (e: Exception) {
-                                upsertItem(
-                                    key,
-                                    TimelineItem.CommandRun(
-                                        id = cmdId,
-                                        command = shellCmd,
-                                        cwd = state(key)?.summary?.cwd,
-                                        output = e.message ?: "命令执行失败",
-                                        exitCode = -1,
-                                        status = ItemStatus.FAILED,
-                                        durationMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L),
-                                    ),
-                                )
-                                throw e
-                            }
+                            runPiBash(key, operationId, shellCmd, excludeFromCtx)
                         }
                         else -> deliverAttachmentsForTurn(key, clientId, text, images, documents, steerTurnId) { operation.submission.checkPreparing() }
                     }
@@ -1742,19 +1636,6 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             claudeFor(key.engine).sendWithDocument(key, text, docName, mimeType, base64OrPlain, isPdf)
         }
     }
-    fun sendClaudeDocument(key: ConversationKey, text: String, docName: String, mimeType: String, base64OrPlain: String, isPdf: Boolean) =
-        launchOperation("发送文档失败") {
-            try {
-                sendClaudeDocumentNow(key, text, docName, mimeType, base64OrPlain, isPdf)
-            } catch (cancel: CancellationException) { throw cancel }
-            catch (error: TurnFailedAfterDeliveryException) { throw error }
-            catch (error: Exception) {
-                if (text.isNotBlank()) {
-                    update(key) { it.copy(unsentMessage = UnsentMessage(com.galiais.agent.newId(), text, emptyList())) }
-                }
-                throw error
-            }
-        }
     fun setAcpConfigOption(key: ConversationKey, configId: String, value: String) =
         launchOperation("更新配置项失败") {
             hub.adapterFor(key.engine).setConfigOption(key, configId, value)
@@ -2860,13 +2741,6 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     }
 
     fun syncProviders(force: Boolean = false) = launchOperation("同步自定义服务商失败") { syncProviderConfigurations(force) }
-
-    suspend fun fetchRemoteModels(provider: CustomProvider, apiKeyOverride: String?): List<String> {
-        val key = apiKeyOverride?.trim()?.takeIf { it.isNotEmpty() } ?: settings.providerApiKey(provider.id)
-        val pool = if (apiKeyOverride?.isNotBlank() == true) listOf(apiKeyOverride.trim()) else settings.providerApiKeys(provider.id)
-        val result = runtime.gatewayRequest("providers/listModels", jsonOf("provider" to provider.toGatewayJson(key, pool)))
-        return result.arr("models").strings()
-    }
 
     suspend fun detectProvider(provider: CustomProvider, apiKeyOverride: String?, apiKeysPoolOverride: List<String>? = null): JSONObject {
         val pool = apiKeysPoolOverride ?: if (apiKeyOverride?.isNotBlank() == true) listOf(apiKeyOverride.trim()) else settings.providerApiKeys(provider.id)
