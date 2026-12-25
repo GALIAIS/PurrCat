@@ -20,6 +20,19 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RuntimeKeepAliveTest {
+    @Test fun missingSiblingProbeCannotDropAReattachedChannel() {
+        val failure = java.util.concurrent.TimeoutException()
+        val errors = mutableListOf<Exception>()
+        val skipped = startupCliUpdates(true, { errors += it }) { throw failure }
+        assertEquals(0, skipped.length())
+        assertEquals(listOf(failure), errors)
+        assertEquals(failure, runCatching {
+            startupCliUpdates(false, {}) { throw failure }
+        }.exceptionOrNull())
+        val result = org.json.JSONObject("""{"updates":[{"id":"claude"}]}""")
+        assertEquals("claude", startupCliUpdates(true, {}) { result }.getJSONObject(0).getString("id"))
+    }
+
 
     @Test
     fun parseChrootKeepAliveStatusParsesChannelsAndFlags() {

@@ -310,3 +310,9 @@ On a dedicated test installation, check both Root and PRoot separately. Use a ne
 单独运行 `python3 tools/regressions.py device-plan TurnHubTest`。在设备本机的开发 Linux 中运行 `node tools/turn-hub-fixture.mjs`，将输出的端口和一次性随机值作为 `-e fixturePort <port> -e fixtureNonce <nonce>` 附加到该批次。两端需要共享回环网络。保留 `liveRuntime false`，不连接用户的运行时和账号。
 
 验收包回放 Codex 和 Claude Code 的固定事件，临时 HOME 内的真实 Hub 负责 Git 基线、比对和撤销。脚本只修改自建样本，不执行传入的命令。两个引擎均需看到两项汇总，退出页面并从磁盘快照合并回放后统计不变。主机须报告两次撤销验证通过，包含原脏内容和相邻项目核对。按常规导入设备报告。
+
+## 会话启动和重连
+
+`SessionStartupTest` 在独立虚拟屏上运行真实列表和聊天页，使用独立包的服务协议样本。常规批次覆盖版本查询失败、Hub 配置失败、重连审批和消息不重发。单独运行 `SessionStartupTest#localHistorySurvivesOptionalProbe` 时，可指定 `-e scenario one`、`many`、`slow` 或 `failure`。依次为只有一条可点击记录的空白环境、1,000 条分页历史、版本查询延迟两秒和查询失败。每次重新启动 instrumentation，记录独立包外部 files 下的 `device-acceptance/startup.json`，下一次会覆盖该文件。另用 `-e idle true` 记录打开历史后 60 秒内的请求和结束时进程 PSS。
+
+`processMs` 从 Android 进程创建算起，包含测试框架与虚拟屏开销。`listMs` 从初始化列表与模拟服务算起，终点均为首条会话具备点击语义，随后实际点击并检查历史回答。`historyMs` 是从点击到历史回答可见。该测试不启动用户环境，不代表正式包启动 Linux 或真实模型的耗时。

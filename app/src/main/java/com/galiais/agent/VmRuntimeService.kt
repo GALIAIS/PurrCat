@@ -1611,8 +1611,10 @@ class VmRuntimeService : Service() {
             codexInfo?.let { info.put("codex", it); codexVersion = resolveFastReattachCodexVersion(it, BuildConfig.BUNDLED_CODEX_VERSION) }
             claudeInfo?.let { info.put("claude", it) }
             if (codexInfo == null || claudeInfo == null) {
-                val statuses = (hub.request("cli/status", JSONObject(), 15_000).get(16, TimeUnit.SECONDS) as JSONObject).getJSONArray("updates")
-                val desktopAgents = runCatching {
+                val statuses = startupCliUpdates(codexInfo != null || claudeInfo != null, {
+                    android.util.Log.w("VmRuntimeService", "未能探测其他引擎，保留已连接的会话", it)
+                }) { hub.request("cli/status", JSONObject(), 15_000).get(16, TimeUnit.SECONDS) as JSONObject }
+                val desktopAgents = if (statuses.length() == 0) null else runCatching {
                     val snapshot = hub.request("remote/list", JSONObject(), 5_000).get(6, TimeUnit.SECONDS) as JSONObject
                     snapshot.optJSONObject("activeByEngine")?.takeIf { snapshot.optBoolean("verified") && !snapshot.optBoolean("tampered") }
                 }.getOrNull()

@@ -4,6 +4,13 @@
 
 每节的 JVM 和设备行列出相对 `com.galiais.agent` 和 `com.galiais.agent.acceptance` 的测试方法。Node 行列出脚本路径，Python 行列出维护工具测试类和方法。设备行只代表必须验收的入口。
 
+## 安装状态失败后本地会话列表为空
+
+2026-12-25 已握手的 Codex 在 `cli/status` 失败时仍被安装状态过滤，列表等了 12 秒也没有会话。初次网络回调还会抢在刷新列表前重复同步扩展。现在先用服务完成握手的通道，保留服务商同步和桌面路由确认，在列表后读取版本、环境和扩展，再恢复工单。另一个引擎的探测失败不能抹去已重连的通道。聊天页订阅插件快照，插件列表返回残缺数据时拒绝更新。Hub 重启后检查原生审批和结果未知的消息，禁止自动重发。
+
+- JVM `RuntimeKeepAliveTest.missingSiblingProbeCannotDropAReattachedChannel` `RuntimeKeepAliveTest.fastReattachDecisionAndGenerationValidationContracts`
+- 设备 `SessionStartupTest.localHistorySurvivesOptionalProbe` `SessionStartupTest.hubRecoveryKeepsApprovalAndNeverResendsUnknownSubmission`
+
 ## 轮次重复提交、恢复报告误计与跨分片串文
 
 2026-12-24 Android 的通用引擎只发 clientMessageId，运行时仅读取 requestId，重复发送相同附件会再次启动任务。两端统一提交标识，运行中沿用原轮次，终态回读历史。工具开始和结束写入带序号的增量日志，意图同步落盘，普通终态由下一次意图或完整快照刷盘。启动时校验日志顺序，损坏文件留存，扫描只报告候选，不自动执行。流式回复截断后按消息保留状态，防止下一分片混入伪造的后续轮次。空闲 Bot 房间的分页只用于浏览，写入前恢复所有旧轮次。

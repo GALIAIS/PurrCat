@@ -28,6 +28,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -607,26 +608,17 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                                 if (runtime.isServiceReady) notify("同步自定义服务商失败：${error.message}")
                             }
                             if (!runtime.isServiceReady) return@launch
-                            try { cliUpdates.refresh() }
-                            catch (cancel: CancellationException) { throw cancel }
-                            catch (error: Exception) { Log.w("GALIAIS", "读取本地 Agent 安装状态失败", error) }
-                            if (!runtime.isServiceReady) return@launch
-                            try { hub.configure() }
-                            catch (cancel: CancellationException) { throw cancel }
-                            catch (error: Exception) {
-                                Log.w("GALIAIS", "同步 Agent Hub 失败", error)
-                                if (runtime.isServiceReady) notify("外部 Agent 配置失败：${error.message}")
-                            }
+                            prepareHub()
                             // 优先拉取会话列表并释放首屏加载态，避免冷启动时等待 SSH/扩展/工单串行完成才展示会话列表与预热快照。
                             if (runtime.isServiceReady) refresh().join()
-                            initialSyncDoneFlow.value = true
-                            loadingFlow.value = false
                             if (!runtime.isServiceReady) return@launch
                             restoreTasksPending = true
                             syncHubExtras()
                         } finally {
-                            initialSyncDoneFlow.value = true
-                            loadingFlow.value = false
+                            if (isActive && runtime.snapshot.value.ready) {
+                                initialSyncDoneFlow.value = true
+                                loadingFlow.value = false
+                            }
                         }
                     }
                 }
@@ -846,8 +838,8 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                     }
                 }
             } finally {
-                loadingFlow.value = false
-                if (runtime.snapshot.value.ready) {
+                if (isActive && runtime.snapshot.value.ready) {
+                    loadingFlow.value = false
                     initialSyncDoneFlow.value = true
                     scheduleRecentSnapshotPrewarm()
                 }
@@ -2632,6 +2624,16 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     fun cancelDelegation(parent: ConversationKey, itemId: String? = null) =
         launchOperation("取消委派失败") { delegation.cancel(parent, itemId) }
 
+    private suspend fun prepareHub() {
+        hub.acceptConnectedEngines(runtime.snapshot.value.engineInfo)
+        try { hub.configure() }
+        catch (cancel: CancellationException) { throw cancel }
+        catch (error: Exception) {
+            Log.w("GALIAIS", "同步 Agent Hub 失败", error)
+            if (runtime.isServiceReady) notify("外部 Agent 配置失败：${error.message}")
+        }
+    }
+
     // 列表和历史恢复不等待版本探测。断线或 Hub 重启时取消旧环境的同步。
     private fun syncHubExtras() {
         hubExtrasJob?.cancel()
@@ -2645,9 +2647,12 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                     if (report && runtime.isServiceReady) notify("$label：${error.message}")
                 }
             }
-            val probe = launch { sync("探测外部 Agent 版本失败") { hub.refreshStatuses() } }
+            val probe = launch {
+                sync("读取本地 Agent 安装状态失败") { cliUpdates.refresh() }
+                sync("探测外部 Agent 版本失败") { hub.refreshStatuses() }
+            }
             sync("同步环境与 SSH 失败") { envSsh.syncAllOnReady() }
-            sync("扩展同步失败", report = true) { extensions.syncNow() }
+            sync("扩展同步失败", report = true) { hub.syncNetworkConfig(refreshExtensions = true) }
             sync("拉取 Host 插件快照失败") { extensions.refreshHostPlugins() }
             sync("同步本机构建设置失败") { syncSelfBuildConfigNow() }
             // 工单可能立即调度外部 Agent。保留其就绪顺序，Hub 中途重启时由新任务接手。
@@ -2693,10 +2698,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             if (channel == "gateway" || event.engine.isCodexFamily) syncProviderConfigurations(force = true)
             if (event.engine.isClaudeFamily) envSsh.syncClaudeSecretsForChannel(channel)
             if (channel == "gateway") hub.configure()
-            if (channel == "agent-hub") {
-                cliUpdates.refresh()
-                hub.configure()
-            }
+            if (channel == "agent-hub") prepareHub()
             refresh()
             recoveryReloadKeys.remove(channel).orEmpty().forEach { open(it, reload = true) }
             if (channel == "agent-hub") syncHubExtras()

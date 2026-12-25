@@ -1,0 +1,172 @@
+package com.galiais.agent.acceptance
+
+import android.os.SystemClock.elapsedRealtime
+import androidx.activity.compose.setContent
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
+import androidx.test.platform.app.InstrumentationRegistry
+import com.galiais.agent.GaliaisApplication
+import com.galiais.agent.engine.*
+import com.galiais.agent.ui.ChatScreen
+import com.galiais.agent.ui.ConversationListScreen
+import com.galiais.agent.ui.GaliaisTheme
+import com.galiais.agent.ui.SnackbarHostState
+import java.util.UUID
+import kotlinx.coroutines.flow.MutableStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Rule
+import org.junit.Test
+
+class SessionStartupTest {
+    @get:Rule val compose = createEmptyComposeRule()
+
+    @Test fun localHistorySurvivesOptionalProbe() = measure(InstrumentationRegistry.getArguments().getString("scenario") ?: "failure")
+    @Test fun hubRecoveryKeepsApprovalAndNeverResendsUnknownSubmission() = measure("recovery")
+
+    @Suppress("UNCHECKED_CAST")
+    private fun measure(scenario: String) {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val args = InstrumentationRegistry.getArguments()
+        check(inst.targetContext.packageName == "com.galiais.agent.acceptance" && args.getString("liveRuntime") != "true")
+        val app = inst.targetContext.applicationContext as GaliaisApplication
+        val count = if (scenario == "many") 1000 else 1
+        val prefix = UUID.randomUUID().toString()
+        val snapshot = getField(app.runtime, "snapshotFlow") as MutableStateFlow<RuntimeSnapshot>
+        val previous = snapshot.value
+        val title = "启动验收记录"
+        val now = System.currentTimeMillis()
+        fun thread(index: Int) = jsonOf("id" to "$prefix-$index", "name" to if (index == 0) title else "记录 $index",
+            "updatedAt" to now - index * 1000L, "modelProvider" to "openai", "cwd" to app.settings.state.value.defaultCwd,
+            "status" to jsonOf("type" to "notLoaded"))
+        val destination = mutableStateOf<ConversationKey?>(null)
+        lateinit var rpc: ProtocolFixture
+        var processed = 0
+        var pending: JSONObject? = null
+        var due = 0L
+        fun pump() {
+            val calls = rpc.sent()
+            while (processed < calls.size) {
+                val request = calls[processed++]
+                if (!request.has("id")) continue
+                val method = request.optString("method")
+                val result = when (method) {
+                    "cli/status" -> {
+                        pending = request
+                        due = elapsedRealtime() + if (scenario == "slow") 2000L else 0L
+                        continue
+                    }
+                    "thread/list" -> {
+                        val first = request.getJSONObject("params").optInt("cursor", 0)
+                        val end = minOf(count, first + 100)
+                        jsonOf("data" to JSONArray((first until end).map(::thread)), "nextCursor" to end.toString().takeIf { end < count })
+                    }
+                    "sessions/list" -> jsonOf("sessions" to JSONArray())
+                    "thread/read", "thread/resume" -> jsonOf("thread" to thread(0))
+                    "thread/turns/list" -> JSONObject("""{"data":[{"id":"turn","status":"completed"}]}""")
+                    "thread/items/list" -> JSONObject("""{"data":[
+                        {"type":"userMessage","id":"q","content":[{"type":"text","text":"示例问题"}]},
+                        {"type":"agentMessage","id":"a","text":"启动验收回答","phase":"final_answer"}]}""")
+                    else -> JSONObject()
+                }
+                rpc.complete(request, result, "offline".takeIf {
+                    scenario == "recovery" && method == "hub/configure" && rpc.sent(method).size > 1
+                })
+            }
+            pending?.takeIf { elapsedRealtime() >= due }?.let {
+                rpc.complete(it, JSONObject("""{"updates":[{"id":"codex","currentVersion":"1"}]}"""),
+                    "probe offline".takeIf { scenario == "failure" || scenario == "recovery" })
+                pending = null
+            }
+        }
+        IsolatedTestDisplay().use { display ->
+            val start = elapsedRealtime()
+            try {
+                inst.runOnMainSync {
+                    rpc = ProtocolFixture(app, ready = true)
+                    val info = jsonOf("agentHub" to JSONObject(), "codex" to JSONObject())
+                    if (scenario == "recovery") info.put("gateway", jsonOf("port" to 4242, "token" to prefix))
+                    snapshot.value = snapshot.value.copy(engineInfo = info)
+                    display.activity.setContent {
+                        GaliaisTheme(ThemeConfig.DEFAULT, dark = false) {
+                            val key = destination.value
+                            if (key == null) ConversationListScreen(app, Modifier, open = { destination.value = it })
+                            else ChatScreen(app, key, remember { SnackbarHostState() }, onBack = {}, onOpenConversation = {})
+                        }
+                    }
+                }
+                val row = hasText(title) and hasClickAction()
+                compose.waitUntil(12_000) {
+                    pump()
+                    compose.onAllNodes(row).fetchSemanticsNodes(false).isNotEmpty()
+                }
+                val listed = elapsedRealtime()
+                compose.onNode(row).assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
+                compose.waitUntil(12_000) {
+                    pump()
+                    compose.onAllNodesWithText("启动验收回答", substring = true).fetchSemanticsNodes(false).isNotEmpty()
+                }
+                val opened = elapsedRealtime()
+                check(destination.value?.id == "$prefix-0")
+                check(app.conversations.conversations.value.keys.count { it.id.startsWith(prefix) } == count)
+                compose.waitUntil(8_000) { pump(); pending == null && rpc.sent("cli/status").isNotEmpty() }
+                if (scenario == "recovery") {
+                    val key = checkNotNull(destination.value)
+                    val repo = app.conversations
+                    val unknown = TimelineItem.UserMessage("unconfirmed", "尚未收到回执", submissionUnknown = true)
+                    inst.runOnMainSync {
+                        repo.update(key) { it.copy(items = it.items + unknown) }
+                        rpc.emit(EngineKind.CODEX, jsonOf("id" to "approval", "method" to "item/commandExecution/requestApproval",
+                            "params" to jsonOf("threadId" to key.id, "command" to "pwd", "cwd" to app.filesDir.path)))
+                    }
+                    compose.waitUntil(5_000) { pump(); repo.requests.value.any { it.conversation == key } }
+                    fun restart(engine: EngineKind) = inst.runOnMainSync {
+                        for (method in listOf("galiais/daemonRestarting", "galiais/daemonRecovered"))
+                            rpc.emit(engine, jsonOf("method" to method, "params" to jsonOf("info" to JSONObject())))
+                    }
+                    restart(EngineKind.HUB)
+                    compose.waitUntil(8_000) { pump(); rpc.sent("sessions/list").size >= 2 && rpc.sent("cli/status").size >= 2 }
+                    check(repo.requests.value.single().conversation == key)
+                    check(rpc.reply("approval") == null)
+                    check(repo.state(key)?.items?.contains(unknown) == true)
+                    restart(EngineKind.CODEX)
+                    compose.waitUntil(8_000) {
+                        pump()
+                        rpc.sent("thread/items/list").size >= 2 && repo.state(key)?.loaded == true
+                    }
+                    check(repo.state(key)?.items?.any { it.id == unknown.id } == true)
+                }
+                val before = processed
+                val idle = args.getString("idle") == "true"
+                if (idle) {
+                    val until = elapsedRealtime() + 60_000
+                    while (elapsedRealtime() < until) { Thread.sleep(200); pump() }
+                }
+                val methods = rpc.sent().map { it.optString("method") }
+                check(methods.indexOf("remote/list") in 0 until methods.indexOf("thread/list"))
+                check(methods.none { it == "turn/start" })
+                if (scenario != "recovery") {
+                    check(methods.indexOf("cli/status") > methods.indexOf("thread/list"))
+                    check(methods.count { it == "plugins/list" } <= 1 && methods.count { it == "extensions/sync" } <= 1) { methods }
+                }
+                DeviceEvidence.write("startup.json", jsonOf("scenario" to scenario,
+                    "processMs" to listed - android.os.Process.getStartElapsedRealtime(),
+                    "listMs" to listed - start, "historyMs" to opened - listed,
+                    "idle" to idle, "idleRequests" to processed - before, "pssKiB" to android.os.Debug.getPss(),
+                    "methods" to JSONArray(methods)).toString().toByteArray(), "application/json")
+            } finally {
+                inst.runOnMainSync {
+                    snapshot.value = RuntimeSnapshot("stopped", "Fixture stopped")
+                    rpc.close()
+                    app.conversations.conversations.value.keys.filter { it.id.startsWith(prefix) }.forEach(app.conversations::remove)
+                }
+                inst.waitForIdleSync()
+                inst.runOnMainSync { snapshot.value = previous }
+            }
+        }
+    }
+}

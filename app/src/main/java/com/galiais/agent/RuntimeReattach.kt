@@ -7,6 +7,7 @@ import android.os.Process
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
@@ -117,6 +118,16 @@ internal fun resolveFastReattachCodexVersion(codexInfo: JSONObject?, fallback: S
         ?.trim()
         ?.takeIf { it.isNotEmpty() }
         ?: fallback
+
+internal fun startupCliUpdates(
+    connected: Boolean, onFailure: (Exception) -> Unit, status: () -> JSONObject,
+): JSONArray = try {
+    status().getJSONArray("updates")
+} catch (error: Exception) {
+    if (!connected || error is InterruptedException || error is java.util.concurrent.CancellationException) throw error
+    onFailure(error)
+    JSONArray()
+}
 
 internal data class ParallelReattachResult(
     val gatewayInfo: JSONObject,

@@ -323,7 +323,10 @@ class AgentHubController(val repo: ConversationRepository) {
     private fun refreshSystemNetwork() {
         repo.scope.launch {
             systemProxyFlow.value = detectSystemProxy(runtime.app)
-            if (!runtime.snapshot.value.ready || settings.state.value.downloadNetwork.proxyMode != "system") return@launch
+            // The ready pass re-reads the current proxy after listing. Do not serialize startup
+            // behind an extensions/sync started by the initial connectivity callbacks.
+            if (!runtime.snapshot.value.ready || !repo.initialSyncDone.value ||
+                settings.state.value.downloadNetwork.proxyMode != "system") return@launch
             try { syncNetworkConfig(refreshExtensions = true) }
             catch (cancel: CancellationException) { throw cancel }
             catch (e: Exception) { repo.notify("网络配置更新失败：${e.message ?: "请在下载设置中重试"}") }
@@ -374,6 +377,19 @@ class AgentHubController(val repo: ConversationRepository) {
         return !host.safeMode && host.drivers.any { it.id == agentId && it.executable }
     }
 
+    /** Only native channels that finished the service handshake can be listed before cli/status. */
+    internal fun acceptConnectedEngines(info: JSONObject?) {
+        statusesFlow.update { current ->
+            var next = current
+            for (id in listOf("codex", "claude")) {
+                if (id !in current && info?.optJSONObject(id)?.has("error") == false) {
+                    next = next + (id to AgentRuntimeStatus(id, installed = true))
+                }
+            }
+            next
+        }
+    }
+
     internal fun applyCliStatus(state: CliUpdateState) {
         if (state.id !in setOf("codex", "claude", "antigravity")) return
         statusesFlow.update { statuses ->
@@ -406,9 +422,12 @@ class AgentHubController(val repo: ConversationRepository) {
         }
         val params = JSONObject()
             .put("manifests", manifestsArr)
-            .put("network", buildNetworkPayload())
         if (gw != null) params.put("gateway", jsonOf("port" to gw.first, "token" to gw.second))
-        networkMutex.withLock { runtime.hubRequest("hub/configure", params) }
+        networkMutex.withLock {
+            val network = buildNetworkPayload()
+            runtime.hubRequest("hub/configure", params.put("network", network))
+            syncedNetwork = network.toString()
+        }
     }
 
     suspend fun syncNetworkConfig(override: DownloadNetworkConfig? = null, refreshExtensions: Boolean = false) = networkMutex.withLock {

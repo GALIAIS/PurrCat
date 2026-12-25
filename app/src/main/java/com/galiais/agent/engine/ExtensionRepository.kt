@@ -602,7 +602,7 @@ class ExtensionRepository(
         check(runtime.hubAvailable) { "运行环境未就绪" }
         val response = runtime.hubRequest("plugins/$method", params, timeoutMs)
         if (method == "rollbackSnapshot") requireRollbackSuccess(response)
-        response.optJSONObject("snapshot") ?: response.takeIf { it.has("plugins") }
+        response.optJSONObject("snapshot") ?: response.takeIf { method == "list" || it.has("plugins") }
             ?: runtime.hubRequest("plugins/list", JSONObject(), timeoutMs = 12_000)
     }
 

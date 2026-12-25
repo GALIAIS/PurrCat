@@ -659,9 +659,6 @@ fun ChatScreen(
         if (!runtime.ready || state?.loaded != true) return@LaunchedEffect
         kotlinx.coroutines.delay(440L)
         sessionUi.dynamicCommands = try { app.conversations.adapter(key.engine).commands(key) } catch (_: Exception) { emptyList() }
-        if (hostPlugins.generationId.isEmpty()) {
-            runCatching { app.extensions.refreshHostPlugins() }
-        }
     }
     LaunchedEffect(ui.showUsagePopover, key) {
         if (ui.showUsagePopover && key.engine.isClaudeFamily) {
