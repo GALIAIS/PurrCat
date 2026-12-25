@@ -91,6 +91,10 @@ internal fun BotCenterScreen(
                 if (!showTasks) listTab = index
             }
             val tab = if (showTasks) 2 else listTab
+            val needAll = data.earlierRooms.isNotEmpty() && (showTasks || roomSearch.isNotBlank())
+            LaunchedEffect(needAll) {
+                if (needAll) action { manager.loadHistory(data.env) }
+            }
             SegmentedPillBar(
                 listOf(0 to "房间", 1 to "Bot", 2 to if (busy > 0) "任务 $busy" else "任务"),
                 tab, onSelect = ::selectTab,
@@ -120,6 +124,8 @@ internal fun BotCenterScreen(
                 }
                 KeepAliveTabHost(tab, 3, Modifier.weight(1f).fillMaxWidth()) { page ->
                     when {
+                        needAll && (page == 2 || page == 0) ->
+                            SecondaryPillButton("读取全部历史", { action { manager.loadHistory(data.env) } })
                         page == 2 -> BotTasks(data, manager, action, room, pending, taskScroll)
                         profiles.isEmpty() -> BotGettingStarted(page == 0, ::createBot)
                         page == 0 -> RoomList(data, roomSearch, room, roomScroll, pending)
@@ -275,7 +281,7 @@ private fun RoomList(data: BotSpace, search: String, open: (String) -> Unit, scr
                     val meta = buildList {
                         add(if (r.members.size > 3) "${r.members.size} 位成员" else names)
                         if (openBoard > 0) add("黑板 $openBoard")
-                        formatBotCost(roomCost)?.let(::add)
+                        if (r.id !in data.earlierRooms) formatBotCost(roomCost)?.let(::add)
                     }.joinToString(" · ")
                     BotCaption(meta, Modifier.weight(1f))
                     if (last != null) BotCaption(botTime(last.created))

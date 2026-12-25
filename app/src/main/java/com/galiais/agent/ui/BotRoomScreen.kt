@@ -57,11 +57,19 @@ internal fun BotRoomScreen(
                 icon = GaliaisIcons.BookOpen,
                 ghost = true,
             )
-            CompactActionButton("管理", { settings = true }, icon = GaliaisIcons.Gear)
+            CompactActionButton("管理", { action { manager.loadHistory(room = null, env = checkNotNull(data).env); settings = true } }, icon = GaliaisIcons.Gear)
         }
     }) {
         if (room == null) {
             BotHint(state.failure ?: if (data == null) "读取房间中" else "当前环境中没有此房间")
+            return@SubPageScaffold
+        }
+        val needsTarget = target != null && id in data.earlierRooms && data.rounds.none { it.id == target }
+        LaunchedEffect(needsTarget, id) {
+            if (needsTarget) action { manager.loadHistory(data.env) }
+        }
+        if (needsTarget) {
+            SecondaryPillButton("读取指定轮次", { action { manager.loadHistory(data.env) } })
             return@SubPageScaffold
         }
         val history = remember(data.rounds, id) { data.rounds.filter { it.room == id } }
@@ -198,6 +206,9 @@ internal fun BotRoomScreen(
                             BotQuestion(task, pending, arrival(), action, onStop = { action { manager.stop(data.env, task.id) } },
                                 onRetry = if (busy) null else ({ action { manager.retry(data.env, task.id) } }))
                         }
+                    }
+                    if (id in data.earlierRooms) item(key = "earlier/$id") {
+                        SecondaryPillButton("加载更早的 30 轮", { action { manager.loadHistory(data.env, id) } })
                     }
                 }
                 val away by remember { derivedStateOf { list.firstVisibleItemIndex > 0 || list.firstVisibleItemScrollOffset > 100 } }

@@ -383,6 +383,7 @@ internal data class BotSpace(
     val rounds: List<BotRound> = emptyList(),
     val routines: List<BotRoutine> = emptyList(),
     val knownSessions: Set<ConversationKey> = emptySet(),
+    val earlierRooms: Set<String> = emptySet(),
 ) {
     fun room(id: String) = rooms.singleOrNull { it.id == id } ?: error("房间已移除")
     fun profile(id: String) = profiles.singleOrNull { it.id == id } ?: error("Bot 已移除")

@@ -23,6 +23,8 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONObject
 import org.junit.Rule
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class BotRoomAcceptanceTest {
@@ -150,6 +152,32 @@ class BotRoomAcceptanceTest {
         val cells = labels.indices.map { Bitmap.createBitmap(sheet, it % columns * side, it / columns * side, side, side) }
         for (i in cells.indices) for (j in 0 until i) {
             check(!cells[j].sameAs(cells[i])) { "Duplicate portrait for ${labels[i]} and ${labels[j]}" }
+        }
+    }
+
+    @Test fun idleRoomPagesKeepEqualTimestampsAndOtherRoomsSeparate() = runBlocking {
+        val env = "pages-" + UUID.randomUUID()
+        val empty = BotSpace(env)
+        val room = BotRoom(title = "分页", cwd = "/tmp", members = emptyList())
+        val other = room.copy(id = UUID.randomUUID().toString())
+        val history = List(63) {
+            BotRound(room = if (it == 23) other.id else room.id, prompt = "问题$it", mode = BotMode.PARALLEL,
+                steps = emptyList(), created = 1L)
+        }
+        BotDatabase(app).use { db ->
+            try {
+                db.save(empty, empty.copy(rooms = listOf(room, other), rounds = history))
+                val last = db.recent(env)
+                assertEquals(setOf(room.id), last.earlierRooms)
+                assertEquals(31, last.rounds.size)
+                assertTrue(runCatching { db.save(last, last) }.isFailure)
+                val more = db.older(last, room.id)
+                assertEquals(61, more.rounds.size)
+                val full = db.older(more, room.id)
+                assertTrue(full.earlierRooms.isEmpty())
+                assertEquals(history.groupBy { it.room }, full.rounds.groupBy { it.room })
+                assertEquals(history, db.load(env).rounds)
+            } finally { db.save(db.load(env), empty) }
         }
     }
 

@@ -67,6 +67,8 @@ class BotCoordinatorTest {
         override suspend fun idleSessions(env: String) = disk[env]?.takeIf { it.canDeferHistory() }?.knownSessions
         var loadGate: CompletableDeferred<Unit>? = null
         var loads = 0
+        var partial: BotSpace? = null
+        override suspend fun recent(env: String) = partial ?: load(env)
         override suspend fun load(env: String): BotSpace {
             loads++
             loadGate?.await()
@@ -137,6 +139,25 @@ class BotCoordinatorTest {
         try {
             f.manager.connect()
             f.block()
+        } finally { f.scope.coroutineContext.job.cancelAndJoin() }
+    }
+
+    @Test fun editsReloadPartialRoomBeforeSavingOlderRounds() = runBlocking {
+        val f = Fixture(this)
+        try {
+            val history = List(40) { BotRound(room = f.group.id, prompt = "历史$it", mode = BotMode.PARALLEL, steps = emptyList(), created = 1L) }
+            val full = f.disk.getValue(f.environment).copy(rounds = history).repairAvatars()
+            f.disk[f.environment] = full
+            f.partial = full.copy(rounds = history.takeLast(30), earlierRooms = setOf(f.group.id))
+            f.manager.observe(MutableStateFlow(false))
+            f.waitFor { f.manager.state.value.idle != null }
+            f.manager.openDetails()
+            assertEquals(30, f.data.rounds.size)
+            f.manager.loadHistory(f.environment, f.direct.id)
+            assertEquals(0, f.loads)
+            f.manager.saveRoom(f.environment, f.group.copy(title = "改名"), f.group)
+            assertEquals(history, f.disk.getValue(f.environment).rounds)
+            assertTrue(f.data.earlierRooms.isEmpty())
         } finally { f.scope.coroutineContext.job.cancelAndJoin() }
     }
 

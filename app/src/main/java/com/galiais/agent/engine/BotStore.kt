@@ -20,6 +20,8 @@ internal interface BotStore {
     // null 表示需要完整恢复，空集合表示已确认没有需要隐藏的会话。
     suspend fun idleSessions(env: String): Set<ConversationKey>? = null
     suspend fun load(env: String): BotSpace
+    suspend fun recent(env: String): BotSpace = load(env)
+    suspend fun older(space: BotSpace, room: String): BotSpace = load(space.env)
     suspend fun save(before: BotSpace, after: BotSpace)
 }
 
@@ -337,7 +339,9 @@ internal class BotDatabase(context: Context) : SQLiteOpenHelper(context, "bot-ro
     private val databaseFile = context.getDatabasePath("bot-rooms.db")
 
     override fun onOpen(db: SQLiteDatabase) {
-        if (!db.isReadOnly) db.execSQL("CREATE TABLE IF NOT EXISTS bot_idle_env(env TEXT PRIMARY KEY NOT NULL)")
+        if (db.isReadOnly) return
+        db.execSQL("CREATE TABLE IF NOT EXISTS bot_idle_env(env TEXT PRIMARY KEY NOT NULL)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_bot_history ON bot_rounds(env,room_id)")
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -374,21 +378,48 @@ internal class BotDatabase(context: Context) : SQLiteOpenHelper(context, "bot-ro
         }
     }
 
-    override suspend fun load(env: String): BotSpace = withContext(Dispatchers.IO) {
+    override suspend fun load(env: String) = read(env, recent = false)
+    override suspend fun recent(env: String) = read(env, recent = idleSessions(env) != null)
+
+    // Preserve insertion order, including retries and rounds sharing a timestamp or sequence number.
+    private fun page(db: SQLiteDatabase, env: String, room: String, before: String? = null): List<BotRound> {
+        val anchor = if (before == null) "" else " AND rowid < (SELECT rowid FROM bot_rounds WHERE env=? AND room_id=? AND id=?)"
+        val args = if (before == null) arrayOf(env, room) else arrayOf(env, room, env, room, before)
+        return db.rawQuery("SELECT body FROM bot_rounds WHERE env=? AND room_id=?$anchor ORDER BY rowid DESC LIMIT 31", args).use { rows ->
+            buildList { while (rows.moveToNext()) add(BotCodec.round(JSONObject(rows.getString(0)))) }
+        }
+    }
+
+    override suspend fun older(space: BotSpace, room: String) = withContext(Dispatchers.IO) {
+        val first = space.rounds.first { it.room == room }
+        val previous = page(readableDatabase, space.env, room, first.id)
+        check(previous.isNotEmpty()) { "房间历史已变化，请重新打开" }
+        space.copy(
+            rounds = previous.take(30).asReversed() + space.rounds,
+            earlierRooms = if (previous.size > 30) space.earlierRooms else space.earlierRooms - room,
+        )
+    }
+
+    private suspend fun read(env: String, recent: Boolean): BotSpace = withContext(Dispatchers.IO) {
         val db = readableDatabase
         fun <T> readTable(table: String, decode: (JSONObject) -> T): List<T> = db.rawQuery(
             "SELECT body FROM $table WHERE env=? ORDER BY rowid", arrayOf(env),
         ).use { rows -> buildList { while (rows.moveToNext()) add(decode(JSONObject(rows.getString(0)))) } }
 
-        BotSpace(
-            env, readTable("bot_profiles", BotCodec::profile), readTable("bot_rooms", BotCodec::room),
-            readTable("bot_rounds", BotCodec::round), readTable("bot_routines", BotCodec::routine),
-            knownSessions(db, env),
-        )
+        val rooms = readTable("bot_rooms", BotCodec::room)
+        val earlier = mutableSetOf<String>()
+        val rounds = if (!recent) readTable("bot_rounds", BotCodec::round) else rooms.flatMap { room ->
+            val page = page(db, env, room.id)
+            if (page.size > 30) earlier.add(room.id)
+            page.take(30).asReversed()
+        }
+        BotSpace(env, readTable("bot_profiles", BotCodec::profile), rooms, rounds,
+            readTable("bot_routines", BotCodec::routine), knownSessions(db, env), earlier)
     }
 
     override suspend fun save(before: BotSpace, after: BotSpace) = withContext(Dispatchers.IO) {
         require(before.env == after.env)
+        require(before.earlierRooms.isEmpty() && after.earlierRooms.isEmpty()) { "不能保存不完整的房间历史" }
         val db = writableDatabase
         fun upsert(table: String, id: String, values: ContentValues, existed: Boolean) {
             if (!existed || db.update(table, values, "env=? AND id=?", arrayOf(after.env, id)) == 0) {

@@ -52,6 +52,13 @@ internal class BotCoordinator(
         restore(idle.env, expectedIdle = idle)
     }
 
+    suspend fun loadHistory(env: String, room: String? = null) = mutex.withLock {
+        val current = space(env)
+        if (current.earlierRooms.isEmpty() || (room != null && room !in current.earlierRooms)) return@withLock
+        val next = if (room == null) disk.load(env) else disk.older(current, room)
+        if (host.environment == env) mutable.value = BotState(next)
+    }
+
     suspend fun connect(env: String = host.environment, ready: Boolean = host.snapshot.value.ready) =
         restore(env, ready)
 
@@ -82,7 +89,14 @@ internal class BotCoordinator(
                         return@withLock
                     }
                 }
-                val saved = if (previous?.env == env) previous else disk.load(env)
+                var saved = when {
+                    previous?.env == env -> previous
+                    expectedIdle != null -> disk.recent(env)
+                    else -> disk.load(env)
+                }
+                if (saved.earlierRooms.isNotEmpty() && (saved.repairAvatars() !== saved || !saved.canDeferHistory())) {
+                    saved = disk.load(env)
+                }
                 val restored = if (saved === previous) saved else saved.repairAvatars()
                 val next = if (restored.rounds.any { it.active }) {
                     restored.copy(rounds = restored.rounds.map { if (it.active) it.stopped(true) else it })
@@ -117,7 +131,10 @@ internal class BotCoordinator(
         var latestRoutines = emptyList<BotRoutine>()
         mutex.withLock {
             currentCoroutineContext().ensureActive()
-            val old = space(env)
+            // A partial view is read-only. Mutations, scheduling and prompt context need the full room history.
+            val snapshot = space(env)
+            val old = if (snapshot.earlierRooms.isEmpty()) snapshot else disk.load(env)
+            check(host.environment == env) { "运行环境已切换" }
             val next = old.block()
             if (next === old) return
             check(next.env == env)
