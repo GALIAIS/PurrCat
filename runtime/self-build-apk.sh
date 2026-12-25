@@ -304,15 +304,15 @@ parse_setup_args() {
             *) repo_arg="$1"; shift ;;
         esac
     done
-    case "$target" in app|panel) ;; *) echo "构建目标无效" >&2; return 1 ;; esac
-    if [ "$target" = app ] && [ -z "$abis" ]; then abis="$(host_abi "$(detect_arch)")"; fi
+    case "$target" in app) ;; *) echo "构建目标无效" >&2; return 1 ;; esac
+    if [ -z "$abis" ]; then abis="$(host_abi "$(detect_arch)")"; fi
 }
 
 # Match tools/runtime-assets.cjs. Native cc cannot build another architecture.
 missing_guard_compilers() {
-    local repo="$1" target="$2" abis="$3" native abi triple package
+    local repo="$1" abis="$2" native abi triple package
     local -a requested packages=()
-    [ "$target" = app ] && [ -n "$repo" ] && [ -f "$repo/runtime/plugin-sandbox.c" ] || return 0
+    [ -n "$repo" ] && [ -f "$repo/runtime/plugin-sandbox.c" ] || return 0
     if command -v clang >/dev/null && command -v ld.lld >/dev/null; then return 0; fi
     native="$(host_abi "$(detect_arch)")"
     IFS=, read -r -a requested <<< "$abis"
@@ -390,7 +390,7 @@ cmd_status() {
         add_missing "arm64-aapt2"
     fi
     [ "$repo_ok" = "true" ] || add_missing "galiais-git-repo"
-    missing_compilers="$(missing_guard_compilers "$repo_dir" "$target" "$abis")"
+    missing_compilers="$(missing_guard_compilers "$repo_dir" "$abis")"
     for compiler in $missing_compilers; do add_missing "$compiler"; done
     [ "$keystore_ok" = "true" ] || add_missing "原版本签名配置"
 
@@ -446,7 +446,7 @@ cmd_bootstrap() {
     local -a compilers
     parse_setup_args "$@"
     repo_dir="$(detect_repo_dir "$repo_arg" || true)"
-    missing_compilers="$(missing_guard_compilers "$repo_dir" "$target" "$abis")"
+    missing_compilers="$(missing_guard_compilers "$repo_dir" "$abis")"
     read -r -a compilers <<< "$missing_compilers"
     android_home="$(detect_android_home)"
     mkdir -p "$android_home" "$HOME_DIR/.android"
@@ -517,7 +517,7 @@ cmd_bootstrap() {
     fi
 
     if [ -n "$repo_dir" ]; then
-        if [ "$target" = app ]; then hydrate_offline_assets "$repo_dir" "$abis"; fi
+        hydrate_offline_assets "$repo_dir" "$abis"
         update_sdk_dir "$repo_dir" "$android_home"
     fi
     cmd_status "$@"
@@ -539,7 +539,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const [dir, abi] = process.argv.slice(2);
 const {elements} = JSON.parse(fs.readFileSync(path.join(dir, "output-metadata.json")));
-const matches = elements.filter(e => abi === "panel" ? e.filters?.length === 0 : e.filters?.some(f => f.filterType === "ABI" && f.value === abi));
+const matches = elements.filter(e => e.filters?.some(f => f.filterType === "ABI" && f.value === abi));
 if (matches.length !== 1) throw new Error("无法唯一匹配 APK ABI " + abi);
 const file = matches[0].outputFile;
 if (file !== path.basename(file) || !file.endsWith(".apk")) throw new Error("APK 文件名无效");
@@ -565,7 +565,7 @@ cmd_build() {
         esac
     done
 
-    case "$target" in app|panel) ;; *) echo "构建目标无效" >&2; return 1 ;; esac
+    case "$target" in app) ;; *) echo "构建目标无效" >&2; return 1 ;; esac
     case "$variant" in
         debug) ;;
         release) [ "$fast" = false ] || { echo "ERROR: 快速构建仅适用于 Debug" >&2; return 1; } ;;
@@ -609,17 +609,13 @@ cmd_build() {
         case "$abis" in ""|*,*) target_abi="$(host_abi "$arch")" ;; *) target_abi="$abis" ;; esac
     fi
     abis="${abis:-$target_abi}"
-    if [ "$target" = panel ]; then
-        target_abi=panel
-    else
-        local missing_compilers
-        missing_compilers="$(missing_guard_compilers "$repo_dir" "$target" "$abis")"
-        if [ -n "$missing_compilers" ]; then
-            echo "缺少插件隔离组件编译器 $missing_compilers，请初始化构建工具链" >&2
-            return 1
-        fi
-        hydrate_offline_assets "$repo_dir" "$abis"
+    local missing_compilers
+    missing_compilers="$(missing_guard_compilers "$repo_dir" "$abis")"
+    if [ -n "$missing_compilers" ]; then
+        echo "缺少插件隔离组件编译器 $missing_compilers，请初始化构建工具链" >&2
+        return 1
     fi
+    hydrate_offline_assets "$repo_dir" "$abis"
     update_sdk_dir "$repo_dir" "$android_home"
 
     export JAVA_HOME="$java_home"
@@ -710,14 +706,8 @@ cmd_build() {
             tasks+=(":app:testDebugUnitTest")
         fi
     fi
-    if [ "$target" = panel ]; then
-        tasks+=(":panel:assemble${variant^}")
-    elif [ "$variant" = "release" ]; then
-        tasks+=(":app:assembleRelease")
-    else
-        tasks+=(":app:assembleDebug")
-    fi
 
+    tasks+=(":app:assemble${variant^}")
     echo "[self-build] repo=$repo_dir arch=$arch abis=$abis heap=${heap_mb}m workers=$workers tasks=${tasks[*]}"
     # Kotlin 使用同一个 Gradle 进程。取消时只通知本次构建的客户端。
     if [ "${#unset_env[@]}" -gt 0 ]; then
@@ -730,7 +720,7 @@ cmd_build() {
     wait "$client"
     trap - INT TERM
 
-    local apk_dir="$repo_dir/$target/build/outputs/apk/$variant"
+    local apk_dir="$repo_dir/app/build/outputs/apk/$variant"
     local out_apk
     out_apk="$(select_apk "$apk_dir" "$target_abi")" || exit 1
     [ -f "$out_apk" ] || { echo "ERROR: 编译完成但未找到产物 APK：$out_apk" >&2; exit 1; }
@@ -754,8 +744,8 @@ cmd_apply() {
         esac
     done
     case "$target" in
-        app|panel) ;;
-        *) echo "ERROR: 无效目标：$target（支持 app 或 panel）" >&2; exit 1 ;;
+        app) ;;
+        *) echo "ERROR: 无效目标：$target（支持 app）" >&2; exit 1 ;;
     esac
     [ "$confirmed" = "true" ] || { echo "ERROR: 安全护栏：安装并重启 App 必须显式传入 --yes" >&2; exit 1; }
     [ -n "$apk" ] && [ -f "$apk" ] || { echo "ERROR: 无效 APK 路径：$apk" >&2; exit 1; }
@@ -786,7 +776,7 @@ case "$sub" in
     apply) cmd_apply "$@" ;;
     rollback) cmd_rollback "$@" ;;
     *)
-        echo "Usage: $0 {status [repo] [--target app|panel] [--abis list] | init-signing [--keystore path] | bootstrap [repo] [--target app|panel] [--abis list] | build [--target app|panel] [--repo dir] [--fast] [--skip-tests] [--variant debug|release] [--abis list] | apply <apk> [--target app|panel] --yes | rollback --yes}" >&2
+        echo "Usage: $0 {status [repo] [--abis list] | init-signing [--keystore path] | bootstrap [repo] [--abis list] | build [--repo dir] [--fast] [--skip-tests] [--variant debug|release] [--abis list] | apply <apk> --yes | rollback --yes}" >&2
         exit 1
         ;;
 esac

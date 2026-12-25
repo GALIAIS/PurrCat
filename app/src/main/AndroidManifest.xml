@@ -43,9 +43,7 @@
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
     <uses-feature android:name="android.hardware.telephony" android:required="false" />
     <uses-feature android:name="android.hardware.location.gps" android:required="false" />
-    <permission android:name="${applicationId}.permission.SESSION_PANEL" android:protectionLevel="signature" />
     <queries>
-        <package android:name="${panelPackage}" />
         <package android:name="moe.shizuku.privileged.api" />
         <package android:name="com.rosan.dhizuku" />
         <intent>
@@ -86,8 +84,6 @@
             </intent-filter>
         </provider>
         <service android:name=".engine.MaintenanceJobService" android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE" />
-        <service android:name=".SessionPanelService" android:exported="true"
-            android:permission="${applicationId}.permission.SESSION_PANEL" />
         <service android:name=".VmRuntimeService" android:exported="false" android:stopWithTask="false" android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="运行本地 Linux 环境并执行用户授权的编码任务" />
         </service>

@@ -148,7 +148,7 @@ jobs:
             abi_flag=-PsolbraidAbis=arm64-v8a
           fi
           # 单测与主包/面板 Release 打包复用同一份编译结果（app 已关闭 checkReleaseBuilds，不存在 lintVitalRelease 任务）。
-          bash gradlew :app:testReleaseUnitTest :app:assembleRelease :panel:assembleRelease \
+          bash gradlew :app:testReleaseUnitTest :app:assembleRelease \
             -Pandroid.onlyEnableUnitTestForTheTestedBuildType=false "$abi_flag" \
             --max-workers=2 '-Dorg.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8' --stacktrace --console=plain
           # Older tags may predate the repository regression checker.

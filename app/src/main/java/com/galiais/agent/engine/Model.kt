@@ -148,7 +148,7 @@ data class ConversationSummary(
     }
 }
 
-/** 原生 Codex 子线程留在父会话中。审批必须在独立面板和主列表都可达。 */
+/** 原生 Codex 子线程留在父会话中。审批必须在主列表可达。 */
 internal fun ConversationSummary.visibleInInbox(approvals: Set<ConversationKey>): Boolean =
     parentKind != ConversationParentKind.SUBAGENT || !key.engine.isCodexFamily ||
         parent == null || parent.id.isBlank() || parent.engine != key.engine || parent == key || key in approvals

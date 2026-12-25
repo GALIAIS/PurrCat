@@ -57,9 +57,7 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
     val hostStatusLoading by app.mobileUse.selfBuildHostStatusLoadingFlow.collectAsState()
     val rootAvailable by app.runtime.rootAvailable.collectAsState()
     var busyLabel by remember { mutableStateOf<String?>(null) }
-    var panelOnly by remember { mutableStateOf(false) }
     var lastDigest by remember { mutableStateOf("") }
-    var lastPanel by remember { mutableStateOf(false) }
     var lastApkPath by remember { mutableStateOf<String?>(null) }
     var lastOutputTail by remember { mutableStateOf<String?>(null) }
     var confirmDialog by remember { mutableStateOf<String?>(null) }
@@ -98,7 +96,7 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
 
     var statusRequest by remember { mutableStateOf(0L) }
     fun toolchainParams() = jsonOf("repoDir" to saved.repoDir, "abis" to saved.targetAbis,
-        "target" to if (panelOnly) "panel" else "app")
+        "target" to "app")
 
     fun refreshStatus(silent: Boolean = false) {
         if (!runtime.ready || !app.runtime.hubAvailable) return
@@ -124,7 +122,7 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
     }
 
     LaunchedEffect(runtime.ready, app.runtime.hubAvailable, saved.repoDir, saved.androidHome, saved.javaHome,
-        saved.aapt2Path, saved.signingPropertiesPath, saved.targetAbis, panelOnly) {
+        saved.aapt2Path, saved.signingPropertiesPath, saved.targetAbis) {
         statusRequest++
         statusJson = null
         if (runtime.ready && app.runtime.hubAvailable) {
@@ -216,7 +214,7 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                             Text(
                                 when (saved.installConfirmMode) {
                                     com.galiais.agent.engine.SELF_BUILD_CONFIRM_AUTO ->
-                                        "独立会话界面立即更新，主程序等待任务结束。"
+                                        "等待任务结束后更新主程序。"
                                     com.galiais.agent.engine.SELF_BUILD_CONFIRM_MANUAL ->
                                         "仅保留编译后的 APK，需手动触发安装。"
                                     else ->
@@ -700,30 +698,8 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                 }
                 val canOperate = saved.enabled && runtime.ready && app.runtime.hubAvailable && busyLabel == null
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SettingsToggleRow(
-                        title = "仅构建独立会话界面",
-                        subtitle = "单独安装 PurrCat 会话，更新时主程序和任务继续运行",
-                        checked = panelOnly,
-                        enabled = busyLabel == null,
-                        onCheckedChange = { panelOnly = it },
-                    )
-                    if (panelOnly) {
-                        SecondaryPillButton(
-                            text = "打开 PurrCat 会话",
-                            modifier = Modifier.fillMaxWidth(),
-                            onClick = {
-                                val wire = com.galiais.bridge.PanelProtocol
-                                val peer = wire.panelPackage(app.packageName)
-                                val pm = app.packageManager
-                                val opened = wire.trusted(pm, app.packageName, peer) && runCatching {
-                                    app.startActivity(checkNotNull(pm.getLaunchIntentForPackage(peer)))
-                                }.isSuccess
-                                if (!opened) app.conversations.notify("请先安装同签名的独立会话界面")
-                            },
-                        )
-                    }
                     PrimaryPillButton(
-                        text = if (panelOnly) "编译并安装会话界面" else "编译并安装主程序",
+                        text = "编译并安装主程序",
                         solid = true,
                         enabled = canOperate && !hasTextChanges,
                         onClick = {
@@ -734,10 +710,9 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                                     val res = app.hostOps.selfBuildRequest(
                                         "buildAndApply",
                                         jsonOf("repoDir" to saved.repoDir, "variant" to saved.variant, "abis" to saved.targetAbis,
-                                                "target" to if (panelOnly) "panel" else "app"),
+                                                "target" to "app"),
                                         timeoutMs = 920_000,
                                     )
-                                    lastPanel = panelOnly
                                     lastDigest = res.optString("sha256")
                                     lastApkPath = res.optString("apkPath").takeIf { it.isNotBlank() }
                                     lastOutputTail = res.optString("outputTail").takeIf { it.isNotBlank() }
@@ -766,10 +741,9 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                                         val res = app.hostOps.selfBuildRequest(
                                             "build",
                                             jsonOf("repoDir" to saved.repoDir, "variant" to saved.variant, "abis" to saved.targetAbis,
-                                                "target" to if (panelOnly) "panel" else "app"),
+                                                "target" to "app"),
                                             timeoutMs = 920_000,
                                         )
-                                        lastPanel = panelOnly
                                         lastDigest = res.optString("sha256")
                                         lastApkPath = res.optString("apkPath").takeIf { it.isNotBlank() }
                                         lastOutputTail = res.optString("outputTail").takeIf { it.isNotBlank() }
@@ -848,16 +822,14 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
         val isProot = settings.effectiveRuntimeMode == com.galiais.agent.engine.RUNTIME_MODE_PROOT
         GaliaisConfirmDialog(
             title = "安装自编译 APK？",
-            message = if (lastPanel) {
-                "将安装独立会话界面，主程序继续运行。"
-            } else if (isProot) {
+            message = if (isProot) {
                 "将通过系统安装器安装 $lastApkPath"
             } else {
                 "将安装 $lastApkPath 并重启应用。" +
                     if (saved.watchdogEnabled) "已启用自动回滚，启动超时为 ${saved.watchdogTimeoutSec} 秒。"
                     else "当前未启用自动回滚，异常时需手动回滚。"
             },
-            confirmText = if (isProot) "打开系统安装器" else if (lastPanel) "确认安装" else "确认安装并重启",
+            confirmText = if (isProot) "打开系统安装器" else "确认安装并重启",
             onConfirm = {
                 val apk = lastApkPath!!
                 confirmDialog = null
@@ -865,7 +837,7 @@ fun SelfBuildSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
                     busyLabel = if (isProot) "正在打开 Android 系统安装器…" else "正在提交 APK 安装请求…"
                     try {
                         val res = app.hostOps.selfBuildRequest("apply", jsonOf("apkPath" to apk, "confirmInstall" to true,
-                            "target" to if (lastPanel) "panel" else "app", "expectedSha256" to lastDigest), timeoutMs = 30_000)
+                            "target" to "app", "expectedSha256" to lastDigest), timeoutMs = 30_000)
                         val mode = res.optString("mode")
                         app.conversations.notify(
                             if (res.optString("message").isNotBlank()) res.optString("message")

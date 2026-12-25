@@ -19,19 +19,15 @@ git clone https://github.com/GALIAIS/PurrCat.git
 cd PurrCat
 ```
 
-## 单独更新会话界面
+## 更新主程序
 
-首次接入时等待任务结束，先用原签名更新主程序。保留已安装的主程序和数据。在「设置 → 本机构建 APK」开启「仅构建独立会话界面」，点「编译并安装会话界面」。也可在已配置的本机构建环境执行 `galiais self-build build-and-apply --target panel`。免 Root 环境在系统安装器中确认。
-
-在开发机执行 `bash gradlew :panel:assembleDebug`，产物为 `panel/build/outputs/apk/debug/panel-debug.apk`。两包使用相同的签名和构建变体。独立包不包含 Linux、Agent 或插件。覆盖安装只关闭会话界面，重新打开「PurrCat 会话」可查看原任务。界面只显示最近会话与部分消息，支持发送文本。审批和完整历史在主程序处理。
-
-仅修改 `panel/src` 且保持原协议时可单独更新。原主界面、运行服务、桥接协议和内置运行组件变更仍需更新主程序。应用内自更新会等待空闲。外部安装器直接覆盖主程序、强制停止或重启手机仍可能中断任务。离线回放只在原后台通道存活期间有效，最多保留 65536 条或 64 MiB。超限后请核对会话历史。
+本机构建只支持主程序，拒绝其他构建目标。应用内自更新会等待空闲。外部安装器直接覆盖主程序、强制停止或重启手机仍可能中断任务。离线回放只在原后台通道存活期间有效，最多保留 65536 条或 64 MiB。超限后请核对会话历史。
 
 ## 准备运行时组件
 
 ### 编译插件隔离组件
 
-Gradle 按 `-PgaliaisAbis` 指定的架构编译 [Linux 插件隔离组件](../runtime/plugin-sandbox.c)。目标是应用内的 Linux 环境，无需 Android NDK、目标系统头文件或 Node.js 头文件。只构建 `:panel:assembleDebug` 时可跳过这一步。
+Gradle 按 `-PgaliaisAbis` 指定的架构编译 [Linux 插件隔离组件](../runtime/plugin-sandbox.c)。目标是应用内的 Linux 环境，无需 Android NDK、目标系统头文件或 Node.js 头文件。
 
 | 构建主机 | 目标 APK | Ubuntu 工具包 |
 | --- | --- | --- |

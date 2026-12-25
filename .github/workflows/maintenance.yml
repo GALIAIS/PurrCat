@@ -38,7 +38,7 @@ jobs:
           path: |
             ~/.gradle/wrapper/dists
             ~/.gradle/caches/modules-2
-          key: gradle-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties', 'build.gradle.kts', 'app/build.gradle.kts', 'panel/build.gradle.kts', 'sol-core/build.gradle.kts', 'settings.gradle.kts') }}
+          key: gradle-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties', 'build.gradle.kts', 'app/build.gradle.kts', 'sol-core/build.gradle.kts', 'settings.gradle.kts') }}
           restore-keys: |
             gradle-${{ runner.os }}-${{ runner.arch }}-
       - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407

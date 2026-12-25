@@ -14,6 +14,4 @@ dependencyResolutionManagement {
 }
 rootProject.name = "PurrCat"
 include(":app")
-include(":panel")
-include(":panel-protocol")
 include(":sol-core")

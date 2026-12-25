@@ -15,7 +15,7 @@
     "P2": ["docs/*", "*.md", ".agents/*", ".github/*template*", "LICENSE"]
   },
   "areas": {
-    "独立会话界面": {
+    "主程序更新与事件回放": {
       "paths": ["panel/*", "panel-protocol/*", "SessionPanelService.kt", "runtime/mux-replay.mjs", "runtime/guest-mux.mjs",
         "CliRpcConnection.kt", "VmRuntimeService.kt", "VmRuntimeMaintenance.kt", "engine/mobile/SelfBuildInstallCoordinator.kt",
         "runtime/self-build-apk.sh", "ui/SettingsSelfBuildScreen.kt", "tools/test-keepalive.mjs"],
@@ -225,7 +225,7 @@
     },
     "构建与发布": {
       "paths": [
-        "*.gradle.kts", "gradle*", "panel/*", "SessionPanelService.kt", "tools/test-self-update-watchdog.mjs",
+        "*.gradle.kts", "gradle*", "tools/test-self-update-watchdog.mjs",
         "tools/test-audit-batch3-m1.mjs", "tools/test-audit-batch4-m1.mjs", "app/*.pro", "app/src/main/AndroidManifest.xml", "ui/SettingsSelfBuild*",
         "runtime/self-*", "runtime/components.json", ".github/workflows/*", ".github/scripts/*",
         "tools/*build*", "tools/*runtime*", "tools/*bundle*", "tools/*component*", "docs/building.md",

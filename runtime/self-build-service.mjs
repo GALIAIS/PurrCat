@@ -126,6 +126,7 @@ export async function manageSelfBuild({
   onHostStatus = null,
   onHostCleanup = null,
 } = {}) {
+  if (target !== "app") throw new Error("构建目标须为 app");
   const act = String(action || "status").trim().toLowerCase();
   const cfg = await getSelfBuildConfig(configFile);
   const scriptPath = path.join(RUNTIME_DIR, "self-build-apk.sh");
@@ -228,9 +229,7 @@ export async function manageSelfBuild({
 
   const runLocalBuild = async () => {
     if (process.platform === "win32") throw new Error("self-build-apk.sh 仅在 Android 端 Linux 容器内执行");
-    if (!["app", "panel"].includes(target)) throw new Error("构建目标须为 app 或 panel");
     const args = [scriptPath, "build", "--variant", effectiveVariant, "--abis", effectiveAbis];
-    if (target === "panel") args.push("--target", "panel");
     if (effectiveVariant === "debug" && cfg.fastDebugBuild) args.push("--fast");
     if (effectiveRepo) args.push("--repo", effectiveRepo);
     if (effectiveSkipTests) args.push("--skip-tests");
@@ -248,7 +247,6 @@ export async function manageSelfBuild({
   };
 
   const runHostApply = async (targetApkPath, {requireConfirmation = false, details = "", deferUntilIdle = false, sha256 = expectedSha256} = {}) => {
-    if (!["app", "panel"].includes(target)) throw new Error("构建目标须为 app 或 panel");
     const cleanApk = String(targetApkPath || "").trim();
     if (!cleanApk || !cleanApk.endsWith(".apk")) throw new Error("必须提供有效的 .apk 文件路径");
     const realApk = await fs.realpath(cleanApk).catch(() => null);
@@ -281,7 +279,7 @@ export async function manageSelfBuild({
     const sizeMb = buildRes.size ? `${(Number(buildRes.size) / (1024 * 1024)).toFixed(1)} MB` : "";
     const durSec = Math.max(1, Math.round((buildRes.durationMs || 0) / 1000));
     const summaryLine = [path.basename(String(buildRes.apkPath || "app.apk")), sizeMb, `编译 ${durSec}s`].filter(Boolean).join(" · ");
-    const watchdogHint = target === "panel" ? "仅更新独立会话界面，主程序继续运行。" : cfg.watchdogEnabled
+    const watchdogHint = cfg.watchdogEnabled
       ? `已启用启动保护。若 ${cfg.watchdogTimeoutSec} 秒内未收到首帧心跳，将自动回滚至上一稳定版本。`
       : "启动保护已关闭，安装后应用将重启。";
     const requireConfirmation = source === "agent" && cfg.installConfirmMode === "dialog";
@@ -324,7 +322,7 @@ export async function manageSelfBuild({
     }
     const requireConfirmation = source === "agent" && cfg.installConfirmMode === "dialog";
     const deferUntilIdle = source === "agent";
-    const watchdogHint = target === "panel" ? "仅更新独立会话界面，主程序继续运行。" : cfg.watchdogEnabled
+    const watchdogHint = cfg.watchdogEnabled
       ? `已启用启动保护。若 ${cfg.watchdogTimeoutSec} 秒内未收到首帧心跳，将自动回滚至上一稳定版本。`
       : "启动保护已关闭，安装后应用将重启。";
     return await runHostApply(apkPath, {

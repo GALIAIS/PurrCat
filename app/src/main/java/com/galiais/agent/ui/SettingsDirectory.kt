@@ -81,7 +81,7 @@ internal enum class SettingsTarget(val route: String, val tab: Int, val label: S
     BUILD_HEALTH("settings/selfbuild", 0, "启动健康检查与自动回滚", "启动检查", "启动健康检查", "自动回滚"),
     BUILD_PARAMS("settings/selfbuild", 0, "构建与启动检查参数", "快速构建", "自定义超时秒数", "附加 Gradle 参数"),
     BUILD_PATH("settings/selfbuild", 0, "工具链与目录路径", "签名配置", "签名配置文件路径", "JDK 路径", "Android SDK 目录", "JDK 17 目录", "aapt2 路径"),
-    BUILD_ACTIONS("settings/selfbuild", 1, "检查与执行", "工具链与操作", "工具链检查", "手动构建", "工具链检查与手动操作", "仅构建独立会话界面"),
+    BUILD_ACTIONS("settings/selfbuild", 1, "检查与执行", "工具链与操作", "工具链检查", "手动构建", "工具链检查与手动操作"),
 }
 
 internal data class SettingsSearchEntry(

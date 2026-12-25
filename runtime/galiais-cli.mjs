@@ -27,7 +27,7 @@ const USAGE = `PurrCat 宿主控制命令
       --agent <antigravity|codex|claude|pi|opencode2|omp|...>  筛选/指定引擎
       --tail <N> | --offset <N> --limit <N>   消息范围，默认 --tail 24
       --max-chars <N> --query <关键词> --include-tools --include-thoughts --raw
-  galiais self-build <status|build|apply|build-and-apply|rollback|cleanup> [--target app|panel] [--variant debug|release] [--apk <path>] [--skip-tests]
+  galiais self-build <status|build|apply|build-and-apply|rollback|cleanup> [--variant debug|release] [--apk <path>] [--skip-tests]
   galiais plugin <list|read|scaffold|validate|apply|reload|test|logs|metrics|snapshots|rollback|install-deps|test-sdui|test-driver|studio-override> [--json '{...}'|--json-file <path>|--stdin]
   galiais mobile <status|observe|batch|screenshot|ui-tree|tap|swipe|type|key|app|clipboard|device|intent|notification|sms|contacts|phone|data|files|host> [--json '{...}']
       ${MOBILE_HOST_USAGE}

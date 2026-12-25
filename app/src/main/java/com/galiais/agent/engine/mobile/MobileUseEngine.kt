@@ -2,7 +2,6 @@ package com.galiais.agent.engine.mobile
 
 import com.galiais.agent.engine.galiaisPreferences
 import com.galiais.agent.BuildConfig.APP_NAME
-import com.galiais.bridge.PanelProtocol
 import android.Manifest
 import android.app.Application
 import android.content.ClipData
@@ -134,7 +133,6 @@ internal suspend fun rotateRecordings(directory: File, newest: File, remove: sus
 internal suspend fun <T> withRecordingCleanup(cleanup: suspend () -> Unit, record: suspend () -> T): T =
     try { record() } finally { withContext(NonCancellable) { cleanup() } }
 
-const val PANEL_INSTALL_APPROVAL_ACTION = "更新独立会话界面"
 const val SELF_BUILD_INSTALL_APPROVAL_ACTION = "安装自编译 APK"
 
 private const val MAX_BASELINE_PROFILE_BYTES = 16L * 1024 * 1024
@@ -2966,7 +2964,7 @@ class MobileUseEngine(
                 if (!hasPriv) throw IllegalStateException("清理应用缓存需要 Root 或 Shizuku 驱动")
                 val pkg = params.optString("packageName").trim()
                 val cmd = if (pkg.isNotEmpty()) {
-                    require(Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+$").matches(pkg) && pkg != app.packageName && pkg != PanelProtocol.panelPackage(app.packageName)) { "非法或受保护包名：$pkg" }
+                    require(Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+$").matches(pkg) && pkg != app.packageName) { "非法或受保护包名：$pkg" }
                     if (backend == MobileBackendKind.ROOT) {
                         "rm -rf /data/user/0/${shQuote(pkg)}/cache/* /data/data/${shQuote(pkg)}/cache/* 2>/dev/null; echo OK"
                     } else {
@@ -3080,8 +3078,8 @@ class MobileUseEngine(
                 fun checkExternalTarget(staged: File) {
                     val pkg = app.packageManager.getPackageArchiveInfo(staged.absolutePath, 0)?.packageName
                     require(!pkg.isNullOrBlank()) { "无法识别 APK 包名" }
-                    require(pkg != app.packageName && pkg != PanelProtocol.panelPackage(app.packageName)) {
-                        "请通过本机构建入口更新主程序或会话界面"
+                    require(pkg != app.packageName) {
+                        "请通过本机构建入口更新主程序"
                     }
                 }
                 val hasPriv = backend == MobileBackendKind.ROOT || backend == MobileBackendKind.SHIZUKU
@@ -3122,7 +3120,7 @@ class MobileUseEngine(
             }
             "uninstall" -> {
                 val pkg = params.optString("packageName").trim()
-                require(pkg.isNotEmpty() && pkg != app.packageName && pkg != PanelProtocol.panelPackage(app.packageName)) { "请填写有效的 packageName，不能卸载 $APP_NAME 或会话界面" }
+                require(pkg.isNotEmpty() && pkg != app.packageName) { "请填写有效的 packageName，不能卸载 $APP_NAME " }
                 val hasPriv = backend == MobileBackendKind.ROOT || backend == MobileBackendKind.SHIZUKU
                 if (hasPriv && params.optBoolean("silent", true)) {
                     val res = privilegedExec(backend, "pm uninstall ${shQuote(pkg)}", timeoutSec = 30, mutating = true)
@@ -3137,8 +3135,8 @@ class MobileUseEngine(
             "stop", "clear_data", "freeze", "unfreeze", "grant", "revoke", "appops" -> {
                 val pkg = params.optString("packageName").trim()
                 require(pkg.isNotEmpty()) { "请提供目标 packageName" }
-                if ((pkg == app.packageName || pkg == PanelProtocol.panelPackage(app.packageName)) && op in setOf("stop", "clear_data", "freeze", "revoke", "appops")) {
-                    throw IllegalStateException("禁止对 $APP_NAME 或会话界面执行 $op")
+                if (pkg == app.packageName && op in setOf("stop", "clear_data", "freeze", "revoke", "appops")) {
+                    throw IllegalStateException("禁止对 $APP_NAME 执行 $op")
                 }
                 val hasPriv = backend == MobileBackendKind.ROOT || backend == MobileBackendKind.SHIZUKU
                 if (!hasPriv) {

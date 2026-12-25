@@ -246,7 +246,7 @@
 
 2026-12-15 界面与运行服务共用安装包，覆盖安装会结束宿主进程。临时目录中的真实后台通道和模拟引擎在断线期间发出 2200 条进度，原缓冲只保留 2047 条。旧测试仅检查重连成功，未覆盖完成消息再次断线、重复调度手机操作和确认期间新任务启动。
 
-会话界面使用独立安装包。模拟 Android 用户 10 时，原安装和备份命令未指定用户，验收失败。查询、安装、恢复和启动都使用目录属主对应的用户。按用户、包名、签名和协议校验，主程序等待连续空闲，交给安装器前核对目标与摘要。后台通道按进程代次和序号确认消息。未确认的完成事件可再次投递，已派发且结果未知的手机操作不得重试。设备验收须单独验证会话界面覆盖前后主程序进程和原任务均未更换。
+早期会话界面使用独立安装包。模拟 Android 用户 10 时，原安装和备份命令未指定用户，验收失败。查询、安装、恢复和启动都使用目录属主对应的用户。按用户、包名和签名校验，主程序等待连续空闲，交给安装器前核对目标与摘要。后台通道按进程代次和序号确认消息。未确认的完成事件可再次投递，已派发且结果未知的手机操作不得重试。2026-12-25 移除独立会话包和快照服务。旧构建目标须在调用构建或安装前被拒绝，设备验收检查服务和权限均不存在。
 
 - JVM `SelfBuildConfigTest.panelRequiresCompatibleProtocolPackageAndSigner` `SelfBuildConfigTest.panelSnapshotIsBoundedAndDoesNotExposePrivateToolInput` `SelfBuildConfigTest.replayRequiresSuccessfulHandlingAndDoesNotConsumeDuplicatesTwice` `SelfBuildConfigTest.confirmationRaceKeepsVerifiedCandidateUntilNextIdleWindow` `UniversalAgentTurnLifecycleTest.recoveredTurnCanFinishExactlyOnceWithoutReplacingLiveTurn`
 - Node `tools/test-keepalive.mjs` `tools/test-self-update-watchdog.mjs` `tools/test-self-build.mjs` `tools/test-native-ctl.mjs`

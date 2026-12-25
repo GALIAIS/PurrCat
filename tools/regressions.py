@@ -493,7 +493,7 @@ def run_node(required):
 
 def gradle(device_abi=None):
     tasks = ([":app:assembleDebug", ":app:assembleDebugAndroidTest"] if device_abi
-             else [":app:testDebugUnitTest", ":app:compileDebugAndroidTestKotlin", ":panel:compileDebugKotlin"])
+             else [":app:testDebugUnitTest", ":app:compileDebugAndroidTestKotlin"])
     args = ["bash", "gradlew", *tasks, "-PgaliaisDeviceAcceptance=true",
             "-PgaliaisAbis=" + (device_abi or "arm64-v8a")]
     if platform.system() == "Linux" and platform.machine() in ("aarch64", "arm64"):

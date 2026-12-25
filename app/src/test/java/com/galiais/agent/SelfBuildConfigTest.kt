@@ -4,15 +4,8 @@ import com.galiais.agent.engine.SELF_BUILD_CONFIRM_AUTO
 import com.galiais.agent.engine.SELF_BUILD_CONFIRM_DIALOG
 import com.galiais.agent.engine.SELF_BUILD_CONFIRM_MANUAL
 import com.galiais.agent.engine.SelfBuildConfig
-import com.galiais.agent.engine.ConversationKey
-import com.galiais.agent.engine.ConversationState
-import com.galiais.agent.engine.ConversationSummary
-import com.galiais.agent.engine.EngineKind
-import com.galiais.agent.engine.TimelineItem
-import com.galiais.agent.engine.mobile.UpdateTarget
-import com.galiais.agent.engine.mobile.verifiedTarget
-import com.galiais.bridge.PanelProtocol
-import org.json.JSONObject
+import com.galiais.agent.engine.mobile.verifyBuildSelection
+import com.galiais.agent.engine.mobile.verifyBuildIdentity
 import com.galiais.agent.engine.mobile.DeferredInstallPhase
 import com.galiais.agent.engine.mobile.PendingSelfBuildInstall
 import com.galiais.agent.engine.mobile.SelfBuildInstallCoordinator
@@ -62,47 +55,28 @@ class SelfBuildConfigTest {
     }
 
     @Test fun panelRequiresCompatibleProtocolPackageAndSigner() {
-        UpdateTarget.PANEL.verifySelection("panel", "same", "same")
-        assertThrows(IllegalArgumentException::class.java) { UpdateTarget.PANEL.verifySelection("app", "", "a") }
-        assertThrows(IllegalArgumentException::class.java) { UpdateTarget.CORE.verifySelection("panel", "", "a") }
-        assertThrows(IllegalArgumentException::class.java) { UpdateTarget.CORE.verifySelection("app", "a", "b") }
+        verifyBuildSelection("app", "same", "same")
+        verifyBuildSelection("app", "", "digest")
+        assertThrows(IllegalArgumentException::class.java) { verifyBuildSelection("panel", "", "a") }
+        assertThrows(IllegalArgumentException::class.java) { verifyBuildSelection("app", "a", "b") }
+        val keys = setOf("official")
         for (suffix in listOf("", ".acceptance", ".design")) {
             val core = "com.galiais.agent$suffix"
-            val panel = "com.galiais.agent.panel$suffix"
-            assertEquals(core, PanelProtocol.corePackage(panel))
-            assertEquals(panel, PanelProtocol.panelPackage(core))
-            val keys = setOf("official")
-            assertEquals(UpdateTarget.CORE, verifiedTarget(core, core, 1, keys, keys))
-            assertEquals(UpdateTarget.PANEL, verifiedTarget(core, panel, 1, keys, keys))
-            assertThrows(IllegalArgumentException::class.java) { verifiedTarget(core, panel, 0, keys, keys) }
-            assertThrows(IllegalArgumentException::class.java) { verifiedTarget(core, panel, 2, keys, keys) }
-            assertThrows(IllegalArgumentException::class.java) { verifiedTarget(core, panel, 1, keys, setOf("other")) }
-            assertThrows(IllegalArgumentException::class.java) { verifiedTarget(core, panel, 1, emptySet(), emptySet()) }
-            assertThrows(IllegalStateException::class.java) { verifiedTarget(core, panel + ".other", 1, keys, keys) }
+            verifyBuildIdentity(core, core, keys, keys)
+            assertThrows(IllegalArgumentException::class.java) { verifyBuildIdentity(core, core, keys, setOf("other")) }
+            assertThrows(IllegalArgumentException::class.java) { verifyBuildIdentity(core, core, emptySet(), emptySet()) }
+            assertThrows(IllegalStateException::class.java) { verifyBuildIdentity(core, "com.galiais.agent.panel$suffix", keys, keys) }
+            assertThrows(IllegalStateException::class.java) { verifyBuildIdentity(core, core + ".other", keys, keys) }
         }
     }
 
+    // The retired panel must have no entry point capable of reading a conversation.
     @Test fun panelSnapshotIsBoundedAndDoesNotExposePrivateToolInput() {
-        val key = ConversationKey(EngineKind.CODEX, "x/y")
-        val summary = ConversationSummary(key, "demo", "preview", null, 42)
-        val items = (1..300).map { TimelineItem.AgentMessage(it.toString(), "\u0000".repeat(6000)) } +
-            TimelineItem.ToolCall("log", "copy", "secret payload", null, com.galiais.agent.engine.ItemStatus.RUNNING) +
-            TimelineItem.AgentMessage("last", "newest")
-        val active = ConversationState(summary, items = items, loaded = true, running = true, activeTurnId = "original")
-        val list = JSONObject(panelSnapshot(listOf(active), "", true, emptySet()))
-        assertEquals(key.route, list.getJSONArray("rows").getJSONObject(0).getString("route"))
-        val raw = panelSnapshot(listOf(active), key.route, true, setOf(key))
-        assertTrue(raw.length < 48000)
-        assertFalse(raw.contains("secret payload"))
-        val view = JSONObject(raw)
-        assertEquals("newest", view.getJSONArray("rows").getJSONObject(0).getString("text"))
-        assertTrue(view.getBoolean("running"))
-        assertFalse(view.getBoolean("canSend"))
-        assertTrue(view.getBoolean("approval"))
-        assertEquals("original", active.activeTurnId)
-        val idle = active.copy(activeTurnId = null, running = false, items = emptyList())
-        assertTrue(JSONObject(panelSnapshot(listOf(idle), key.route, true, emptySet())).getBoolean("canSend"))
-        assertFalse(JSONObject(panelSnapshot(listOf(idle), key.route, false, emptySet())).getBoolean("canSend"))
+        val loader = javaClass.classLoader
+        for (name in listOf("com.galiais.agent.SessionPanelService", "com.galiais.agent.SessionPanelServiceKt",
+            "com.galiais.bridge.PanelProtocol", "com.galiais.panel.PanelActivity")) {
+            assertThrows(ClassNotFoundException::class.java) { Class.forName(name, false, loader) }
+        }
     }
 
     @Test fun replayRequiresSuccessfulHandlingAndDoesNotConsumeDuplicatesTwice() = runBlocking {

@@ -13,18 +13,9 @@ class ArchiveSignatureTest {
     @Test fun panelServiceRequiresSignatureAndRejectsHostAsPanel() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext
         check(app.packageName == "com.galiais.agent.acceptance")
-        val wire = com.galiais.bridge.PanelProtocol
-        val pm = app.packageManager
-        val component = android.content.ComponentName(app.packageName, wire.SERVICE)
-        val service = pm.getServiceInfo(component, 0)
-        val permission = app.packageName + ".permission.SESSION_PANEL"
-        check(service.enabled && service.exported && service.permission == permission)
-        check(service.processName == app.applicationInfo.processName)
-        val info = pm.getPermissionInfo(permission, 0)
-        check(info.packageName == app.packageName && info.protection == android.content.pm.PermissionInfo.PROTECTION_SIGNATURE)
-        val panel = wire.panelPackage(app.packageName)
-        check(!wire.trusted(pm, app.packageName, panel, app.applicationInfo.uid))
-        check(!wire.trusted(pm, app.packageName, panel, android.os.Process.SYSTEM_UID))
+        val info = app.packageManager.getPackageInfo(app.packageName, PackageManager.GET_SERVICES or PackageManager.GET_PERMISSIONS)
+        check(info.services.orEmpty().none { it.name.endsWith(".SessionPanelService") })
+        check(info.permissions.orEmpty().none { it.name.endsWith(".permission.SESSION_PANEL") })
     }
 
     @Suppress("DEPRECATION")

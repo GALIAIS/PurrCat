@@ -13,7 +13,6 @@ import com.galiais.agent.engine.SelfBuildConfig
 import com.galiais.agent.engine.fs.RootFsDaemon
 import com.galiais.agent.engine.fs.UnifiedFileRepository
 import com.galiais.agent.engine.galiaisPreferences
-import com.galiais.bridge.PanelProtocol
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -236,13 +235,7 @@ internal class SelfBuildApkHost(
         try {
             val stagedSha256 = copyFileWithSha256Hex(src, staged)
             val verified = verifyStagedSelfBuildApk(staged, precomputedSha256 = stagedSha256)
-            verified.target.verifySelection(target, expectedSha256, verified.candidateSha256)
-            if (verified.target == UpdateTarget.PANEL) {
-                return@withContext executeVerifiedStagedApk(
-                    staged, clean, requireConfirmation,
-                    "仅更新独立会话界面，主程序和任务继续运行。", verified,
-                )
-            }
+            verifyBuildSelection(target, expectedSha256, verified.candidateSha256)
             if (hasCompatibleBaselineProfile(staged, Build.VERSION.SDK_INT)) {
                 runCatching { buildBaselineDexMetadata(staged, stagedDm) }
             }
@@ -285,7 +278,6 @@ internal class SelfBuildApkHost(
     }
 
     private data class VerifiedSelfBuildApk(
-        val target: UpdateTarget,
         val candidateVersionCode: Long,
         val installedVersionCode: Long,
         val candidateSha256: String,
@@ -296,11 +288,11 @@ internal class SelfBuildApkHost(
         val candidate = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             pm.getPackageArchiveInfo(
                 staged.absolutePath,
-                PackageManager.PackageInfoFlags.of((PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_META_DATA).toLong()),
+                PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong()),
             )
         } else {
             @Suppress("DEPRECATION")
-            pm.getPackageArchiveInfo(staged.absolutePath, PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_META_DATA)
+            pm.getPackageArchiveInfo(staged.absolutePath, PackageManager.GET_SIGNING_CERTIFICATES)
         } ?: error("无法解析候选 APK，请重新构建")
         val installed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             pm.getPackageInfo(app.packageName, PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong()))
@@ -310,15 +302,13 @@ internal class SelfBuildApkHost(
         }
         val installedSigners = installed.signingInfo?.apkContentsSigners?.map { it.toCharsString() }?.toSet().orEmpty()
         val candidateSigners = candidate.signingInfo?.apkContentsSigners?.map { it.toCharsString() }?.toSet().orEmpty()
-        val target = verifiedTarget(
+        verifyBuildIdentity(
             app.packageName,
             candidate.packageName,
-            candidate.applicationInfo?.metaData?.getInt(PanelProtocol.METADATA) ?: 0,
             installedSigners,
             candidateSigners,
         )
         return VerifiedSelfBuildApk(
-            target = target,
             candidateVersionCode = candidate.longVersionCode,
             installedVersionCode = installed.longVersionCode,
             candidateSha256 = precomputedSha256?.takeIf { it.isNotEmpty() } ?: computeFileSha256Hex(staged),
@@ -353,14 +343,13 @@ internal class SelfBuildApkHost(
             check(staged.isFile) { "待安装 APK 暂存文件已失效，请重新触发安装" }
             var handedOff = false
             try {
-                val panel = initial?.target == UpdateTarget.PANEL
                 if (requireConfirmation) {
                     val resolvedDetails = details?.takeIf { it.isNotBlank() } ?: buildDefaultSelfBuildDetails(guestApkPath, staged.length(), cfg)
                     requestApproval(
                         MobileUseEngine.Approval(
                             id = UUID.randomUUID().toString(),
-                            action = if (panel) PANEL_INSTALL_APPROVAL_ACTION else SELF_BUILD_INSTALL_APPROVAL_ACTION,
-                            packageName = if (panel) PanelProtocol.panelPackage(app.packageName) else app.packageName,
+                            action = SELF_BUILD_INSTALL_APPROVAL_ACTION,
+                            packageName = app.packageName,
                             details = resolvedDetails,
                             returnToApp = false,
                         ),
@@ -368,23 +357,9 @@ internal class SelfBuildApkHost(
                     )
                 }
                 val verified = if (initial == null || requireConfirmation) verifyStagedSelfBuildApk(staged) else initial
-                check((verified.target == UpdateTarget.PANEL) == panel &&
-                    expectedDigest.isNotEmpty() && expectedDigest == verified.candidateSha256) { "安装包已发生变化，请重新校验" }
+                check(expectedDigest.isNotEmpty() && expectedDigest == verified.candidateSha256) { "安装包已发生变化，请重新校验" }
                 val mode = runtimeModeProvider()
                 val hasRootInstall = mode != RUNTIME_MODE_PROOT || runtime.rootAvailable.value == true
-                if (panel && hasRootInstall) {
-                    val peer = PanelProtocol.panelPackage(app.packageName)
-                    val uid = app.applicationInfo.uid
-                    val command = "cat ${shQuote(staged.absolutePath)} | pm install --user ${uid / 100000} -r -t -S ${staged.length()} -"
-                    val output = fileManager.rootDaemon.exec(wrapAndroidHostCommand(command), retryOnDisconnect = false, timeoutMs = 90_000L)
-                    check(output.exitCode == 0 && output.stdout.lineSequence().any { it.trim() == "Success" }) {
-                        "会话界面安装结果未确认，请检查系统安装记录"
-                    }
-                    check(PanelProtocol.trusted(app.packageManager, app.packageName, peer)) { "会话界面身份校验失败" }
-                    stagedLeases.discard(staged)
-                    return@withLock JSONObject().put("ok", true).put("mode", "panel").put("packageName", peer)
-                        .put("message", "会话界面已安装，主程序继续运行")
-                }
                 if (hasRootInstall) {
                     val snap = runtime.snapshot.value
                     val linux = com.galiais.agent.LinuxRuntime(app, mode)
@@ -423,7 +398,7 @@ internal class SelfBuildApkHost(
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
                 withContext(Dispatchers.Main) {
-                    if (!panel && coreBusy()) throw CoreBecameBusy()
+                    if (coreBusy()) throw CoreBecameBusy()
                     stagedLeases.handOff(staged)
                     try {
                         app.startActivity(intent)

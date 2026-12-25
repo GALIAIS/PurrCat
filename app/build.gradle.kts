@@ -142,7 +142,6 @@ android {
         minSdk = 28
         targetSdk = 35
         val appName = rootProject.name
-        manifestPlaceholders["panelPackage"] = "com.galiais.agent.panel"
         buildConfigField("String", "APP_NAME", groovy.json.JsonOutput.toJson(appName))
         resValue("string", "app_name", appName)
         resValue("string", "runtime_tile_label", "$appName 环境")
@@ -197,10 +196,8 @@ android {
             buildConfigField("boolean", "DESIGN_TOOLS", designTools.toString())
             if (deviceAcceptance) {
                 applicationIdSuffix = ".acceptance"
-                manifestPlaceholders["panelPackage"] = "com.galiais.agent.panel.acceptance"
             } else if (designTools) {
                 applicationIdSuffix = ".design"
-                manifestPlaceholders["panelPackage"] = "com.galiais.agent.panel.design"
             }
             // 普通安装包按实际调用裁剪。开发调试和设备验收默认保留完整代码。
             val selfBuildAot = providers.gradleProperty("galiaisAot").orNull?.toBooleanStrictOrNull()
@@ -359,7 +356,6 @@ androidComponents.onVariants { variant ->
 
 dependencies {
     implementation(project(":sol-core"))
-    implementation(project(":panel-protocol"))
     val composeBom = platform("androidx.compose:compose-bom:2026.06.01")
     implementation(composeBom)
     implementation("androidx.compose.ui:ui")

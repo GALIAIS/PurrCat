@@ -25,26 +25,14 @@ import java.security.MessageDigest
 
 internal class CoreBecameBusy : IllegalStateException("主程序正在执行任务，稍后重试")
 
-internal enum class UpdateTarget(val wireName: String) {
-    CORE("app"), PANEL("panel");
-
-    fun verifySelection(expected: String, expectedDigest: String, actualDigest: String) {
-        require(expected == wireName) { "安装包与所选构建目标不符" }
-        require(expectedDigest.isEmpty() || expectedDigest == actualDigest) { "构建产物已更换，请重新构建" }
-    }
+internal fun verifyBuildSelection(expected: String, expectedDigest: String, actualDigest: String) {
+    require(expected == "app") { "安装包与所选构建目标不符" }
+    require(expectedDigest.isEmpty() || expectedDigest == actualDigest) { "构建产物已更换，请重新构建" }
 }
 
-internal fun verifiedTarget(core: String, pkg: String, protocol: Int, installedSigners: Set<String>,
-                            archiveSigners: Set<String>): UpdateTarget {
+internal fun verifyBuildIdentity(core: String, pkg: String, installedSigners: Set<String>, archiveSigners: Set<String>) {
     require(installedSigners.isNotEmpty() && installedSigners == archiveSigners) { "请使用主程序的原签名密钥" }
-    return when (pkg) {
-        core -> UpdateTarget.CORE
-        com.galiais.bridge.PanelProtocol.panelPackage(core) -> {
-            require(protocol == com.galiais.bridge.PanelProtocol.VERSION) { "会话界面和主程序的协议不兼容" }
-            UpdateTarget.PANEL
-        }
-        else -> error("候选 APK 包名不匹配")
-    }
+    check(pkg == core) { "候选 APK 包名不匹配" }
 }
 
 enum class DeferredInstallPhase {

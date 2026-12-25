@@ -2,7 +2,6 @@ package com.galiais.agent
 
 import com.galiais.agent.engine.ConversationKey
 import com.galiais.agent.engine.ConversationParentKind
-import com.galiais.agent.engine.ConversationState
 import com.galiais.agent.engine.ConversationSummary
 import org.json.JSONObject
 import com.galiais.agent.engine.preserveUserImages
@@ -79,11 +78,10 @@ class ConversationListFilterTest {
     @Test
     fun panelHidesCodexWorkersButKeepsApprovalAndExplicitDetail() {
         val worker = summary("worker").copy(parent = summary("parent").key, parentKind = ConversationParentKind.SUBAGENT)
-        val states = listOf(ConversationState(worker).copy(running = true))
-        fun rows(pending: Set<ConversationKey>) = JSONObject(panelSnapshot(states, "", true, pending)).getJSONArray("rows")
-        assertEquals(0, rows(emptySet()).length())
-        assertTrue(rows(setOf(worker.key)).getJSONObject(0).getBoolean("approval"))
-        assertEquals(worker.title, JSONObject(panelSnapshot(states, worker.key.route, true, emptySet())).getString("title"))
+        val sessions = listOf(worker.copy(running = true))
+        assertTrue(filterConversations(sessions, FILTER_ALL, "", emptySet()).isEmpty())
+        assertEquals(sessions, filterConversations(sessions, FILTER_ACTIVE, "", setOf(worker.key)))
+        assertEquals(worker.title, filterConversations(sessions, FILTER_ALL, "worker", emptySet()).single().title)
     }
 
     @Test

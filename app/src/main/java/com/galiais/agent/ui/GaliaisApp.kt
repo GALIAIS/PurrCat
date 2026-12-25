@@ -753,7 +753,6 @@ fun GaliaisApp(app: GaliaisApplication) {
         val mobileApproval by app.mobileUse.pendingApproval.collectAsState()
         mobileApproval?.let { request ->
             val isSelfBuildInstall = request.action == com.galiais.agent.engine.mobile.SELF_BUILD_INSTALL_APPROVAL_ACTION
-            val isPanel = request.action == com.galiais.agent.engine.mobile.PANEL_INSTALL_APPROVAL_ACTION
             val isSelfBuildRollback = request.action == "回滚应用"
             val isHighRiskMobile = request.details.startsWith("发送短信") ||
                 request.details.startsWith("直接拨打") ||
@@ -765,19 +764,17 @@ fun GaliaisApp(app: GaliaisApplication) {
                 request.action.contains("delete")
             GaliaisAlertDialog(
                 title = when {
-                    isPanel -> "安装 PurrCat 会话"
                     isSelfBuildInstall -> "安装自编译 APK"
                     isSelfBuildRollback -> "回滚应用版本"
                     isHighRiskMobile -> "确认敏感操作"
                     else -> "确认手机操作"
                 },
                 confirmText = when {
-                    isPanel -> "确认安装"
                     isSelfBuildInstall -> "安装并重启"
                     isSelfBuildRollback -> "确认回滚"
                     else -> "允许本次"
                 },
-                dismissText = if (isSelfBuildInstall || isPanel) "暂不安装" else "拒绝",
+                dismissText = if (isSelfBuildInstall) "暂不安装" else "拒绝",
                 dismissOnClickOutside = false,
                 onConfirm = { app.mobileUse.resolveApproval(request.id, true) },
                 onDismissRequest = { app.mobileUse.resolveApproval(request.id, false) },
@@ -786,7 +783,6 @@ fun GaliaisApp(app: GaliaisApplication) {
                 Text(request.details, style = SolTheme.typography.bodySmall, color = G.inkMuted)
                 Text(
                     when {
-                        isPanel -> "更新完成后可重新打开会话界面。"
                         isSelfBuildInstall -> "主程序空闲后才能安装。暂不安装将保留 APK。"
                         isSelfBuildRollback -> "确认后将恢复上一稳定版本并重启应用。"
                         request.returnToApp -> "确认后请在 30 秒内返回目标应用，仅本次有效。"
