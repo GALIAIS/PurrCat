@@ -948,7 +948,7 @@ export const MCP_PC_TOOLS = [
         },
         "groupPolicy": {
           "type": "object",
-          "description": "编队策略：{concurrency, leaseMs, speedMultiplier, isolation, targetPool, autoRebalance}"
+          "description": "编队调速使用 speedMultiplier。并发由全局配置控制，组策略不提供窗口隔离。"
         },
         "group": {
           "type": "object",

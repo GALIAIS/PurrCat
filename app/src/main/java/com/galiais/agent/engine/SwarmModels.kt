@@ -229,7 +229,11 @@ data class SwarmSnapshot(
     val narrator: SwarmNarratorStatus?,
     val systemAttention: List<SwarmSystemAlert>,
     val screenshots: List<SwarmScreenshotFrame>,
-)
+) {
+    fun sameWindowAs(other: SwarmSnapshot?): Boolean =
+        etag.isNotBlank() && etag == other?.etag && swarmId == other.swarmId &&
+            messagesOffset == other.messagesOffset && messages.size == other.messages.size
+}
 
 @Immutable
 data class SwarmListItem(

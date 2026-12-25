@@ -89,10 +89,10 @@ function normalizeGroup(raw, idx = 0) {
     groupColor: String(raw?.groupColor || raw?.color || goldenAngleColor(idx)).trim(),
     paused: Boolean(raw?.paused),
     groupPolicy: {
-      concurrencyLimit: normalizeNonNegInt(pol.concurrencyLimit, 0), // 0 = follow global
+      concurrencyLimit: normalizeNonNegInt(pol.concurrencyLimit ?? pol.concurrency, 0), // 0 = follow global
       leaseMs: normalizePositiveInt(pol.leaseMs, 60_000),
       speedMultiplier: normalizeSpeed(pol.speedMultiplier, 1.0),
-      isolation: ["strict", "shared", "affinity"].includes(String(pol.isolation || "").toLowerCase())
+      isolation: ["strict", "shared", "affinity", "window", "tab"].includes(String(pol.isolation || "").toLowerCase())
         ? String(pol.isolation).toLowerCase()
         : "strict",
       targetPool: normalizeStringList(pol.targetPool),

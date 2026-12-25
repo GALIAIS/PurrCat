@@ -819,12 +819,12 @@ data class PcSwarmGroupPolicy(
     val concurrency: Int = 0,
     val leaseMs: Int = 60_000,
     val speedMultiplier: Double = 1.0,
-    val isolation: String = "window",
+    val isolation: String = "strict",
     val targetPool: List<String> = emptyList(),
     val autoRebalance: Boolean = true,
 ) {
     fun toJson(): JSONObject = jsonOf(
-        "concurrency" to concurrency,
+        "concurrencyLimit" to concurrency,
         "leaseMs" to leaseMs,
         "speedMultiplier" to speedMultiplier,
         "isolation" to isolation,
@@ -834,10 +834,10 @@ data class PcSwarmGroupPolicy(
 
     companion object {
         fun fromJson(o: JSONObject?) = if (o == null) PcSwarmGroupPolicy() else PcSwarmGroupPolicy(
-            concurrency = o.optInt("concurrency", 0),
+            concurrency = o.optInt("concurrencyLimit", o.optInt("concurrency", 0)),
             leaseMs = o.optInt("leaseMs", 60_000),
             speedMultiplier = o.optDouble("speedMultiplier", 1.0),
-            isolation = o.optString("isolation", "window"),
+            isolation = o.optString("isolation", "strict"),
             targetPool = o.optJSONArray("targetPool")?.let { arr ->
                 (0 until arr.length()).mapNotNull { arr.optString(it).takeIf(String::isNotBlank) }
             } ?: emptyList(),
@@ -1694,7 +1694,9 @@ class ComputerUseRepository(
         executeSwarmRpc(hostId, jsonOf("action" to "group_delete", "groupId" to groupId))
 
     suspend fun controlSwarmGroup(hostId: String, action: String, groupId: String = ""): PcSwarmState =
-        executeSwarmRpc(hostId, jsonOf("action" to action, "groupId" to groupId))
+        executeSwarmRpc(hostId, jsonOf("action" to action, "groupId" to groupId)).also {
+            if (action == "group_clear") check(it.desktopSynced) { "桌面未确认清空结果，请刷新核对" }
+        }
 
     suspend fun updateSwarmCursor(
         hostId: String,

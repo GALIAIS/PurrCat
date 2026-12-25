@@ -57,6 +57,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.ConversationKey
+import com.galiais.agent.engine.ConversationState
+import com.galiais.agent.engine.TimelineItem
 import com.galiais.agent.engine.SubagentInspectTarget
 import com.galiais.agent.engine.SwarmAttentionItem
 import com.galiais.agent.engine.SwarmEdge
@@ -146,7 +148,28 @@ internal fun swarmMemberToInspectTarget(member: SwarmMember): SubagentInspectTar
         prompt = member.activity.takeIf(String::isNotBlank),
     )
 
-/** 在 Antigravity 会话中轻量探测是否关联多代理集群，并在活跃期间静默刷新顶部与抽屉摘要。 */
+private val swarmTools = setOf("swarm", "post_message", "read_board", "swarm_wait")
+
+@Composable
+internal fun SwarmChatHeader(
+    app: GaliaisApplication,
+    key: ConversationKey,
+    ready: Boolean,
+    state: ConversationState?,
+    sessionUi: ChatSessionUiState,
+) {
+    // 看板打开后由详情负责查询，关闭时再恢复摘要轮询。
+    if (!sessionUi.showSwarmBoard) {
+        val hasSignal = state?.items?.any {
+            it is TimelineItem.ToolCall && it.name.trim().removePrefix("Run ").trim().lowercase() in swarmTools
+        } == true
+        SwarmSessionProbe(app, key, ready, state?.running == true, hasSignal, sessionUi)
+    }
+    sessionUi.swarmSnapshot?.let { snapshot ->
+        SwarmActiveTopBanner(snapshot = snapshot, onOpenBoard = { sessionUi.showSwarmBoard = true })
+    }
+}
+
 @Composable
 internal fun SwarmSessionProbe(
     app: GaliaisApplication,
@@ -343,7 +366,7 @@ fun SwarmBoardSheet(
         }.onSuccess { fresh ->
             errorMsg = null
             if (fresh != null) {
-                if (snapshot?.etag != fresh.etag) snapshot = fresh
+                if (!fresh.sameWindowAs(snapshot)) snapshot = fresh
             } else {
                 snapshot = null
                 recentSwarms = runCatching { app.conversations.hub.agySwarmList(key.engine.id, limit = 8) }.getOrDefault(emptyList())

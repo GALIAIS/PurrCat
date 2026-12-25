@@ -326,5 +326,9 @@ class PiRoamAdoptionsTest {
         assertEquals(16, allocJson.getInt("count"))
         val grpJson = PcSwarmGroup("g1", "Alpha", "#22C55E", groupPolicy = PcSwarmGroupPolicy(concurrency = 0, isolation = "window")).toJson()
         assertEquals("Alpha", grpJson.getString("groupName"))
+        val wire = PcSwarmGroupPolicy(concurrency = 3, isolation = "affinity").toJson()
+        assertEquals(3, wire.getInt("concurrencyLimit"))
+        assertEquals(3, PcSwarmGroupPolicy.fromJson(wire).concurrency)
+        assertEquals("affinity", PcSwarmGroupPolicy.fromJson(wire).isolation)
     }
 }

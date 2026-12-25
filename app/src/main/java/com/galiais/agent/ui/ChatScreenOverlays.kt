@@ -436,12 +436,7 @@ internal fun ChatScreenSecondarySheets(
             attachment = pasted,
             onKeepInComposer = {
                 composer.pastedTexts.remove(pasted)
-                val cur = composer.value
-                val start = cur.selection.min.coerceIn(0, cur.text.length)
-                val end = cur.selection.max.coerceIn(start, cur.text.length)
-                val merged = cur.text.substring(0, start) + pasted.text + cur.text.substring(end)
-                val nextCursor = (start + pasted.text.length).coerceIn(0, merged.length)
-                composer.value = TextFieldValue(merged, TextRange(nextCursor))
+                composer.insertAtSelection(pasted.text)
                 draftUi.previewingPastedText = null
             },
             onRemove = {
@@ -608,7 +603,7 @@ internal fun ChatScreenSecondarySheets(
                 sessionUi.showSubagentsSheet = true
             },
             onInsertDraft = { text ->
-                onReplaceDraft(text)
+                composer.insertAtSelection(text)
                 composerFocus.requestFocus()
             },
             onDismiss = { sessionUi.showSwarmBoard = false },

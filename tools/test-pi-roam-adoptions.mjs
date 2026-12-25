@@ -481,6 +481,11 @@ async function testMultiCursorSwarmControlPlaneAndFallback() {
     assert.equal(scaled.cursors.length, 64);
 
     // Create two squads with custom policies
+    const sample = new MultiCursorSwarmStore().upsertGroup("fixture", {
+      groupId: "g1", groupPolicy: {concurrency: 3, isolation: "tab"},
+    });
+    assert.equal(sample.group.groupPolicy.concurrencyLimit, 3);
+    assert.equal(sample.group.groupPolicy.isolation, "tab");
     store.upsertGroup("pc-1", {groupId: "web", groupName: "网页编队", groupColor: "#38BDF8", groupPolicy: {concurrency: 0, speedMultiplier: 1.5, isolation: "tab"}});
     store.upsertGroup("pc-1", {groupId: "doc", groupName: "文档编队", groupColor: "#22C55E", groupPolicy: {concurrency: 8, speedMultiplier: 1.0, isolation: "window"}});
 

@@ -1815,7 +1815,9 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
       }
       if (mcOp === "group_clear") {
         const synced = await syncDesktopBestEffort({action: "group_clear", groupId: effectiveParams.groupId || ""});
-        await appendAudit({action: "multicursor.group_clear", hostId: host.id, groupId: effectiveParams.groupId || "", ok: true});
+        const confirmed = synced.synced && synced.data?.ok === true;
+        await appendAudit({action: "multicursor.group_clear", hostId: host.id, groupId: effectiveParams.groupId || "", ok: confirmed});
+        if (!confirmed) throw new Error("桌面未确认清空结果，请刷新核对");
         return {ok: true, ...(synced.data || {}), swarm: swarmStore.snapshot(host.id), desktopSynced: synced.synced, via: synced.via};
       }
       if (mcOp === "assign") {

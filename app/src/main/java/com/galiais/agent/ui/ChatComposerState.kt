@@ -16,6 +16,15 @@ import com.galiais.agent.engine.TimelineItem
 /** Only metadata from this session enters Activity saved state. */
 internal class ChatDraftSession(val route: String, val handle: String = java.util.UUID.randomUUID().toString()) {
     var value by mutableStateOf(TextFieldValue())
+
+    fun insertAtSelection(text: String) {
+        if (text.isEmpty()) return
+        val current = value
+        val start = current.selection.min
+        val merged = current.text.replaceRange(start, current.selection.max, text)
+        value = TextFieldValue(merged, TextRange(start + text.length))
+    }
+
     var stash by mutableStateOf<TextFieldValue?>(null)
     var editingMessageId by mutableStateOf<String?>(null)
     var expanded by mutableStateOf(false)

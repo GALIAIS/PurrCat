@@ -218,8 +218,6 @@ internal val starterPrompts = listOf(
     "排查当前项目的构建或运行问题",
 )
 
-
-
 @Composable
 fun ChatScreen(
     app: GaliaisApplication,
@@ -2329,24 +2327,7 @@ fun ChatScreen(
                     onManage = { agentsDrawerState.open() },
                 )
             }
-            if (key.engine.isAntigravityFamily) {
-                SwarmSessionProbe(
-                    app = app,
-                    key = key,
-                    runtimeReady = runtime.ready,
-                    sessionRunning = state?.running == true,
-                    hasSwarmToolSignal = state?.items?.any { item ->
-                        item is TimelineItem.ToolCall && item.name.trim().removePrefix("Run ").trim().lowercase() in setOf("swarm", "post_message", "read_board", "swarm_wait")
-                    } == true,
-                    sessionUi = sessionUi,
-                )
-                sessionUi.swarmSnapshot?.let { swarmSnap ->
-                    SwarmActiveTopBanner(
-                        snapshot = swarmSnap,
-                        onOpenBoard = { sessionUi.showSwarmBoard = true },
-                    )
-                }
-            }
+            if (key.engine.isAntigravityFamily) SwarmChatHeader(app, key, runtime.ready, state, sessionUi)
             if (!runtime.ready) {
                 Surface(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp), shape = D.shape(10.dp), color = G.dangerTint) {
                     Row(

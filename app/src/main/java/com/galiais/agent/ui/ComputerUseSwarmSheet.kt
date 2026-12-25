@@ -431,9 +431,7 @@ private fun SwarmGroupsTab(
     var editingId by remember { mutableStateOf("") }
     var nameText by remember { mutableStateOf("") }
     var colorHex by remember { mutableStateOf(SWARM_COLORS.first()) }
-    var concText by remember { mutableStateOf("0") }
     var speedText by remember { mutableStateOf("1.0") }
-    var isolation by remember { mutableStateOf("window") }
     var targetPoolText by remember { mutableStateOf("") }
 
     CrispCard(padding = PaddingValues(12.dp)) {
@@ -452,14 +450,6 @@ private fun SwarmGroupsTab(
                     singleLine = true,
                     modifier = Modifier.weight(1.5f),
                 )
-                GaliaisTextField(
-                    value = concText,
-                    onValueChange = { concText = it.filter(Char::isDigit) },
-                    label = { Text("组并发(0不限)") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.weight(1f),
-                )
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 GaliaisTextField(
@@ -477,11 +467,6 @@ private fun SwarmGroupsTab(
                     singleLine = true,
                     modifier = Modifier.weight(1.6f),
                 )
-            }
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf("window" to "按窗口隔离", "tab" to "按标签页隔离", "shared" to "共享协作").forEach { (k, label) ->
-                    SelectableChip(text = label, selected = isolation == k, onClick = { isolation = k })
-                }
             }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 SWARM_COLORS.forEach { hex ->
@@ -512,15 +497,15 @@ private fun SwarmGroupsTab(
                     onClick = {
                         val gid = editingId.ifBlank { "grp-${System.currentTimeMillis() % 100000}" }
                         val pool = targetPoolText.split(',', '，').map(String::trim).filter(String::isNotBlank)
+                        val existing = swarm.groups.firstOrNull { it.groupId == editingId }
                         onSaveGroup(
                             PcSwarmGroup(
                                 groupId = gid,
                                 groupName = nameText.trim(),
                                 groupColor = colorHex,
-                                groupPolicy = PcSwarmGroupPolicy(
-                                    concurrency = concText.toIntOrNull() ?: 0,
+                                paused = existing?.paused ?: false,
+                                groupPolicy = (existing?.groupPolicy ?: PcSwarmGroupPolicy()).copy(
                                     speedMultiplier = (speedText.toDoubleOrNull() ?: 1.0).coerceIn(0.25, 4.0),
-                                    isolation = isolation,
                                     targetPool = pool,
                                 ),
                             ),
@@ -537,7 +522,7 @@ private fun SwarmGroupsTab(
 
     if (swarm.groups.isEmpty()) {
         CrispCard(padding = PaddingValues(12.dp)) {
-            Text("当前暂无编队。创建分组后可将不同服务商与光标编成独立小队，支持整组暂停、恢复、调速与窗口隔离。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+            Text("当前暂无编队。创建分组后可将不同服务商与光标编成独立小队，支持整组暂停、恢复和调速。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
         }
     } else {
         swarm.groups.forEach { grp ->
@@ -548,7 +533,7 @@ private fun SwarmGroupsTab(
                         Column(Modifier.weight(1f)) {
                             Text(grp.groupName, style = SolTheme.typography.titleSmall, color = G.ink, fontWeight = FontWeight.SemiBold)
                             Text(
-                                "成员 ${grp.memberCount} · 隔离 ${grp.groupPolicy.isolation} · 速度 ${grp.groupPolicy.speedMultiplier}x · 并发 ${if (grp.groupPolicy.concurrency == 0) "不限" else grp.groupPolicy.concurrency}",
+                                "成员 ${grp.memberCount} · 速度 ${grp.groupPolicy.speedMultiplier}x",
                                 style = SolTextRole.CodeCaption.style(),
                                 color = G.inkMuted,
                             )
@@ -580,9 +565,7 @@ private fun SwarmGroupsTab(
                                 editingId = grp.groupId
                                 nameText = grp.groupName
                                 colorHex = grp.groupColor
-                                concText = grp.groupPolicy.concurrency.toString()
                                 speedText = grp.groupPolicy.speedMultiplier.toString()
-                                isolation = grp.groupPolicy.isolation
                                 targetPoolText = grp.groupPolicy.targetPool.joinToString(", ")
                             },
                         )

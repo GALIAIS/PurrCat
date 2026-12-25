@@ -35,6 +35,13 @@ const mockPcServer = http.createServer(async (req, res) => {
   let data;
   if (reqJson.method === "agent/ping") {
     data = {ok: true, platform: "linux", hostname: "mock-pc", permissionLevel: "admin"};
+  } else if (reqJson.method === "pc/multicursor" && params.action === "group_clear") {
+    if (params.groupId === "denied") {
+      status = 403;
+      data = {error: "clear not confirmed"};
+    } else {
+      data = {ok: params.groupId === "cleared", clearedCursors: 2};
+    }
   } else if (reqJson.method === "pc/shell") {
     const cmd = String(params.command || "");
     if (DESKTOP_HIGH_RISK_SHELL_RE.test(cmd) && params.confirmHighRisk !== true) {
@@ -86,6 +93,13 @@ try {
     allowForeground: true,
     setDefault: true,
   });
+
+  const clear = groupId => hub.execute("multicursor", {hostId: "lab-pc", action: "group_clear", groupId}, {origin: "ui"});
+  const cleared = await clear("cleared");
+  assert.equal(cleared.desktopSynced, true);
+  assert.equal(cleared.clearedCursors, 2);
+  await assert.rejects(clear("denied"), /桌面未确认清空结果/);
+  await assert.rejects(clear("negative"), /桌面未确认清空结果/);
 
   // 1. 默认底线：DISK_WIPE（mkfs / wipefs）和 RM_RF_ROOT（rm -rf）仍直接拦截，且错误文案指引到正确位置
   const catalog = getBuiltinGuardianRuleCatalog();

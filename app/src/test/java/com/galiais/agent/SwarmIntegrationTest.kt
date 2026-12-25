@@ -27,6 +27,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SwarmIntegrationTest {
+    @Test
+    fun swarmInsertionPreservesDraftAndMovesCaret() {
+        val draft = com.galiais.agent.ui.ChatDraftSession("test")
+        draft.value = androidx.compose.ui.text.input.TextFieldValue("前后", androidx.compose.ui.text.TextRange(1))
+        draft.insertAtSelection("@qa")
+        assertEquals("前@qa后", draft.value.text)
+        assertEquals(4, draft.value.selection.start)
+        draft.value = draft.value.copy(selection = androidx.compose.ui.text.TextRange(4, 1))
+        draft.insertAtSelection("反馈")
+        assertEquals("前反馈后", draft.value.text)
+    }
+
 
     @Test
     fun parseSwarmSnapshotHandlesFullAndAbsentPayloads() {
@@ -64,7 +76,10 @@ class SwarmIntegrationTest {
         )
         val snap = parseSwarmSnapshot(raw)
         assertNotNull(snap)
-        snap!!
+        val full = requireNotNull(snap).copy(etag = "same")
+        assertTrue(full.sameWindowAs(full.copy()))
+        assertFalse(full.sameWindowAs(full.copy(messagesOffset = full.messagesOffset + 1)))
+        assertFalse(full.sameWindowAs(full.copy(messages = emptyList())))
         assertEquals("Architecture Swarm", snap.title)
         assertEquals(2, snap.summary.active)
         assertEquals(2, snap.members.size)
