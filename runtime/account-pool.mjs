@@ -1,4 +1,5 @@
 import {statePath, legacyName} from "./agent-migration.mjs";
+import {SecretVault, isVaultEnvelope} from "./secret-vault.mjs";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
@@ -706,6 +707,37 @@ export class AccountPoolStore {
     this.poolPath = path.join(this.dataDir, "pool.json");
     this.poolBackupPath = path.join(this.dataDir, "pool.json.bak");
     this.vaultDir = path.join(this.dataDir, "vault");
+    this.secretVault = new SecretVault({keyFilePath: path.join(this.dataDir, "vault.key")});
+    this.lastVaultError = null;
+  }
+
+  exportVaultRecoveryKey({grouped = true} = {}) {
+    this._ensureDirs();
+    return this.secretVault.exportRecoveryKey({grouped});
+  }
+
+  restoreVaultFromRecoveryKey(recoveryKey, opts = {}) {
+    this._ensureDirs();
+    this.lastVaultError = null;
+    return this.secretVault.restoreFromRecoveryKey(recoveryKey, opts);
+  }
+
+  rotateVaultKey({grouped = true} = {}) {
+    this._ensureDirs();
+    const state = this._loadState();
+    const snapshots = [];
+    for (const [agentId, pool] of Object.entries(state.agents || {})) {
+      for (const slotKey of Object.keys(pool?.accounts || {})) {
+        const bundle = this._readBundle(agentId, slotKey);
+        if (bundle) snapshots.push({agentId, slotKey, bundle});
+      }
+    }
+    const rotated = this.secretVault.rotateMasterKey({grouped});
+    for (const item of snapshots) {
+      this._saveBundle(item.agentId, item.slotKey, item.bundle);
+    }
+    this.lastVaultError = null;
+    return {...rotated, reencryptedCount: snapshots.length};
   }
 
   _ensureDirs() {
@@ -821,14 +853,17 @@ export class AccountPoolStore {
   }
 
   _bundlePath(agentId, slotKey) {
+    const normAgent = String(agentId || "").trim().toLowerCase();
     const safeKey = String(slotKey).replace(/[^a-zA-Z0-9._@-]/g, "_");
-    return path.join(this.vaultDir, `${agentId}__${safeKey}.json`);
+    return path.join(this.vaultDir, `${normAgent}__${safeKey}.json`);
   }
 
   _saveBundle(agentId, slotKey, bundle) {
     this._ensureDirs();
     const p = this._bundlePath(agentId, slotKey);
-    replaceFile(p, {bytes: Buffer.from(JSON.stringify(bundle, null, 2) + "\n"), mode: 0o600});
+    const thingId = `${String(agentId).trim().toLowerCase()}:${String(slotKey)}`;
+    const sealed = this.secretVault.sealJson(bundle, {tokenType: "account-bundle", thingId});
+    replaceFile(p, {bytes: Buffer.from(JSON.stringify(sealed, null, 2) + "\n"), mode: 0o600});
     return p;
   }
 
@@ -836,8 +871,25 @@ export class AccountPoolStore {
     const p = this._bundlePath(agentId, slotKey);
     if (!fs.existsSync(p)) return null;
     try {
-      return JSON.parse(fs.readFileSync(p, "utf8"));
-    } catch {
+      const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
+      if (isVaultEnvelope(parsed)) {
+        const thingId = `${String(agentId).trim().toLowerCase()}:${String(slotKey)}`;
+        return this.secretVault.openJson(parsed, {tokenType: "account-bundle", thingId});
+      }
+      // 向后兼容旧版明文凭据包，读取无感过渡
+      return parsed;
+    } catch (err) {
+      // 记录 Vault 安全/解封异常（不静默掩盖 VAULT_KEY_MISSING / VAULT_DECRYPT_FAILED / VAULT_SYMLINK_REJECTED）
+      this.lastVaultError = {
+        agentId: String(agentId || "").toLowerCase(),
+        slotKey: String(slotKey || ""),
+        code: err?.code || "BUNDLE_READ_FAILED",
+        message: err?.message || String(err),
+        ts: Date.now(),
+      };
+      if (err?.code === "VAULT_SYMLINK_REJECTED" || err?.code === "VAULT_TOCTOU_DETECTED") {
+        throw err;
+      }
       return null;
     }
   }

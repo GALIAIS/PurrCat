@@ -59,3 +59,5 @@ export function upgradeMarkers(text, start, end) {
 export function currentProfilePath(file) {
   return file?.startsWith(legacyProfiles + "/") ? "/opt/galiais-profiles" + file.slice(legacyProfiles.length) : file;
 }
+
+export {OutboxBackupQueue, sanitizeForRestoreCarryOvers} from "./outbox-backup.mjs";

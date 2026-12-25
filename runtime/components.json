@@ -274,6 +274,9 @@
     "skydive-control-ops.mjs",
     "mcp-tools-skydive.mjs",
     "provider-custom-protocols.mjs",
+    "secret-vault.mjs",
+    "kept-pty-ring.mjs",
+    "outbox-backup.mjs",
     "vendor-smol-toml.cjs",
     "vendor-smol-toml.LICENSE"
   ],

@@ -13,6 +13,7 @@ import {tmpdir} from "node:os";
 import path from "node:path";
 import {setTimeout as delay} from "node:timers/promises";
 import {PYTHON_PTY_HELPER} from "./terminal-hub.mjs";
+import {KeptPtyRingBuffer} from "./kept-pty-ring.mjs";
 
 const exec = promisify(execFile);
 
@@ -63,6 +64,18 @@ const server = net.createServer(socket => {
   let child = null;
   let framed = false;
   let control = null, ttyDir = null, ttyPath = null;
+  const ptyRing = new KeptPtyRingBuffer({capacityBytes: 512 * 1024});
+  let replayingOffset = false;
+  const liveQueue = [];
+  const emitOut = chunk => {
+    ptyRing.append(chunk);
+    if (socket.destroyed) return;
+    if (replayingOffset) {
+      liveQueue.push(Buffer.from(chunk));
+      return;
+    }
+    socket.write(chunk);
+  };
   const cleanup = () => {
     if (ttyDir) fs.rmSync(ttyDir, {recursive: true, force: true});
   };
@@ -109,8 +122,8 @@ const server = net.createServer(socket => {
       child = spawn(shell, args, {cwd, env, detached: true, stdio: ["pipe", "pipe", "pipe"]});
     }
     child.stdin.on("error", () => socket.destroy());
-    child.stdout.on("data", chunk => { if (!socket.destroyed) socket.write(chunk); });
-    child.stderr.on("data", chunk => { if (!socket.destroyed) socket.write(chunk); });
+    child.stdout.on("data", emitOut);
+    child.stderr.on("data", emitOut);
     child.on("close", code => {
       if (!socket.destroyed) socket.end();
       server.close();
@@ -167,13 +180,35 @@ const server = net.createServer(socket => {
       }
       while (buf.length >= 5) {
         const type = buf[0], length = buf.readUInt32BE(1);
-        if (length > 512 * 1024 || (type !== 1 && type !== 2) || (type === 2 && length !== 4)) {
+        // Frame 1=stdin, 2=resize(4B), 4=offset-replay(8B uint64 BE, avoids colliding with terminal-hub FRAME_EXIT=3)
+        if (length > 512 * 1024 || (type !== 1 && type !== 2 && type !== 4) || (type === 2 && length !== 4) || (type === 4 && length !== 8)) {
           throw new Error("invalid bridge frame");
         }
         if (buf.length < 5 + length) break;
         const payload = buf.subarray(5, 5 + length);
         buf = buf.subarray(5 + length);
         if (type === 2) await resize(payload.readUInt16BE(0), payload.readUInt16BE(2));
+        else if (type === 4) {
+          // 字节偏移精确续传：先暂停实时直写并排队新输出，顺序写完全部历史分片后再排空实时队列，杜绝 ANSI 交错
+          const rawBig = payload.readBigUInt64BE(0);
+          const fromOffset = rawBig > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(rawBig);
+          replayingOffset = true;
+          try {
+            let cursor = fromOffset;
+            while (!socket.destroyed) {
+              const slice = ptyRing.readFrom(cursor);
+              if (slice.data.length > 0) socket.write(slice.data);
+              cursor = slice.nextOffset;
+              if (!slice.hasMore) break;
+            }
+            while (liveQueue.length > 0 && !socket.destroyed) {
+              socket.write(liveQueue.shift());
+            }
+          } finally {
+            liveQueue.length = 0;
+            replayingOffset = false;
+          }
+        }
         else await new Promise((resolve, reject) => child.stdin.write(payload, err => err ? reject(err) : resolve()));
       }
     }
