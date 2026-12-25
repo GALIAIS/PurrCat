@@ -4,6 +4,7 @@ import net from "node:net";
 import path from "node:path";
 import {spawn} from "node:child_process";
 import {StartOrder} from "./mcp-spawn-gate.mjs";
+import {McpToolCatalog} from "./mcp-bm25-discovery.mjs";
 
 /**
  * MCP 后端进程池网关：
@@ -952,9 +953,10 @@ export const POOL_SERVER_CAPABILITIES = Object.freeze([
   "ensure_backend",
   "spawn_queue",
   "poolable_ack",
+  "bm25_discovery",
 ]);
 
-export async function startMcpPoolServer({socketPath, pool, spawnGate = null}) {
+export async function startMcpPoolServer({socketPath, pool, spawnGate = null, catalog = new McpToolCatalog()}) {
   if (!socketPath) throw new Error("socketPath is required");
   if (!pool) throw new Error("pool is required");
 
@@ -973,8 +975,10 @@ export async function startMcpPoolServer({socketPath, pool, spawnGate = null}) {
   const server = net.createServer(socket => {
     activeSockets.add(socket);
     const stubId = `stub-${++stubSeq}`;
+    const socketAbort = new AbortController();
     let registered = null;
     let attachedPoolKey = null;
+    let attachedServerName = "";
 
     const sendFrame = frame => {
       if (socket.destroyed || !socket.writable) return;
@@ -1018,6 +1022,8 @@ export async function startMcpPoolServer({socketPath, pool, spawnGate = null}) {
           ...frame,
           poolKey: frame.poolKey || registered?.poolKey || buildPoolKey(frame),
         };
+        const ns = String(spec.serverName || "").trim();
+        if (ns) catalog.markNamespacePending(ns);
         try {
           const entry = await pool.ensureBackend(spec, {
             priority: spec.priority || StartOrder.FOREGROUND,
@@ -1028,16 +1034,22 @@ export async function startMcpPoolServer({socketPath, pool, spawnGate = null}) {
             pool.detachStub(attachedPoolKey, stubId);
           }
           attachedPoolKey = entry.poolKey;
+          attachedServerName = String(entry.serverName || ns || "").trim();
           pool.attachStub(entry.poolKey, stubId, {
             onNotification: payload => sendFrame({type: "rpc", payload}),
-            onClose: reason => sendFrame({type: "backend_closed", poolKey: entry.poolKey, reason}),
+            onClose: reason => {
+              if (attachedServerName) catalog.unregisterNamespace(attachedServerName);
+              sendFrame({type: "backend_closed", poolKey: entry.poolKey, reason});
+            },
           });
+          if (attachedServerName) catalog.clearPending(attachedServerName);
           sendFrame({
             type: "backend_ready",
             poolKey: entry.poolKey,
             cachedInit: Boolean(entry.initialized),
           });
         } catch (err) {
+          if (ns) catalog.clearPending(ns);
           sendFrame({
             type: "error",
             code: err?.code || "BACKEND_ERROR",
@@ -1057,6 +1069,11 @@ export async function startMcpPoolServer({socketPath, pool, spawnGate = null}) {
         if (Object.hasOwn(payload, "id") && typeof payload.method === "string") {
           try {
             const response = await pool.sendRpc(poolKey, stubId, payload);
+            // 自动索引 MCP 后端返回的 tools/list，免去手动注册，支撑 BM25 懒发现
+            if (payload.method === "tools/list" && Array.isArray(response?.result?.tools)) {
+              const ns = String(attachedServerName || registered?.serverName || "").trim();
+              if (ns) catalog.registerNamespaceTools(ns, response.result.tools);
+            }
             sendFrame({type: "rpc", payload: response});
           } catch (err) {
             sendFrame({
@@ -1081,6 +1098,50 @@ export async function startMcpPoolServer({socketPath, pool, spawnGate = null}) {
           type: "stats",
           pool: pool.stats(),
           gate: spawnGate ? spawnGate.snapshot() : null,
+          catalog: {
+            toolsCount: catalog.allTools().length,
+            loadedModelTools: catalog.loadedModelTools().length,
+            searchCount: catalog.searchCount,
+          },
+        });
+        return;
+      }
+
+      if (type === "catalog_register") {
+        const ns = String(frame.namespace || frame.serverName || "").trim();
+        if (frame.pending === true) {
+          catalog.markNamespacePending(ns);
+        } else {
+          catalog.registerNamespaceTools(ns, Array.isArray(frame.tools) ? frame.tools : []);
+        }
+        sendFrame({type: "catalog_registered", namespace: ns, toolsCount: catalog.allTools().length});
+        return;
+      }
+
+      if (type === "catalog_search") {
+        const hits = catalog.searchCatalog(frame.query || "", {limit: Number(frame.limit) || 10});
+        sendFrame({
+          type: "catalog_search_result",
+          hits: hits.map(h => ({fullName: h.tool.fullName, name: h.tool.name, namespace: h.tool.namespace, score: h.score})),
+        });
+        return;
+      }
+
+      if (type === "catalog_api") {
+        const result = await catalog.api(frame.queries || frame.query || [], {
+          limit: Number(frame.limit) || 8,
+          pendingTimeoutMs: Number(frame.pendingTimeoutMs) || 60_000,
+          sessionId: String(frame.sessionId || stubId),
+          signal: socketAbort.signal,
+        });
+        sendFrame({type: "catalog_api_result", ...result});
+        return;
+      }
+
+      if (type === "catalog_summary") {
+        sendFrame({
+          type: "catalog_summary_result",
+          summary: catalog.renderNamespaceSummary({maxChars: Number(frame.maxChars) || 4096}),
         });
         return;
       }
@@ -1101,6 +1162,8 @@ export async function startMcpPoolServer({socketPath, pool, spawnGate = null}) {
     }));
 
     const cleanup = () => {
+      socketAbort.abort();
+      catalog.clearSession(stubId);
       activeSockets.delete(socket);
       if (attachedPoolKey) {
         pool.detachStub(attachedPoolKey, stubId);
