@@ -348,3 +348,20 @@ export function negotiateCapabilities(manifest, grantedSet = null) {
     granted: [...granted],
   };
 }
+
+export function defaultSettingsFromSchema(schema) {
+  const out = {};
+  const props = schema?.properties;
+  if (!props || typeof props !== "object") return out;
+  for (const [k, def] of Object.entries(props)) {
+    if (def && Object.prototype.hasOwnProperty.call(def, "default")) out[k] = def.default;
+  }
+  return out;
+}
+
+export function deepFreeze(value) {
+  if (!value || typeof value !== "object" || Object.isFrozen(value)) return value;
+  Object.freeze(value);
+  for (const v of Object.values(value)) deepFreeze(v);
+  return value;
+}

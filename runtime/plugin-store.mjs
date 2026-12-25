@@ -277,3 +277,55 @@ export class PluginCircuitBreaker {
     };
   }
 }
+
+export async function readJsonSafe(file, fallback) {
+  try {
+    return JSON.parse(await fs.readFile(file, "utf8"));
+  } catch (err) {
+    if (err?.code === "ENOENT") return fallback;
+    throw err;
+  }
+}
+
+export function validPluginState(value) {
+  const isMap = v => v && typeof v === "object" && !Array.isArray(v);
+  return isMap(value) && (value.safeMode === undefined || typeof value.safeMode === "boolean") &&
+    isMap(value.enabled) && Object.values(value.enabled).every(flag => typeof flag === "boolean") &&
+    isMap(value.grantedCaps) && Object.values(value.grantedCaps).every(caps =>
+      Array.isArray(caps) && caps.every(cap => typeof cap === "string"));
+}
+
+/** 递归解析真实路径（包含不存在的末级文件及悬空符号链接），彻底杜绝符号链接逃逸。 */
+async function canonicalizePath(targetPath, depth = 0) {
+  if (depth > 16) throw new Error("路径符号链接嵌套层级过深");
+  const abs = path.resolve(targetPath);
+  try {
+    return await fs.realpath(abs);
+  } catch (err) {
+    if (err?.code !== "ENOENT") throw err;
+    const lst = await fs.lstat(abs).catch(() => null);
+    if (lst && lst.isSymbolicLink()) {
+      const linkTarget = await fs.readlink(abs);
+      return await canonicalizePath(path.resolve(path.dirname(abs), linkTarget), depth + 1);
+    }
+    const parent = path.dirname(abs);
+    if (parent === abs) return abs;
+    const realParent = await canonicalizePath(parent, depth + 1);
+    return path.join(realParent, path.basename(abs));
+  }
+}
+
+export function isWithinRealRoot(candidateReal, rootReal) {
+  if (candidateReal === rootReal) return true;
+  const prefix = rootReal.endsWith(path.sep) ? rootReal : rootReal + path.sep;
+  return candidateReal.startsWith(prefix);
+}
+
+export async function resolveContainedRealPath(targetPath, rootPath, errorMessage) {
+  const rootReal = await canonicalizePath(rootPath);
+  const candidateReal = await canonicalizePath(path.resolve(rootPath, targetPath));
+  if (!isWithinRealRoot(candidateReal, rootReal)) {
+    throw new Error(errorMessage);
+  }
+  return candidateReal;
+}
