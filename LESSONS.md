@@ -11,6 +11,12 @@
 - JVM `ChatComposerAndDraftTest.editRetryKeepsSelectionsChipsAndTheOrdinaryDraftSeparate` `ChatComposerAndDraftTest.editDoesNotConsumeIdenticalDraftFilesAcrossMigration`
 - 设备 `SessionStartupTest.rejectedEditRestoresDocumentForExplicitRetryAfterSwitch`
 
+## 手动刷新抢先结束首次列表同步
+
+2026-12-25 独立验收包挂起首次 Codex 列表读取，再触发手动刷新。第二个请求未返回时已同时出现 loading=true 和 initialSyncDone=true。旧启动任务等待的读取被取消后仍启动版本探测并释放首屏。现在环境准备和列表读取分开，替换读取继续等待环境准备，仅有效的首次读取触发预热和工单恢复。断开时取消列表和预热任务，按运行模式保留或清空会话。
+
+- 设备 `SessionStartupTest.supersededInitialRefreshWaitsForReplacement` `SessionStartupTest.hubRecoveryKeepsApprovalAndNeverResendsUnknownSubmission`
+
 ## 安装状态失败后本地会话列表为空
 
 2026-12-25 已握手的 Codex 在 `cli/status` 失败时仍被安装状态过滤，列表等了 12 秒也没有会话。初次网络回调还会抢在刷新列表前重复同步扩展。现在先用服务完成握手的通道，保留服务商同步和桌面路由确认，在列表后读取版本、环境和扩展，再恢复工单。另一个引擎的探测失败不能抹去已重连的通道。聊天页订阅插件快照，插件列表返回残缺数据时拒绝更新。Hub 重启后检查原生审批和结果未知的消息，禁止自动重发。

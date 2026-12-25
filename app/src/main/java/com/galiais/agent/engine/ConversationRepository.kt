@@ -15,6 +15,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -475,9 +476,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     val superAgent = SuperAgentCoordinator(this, runtime, settings)
     val maintenance = MaintenanceCoordinator(this)
     internal val bots = BotCoordinator(RepositorySuperAgentHost(this, runtime, settings), BotDatabase(runtime.app), scope, registry = executionRegistry)
-    private var wasReady = false
-    private var lastReadyMode: String? = null
-    private var startupSyncJob: Job? = null
+    private var environmentJob: Job? = null
     private var hubExtrasJob: Job? = null
     private var restoreTasksPending = false
     private var refreshJob: Job? = null
@@ -585,72 +584,19 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             }
         }
         scope.launch {
+            var connected = false
+            var lastMode: String? = null
             runtime.snapshot.collect { snapshot ->
-                if (snapshot.ready && !wasReady) {
-                    wasReady = true
-                    if (lastReadyMode != null && lastReadyMode != snapshot.mode) {
-                        loadingJobs.values.forEach { it.cancel() }; loadingJobs.clear(); loadedOrder.clear()
-                        publishConversations(emptyMap())
-                        arenaGroupsFlow.value = emptyMap()
-                        requestsFlow.value = emptyList()
-                    }
-                    lastReadyMode = snapshot.mode
-                    loadingFlow.value = true
-                    initialSyncDoneFlow.value = false
-                    startupSyncJob?.cancel()
-                    startupSyncJob = scope.launch {
-                        try {
-                            if (!runtime.isServiceReady) return@launch
-                            try { syncProviderConfigurations() }
-                            catch (cancel: CancellationException) { throw cancel }
-                            catch (error: Exception) {
-                                Log.w("GALIAIS", "同步自定义服务商失败", error)
-                                if (runtime.isServiceReady) notify("同步自定义服务商失败：${error.message}")
-                            }
-                            if (!runtime.isServiceReady) return@launch
-                            prepareHub()
-                            // 优先拉取会话列表并释放首屏加载态，避免冷启动时等待 SSH/扩展/工单串行完成才展示会话列表与预热快照。
-                            if (runtime.isServiceReady) refresh().join()
-                            if (!runtime.isServiceReady) return@launch
-                            restoreTasksPending = true
-                            syncHubExtras()
-                        } finally {
-                            if (isActive && runtime.snapshot.value.ready) {
-                                initialSyncDoneFlow.value = true
-                                loadingFlow.value = false
-                            }
-                        }
-                    }
-                }
-                else if (!snapshot.ready && wasReady && snapshot.state !in setOf("connecting", "backing-up")) {
-                    shellEdits.reset()
-                    wasReady = false
-                    startupSyncJob?.cancel(); startupSyncJob = null
-                    hubExtrasJob?.cancel(); hubExtrasJob = null
-                    restoreTasksPending = false
-                    refreshJob?.cancel(); refreshJob = null
-                    loadingFlow.value = false
-                    initialSyncDoneFlow.value = false
-                    stream.drain()
-                    syncedProvidersFingerprint = null
-                    recoveryReloadKeys.clear()
-                    maintenance.disconnected()
-                    extensions.disconnectHostPlugins()
-                    delegation.reset(); superAgent.resetActiveJobs(); envSsh.resetRuntimeState(); cliUpdates.disconnected(); codex.reset(); claude.reset(); clonedNativeAdapters.values.forEach { it.reset() }; hub.reset()
-                    requestsFlow.value = emptyList()
-                    val modeChanged = lastReadyMode != null && settings.state.value.effectiveRuntimeMode != lastReadyMode
-                    if (modeChanged) {
-                        loadingJobs.values.forEach { it.cancel() }; loadingJobs.clear(); loadedOrder.clear()
-                        publishConversations(emptyMap())
-                        arenaGroupsFlow.value = emptyMap()
-                    } else {
-                        loadingJobs.values.forEach { it.cancel() }; loadingJobs.clear(); loadedOrder.clear()
-                        publishConversations(conversationsFlow.value.mapValues {
-                            it.value.copy(running = false, activeTurnId = null, loaded = false,
-                                items = it.value.items.map { item -> item.finishStreaming(System.currentTimeMillis()) },
-                                historyCursor = null, loadingEarlier = false, historyError = null)
-                        })
-                    }
+                if (snapshot.ready && !connected) {
+                    connected = true
+                    if (lastMode != null && lastMode != snapshot.mode) resetSessions(clear = true)
+                    lastMode = snapshot.mode
+                    environmentJob = scope.launch { prepareEnvironment() }
+                    refresh()
+                } else if (!snapshot.ready && connected && snapshot.state != "connecting" && snapshot.state != "backing-up") {
+                    connected = false
+                    disconnectEnvironment()
+                    resetSessions(clear = settings.state.value.effectiveRuntimeMode != lastMode)
                 }
             }
         }
@@ -676,6 +622,64 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                     if (ready) runtime.setActiveTurnRunning(anyTurn)
                     else if (!anyTurn) runtime.setActiveTurnRunning(false)
                 }
+        }
+    }
+
+    private val serviceReady get() = runtime.snapshot.value.ready && runtime.isServiceReady
+
+    private suspend fun prepareEnvironment() {
+        if (!serviceReady) return
+        try { syncProviderConfigurations() }
+        catch (cancel: CancellationException) { throw cancel }
+        catch (error: Exception) {
+            Log.w("GALIAIS", "同步自定义服务商失败", error)
+            if (serviceReady) notify("同步自定义服务商失败：${error.message}")
+        }
+        if (serviceReady) prepareHub()
+    }
+
+    private fun disconnectEnvironment() {
+        environmentJob?.cancel()
+        environmentJob = null
+        hubExtrasJob?.cancel()
+        hubExtrasJob = null
+        restoreTasksPending = false
+        syncedProvidersFingerprint = null
+        recoveryReloadKeys.clear()
+        maintenance.disconnected()
+        extensions.disconnectHostPlugins()
+        delegation.reset()
+        superAgent.resetActiveJobs()
+        envSsh.resetRuntimeState()
+        cliUpdates.disconnected()
+        codex.reset()
+        claude.reset()
+        clonedNativeAdapters.values.forEach { it.reset() }
+        hub.reset()
+    }
+
+    private fun resetSessions(clear: Boolean) {
+        refreshJob?.cancel()
+        refreshJob = null
+        recentPrewarmJob?.cancel()
+        recentPrewarmJob = null
+        publishListStatus(loading = false, initialized = false)
+        loadingJobs.values.forEach { it.cancel() }
+        loadingJobs.clear()
+        loadedOrder.clear()
+        shellEdits.reset()
+        stream.drain()
+        requestsFlow.value = emptyList()
+        if (clear) {
+            publishConversations(emptyMap())
+            arenaGroupsFlow.value = emptyMap()
+        } else {
+            val now = System.currentTimeMillis()
+            publishConversations(conversationsFlow.value.mapValues { (_, state) ->
+                state.copy(running = false, activeTurnId = null, loaded = false,
+                    items = state.items.map { it.finishStreaming(now) },
+                    historyCursor = null, loadingEarlier = false, historyError = null)
+            })
         }
     }
 
@@ -773,17 +777,29 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             throw cancel
         } catch (error: Exception) {
             // 运行环境正在停止、重启或切换模式时，静默放弃在途刷新，避免弹出过期的“引擎尚未连接”提示
-            if (!runtime.snapshot.value.ready || !runtime.isServiceReady) return
+            if (!serviceReady) return
             notify("${engine.kind.label} 会话列表读取失败：${error.message}")
             return
         }
         if (engine.kind == EngineKind.CODEX && target != desktops.state.value.activeEndpointFor("codex")) return
+        mergeSessionList(previous, listed, target) { key, state ->
+            key.engine != engine.kind ||
+                (target != null && state.desktop?.matches(target) == true && state.loaded && state.items.isEmpty())
+        }
+    }
+
+    private suspend fun mergeSessionList(
+        previous: Map<ConversationKey, ConversationState>,
+        listed: List<ConversationSummary>,
+        target: RemoteEndpointConfig? = null,
+        keepUnlisted: (ConversationKey, ConversationState) -> Boolean,
+    ) {
+        if (!currentCoroutineContext().isActive || !serviceReady) return
         val current = conversationsFlow.value
         val listedKeys = listed.mapTo(HashSet()) { it.key }
-        val merged = current.filter { (key, state) ->
-            key.engine != engine.kind || key !in previous || key in listedKeys ||
-                (target != null && state.desktop?.matches(target) == true && state.loaded && state.items.isEmpty())
-        }.toMutableMap()
+        val merged = current.filterTo(LinkedHashMap(current.size)) { (key, state) ->
+            key !in previous || key in listedKeys || keepUnlisted(key, state)
+        }
         for (summary in listed) {
             if (deletingConversations.isBlocked(summary.key)) continue
             if (summary.key in previous && summary.key !in current) continue
@@ -797,56 +813,65 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         publishConversations(merged)
     }
 
-    /** 重新拉取内置与已安装外部 Agent 的会话列表；已打开会话的时间线保留。 */
+    private fun publishListStatus(loading: Boolean, initialized: Boolean = initialSyncDoneFlow.value) {
+        initialSyncDoneFlow.value = initialized
+        loadingFlow.value = loading
+    }
+
+    /** Replacing a list read must not cancel provider setup or release startup consumers early. */
     fun refresh(): Job {
         refreshJob?.cancel()
         val job = scope.launch {
-            if (!runtime.snapshot.value.ready || !runtime.isServiceReady) return@launch
-            loadingFlow.value = true
+            if (!serviceReady) return@launch
+            publishListStatus(loading = true)
             try {
-                if (runtime.hubAvailable) desktops.refresh()
-                val cloneEngines = settings.state.value.agentProfiles
-                    .filter { it.baseEngineId in setOf("codex", "claude") }
-                    .map { adapter(EngineKind.of(it.id)) }
-                val nativeEngines = listOf<EngineAdapter>(codex, claude) + cloneEngines
-                val nativeEngineIds = nativeEngines.mapTo(HashSet()) { it.kind.id }
-                for (engine in nativeEngines) {
-                    if (!hub.isInstalled(engine.kind.id) && desktops.state.value.activeEndpointFor(engine.kind.id) == null &&
-                        !(engine.kind == EngineKind.CLAUDE && settings.desktopClaudeSessions().isNotEmpty())) continue
-                    if (!runtime.snapshot.value.ready || !runtime.isServiceReady) return@launch
-                    refreshNativeList(engine)
-                }
-                if (runtime.snapshot.value.ready && runtime.isServiceReady && runtime.hubAvailable) {
-                    val previous = conversationsFlow.value
-                    val hubListed = try { hub.listAllSessions() }
-                    catch (cancel: CancellationException) { throw cancel }
-                    catch (e: Exception) { notify("读取外部 Agent 会话列表失败：${e.message}"); null }
-                    if (hubListed != null) {
-                        if (hubListed.unreadableCount > 0) notify("有 ${hubListed.unreadableCount} 个会话文件无法读取")
-                        val keepKeys = hubListed.sessions.mapTo(HashSet()) { it.key }
-                        val current = conversationsFlow.value
-                        val merged = current.filterKeys { k ->
-                            hubListed.unreadableCount > 0 || k.engine.id in nativeEngineIds || k !in previous || k in keepKeys
-                        }.toMutableMap()
-                        for (summary in hubListed.sessions) {
-                            if (deletingConversations.isBlocked(summary.key)) continue
-                            if (summary.key in previous && summary.key !in current) continue
-                            val existing = merged[summary.key]
-                            merged[summary.key] = mergeListedSummary(summary, previous[summary.key], existing)
-                        }
-                        publishConversations(merged)
-                    }
-                }
+                environmentJob?.join()
+                if (!serviceReady) return@launch
+                refreshSessionLists()
             } finally {
-                if (isActive && runtime.snapshot.value.ready) {
-                    loadingFlow.value = false
-                    initialSyncDoneFlow.value = true
-                    scheduleRecentSnapshotPrewarm()
+                if (isActive && serviceReady) {
+                    val first = !initialSyncDoneFlow.value
+                    publishListStatus(loading = false, initialized = true)
+                    if (first) {
+                        scheduleRecentSnapshotPrewarm()
+                        restoreTasksPending = true
+                        syncHubExtras()
+                    }
                 }
             }
         }
         refreshJob = job
         return job
+    }
+
+    private suspend fun refreshSessionLists() {
+        if (runtime.hubAvailable) desktops.refresh()
+        val nativeEngines = buildList<EngineAdapter> {
+            add(codex)
+            add(claude)
+            for (profile in settings.state.value.agentProfiles) {
+                if (profile.baseEngineId == "codex" || profile.baseEngineId == "claude") add(adapter(EngineKind.of(profile.id)))
+            }
+        }
+        for (engine in nativeEngines) {
+            if (!serviceReady) return
+            if (!hub.isInstalled(engine.kind.id) && desktops.state.value.activeEndpointFor(engine.kind.id) == null &&
+                !(engine.kind == EngineKind.CLAUDE && settings.desktopClaudeSessions().isNotEmpty())) continue
+            refreshNativeList(engine)
+        }
+        if (!serviceReady || !runtime.hubAvailable) return
+        val previous = conversationsFlow.value
+        val listed = try { hub.listAllSessions() }
+        catch (cancel: CancellationException) { throw cancel }
+        catch (error: Exception) {
+            notify("读取外部 Agent 会话列表失败：${error.message}")
+            return
+        }
+        if (listed.unreadableCount > 0) notify("有 ${listed.unreadableCount} 个会话文件无法读取")
+        val nativeEngineIds = nativeEngines.mapTo(HashSet()) { it.kind.id }
+        mergeSessionList(previous, listed.sessions) { key, _ ->
+            listed.unreadableCount > 0 || key.engine.id in nativeEngineIds
+        }
     }
 
     /** 冷启动首屏列表就绪后，在后台静默预热最近 3 个活跃会话的快照与时间线分组/尾屏 AST 缓存，消除重启后首次点进会话的卡顿。 */
@@ -864,11 +889,11 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             .take(limit)
             .toList()
         if (candidates.isEmpty()) return
-        val draftStore = DraftAttachmentStore.forApp(runtime.app)
+        val draftStore = composerDrafts
         val keepDrafts = settings.state.value.keepUnsentDrafts
         recentPrewarmJob = scope.launch(Dispatchers.IO) {
             for (k in candidates) {
-                if (!runtime.snapshot.value.ready) break
+                if (!isActive || !serviceReady) break
                 val stNow = state(k)
                 if (stNow == null || stNow.loaded || stNow.items.isNotEmpty()) continue
                 runCatching { draftStore.setPersistenceEnabled(k.route, keepDrafts) }
@@ -876,6 +901,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                 if (snap.items.isEmpty()) continue
                 val hydrated = snap.items.map { restoreMessageMetadata(k, it) }
                 val hydratedSnap = snap.copy(items = hydrated)
+                if (!isActive) break
                 putPreloadedSnapshot(k, hydratedSnap)
                 prewarmTimelinePreview(k, hydrated, hydratedSnap.turnDurations, running = false)
             }
@@ -1050,7 +1076,6 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     }
 
     internal fun finishStreamingItems(key: ConversationKey, endedAt: Long = System.currentTimeMillis(), matches: (TimelineItem) -> Boolean = { true }) {
-        flushStreamingDeltas(key)
         update(key) { state ->
             val items = state.items.map { if (matches(it)) it.finishStreaming(endedAt) else it }
             if (items == state.items) state else state.copy(items = items)
@@ -2705,9 +2730,10 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             if (event.engine.isClaudeFamily) envSsh.syncClaudeSecretsForChannel(channel)
             if (channel == "gateway") hub.configure()
             if (channel == "agent-hub") prepareHub()
+            val restartExtras = channel == "agent-hub" && initialSyncDoneFlow.value
             refresh()
             recoveryReloadKeys.remove(channel).orEmpty().forEach { open(it, reload = true) }
-            if (channel == "agent-hub") syncHubExtras()
+            if (restartExtras) syncHubExtras()
         }
     }
 

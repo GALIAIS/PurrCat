@@ -27,6 +27,7 @@ class SessionStartupTest {
 
     @Test fun localHistorySurvivesOptionalProbe() = measure(InstrumentationRegistry.getArguments().getString("scenario") ?: "failure")
     @Test fun rejectedEditRestoresDocumentForExplicitRetryAfterSwitch() = measure("edit")
+    @Test fun supersededInitialRefreshWaitsForReplacement() = measure("superseded")
     @Test fun hubRecoveryKeepsApprovalAndNeverResendsUnknownSubmission() = measure("recovery")
 
     @Suppress("UNCHECKED_CAST")
@@ -62,6 +63,17 @@ class SessionStartupTest {
                         continue
                     }
                     "thread/list" -> {
+                        if (scenario == "superseded") {
+                            val repo = app.conversations
+                            if (rpc.sent(method).size == 1) {
+                                inst.runOnMainSync { repo.refresh() }
+                                continue
+                            }
+                            check(repo.loading.value && !repo.initialSyncDone.value) {
+                                "Replacement pending, loading=${repo.loading.value}, initialSyncDone=${repo.initialSyncDone.value}"
+                            }
+                            check(rpc.sent("cli/status").isEmpty())
+                        }
                         val first = request.getJSONObject("params").optInt("cursor", 0)
                         val end = minOf(count, first + 100)
                         jsonOf("data" to JSONArray((first until end).map(::thread)), "nextCursor" to end.toString().takeIf { end < count })
@@ -173,6 +185,10 @@ class SessionStartupTest {
                     val retry = rpc.sent("turn/start").last().getJSONObject("params")
                     check(retry.getString("threadId") == key.id && retry.toString().contains(doc.data))
                     check(repo.composerDrafts.snapshot(key.route).attachments.documents.isEmpty())
+                }
+                if (scenario == "superseded") {
+                    check(app.conversations.initialSyncDone.value && !app.conversations.loading.value)
+                    check(rpc.sent("thread/list").size == 2 && rpc.sent("cli/status").size == 1)
                 }
                 val before = processed
                 val idle = args.getString("idle") == "true"
