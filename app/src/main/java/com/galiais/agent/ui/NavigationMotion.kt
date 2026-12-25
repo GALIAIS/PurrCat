@@ -24,6 +24,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
@@ -79,6 +80,13 @@ internal fun backDirection(edge: Int?, layout: LayoutDirection): Int = when (edg
 private fun AnimatedContentTransitionScope<NavBackStackEntry>.betweenChats() =
     initialState.destination.route?.startsWith("chat/") == true &&
         targetState.destination.route?.startsWith("chat/") == true
+
+private fun AnimatedContentTransitionScope<NavBackStackEntry>.betweenPlugins() =
+    initialState.destination.route?.startsWith("plugin/") == true &&
+        targetState.destination.route?.startsWith("plugin/") == true
+
+private fun AnimatedContentTransitionScope<NavBackStackEntry>.betweenSameChrome() =
+    betweenChats() || betweenPlugins()
 
 private class RouteSwipe(val source: NavBackStackEntry, val edge: Int)
 
@@ -136,7 +144,7 @@ internal fun SolNavHost(
         modifier = modifier.clipToBounds(),
         enterTransition = {
             if (reduced) EnterTransition.None
-            else if (betweenChats()) fadeIn(tween(SolMotionTokens.TAB_CONTENT_MS)) +
+            else if (betweenSameChrome()) fadeIn(tween(SolMotionTokens.TAB_CONTENT_MS)) +
                 slideInHorizontally(tween(SolMotionTokens.TAB_CONTENT_MS, easing = GaliaisMotion.NavEasing)) {
                     (forward * it * ChatTravel).roundToInt()
                 }
@@ -144,7 +152,7 @@ internal fun SolNavHost(
         },
         exitTransition = {
             if (reduced) ExitTransition.None
-            else if (betweenChats()) ExitTransition.KeepUntilTransitionsFinished
+            else if (betweenSameChrome()) ExitTransition.KeepUntilTransitionsFinished
             else slideOutHorizontally(tween(GaliaisMotion.NAV_ENTER_DURATION, easing = GaliaisMotion.NavEasing)) {
                 (-forward * it * BackParallax).roundToInt()
             }
@@ -152,7 +160,7 @@ internal fun SolNavHost(
         popEnterTransition = {
             val edge = swipeEdge(initialState)
             val sign = backDirection(edge, layout)
-            if (reduced || (edge == null && betweenChats())) EnterTransition.None
+            if (reduced || (edge == null && betweenSameChrome())) EnterTransition.None
             else slideInHorizontally(tween(GaliaisMotion.NAV_EXIT_DURATION,
                 easing = if (edge == null) GaliaisMotion.NavEasing else LinearEasing)) {
                 (-sign * it * BackParallax).roundToInt()
@@ -162,7 +170,7 @@ internal fun SolNavHost(
             val edge = swipeEdge(initialState)
             val sign = backDirection(edge, layout)
             if (reduced) ExitTransition.None
-            else if (edge == null && betweenChats()) fadeOut(tween(SolMotionTokens.TAB_CONTENT_MS)) +
+            else if (edge == null && betweenSameChrome()) fadeOut(tween(SolMotionTokens.TAB_CONTENT_MS)) +
                 slideOutHorizontally(tween(SolMotionTokens.TAB_CONTENT_MS, easing = GaliaisMotion.NavEasing)) {
                     (sign * it * ChatTravel).roundToInt()
                 }
@@ -381,10 +389,16 @@ internal fun <T : Any> PageLayers(
 // Only the outer stack owns the backdrop. A standalone scaffold still paints its own.
 private val LocalStackHasCanvas = staticCompositionLocalOf { false }
 
+/** 全局统一导航回调：让深层设置卡片（如高级设置、原生配置文件编辑）直接走 SolNavHost 推入转场，消除 Dialog 硬切。 */
+internal val LocalAppNavigate = staticCompositionLocalOf<((String) -> Unit)?> { null }
+
 @Composable
 internal fun Modifier.subPageCanvas(): Modifier =
     if (LocalStackHasCanvas.current) this else galiaisCanvasBackground()
 
+/**
+ * 本地子页栈（如主题页 → 组件画廊 → 组件详情）：复用与 SolNavHost 完全一致的 100% 水平推入 + 12% 视差退场与预测返回手势。
+ */
 @Composable
 internal fun <T : Any> LocalPageStack(
     active: T,
@@ -393,12 +407,180 @@ internal fun <T : Any> LocalPageStack(
     depth: Int = if (previous == null) 0 else 1,
     content: @Composable (T) -> Unit,
 ) {
+    val reduced = LocalReducedMotion.current
+    val layout = LocalLayoutDirection.current
+    val forwardDir = backDirection(null, layout)
     val preview = rememberBackPreview(active, previous != null && LocalPageAnimationsActive.current, onBack)
-    val change = rememberTabChange(active, depth, previewing = preview != null, label = "localPage")
-    val behind = if (preview != null) previous else change?.outgoing
+    var settledPage by remember { mutableStateOf(active) }
+    var settledDepth by remember { mutableStateOf(depth) }
+    var outgoingPage by remember { mutableStateOf<T?>(null) }
+    var transitionForward by remember { mutableStateOf(true) }
+    val progress = remember { Animatable(1f) }
+    LaunchedEffect(active, depth, reduced) {
+        if (active == settledPage) return@LaunchedEffect
+        val isForward = depth >= settledDepth
+        val prev = settledPage
+        settledPage = active
+        settledDepth = depth
+        if (reduced || preview != null) {
+            outgoingPage = null
+            progress.snapTo(1f)
+            return@LaunchedEffect
+        }
+        outgoingPage = prev
+        transitionForward = isForward
+        SmartRefreshRateController.boostInteractive()
+        progress.snapTo(0f)
+        try {
+            progress.animateTo(
+                1f,
+                tween(
+                    durationMillis = if (isForward) GaliaisMotion.NAV_ENTER_DURATION else GaliaisMotion.NAV_EXIT_DURATION,
+                    easing = GaliaisMotion.NavEasing,
+                ),
+            )
+        } finally {
+            if (settledPage == active) outgoingPage = null
+        }
+    }
+    val behind = when {
+        preview != null -> previous
+        outgoingPage != null && outgoingPage != active -> outgoingPage
+        else -> null
+    }
     val pages = if (behind != null && behind != active) listOf(active, behind) else listOf(active)
+    val parentActive = LocalPageAnimationsActive.current
     val canvas = Modifier.fillMaxSize().subPageCanvas()
     CompositionLocalProvider(LocalStackHasCanvas provides true) {
-        PageLayers(pages, active, canvas, previous, preview, change, content = content)
+        val viewport = canvas.graphicsLayer { clip = true }
+        Layout(
+            modifier = if (preview == null && outgoingPage == null) viewport else viewport.consumePageTouches(),
+            content = {
+                pages.forEach { page ->
+                    key(page) {
+                        val isCurrent = page == active
+                        val layer = if (isCurrent) Modifier else Modifier.clearAndSetSemantics {}.consumePageTouches().onPreviewKeyEvent { true }
+                        val pageLifecycleOwner = rememberCappedPageLifecycleOwner(parentActive && (isCurrent || page == behind))
+                        CompositionLocalProvider(
+                            LocalPageAnimationsActive provides (parentActive && isCurrent),
+                            LocalLifecycleOwner provides pageLifecycleOwner,
+                        ) {
+                            Box(layer, propagateMinConstraints = true) { content(page) }
+                        }
+                    }
+                }
+            },
+        ) { children, constraints ->
+            val front = children[0].measure(constraints)
+            val back = children.getOrNull(1)?.measure(constraints)
+            layout(front.width, front.height) {
+                if (preview != null && back != null) {
+                    back.placeWithLayer(0, 0, zIndex = -1f) {
+                        val reveal = BackReveal(front.width, preview.direction, preview.progress.value)
+                        translationX = reveal.translationX
+                        shape = reveal
+                        clip = true
+                    }
+                    front.placeWithLayer(0, 0) {
+                        translationX = preview.direction * front.width * preview.progress.value
+                    }
+                } else if (back != null && progress.value < 1f) {
+                    val p = progress.value.coerceIn(0f, 1f)
+                    if (transitionForward) {
+                        back.placeWithLayer(0, 0, zIndex = -1f) {
+                            translationX = -forwardDir * front.width * BackParallax * p
+                        }
+                        front.placeWithLayer(0, 0, zIndex = 1f) {
+                            translationX = forwardDir * front.width * (1f - p)
+                        }
+                    } else {
+                        front.placeWithLayer(0, 0, zIndex = -1f) {
+                            translationX = -forwardDir * front.width * BackParallax * (1f - p)
+                        }
+                        back.placeWithLayer(0, 0, zIndex = 1f) {
+                            translationX = forwardDir * front.width * p
+                        }
+                    }
+                } else {
+                    front.place(0, 0)
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 全屏独立弹窗子页统一进退场容器：消除 Dialog `windowAnimations=0` 带来的硬切，
+ * 提供与 SolNavHost 一致的水平推入/滑出动效与边缘预测返回手势。
+ */
+@Composable
+internal fun SolFullscreenPageHost(
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+    interceptBack: Boolean = true,
+    content: @Composable (requestClose: () -> Unit) -> Unit,
+) {
+    val reduced = LocalReducedMotion.current
+    val layout = LocalLayoutDirection.current
+    val forwardDir = backDirection(null, layout)
+    val scope = rememberCoroutineScope()
+    val slideFraction = remember { Animatable(if (reduced) 0f else 1f) }
+    var closing by remember { mutableStateOf(false) }
+    val latestDismiss by rememberUpdatedState(onDismiss)
+
+    LaunchedEffect(reduced) {
+        if (!reduced && !closing) {
+            SmartRefreshRateController.boostInteractive()
+            slideFraction.animateTo(0f, tween(GaliaisMotion.NAV_ENTER_DURATION, easing = GaliaisMotion.NavEasing))
+        } else if (reduced) {
+            slideFraction.snapTo(0f)
+        }
+    }
+
+    val requestClose: () -> Unit = remember(reduced) {
+        {
+            if (!closing) {
+                closing = true
+                if (reduced) {
+                    latestDismiss()
+                } else {
+                    scope.launch {
+                        SmartRefreshRateController.boostInteractive()
+                        val remaining = (GaliaisMotion.NAV_EXIT_DURATION * (1f - slideFraction.value.coerceIn(0f, 1f))).roundToInt().coerceAtLeast(60)
+                        slideFraction.animateTo(1f, tween(remaining, easing = GaliaisMotion.NavEasing))
+                        latestDismiss()
+                    }
+                }
+            }
+        }
+    }
+
+    PredictiveBackHandler(enabled = interceptBack && !closing) { events ->
+        var dragged = false
+        try {
+            events.collect { event ->
+                if (reduced || !event.progress.isFinite()) return@collect
+                dragged = true
+                slideFraction.snapTo(event.progress.coerceIn(0f, 1f))
+            }
+        } catch (cancel: CancellationException) {
+            if (dragged) {
+                scope.launch {
+                    slideFraction.animateTo(0f, tween(140, easing = GaliaisMotion.NavEasing))
+                }
+            }
+            throw cancel
+        }
+        requestClose()
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .graphicsLayer {
+                translationX = forwardDir * size.width * slideFraction.value
+            },
+    ) {
+        content(requestClose)
     }
 }

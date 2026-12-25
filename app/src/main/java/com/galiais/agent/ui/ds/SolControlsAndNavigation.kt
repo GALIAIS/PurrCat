@@ -168,7 +168,7 @@ fun snapSolSliderValue(
 }
 
 /**
- * 主题感知连续滑块（彻底替代 Material 3 1.5 带断层与右侧停止圆点的裸 `Slider`）：
+ * 主题感知连续滑块（自绘无断层轨道与圆头拇指）：
  * - 连续圆角轨道零断层、零停止圆点；拖动或轻点轨道即刻定位并支持离散刻度触觉；
  * - 硬件触感主题自动切为直角刻度块，支持自定义 `activeColor` / `inactiveTrackColor`（兼容暗底视频进度条）。
  */
@@ -499,7 +499,7 @@ fun SolSwitchVisual(
     }
 }
 
-/** 主题感知轻量开关（对标 Base UI `Switch` / shadcn `Switch`）：单一精修内核 + 触觉反馈与减弱动效降级。 */
+/** 主题感知轻量开关：单一绘制内核，支持触觉反馈与减弱动效降级。 */
 @Composable
 fun SolSwitch(
     checked: Boolean,
@@ -589,7 +589,7 @@ fun SolCheckboxVisual(
     }
 }
 
-/** 语义复选框（对标 Base UI `Checkbox`）：单一精修内核 + 单行标签与辅助说明，整行触控无障碍。 */
+/** 语义复选框：单一绘制内核，单行标签与辅助说明，整行触控无障碍。 */
 @Composable
 fun SolCheckbox(
     checked: Boolean,
@@ -699,7 +699,7 @@ fun SolRadioVisual(
     }
 }
 
-/** 语义单选框（对标 Base UI `RadioGroup` 项）：单一精修内核 + 触觉刻度 + 整行触控。 */
+/** 语义单选框：单一绘制内核，支持触觉刻度与整行触控。 */
 @Composable
 fun SolRadio(
     selected: Boolean,
@@ -761,7 +761,7 @@ data class SolSegmentItem<T>(
     val badge: String? = null,
 )
 
-/** 抗挤压分段控制器（对标 Base UI `ToggleGroup` + shadcn `Tabs`）：等宽态与滚动态统一采用零子组合 `drawBehind` 滑动指示器与文本色彩同步过渡。 */
+/** 抗挤压分段控制器：等宽态与滚动态统一采用零子组合 `drawBehind` 滑动指示器与文本色彩同步过渡。 */
 @Composable
 fun <T> SolSegmentedControl(
     items: List<SolSegmentItem<T>>,
@@ -839,6 +839,7 @@ fun <T> SolSegmentedControl(
                     }
                     SolAnimatedSingleLineText(
                         text = item.label,
+                        modifier = Modifier.weight(1f, fill = false),
                         colorState = fgState,
                         style = SolTheme.typography.labelMedium,
                         fontWeight = FontWeight.Medium,
@@ -948,6 +949,7 @@ fun <T> SolSegmentedControl(
                     .horizontalScroll(scrollState)
                     .selectableGroup()
                     .drawBehind {
+                        scrollGeom.layoutVersion
                         if (scrollSelectedIndex >= 0 && size.width > 0f && size.height > 0f) {
                             val (leftPx, slotW) = computeVariableSlidingIndicatorBoundsPx(
                                 itemLeftsPx = scrollGeom.lefts,
@@ -1091,6 +1093,7 @@ fun <T> SolTabs(
                 .horizontalScroll(scrollState)
                 .selectableGroup()
                 .drawBehind {
+                    tabGeom.layoutVersion
                     if (selectedIndex >= 0 && size.width > 0f && size.height > 0f) {
                         val (leftPx, slotW) = computeVariableSlidingIndicatorBoundsPx(
                             itemLeftsPx = tabGeom.lefts,
@@ -1166,7 +1169,7 @@ data class SolStepItem(
     val subtitle: String = "",
 )
 
-/** 多步进度指示器（对标 Cilo `Stepper` + beUI `Adaptive Stepper`）：自动处理完成/当前/失败/待办状态。 */
+/** 多步进度指示器：自动处理完成/当前/失败/待办状态。 */
 @Composable
 fun SolStepper(
     steps: List<SolStepItem>,
@@ -1238,7 +1241,7 @@ fun SolStepper(
     }
 }
 
-/** 横向可滚路径面包屑（对标 shadcn `Breadcrumb` + beUI `Animated Breadcrumb`），自动折叠超长层级。 */
+/** 横向可滚路径面包屑，自动折叠超长层级。 */
 @Composable
 fun SolBreadcrumb(
     segments: List<String>,
@@ -1298,7 +1301,7 @@ data class SolMenuAction(
     val onClick: () -> Unit,
 )
 
-/** 结构化语义弹出菜单（基于 [SolPopover]，对标 Base UI `Menu` / shadcn `DropdownMenu`）。 */
+/** 结构化语义弹出菜单（基于 [SolPopover]）。 */
 @Composable
 fun SolMenu(
     expanded: Boolean,

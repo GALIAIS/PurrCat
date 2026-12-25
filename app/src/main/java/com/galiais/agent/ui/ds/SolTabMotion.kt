@@ -8,6 +8,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -81,6 +82,8 @@ internal fun DrawScope.drawSolTabPillIndicator(
 internal class SolVariableTabGeometry {
     var lefts = FloatArray(0)
     var widths = FloatArray(0)
+    var layoutVersion by mutableIntStateOf(0)
+        private set
     var selectedBounds by mutableStateOf(IntRange.EMPTY)
         private set
 
@@ -93,15 +96,22 @@ internal class SolVariableTabGeometry {
 
     fun record(placeables: List<Placeable>, gapPx: Int, selectedIndex: Int? = null): Int {
         val count = placeables.size
+        var changed = lefts.size != count || widths.size != count
         val ls = if (lefts.size == count) lefts else FloatArray(count).also { lefts = it }
         val ws = if (widths.size == count) widths else FloatArray(count).also { widths = it }
         var x = 0
         for (i in 0 until count) {
-            ls[i] = x.toFloat()
-            ws[i] = placeables[i].width.toFloat()
+            val nextLeft = x.toFloat()
+            val nextWidth = placeables[i].width.toFloat()
+            if (ls[i] != nextLeft || ws[i] != nextWidth) {
+                ls[i] = nextLeft
+                ws[i] = nextWidth
+                changed = true
+            }
             x += placeables[i].width
             if (i < count - 1) x += gapPx
         }
+        if (changed) layoutVersion++
         if (selectedIndex != null) updateSelection(selectedIndex)
         return x
     }

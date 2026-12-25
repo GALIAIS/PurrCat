@@ -106,7 +106,9 @@ import com.galiais.agent.ui.SolIcon
 import com.galiais.agent.ui.SolTheme
 import com.galiais.agent.ui.StatusProgressArc
 import com.galiais.agent.ui.Surface
+import com.galiais.agent.ui.SolFullscreenPageHost
 import com.galiais.agent.ui.SyncFullscreenDialogWindow
+import com.galiais.agent.ui.SyncTransparentModalDialogWindow
 import com.galiais.agent.ui.TagPill
 import com.galiais.agent.ui.Text
 import com.galiais.agent.ui.UiTimeFormat
@@ -268,8 +270,9 @@ fun InAppBrowserSheet(
         ),
     ) {
         InWindowModalHost(layerOrder = dialogOrder) {
+            SyncTransparentModalDialogWindow()
+            SolFullscreenPageHost(onDismiss = onDismiss, interceptBack = false) { animatedClose ->
             InWindowPopoverHost(Modifier.fillMaxSize()) {
-                SyncFullscreenDialogWindow(G.canvas)
                 BackHandler {
                     when {
                         showOptionsMenu -> showOptionsMenu = false
@@ -280,7 +283,7 @@ fun InAppBrowserSheet(
                         activeTab != null && activeTab.interactionMode != BrowserInteractionMode.BROWSE ->
                             engine.setInteractionMode(activeTab.id, BrowserInteractionMode.BROWSE)
                         activeTab?.canGoBack == true -> engine.goBack(activeTab.id)
-                        else -> onDismiss()
+                        else -> animatedClose()
                     }
                 }
                 val expandEnter = if (reducedMotion) fadeIn(tween(0))
@@ -1015,6 +1018,7 @@ fun InAppBrowserSheet(
                         onDismiss = { showClearData = false },
                     )
                 }
+            }
             }
         }
     }

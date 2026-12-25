@@ -466,15 +466,17 @@ internal fun ExpandedComposerDialog(
 
     val dialogOrder = remember { nextModalLayerOrder() }
     Dialog(
-        onDismissRequest = dismissEditor,
+        onDismissRequest = {},
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
+            dismissOnBackPress = false,
             dismissOnClickOutside = false,
             decorFitsSystemWindows = false,
         ),
     ) {
         InWindowModalHost(layerOrder = dialogOrder) {
-        SyncFullscreenDialogWindow(G.canvas)
+        SyncTransparentModalDialogWindow()
+        SolFullscreenPageHost(onDismiss = dismissEditor) { requestClose ->
         Surface(
             modifier = Modifier
                 .fillMaxSize()
@@ -488,7 +490,7 @@ internal fun ExpandedComposerDialog(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    IconButton(onClick = dismissEditor) {
+                    IconButton(onClick = requestClose) {
                         SolIcon(GaliaisIcons.Close, contentDescription = "关闭全屏编辑器", tint = G.ink, modifier = Modifier.size(20.dp))
                     }
                     Column(Modifier.weight(1f)) {
@@ -617,10 +619,11 @@ internal fun ExpandedComposerDialog(
                         })
                     }
                     Spacer(Modifier.weight(1f))
-                    SecondaryPillButton("收起", onClick = dismissEditor)
-                    PrimaryPillButton(primaryActionLabel, enabled = canSend, onClick = { dismissEditor(); onSend() })
+                    SecondaryPillButton("收起", onClick = requestClose)
+                    PrimaryPillButton(primaryActionLabel, enabled = canSend, onClick = { requestClose(); onSend() })
                 }
             }
+        }
         }
         }
     }

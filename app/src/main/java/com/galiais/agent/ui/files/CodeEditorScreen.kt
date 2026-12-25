@@ -114,7 +114,9 @@ import com.galiais.agent.ui.PrimaryPillButton
 import com.galiais.agent.ui.RPrefs
 import com.galiais.agent.ui.SecondaryPillButton
 import com.galiais.agent.ui.SelectableChip
+import com.galiais.agent.ui.SolFullscreenPageHost
 import com.galiais.agent.ui.SyncFullscreenDialogWindow
+import com.galiais.agent.ui.SyncTransparentModalDialogWindow
 import com.galiais.agent.ui.SyntaxHighlight
 import com.galiais.agent.ui.TagPill
 import com.galiais.agent.ui.galiaisTextFieldColors
@@ -833,16 +835,19 @@ fun CodeEditorDialog(
     val dialogOrder = remember { nextModalLayerOrder() }
 
     Dialog(
-        onDismissRequest = requestClose,
+        onDismissRequest = {},
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
-            dismissOnBackPress = true,
+            dismissOnBackPress = false,
             dismissOnClickOutside = false,
             decorFitsSystemWindows = false,
         ),
     ) {
         InWindowModalHost(layerOrder = dialogOrder) {
-        SyncFullscreenDialogWindow()
+        SyncTransparentModalDialogWindow()
+        SolFullscreenPageHost(onDismiss = onDismiss, interceptBack = false) { animatedClose ->
+        val safeAnimatedClose = { requestDiscardingEdits(animatedClose) }
+        androidx.activity.compose.BackHandler { safeAnimatedClose() }
         Surface(color = G.canvas, modifier = Modifier.fillMaxSize()) {
             val editorLayout = Modifier
                 .fillMaxSize()
@@ -855,7 +860,7 @@ fun CodeEditorDialog(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    IconButton(onClick = requestClose) {
+                    IconButton(onClick = safeAnimatedClose) {
                         SolIcon(GaliaisIcons.ArrowBack, contentDescription = "关闭编辑器", tint = G.ink, modifier = Modifier.size(20.dp))
                     }
                     Column(Modifier.weight(1f)) {
@@ -1583,6 +1588,7 @@ fun CodeEditorDialog(
                     Text((lang ?: "text").uppercase(), style = SolTextRole.CodeCaption.style(), color = G.inkMuted)
                 }
             }
+        }
         }
         }
     }

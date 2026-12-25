@@ -1303,7 +1303,7 @@ private fun LazyListScope.usageOverview(
                                                 color = if (activeDay) G.accent else G.inkMuted,
                                                 fontWeight = if (activeDay) FontWeight.Bold else FontWeight.Normal,
                                                 maxLines = 1,
-                                                modifier = Modifier.width(40.dp),
+                                                modifier = Modifier.widthIn(min = 42.dp),
                                             )
                                             Box(Modifier.weight(1f).height(10.dp).clip(CircleShape).background(G.surfaceSubtle)) {
                                                 Box(Modifier.fillMaxWidth(frac).height(10.dp).clip(CircleShape).background(chartColor))

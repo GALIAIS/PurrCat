@@ -250,7 +250,7 @@ fun HeaderProgressSlot(loading: Boolean, modifier: Modifier = Modifier) {
     }
 }
 
-/** 统一语义状态枚举（方案 A：FA7 Pro+ / Pro 双层 Duotone 极简微章，形状 + 语义图标 + 柔和色阶协同表达）。 */
+/** 统一语义状态枚举（双层 Duotone 极简微章，形状、图标与柔和色阶协同表达）。 */
 enum class StatusVisual {
     RUNNING,
     SUCCESS,
@@ -508,7 +508,7 @@ fun SectionLabel(text: String, modifier: Modifier = Modifier) {
     )
 }
 
-/** 自研文本输入框语义色阶（零 Material 3 TextFieldColors 依赖）。 */
+/** 自研文本输入框语义色阶（零外部组件库依赖）。 */
 @Immutable
 data class SolTextFieldColors(
     val focusedTextColor: Color,
@@ -1036,6 +1036,7 @@ fun <T> SegmentedPillBar(
             .padding(3.dp)
             .clip(inner)
             .drawBehind {
+                wrapLefts.layoutVersion
                 if (wrapSelectedIndex >= 0 && size.width > 0f && size.height > 0f) {
                     val (leftPx, slotW) = computeVariableSlidingIndicatorBoundsPx(
                         itemLeftsPx = wrapLefts.lefts,
@@ -1186,6 +1187,7 @@ fun <T> GaliaisScrollableTabBar(
                 .horizontalScroll(scrollState)
                 .selectableGroup()
                 .drawBehind {
+                    geometry.layoutVersion
                     if (selectedIndex >= 0 && size.width > 0f && size.height > 0f) {
                         val (leftPx, slotW) = computeVariableSlidingIndicatorBoundsPx(
                             itemLeftsPx = geometry.lefts,
@@ -1284,7 +1286,7 @@ fun GaliaisRadio(
     }
 }
 
-/** 全站统一自绘滑块（代理至 [SolSlider]，替代裸 Material 3 带断层/停止圆点的 `Slider`）。 */
+/** 全站统一自绘滑块（代理至 [SolSlider]）。 */
 @Composable
 fun GaliaisSlider(
     value: Float,

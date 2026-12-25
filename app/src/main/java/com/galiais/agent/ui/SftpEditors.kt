@@ -231,11 +231,12 @@ fun SftpTextEditor(app: GaliaisApplication, host: SshHostConfig, path: String, o
 
     val dialogOrder = remember { nextModalLayerOrder() }
     Dialog(
-        onDismissRequest = ::dismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+        onDismissRequest = {},
+        properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = false, decorFitsSystemWindows = false),
     ) {
         InWindowModalHost(layerOrder = dialogOrder) {
-        SyncFullscreenDialogWindow(G.canvas)
+        SyncTransparentModalDialogWindow()
+        SolFullscreenPageHost(onDismiss = ::dismiss) { requestClose ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -253,7 +254,7 @@ fun SftpTextEditor(app: GaliaisApplication, host: SshHostConfig, path: String, o
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                IconButton(onClick = ::dismiss, modifier = Modifier.size(36.dp)) {
+                IconButton(onClick = { if (!dirty) requestClose() else dismiss() }, modifier = Modifier.size(36.dp)) {
                     SolIcon(GaliaisIcons.ArrowBack, contentDescription = "关闭", tint = G.ink, modifier = Modifier.size(18.dp))
                 }
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
@@ -364,6 +365,7 @@ fun SftpTextEditor(app: GaliaisApplication, host: SshHostConfig, path: String, o
                     )
                 }
             }
+        }
         }
         }
     }
