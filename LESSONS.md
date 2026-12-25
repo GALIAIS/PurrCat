@@ -4,6 +4,19 @@
 
 每节的 JVM 和设备行列出相对 `com.galiais.agent` 和 `com.galiais.agent.acceptance` 的测试方法。Node 行列出脚本路径，Python 行列出维护工具测试类和方法。设备行只代表必须验收的入口。
 
+## CLI 下载退回单连接后残留分片
+
+2026-12-24 某个分段收到长度错误的 HTTP 206 响应时，安装器停止并行任务后直接退回单连接。先前的分片和元数据仍留在缓存，且刚被终止的下载进程也可能留下恰好符合预期长度的文件。现在只接收正常退出并通过范围检查的分片。无效分段响应触发回退时，等待所有并行任务退出，再统一清理该文件的分片和元数据。用户取消或普通网络重试仍保留可续传的有效分片。
+
+- Node `tools/test-audit-batch4-m6.mjs` `tools/test-resumable-download.mjs`
+
+## 空闲时会话首页读取全部 Bot 历史，取消加载后误报离线
+
+2026-12-24 仅打开会话页，Bot 观察器也会反序列化当前环境的全部轮次。空闲且归属完整时改用会话索引，旧库首次读取、归属缺失、启用中的规则和未结束的轮次保留完整恢复。旧版写入同一数据库会使相关环境的空闲标记失效。第一次实现按需读取时，退出房间取消读取也会清空在线状态，再次进入发送时提示“请先启动运行环境”。详情读取现在沿用观察器同步的连接状态。
+
+- JVM `BotCoordinatorTest.idleBotInboxDoesNotLoadRoomHistoryUntilOpened` `BotCoordinatorTest.botStartupRecoversLiveWorkAndDoesNotHideLegacyKeysOrSkipScheduledWork` `BotCoordinatorTest.cancellingRoomLoadDoesNotTakeTheNextVisitOffline`
+- 设备 `BotRoomAcceptanceTest.diskCommitRestoresSessionsAndDeletesOnlyTheSelectedEnvironment`
+
 ## Codex 原生子代理挤占会话首页
 
 2026-12-24 一轮并行任务会生成多条原生子线程。列表和独立面板将它们逐条展示，项目和进行中计数也包含了这些线程。列表和实时通知统一解析 Codex 的父线程信息。默认只收起同一实例下有明确父级的原生子代理，待审批时显示。保留搜索、详情、普通委派和用户分支，不删除历史。

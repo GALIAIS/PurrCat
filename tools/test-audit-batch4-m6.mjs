@@ -72,8 +72,17 @@ test("invalid 206 responses fall back without committing segment bytes", async t
   const payload = Buffer.alloc(PARALLEL_MIN_BYTES, 42);
   const file = {name: "fixture", size: payload.length, algorithm: "sha256",
     digest: createHash("sha256").update(payload).digest("hex")};
-  for (const variant of ["valid", "missing", "start", "end", "total", "unknown", "malformed", "short", "long"]) {
+  for (const variant of ["valid", "missing", "start", "end", "total", "unknown", "malformed", "short", "long", "resumed"]) {
     const cacheDir = path.join(home, variant);
+    // A completed segment from a previous attempt survives any race between the remaining requests.
+    if (variant === "resumed") {
+      const prefix = path.join(cacheDir, file.name + "." + file.digest.slice(0, 16));
+      await fs.mkdir(cacheDir);
+      await fs.writeFile(prefix + ".meta.json", JSON.stringify({
+        rangeVersion: 2, totalSize: file.size, segCount: 4, digest: file.digest,
+      }));
+      await fs.writeFile(prefix + ".seg0", payload.subarray(0, file.size / 4));
+    }
     let ranges = 0, full = 0;
     const base = await serve(t, http.createServer((req, res) => {
       if (!req.headers.range) {
@@ -92,7 +101,7 @@ test("invalid 206 responses fall back without committing segment bytes", async t
       const range = "bytes " + (start + Number(variant === "start")) + "-" +
         (end - Number(variant === "end")) + "/" + total + (variant === "malformed" ? "x" : "");
       res.writeHead(206, variant === "missing" ? {} : {"Content-Range": range});
-      res.end(Buffer.alloc(end - start + 1 + Number(variant === "long") - Number(variant === "short"), variant === "valid" ? 42 : 13));
+      res.end(Buffer.alloc(end - start + 1 + Number(variant === "long" || variant === "resumed") - Number(variant === "short"), variant === "valid" ? 42 : 13));
     }));
     const result = await downloadFileResumable({file, urls: [base], cacheDir, curlBin: "curl",
       baseCurlArgs: ["--noproxy", "*", "--silent"], env: process.env,
@@ -101,6 +110,7 @@ test("invalid 206 responses fall back without committing segment bytes", async t
     assert.equal(full, variant === "valid" ? 0 : 1, variant);
     assert.equal(result.size, file.size);
     assert.deepEqual((await fs.readdir(cacheDir)).filter(f => /\.seg\d/.test(f)), [], variant);
+    if (variant === "resumed") assert.deepEqual(await fs.readdir(cacheDir), [path.basename(result.path)]);
   }
 });
 

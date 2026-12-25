@@ -212,6 +212,10 @@ async function downloadParallelRanges({
   }
   // 校验已有分片缓存，越界则清空该分片，合法则直接续传
   const metaPath = path.join(cacheDir, `${prefix}.meta.json`);
+  const clearSegments = async () => {
+    for (const seg of segments) await fs.rm(seg.segFile, {force: true}).catch(() => {});
+    await fs.rm(metaPath, {force: true}).catch(() => {});
+  };
   const prevMeta = await fs.readFile(metaPath, "utf8").then(JSON.parse).catch(() => null);
   const metaMatches = prevMeta?.rangeVersion === 2 && prevMeta.totalSize === totalSize && prevMeta?.segCount === segments.length && prevMeta?.digest === file.digest;
   if (!metaMatches) {
@@ -288,7 +292,8 @@ async function downloadParallelRanges({
       const chunkStat = await fs.stat(chunkFile).catch(() => null);
       const gotBytes = chunkStat?.isFile() ? chunkStat.size : 0;
 
-      const verifiedRange = hdr.status === 206 && hdr.rangeStart === rangeStart &&
+      const verifiedRange = res.code === 0 && !rangeStop.signal.aborted &&
+        hdr.status === 206 && hdr.rangeStart === rangeStart &&
         hdr.rangeEnd === seg.end && hdr.totalSize === totalSize && gotBytes === remaining;
       if (verifiedRange) {
         if (seg.have) await appendFileContents(chunkFile, seg.segFile);
@@ -331,7 +336,11 @@ async function downloadParallelRanges({
     const outcomes = await Promise.allSettled(segments.map(runSegment));
     const failure = outcomes.find(result => result.status === "rejected");
     checkCancelled();
-    if (rangeStop.signal.aborted) return false;
+    if (rangeStop.signal.aborted) {
+      // Other requests may have committed segments before the server invalidated the range plan.
+      await clearSegments();
+      return false;
+    }
     if (failure) throw failure.reason;
     const mergedPart = path.join(cacheDir, `${prefix}.merged.tmp`);
     await fs.rm(mergedPart, {force: true}).catch(() => {});
@@ -339,8 +348,7 @@ async function downloadParallelRanges({
       await mergeSegments(segments, mergedPart, signal);
       const actualDigest = await hashFile(mergedPart, file.algorithm, file.encoding || "hex");
       if (actualDigest !== file.digest) {
-        for (const seg of segments) await fs.rm(seg.segFile, {force: true}).catch(() => {});
-        await fs.rm(metaPath, {force: true}).catch(() => {});
+        await clearSegments();
         throw new Error("下载校验失败，未修改现有版本");
       }
       checkCancelled();
@@ -348,8 +356,7 @@ async function downloadParallelRanges({
     } finally {
       await fs.rm(mergedPart, {force: true});
     }
-    for (const seg of segments) await fs.rm(seg.segFile, {force: true}).catch(() => {});
-    await fs.rm(metaPath, {force: true}).catch(() => {});
+    await clearSegments();
     onProgress(totalSize, totalSize);
     return true;
   } finally {
