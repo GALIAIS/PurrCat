@@ -299,3 +299,11 @@ data class InAppBrowserState(
     val totalPendingAnnotations: Int
         get() = tabs.sumOf { it.pendingAnnotationCount }
 }
+
+internal fun BrowserTab.afterRendererCrash() = copy(
+    loading = false,
+    progress = 100,
+    rendererCrashed = true,
+    rendererCrashCount = rendererCrashCount + 1,
+    pageError = "页面渲染进程意外终止，请点击刷新恢复",
+)

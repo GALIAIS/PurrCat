@@ -333,10 +333,6 @@ private fun InstalledAgentRow(
 
 
 @Composable
-internal fun InstallPiButton(app: GaliaisApplication, manifest: AgentManifest, ready: Boolean) =
-    InstallManagedExternalAgentButton(app, manifest, ready)
-
-@Composable
 internal fun InstallManagedExternalAgentButton(app: GaliaisApplication, manifest: AgentManifest, ready: Boolean) {
     var confirm by remember { mutableStateOf(false) }
     CompactActionButton("安装 ${manifest.name}", primary = true, enabled = ready, onClick = { confirm = true })

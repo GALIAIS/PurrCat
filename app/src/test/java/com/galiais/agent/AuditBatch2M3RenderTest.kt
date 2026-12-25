@@ -1,6 +1,8 @@
 package com.galiais.agent
 
 import com.galiais.agent.ui.*
+import com.galiais.agent.engine.browser.BrowserTab
+import com.galiais.agent.engine.browser.afterRendererCrash
 import java.io.File
 import org.junit.Assert.*
 import org.junit.Test
@@ -78,7 +80,19 @@ class AuditBatch2M3RenderTest {
     }
 
     @Test fun everyClientHandlesRendererDeathIncludingIdleClients() {
-        for (file in listOf("LivePreviewSheet", "RichInlineRenderer", "ArtifactStudioSheet")) {
+        val tab = BrowserTab(id = "tab", url = "http://localhost:3000", loading = true, progress = 25)
+        val failed = tab.afterRendererCrash()
+        assertTrue(failed.rendererCrashed && !failed.loading && failed.progress == 100)
+        assertTrue(!failed.pageError.isNullOrBlank())
+        assertEquals(tab.url, failed.url)
+        assertEquals(2, failed.afterRendererCrash().rendererCrashCount)
+        assertTrue(uiFile("LivePreviewSheet").contains("InAppBrowserSheet("))
+        val browser = uiFile("../engine/browser/InAppBrowserEngine")
+        val callback = browser.substringAfter("override fun onRenderProcessGone").substringBefore("return true")
+        assertTrue(callback.contains("cancelPendingForTab(session.tabId"))
+        assertTrue(callback.contains("safeDestroyWebView(view)"))
+        assertTrue(callback.contains("it.afterRendererCrash()"))
+        for (file in listOf("RichInlineRenderer", "ArtifactStudioSheet")) {
             val source = uiFile(file)
             assertTrue(source.contains("object : ArtifactWebViewClient("))
             assertTrue(source.contains("ArtifactWebViewPool.onWebViewVisible("))

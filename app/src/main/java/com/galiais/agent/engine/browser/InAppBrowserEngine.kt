@@ -1448,15 +1448,7 @@ class InAppBrowserEngine(
             webViewSessions.remove(session.tabId)
             cancelPendingForTab(session.tabId, "页面渲染进程意外终止")
             if (view != null) mainHandler.post { safeDestroyWebView(view) }
-            updateTab(session.tabId) {
-                it.copy(
-                    loading = false,
-                    progress = 100,
-                    rendererCrashed = true,
-                    rendererCrashCount = it.rendererCrashCount + 1,
-                    pageError = "页面渲染进程意外终止，请点击刷新恢复",
-                )
-            }
+            updateTab(session.tabId) { it.afterRendererCrash() }
             return true
         }
     }
