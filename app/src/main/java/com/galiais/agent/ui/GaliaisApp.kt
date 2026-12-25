@@ -35,12 +35,15 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
-import androidx.compose.runtime.mutableIntStateOf
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.galiais.agent.engine.HostPluginSnapshot
+import com.galiais.agent.engine.resolveToolboxPluginApps
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.key
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
@@ -73,15 +76,31 @@ import com.galiais.agent.ui.ds.SolMotionTokens
 import com.galiais.agent.ui.ds.computeSlidingIndicatorBoundsPx
 import kotlinx.coroutines.flow.collectLatest
 
-private data class Tab(val label: String, val icon: ImageVector)
-private val tabs: List<Tab>
-    get() = listOf(
-        Tab("会话", GaliaisIcons.Comments),
-        Tab("SSH", GaliaisIcons.Terminal),
-        Tab("文件", GaliaisIcons.Folders),
-        Tab("工具箱", GaliaisIcons.LayoutGrid),
-        Tab("设置", GaliaisIcons.Gear),
-    )
+internal enum class HomeTab(val route: String, val label: String) {
+    HOME("home", "会话"), SSH("ssh", "SSH"), FILES("files", "文件"),
+    TOOLBOX("toolbox", "工具箱"), SETTINGS("settings", "设置");
+
+    val icon: ImageVector get() = when (this) {
+        HOME -> GaliaisIcons.Comments
+        SSH -> GaliaisIcons.Terminal
+        FILES -> GaliaisIcons.Folders
+        TOOLBOX -> GaliaisIcons.LayoutGrid
+        SETTINGS -> GaliaisIcons.Gear
+    }
+}
+
+internal fun hasToolboxContent(snapshot: HostPluginSnapshot, pinned: List<String>): Boolean =
+    pinned.isNotEmpty() || (!snapshot.safeMode && (
+        snapshot.plugins.any { plugin -> plugin.enabled && plugin.status == "active" &&
+            plugin.uiSlots.any { it.slot == "toolbox.banner" || it.slot == "toolbox.replace" } } ||
+            resolveToolboxPluginApps(snapshot).isNotEmpty()
+        ))
+
+private val compactHomeTabs = HomeTab.entries.filterNot { it == HomeTab.TOOLBOX }
+
+// 保留正在使用的页面，最后一个插件停用时不打断编辑。离开工具箱后再收起。
+internal fun bottomTabs(selected: HomeTab, hasToolbox: Boolean): List<HomeTab> =
+    if (hasToolbox || selected == HomeTab.TOOLBOX) HomeTab.entries else compactHomeTabs
 
 /** 从文件页或欢迎卡片跳转到新建会话时携带的工作目录、可选引用文件与默认引擎。 */
 data class PendingCreate(val cwd: String, val referenceFile: String? = null, val engine: EngineKind? = null)
@@ -128,6 +147,23 @@ fun GaliaisApp(app: GaliaisApplication) {
         } else {
             safeNavigate(route)
         }
+    }
+    val codexPage: @Composable () -> Unit = {
+        CodexSettingsScreen(
+            app, snackbar,
+            onBack = ::safePopBack,
+            onOpenProviders = { safeNavigate("settings/providers") },
+            onOpenExtensions = { openRelated("settings/extensions") },
+            onOpenComputerUse = { openRelated("settings/computeruse") },
+        )
+    }
+    val claudePage: @Composable () -> Unit = {
+        ClaudeSettingsScreen(
+            app, snackbar,
+            onBack = ::safePopBack,
+            onOpenProviders = { safeNavigate("settings/providers") },
+            onOpenExtensions = { openRelated("settings/extensions") },
+        )
     }
     val activeCodePalette = D.code
     val activeRenderMath = settings.renderMathFormulas
@@ -180,11 +216,11 @@ fun GaliaisApp(app: GaliaisApplication) {
             }
         }
     }
-    var tab by rememberSaveable { mutableIntStateOf(0) }
+    var tab by rememberSaveable { mutableStateOf(HomeTab.HOME) }
     val pendingSharedUris by app.fileManager.pendingSharedUris.collectAsState()
     LaunchedEffect(pendingSharedUris) {
         if (pendingSharedUris.isNotEmpty()) {
-            tab = 2
+            tab = HomeTab.FILES
             if (navigation.currentBackStackEntry?.destination?.route != "home") {
                 navigation.popBackStack("home", inclusive = false)
             }
@@ -194,7 +230,7 @@ fun GaliaisApp(app: GaliaisApplication) {
     LaunchedEffect(pendingOpenConv) {
         val target = pendingOpenConv ?: return@LaunchedEffect
         app.conversations.consumePendingOpenConversation(target)
-        tab = 0
+        tab = HomeTab.HOME
         openConversation(target)
     }
     val pendingProviderImport by app.conversations.pendingProviderImport.collectAsState()
@@ -202,9 +238,6 @@ fun GaliaisApp(app: GaliaisApplication) {
         if (pendingProviderImport != null && navigation.currentBackStackEntry?.destination?.route != "settings/providers") {
             safeNavigate("settings/providers")
         }
-    }
-    LaunchedEffect(Unit) {
-        if (tab !in 0..tabs.lastIndex) tab = 0
     }
     var pendingCreate by remember { mutableStateOf<PendingCreate?>(null) }
     var pendingAddProject by remember { mutableStateOf(false) }
@@ -226,13 +259,7 @@ fun GaliaisApp(app: GaliaisApplication) {
     val currentLogicalRoute = remember(navBackStackEntry?.destination?.route, tab) {
         val raw = navBackStackEntry?.destination?.route ?: "home"
         when {
-            raw == "home" -> when (tab) {
-                0 -> "home"
-                1 -> "ssh"
-                2 -> "files"
-                3 -> "toolbox"
-                else -> "settings"
-            }
+            raw == "home" -> tab.route
             raw.startsWith("chat/") -> "chat"
             raw == "terminal" -> "terminal"
             raw.startsWith("plugin/") -> "plugin"
@@ -283,7 +310,7 @@ fun GaliaisApp(app: GaliaisApplication) {
     val externalTrees by app.fileManager.mountedSafTrees.collectAsState()
     val useDirectory: (String) -> Unit = { cwd ->
         app.selectDirectoryAsProject(cwd)
-        tab = 0
+        tab = HomeTab.HOME
     }
     val chatBrowserBridge = remember { ChatBrowserBridge() }
     CompositionLocalProvider(
@@ -302,6 +329,10 @@ fun GaliaisApp(app: GaliaisApplication) {
         ) {
             composable("home") {
                 // 主标签共用整屏背景与单一 KeepAliveTabHost，切换底栏风格不重建任何标签状态。
+                val plugins by app.extensions.hostPlugins.collectAsStateWithLifecycle()
+                val pinned by app.hostOps.pinnedToolboxPlugins.collectAsStateWithLifecycle()
+                val hasToolbox = remember(plugins, pinned) { hasToolboxContent(plugins, pinned) }
+                val visibleTabs = bottomTabs(tab, hasToolbox)
                 val tabCanvas = Modifier.fillMaxSize().galiaisCanvasBackground()
                 val isFloatingNav = D.navBarStyle !in setOf("tonal_bar", "editorial_bar")
                 val density = LocalDensity.current
@@ -316,14 +347,15 @@ fun GaliaisApp(app: GaliaisApplication) {
                             Modifier.fillMaxSize().statusBarsPadding().padding(bottom = bottomBarHeightDp)
                         }
                         KeepAliveTabHost(
-                            activeTab = tab,
-                            tabCount = tabs.size,
-                            onBackToHome = { tab = 0 },
+                            activeTab = tab.ordinal,
+                            tabCount = HomeTab.entries.size,
+                            onBackToHome = { tab = HomeTab.HOME },
                             modifier = Modifier.fillMaxSize(),
-                        ) { currentTab ->
-                            tabStateHolder.SaveableStateProvider(currentTab) {
+                        ) { page ->
+                            val currentTab = HomeTab.entries[page]
+                            tabStateHolder.SaveableStateProvider(currentTab.route) {
                                 when (currentTab) {
-                                    0 -> PluginPageTakeoverHost(app = app, replaceSlotName = "home.replace", cwd = settings.defaultCwd, modifier = modifier) {
+                                    HomeTab.HOME -> PluginPageTakeoverHost(app = app, replaceSlotName = "home.replace", cwd = settings.defaultCwd, modifier = modifier) {
                                         ConversationListScreen(
                                             app = app,
                                             modifier = modifier,
@@ -335,11 +367,11 @@ fun GaliaisApp(app: GaliaisApplication) {
                                             onConsumePendingAddProject = { pendingAddProject = false },
                                             onOpenDesktops = { safeNavigate("settings/remote") },
                                             onOpenAgents = { safeNavigate("settings/agents") },
-                                            onOpenDirectory = { dir -> pendingBrowseDir = dir; tab = 2 },
+                                            onOpenDirectory = { dir -> pendingBrowseDir = dir; tab = HomeTab.FILES },
                                             onOpenSuperAgentSettings = { safeNavigate("settings/superagent") },
                                         )
                                     }
-                                    1 -> PluginPageTakeoverHost(app = app, replaceSlotName = "ssh.replace", cwd = settings.defaultCwd, modifier = modifier) {
+                                    HomeTab.SSH -> PluginPageTakeoverHost(app = app, replaceSlotName = "ssh.replace", cwd = settings.defaultCwd, modifier = modifier) {
                                         SshScreen(
                                             app = app,
                                             modifier = modifier,
@@ -351,7 +383,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                                             onOpenComputerUse = { safeNavigate("settings/computeruse") },
                                         )
                                     }
-                                    2 -> PluginPageTakeoverHost(app = app, replaceSlotName = "files.replace", cwd = settings.defaultCwd, modifier = modifier) {
+                                    HomeTab.FILES -> PluginPageTakeoverHost(app = app, replaceSlotName = "files.replace", cwd = settings.defaultCwd, modifier = modifier) {
                                         FilesScreen(
                                             app = app,
                                             modifier = modifier,
@@ -359,18 +391,18 @@ fun GaliaisApp(app: GaliaisApplication) {
                                             requestedFile = pendingFileReveal,
                                             onConsumeRequestedFile = { pendingFileReveal = null },
                                             onConsumeRequestedPath = { pendingBrowseDir = null },
-                                            onOpenSsh = { tab = 1 },
+                                            onOpenSsh = { tab = HomeTab.SSH },
                                             onOpenTerminal = { dir, onClosed -> openTerminal(dir, null, null, onClosed) },
                                             onUseDirectory = useDirectory,
                                             onReferenceFile = { cwd, file ->
                                                 app.settings.addProject(cwd)
                                                 app.settings.setDefaultCwd(cwd)
                                                 pendingCreate = PendingCreate(cwd, file)
-                                                tab = 0
+                                                tab = HomeTab.HOME
                                             },
                                         )
                                     }
-                                    3 -> PluginPageTakeoverHost(app = app, replaceSlotName = "toolbox.replace", cwd = settings.defaultCwd, modifier = modifier) {
+                                    HomeTab.TOOLBOX -> PluginPageTakeoverHost(app = app, replaceSlotName = "toolbox.replace", cwd = settings.defaultCwd, modifier = modifier) {
                                         ToolboxScreen(
                                             app = app,
                                             modifier = modifier,
@@ -378,12 +410,14 @@ fun GaliaisApp(app: GaliaisApplication) {
                                             onOpenPluginPage = openPluginFullPage,
                                         )
                                     }
-                                    else -> PluginPageTakeoverHost(app = app, replaceSlotName = "settings.replace", cwd = settings.defaultCwd, modifier = modifier) {
+                                    HomeTab.SETTINGS -> PluginPageTakeoverHost(app = app, replaceSlotName = "settings.replace", cwd = settings.defaultCwd, modifier = modifier) {
                                         SettingsScreen(
                                             app = app,
                                             modifier = modifier,
                                             onNavigate = ::safeNavigate,
-                                            onOpenSsh = { tab = 1 },
+                                            onOpenToolbox = { tab = HomeTab.TOOLBOX },
+                                            toolboxInBar = hasToolbox,
+                                            onOpenSsh = { tab = HomeTab.SSH },
                                         )
                                     }
                                 }
@@ -406,33 +440,25 @@ fun GaliaisApp(app: GaliaisApplication) {
                                 if (measured > 0.dp && measured != bottomBarHeightDp) bottomBarHeightDp = measured
                             },
                     ) {
-                        GaliaisBottomBar(
-                            selectedIndex = tab,
-                            onSelect = { tab = it },
-                            onQuickCreate = {
-                                pendingAddProject = true
-                                tab = 0
-                            },
-                        )
+                        key(visibleTabs) {
+                            GaliaisBottomBar(
+                                allTabs = visibleTabs,
+                                selectedIndex = visibleTabs.indexOf(tab),
+                                onSelect = { tab = visibleTabs[it] },
+                                onQuickCreate = {
+                                    pendingAddProject = true
+                                    tab = HomeTab.HOME
+                                },
+                            )
+                        }
                     }
                 }
             }
             composable("agent/{id}", arguments = listOf(navArgument("id") { type = NavType.StringType })) { entry ->
                 val id = ConversationKey.decodeRouteId(entry.arguments!!.getString("id")!!)
                 when (id) {
-                    "codex" -> CodexSettingsScreen(
-                        app, snackbar,
-                        onBack = ::safePopBack,
-                        onOpenProviders = { safeNavigate("settings/providers") },
-                        onOpenExtensions = { openRelated("settings/extensions") },
-                        onOpenComputerUse = { openRelated("settings/computeruse") },
-                    )
-                    "claude" -> ClaudeSettingsScreen(
-                        app, snackbar,
-                        onBack = ::safePopBack,
-                        onOpenProviders = { safeNavigate("settings/providers") },
-                        onOpenExtensions = { openRelated("settings/extensions") },
-                    )
+                    "codex" -> codexPage()
+                    "claude" -> claudePage()
                     else -> UniversalAgentDetailScreen(
                         app = app,
                         agentId = id,
@@ -532,23 +558,8 @@ fun GaliaisApp(app: GaliaisApplication) {
                     onOpenConversation = openConversation,
                 )
             }
-            composable("settings/codex") {
-                CodexSettingsScreen(
-                    app, snackbar,
-                    onBack = ::safePopBack,
-                    onOpenProviders = { safeNavigate("settings/providers") },
-                    onOpenExtensions = { openRelated("settings/extensions") },
-                    onOpenComputerUse = { openRelated("settings/computeruse") },
-                )
-            }
-            composable("settings/claude") {
-                ClaudeSettingsScreen(
-                    app, snackbar,
-                    onBack = ::safePopBack,
-                    onOpenProviders = { safeNavigate("settings/providers") },
-                    onOpenExtensions = { openRelated("settings/extensions") },
-                )
-            }
+            composable("settings/codex") { codexPage() }
+            composable("settings/claude") { claudePage() }
             settingsDestination("settings/workspace") { WorkspaceSettingsScreen(app, snackbar, onBack = ::safePopBack) }
             settingsDestination("settings/mobileuse") { MobileUseSettingsScreen(app, snackbar, onBack = ::safePopBack) }
             composable("settings/computeruse") { ComputerUseScreen(app, snackbar, onBack = ::safePopBack) }
@@ -658,13 +669,13 @@ fun GaliaisApp(app: GaliaisApplication) {
                         onRevealFile = { target ->
                             pendingBrowseDir = null
                             pendingFileReveal = target
-                            tab = 2
+                            tab = HomeTab.FILES
                             navigation.popBackStack("home", inclusive = false)
                         },
                         onOpenDirectory = { dir ->
                             pendingFileReveal = null
                             pendingBrowseDir = dir
-                            tab = 2
+                            tab = HomeTab.FILES
                             navigation.popBackStack("home", inclusive = false)
                         },
                         onOpenEnvTerminal = openEnvTerminal,
@@ -859,19 +870,19 @@ fun GaliaisApp(app: GaliaisApplication) {
     }
 }
 
-/** 5 种模块化底部导航栏：固定 5 个主标签（会话/SSH/文件/工具箱/设置），采用零子组合 GPU 滑动指示器 + 图标/文字色彩同步渐变。 */
+/** 五种底栏样式共享可见标签和滑动指示器，预览默认展示全部入口。 */
 @Composable
-fun GaliaisBottomBar(
+internal fun GaliaisBottomBar(
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
     onQuickCreate: (() -> Unit)? = null,
     previewOnly: Boolean = false,
+    allTabs: List<HomeTab> = HomeTab.entries,
 ) {
     val g = G
     val d = D
     val reducedMotion = LocalReducedMotion.current
     val haptics = rememberGaliaisHaptics()
-    val allTabs = tabs
     val navPadMod = if (previewOnly) Modifier else Modifier.navigationBarsPadding()
     val safeIndex = selectedIndex.coerceIn(0, allTabs.lastIndex)
     val animatedIndexState = rememberTabIndicator(safeIndex, allTabs.size, reducedMotion)
@@ -1141,7 +1152,7 @@ private fun FloatingDockTrack(
     selectedIndex: Int,
     animatedIndexState: androidx.compose.runtime.State<Float>,
     onSelect: (Int) -> Unit,
-    tabItems: List<Tab>,
+    tabItems: List<HomeTab>,
     modifier: Modifier = Modifier,
     compact: Boolean = false,
 ) {

@@ -7,6 +7,13 @@ import androidx.navigationevent.NavigationEvent
 import com.galiais.agent.engine.fs.FileRef
 import com.galiais.agent.engine.fs.FileScope
 import com.galiais.agent.engine.fs.FileTab
+import com.galiais.agent.engine.HostPluginInfo
+import com.galiais.agent.engine.HostPluginSnapshot
+import com.galiais.agent.engine.HostPluginUiSlot
+import com.galiais.agent.ui.HomeTab
+import com.galiais.agent.ui.bottomTabs
+import com.galiais.agent.ui.hasToolboxContent
+import com.galiais.agent.ui.settingsToolboxHint
 import com.galiais.agent.ui.BackReveal
 import com.galiais.agent.ui.TabChange
 import com.galiais.agent.ui.backDirection
@@ -636,20 +643,38 @@ class UiTransitionAndTabStabilityTest {
     }
 
     @Test
-    fun bottomBarUsesFixedFiveTabsWithToolboxAndSduiUsesVirtualizedLazyAndKeepAliveTabs() {
-        val galiaisApp = uiFile("GaliaisApp.kt")
-        val tabsStart = galiaisApp.indexOf("private val tabs: List<Tab>")
-        val tabsEnd = galiaisApp.indexOf("data class PendingCreate", tabsStart)
-        assertTrue("tabs block not found", tabsStart >= 0 && tabsEnd > tabsStart)
-        val tabsBlock = galiaisApp.substring(tabsStart, tabsEnd)
-        val expectedLabels = listOf("\"会话\"", "\"SSH\"", "\"文件\"", "\"工具箱\"", "\"设置\"")
-        assertEquals(5, Regex("""Tab\(""").findAll(tabsBlock).count())
-        var prevIdx = -1
-        for (label in expectedLabels) {
-            val idx = tabsBlock.indexOf(label)
-            assertTrue("Expected bottom tab $label in order", idx > prevIdx)
-            prevIdx = idx
+    fun toolboxVisibilityPreservesSelectedPageAndSettingsAccess() {
+        val empty = HostPluginSnapshot()
+        assertFalse(hasToolboxContent(empty, emptyList()))
+        assertTrue(hasToolboxContent(empty, listOf("pinned")))
+        val hidden = bottomTabs(HomeTab.SETTINGS, false)
+        val full = bottomTabs(HomeTab.SETTINGS, true)
+        assertEquals(listOf("会话", "SSH", "文件", "设置"), hidden.map { it.label })
+        assertEquals(listOf("会话", "SSH", "文件", "工具箱", "设置"), full.map { it.label })
+        assertEquals(3, hidden.indexOf(HomeTab.SETTINGS))
+        assertEquals(4, full.indexOf(HomeTab.SETTINGS))
+        assertEquals(full, bottomTabs(HomeTab.TOOLBOX, false))
+        for (page in HomeTab.entries) {
+            val tabs = bottomTabs(page, false)
+            assertEquals(page, tabs[tabs.indexOf(page)])
         }
+        assertTrue(settingsToolboxHint(" 工具箱 "))
+        assertTrue(settingsToolboxHint("Toolbox"))
+        assertFalse(settingsToolboxHint("SSH"))
+        for (slot in listOf("toolbox.app", "nav.tab", "toolbox.replace", "toolbox.banner")) {
+            val plugin = HostPluginInfo("demo", "Demo", "1", "", enabled = true, status = "active",
+                uiSlots = listOf(HostPluginUiSlot("demo", "one", slot)))
+            val live = HostPluginSnapshot(plugins = listOf(plugin))
+            assertTrue(hasToolboxContent(live, emptyList()))
+            assertFalse(hasToolboxContent(live.copy(safeMode = true), emptyList()))
+            assertFalse(hasToolboxContent(live.copy(plugins = listOf(plugin.copy(enabled = false))), emptyList()))
+        }
+    }
+
+    @Test
+    fun bottomBarKeepsStableDestinationsAndSduiUsesVirtualizedLazyAndKeepAliveTabs() {
+        val galiaisApp = uiFile("GaliaisApp.kt")
+        assertEquals(listOf("home", "ssh", "files", "toolbox", "settings"), HomeTab.entries.map { it.route })
         val (slot4Left, slot4Width) = computeSlidingIndicatorBoundsPx(500f, 5, 0f, 4f)
         assertEquals(400f, slot4Left, 1e-3f)
         assertEquals(100f, slot4Width, 1e-3f)
@@ -662,11 +687,11 @@ class UiTransitionAndTabStabilityTest {
             galiaisApp.contains("PluginGlobalOverlayLayer") || galiaisApp.contains("global.overlay"),
         )
         assertTrue(
-            "Toolbox tab must be wired to ToolboxScreen at index 3 and SettingsScreen at else",
-            galiaisApp.contains("3 -> PluginPageTakeoverHost(") &&
+            "Toolbox and settings must keep their own page and replacement slots",
+            galiaisApp.contains("HomeTab.TOOLBOX -> PluginPageTakeoverHost(") &&
                 galiaisApp.contains("replaceSlotName = \"toolbox.replace\"") &&
                 galiaisApp.contains("ToolboxScreen(") &&
-                galiaisApp.contains("else -> PluginPageTakeoverHost(") &&
+                galiaisApp.contains("HomeTab.SETTINGS -> PluginPageTakeoverHost(") &&
                 galiaisApp.contains("replaceSlotName = \"settings.replace\""),
         )
         val toolbox = uiFile("ToolboxScreen.kt")

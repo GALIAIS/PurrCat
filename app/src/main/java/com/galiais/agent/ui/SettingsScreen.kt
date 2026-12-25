@@ -193,6 +193,8 @@ fun SettingsScreen(
     modifier: Modifier,
     onNavigate: (String) -> Unit,
     onOpenSsh: () -> Unit,
+    onOpenToolbox: (() -> Unit)? = null,
+    toolboxInBar: Boolean = true,
 ) {
     val runtime by app.runtime.snapshot.collectAsStateWithLifecycle()
     val settings by app.settings.state.collectAsStateWithLifecycle()
@@ -235,6 +237,9 @@ fun SettingsScreen(
                 if (query.isNotBlank()) {
                     SettingsResults(
                         results, settingsSshHint(query),
+                        onOpenToolbox = onOpenToolbox?.takeIf { settingsToolboxHint(query) }?.let { open ->
+                            { focusManager.clearFocus(); open() }
+                        },
                         onNavigate = { route ->
                             focusManager.clearFocus()
                             onNavigate(route)
@@ -251,6 +256,10 @@ fun SettingsScreen(
                         CrispCard(padding = PaddingValues(0.dp)) {
                             entries.forEachIndexed { index, entry ->
                                 SettingsHomeRow(app, settings, entry, onNavigate)
+                                if (entry.route == "settings/extensions" && !toolboxInBar && onOpenToolbox != null) {
+                                    Hairline(Modifier.padding(start = 58.dp))
+                                    SettingsNavRow(GaliaisIcons.LayoutGrid, "工具箱", "浏览和安装插件", onOpenToolbox)
+                                }
                                 if (index != entries.lastIndex) Hairline(Modifier.padding(start = 58.dp))
                             }
                         }
@@ -310,19 +319,27 @@ private fun RuntimeOverview(app: GaliaisApplication, runtime: RuntimeSnapshot, o
     }
 }
 
+internal fun settingsToolboxHint(query: String): Boolean =
+    query.trim().lowercase().let { it.isNotEmpty() && ("工具箱" in it || "toolbox" in it || it == "插件") }
+
 @Composable
 private fun SettingsResults(
     results: List<SettingsSearchEntry>,
     sshHint: Boolean,
+    onOpenToolbox: (() -> Unit)?,
     onNavigate: (String) -> Unit,
     onOpenSsh: () -> Unit,
 ) {
     CrispCard(padding = PaddingValues(0.dp)) {
+        if (onOpenToolbox != null) {
+            SettingsNavRow(GaliaisIcons.LayoutGrid, "前往工具箱", "插件应用与市场", onOpenToolbox)
+            if (sshHint || results.isNotEmpty()) Hairline(Modifier.padding(start = 58.dp))
+        }
         if (sshHint) {
             SettingsNavRow(GaliaisIcons.Terminal, "前往 SSH 工作台", "主导航 · SSH", onOpenSsh)
             if (results.isNotEmpty()) Hairline(Modifier.padding(start = 58.dp))
         }
-        if (!sshHint && results.isEmpty()) {
+        if (onOpenToolbox == null && !sshHint && results.isEmpty()) {
             Text("未找到匹配的设置", style = SolTheme.typography.bodyMedium, color = G.inkMuted, modifier = Modifier.padding(16.dp))
         }
         results.forEachIndexed { index, entry ->
