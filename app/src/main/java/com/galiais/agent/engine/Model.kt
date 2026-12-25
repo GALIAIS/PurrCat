@@ -173,7 +173,8 @@ internal fun ConversationKey.newCopyKey(newId: String?): ConversationKey {
 enum class ItemStatus { RUNNING, COMPLETED, FAILED, DECLINED }
 
 @androidx.compose.runtime.Immutable
-data class FileDiff(val path: String, val kind: String, val diff: String)
+/** A worktree patch spans the entire turn, including any edits already shown as tool rows. */
+data class FileDiff(val path: String, val kind: String, val diff: String, val worktree: Boolean = false)
 
 @androidx.compose.runtime.Immutable
 data class ImageAttachment(

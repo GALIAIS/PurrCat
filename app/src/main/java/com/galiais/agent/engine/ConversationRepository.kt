@@ -462,7 +462,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         onNotify = ::notify,
     )
     private val clonedNativeAdapters = mutableMapOf<String, EngineAdapter>()
-    private val shellEdits = ShellTurnEdits(this)
+    internal val shellEdits = ShellTurnEdits(this)
     val hub = AgentHubController(this)
     internal val agentStore = SuperAgentStore(runtime.app)
     internal val executionJournal = ExecutionJournal(this)
@@ -631,6 +631,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                     }
                 }
                 else if (!snapshot.ready && wasReady && snapshot.state !in setOf("connecting", "backing-up")) {
+                    shellEdits.reset()
                     wasReady = false
                     startupSyncJob?.cancel(); startupSyncJob = null
                     hubExtrasJob?.cancel(); hubExtrasJob = null
@@ -2664,6 +2665,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     private suspend fun handleDaemonRecovery(event: EngineEvent) {
         val channel = event.engine.id
         if (event.method == "galiais/daemonRestarting") {
+            if (channel == "agent-hub") shellEdits.reset()
             when (channel) {
                 "gateway" -> syncedProvidersFingerprint = null
                 "agent-hub" -> { hubExtrasJob?.cancel(); extensions.disconnectHostPlugins(); hub.reset(); envSsh.resetRuntimeState() }
@@ -2678,6 +2680,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                 if (key == activeConversationKey || state(key)?.loaded == true || state(key)?.running == true) {
                     recoveryReloadKeys[channel] = recoveryReloadKeys[channel].orEmpty() + key
                 }
+                shellEdits.clear(key)
                 loadingJobs.remove(key)?.cancel()
                 loadedOrder.remove(key)
                 update(key) { it.copy(running = false, activeTurnId = null, loaded = false,

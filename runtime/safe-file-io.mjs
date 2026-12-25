@@ -1187,8 +1187,10 @@ export async function revertTurnFilesBatch({
     const firstKind = String(diffs[0]?.kind || spec?.kind || "update").toLowerCase();
     const lastKind = String(diffs[diffs.length - 1]?.kind || spec?.kind || "update").toLowerCase();
 
+    // A worktree patch includes shell writes outside the checkpoint journal.
+    const worktree = spec.worktree === true;
     // Tier 1: 本轮开始时间窗内的最早写前检查点（100% 字节级精确还原，含新建文件删除）
-    try {
+    if (!worktree) try {
       const cpRes = await revertFileCheckpoint({
         checkpointRoot,
         sessionId,
@@ -1208,6 +1210,12 @@ export async function revertTurnFilesBatch({
         let exists = false;
         try { exists = (await fs.stat(target)).isFile(); } catch {}
         if (exists) {
+          if (worktree) {
+            const st = await fs.lstat(target);
+            if (!st.isFile() || st.size > 4 * 1024 * 1024) throw new Error("文件已变化");
+            const reversed = reverseApplyUnifiedDiffs(await fs.readFile(target, "utf8"), diffs);
+            if (!reversed.ok || reversed.text !== "") throw new Error("文件已变化");
+          }
           const undoCp = await captureFileCheckpoint(target, {checkpointRoot, sessionId}).catch(() => null);
           await fs.rm(target, {force: true});
           revertedCount++;
@@ -1247,6 +1255,7 @@ export async function revertTurnFilesBatch({
         } catch (e) {
           if (e.code !== "ENOENT") throw e;
         }
+        if (worktree && fileExists && lastKind === "delete") throw new Error("文件已重新创建");
         if (!skipDiff && (fileExists || lastKind === "delete")) {
           const rev = reverseApplyUnifiedDiffs(curText, diffs);
           if (rev.ok) {
@@ -1268,6 +1277,11 @@ export async function revertTurnFilesBatch({
       }
     } catch {}
     if (diffHandled) continue;
+    if (worktree) {
+      failedCount++;
+      results.push({path: rawPath, reverted: false, error: "文件与本轮差异不符，已跳过以防覆盖"});
+      continue;
+    }
 
     // Tier 3a: 放宽时间窗兜底检查点
     if (Number(sinceTs) > 0) {

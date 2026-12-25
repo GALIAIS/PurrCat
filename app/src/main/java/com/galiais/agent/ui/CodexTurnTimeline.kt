@@ -383,10 +383,26 @@ private fun buildSingleTurnBlock(
         addAll(nonTraceIds)
         receipts.forEach { add(it.id) }
     }
+    val byPath = linkedMapOf<String, MutableList<FileDiff>>()
+    val nativePaths = hashSetOf<String>()
+    for (item in cleaned) {
+        if (item !is TimelineItem.FileEdit || item.status != ItemStatus.COMPLETED) continue
+        for (file in item.changes) {
+            if (file.path.isBlank()) continue
+            val diffs = byPath.getOrPut(file.path) { mutableListOf() }
+            if (file.worktree) diffs.clear() else nativePaths += file.path
+            if (diffs.firstOrNull()?.worktree != true) diffs += file
+        }
+    }
     // Split the display only. Keep the protocol item intact for tool updates, history and undo.
     val traceItems = buildList {
-        for (item in cleaned) {
-            if (item.id in excludedIds) continue
+        for (entry in cleaned) {
+            if (entry.id in excludedIds) continue
+            val item = if (entry is TimelineItem.FileEdit && entry.changes.any { it.worktree && it.path in nativePaths }) {
+                val extra = entry.changes.filterNot { it.worktree && it.path in nativePaths }
+                if (extra.isEmpty()) continue
+                entry.copy(changes = extra)
+            } else entry
             if (item !is TimelineItem.FileEdit || item.changes.size < 2) {
                 add(item)
                 continue
@@ -400,15 +416,6 @@ private fun buildSingleTurnBlock(
         }
     }
 
-    val byPath = linkedMapOf<String, MutableList<FileDiff>>()
-    for (it in cleaned) {
-        if (it is TimelineItem.FileEdit && it.status == ItemStatus.COMPLETED) {
-            for (c in it.changes) {
-                if (c.path.isBlank()) continue
-                byPath.getOrPut(c.path) { mutableListOf() } += c
-            }
-        }
-    }
     val editedFiles = byPath.map { (path, diffs) ->
         val (add, rem) = editTotals(diffs)
         FileChangeSummary(path = path, added = add, removed = rem, diffs = diffs)

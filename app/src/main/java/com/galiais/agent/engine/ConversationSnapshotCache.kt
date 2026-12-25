@@ -253,8 +253,12 @@ internal class ConversationSnapshotCache(
                     .put("dur", item.durationMs ?: JSONObject.NULL)
                 is TimelineItem.FileEdit -> {
                     val diffs = JSONArray()
-                    item.changes.take(32).forEach { d ->
-                        diffs.put(JSONObject().put("p", d.path).put("k", d.kind).put("d", d.diff.take(MAX_TOOL_FIELD)))
+                    // Hub worktree patches are already bounded to 200,000 characters per turn.
+                    item.changes.forEachIndexed { index, d ->
+                        if (!d.worktree && index >= 32) return@forEachIndexed
+                        diffs.put(JSONObject().put("p", d.path).put("k", d.kind)
+                            .put("d", if (d.worktree) d.diff else d.diff.take(MAX_TOOL_FIELD))
+                            .putOpt("w", true.takeIf { d.worktree }))
                     }
                     o.put("t", "edit").put("ch", diffs).put("st", item.status.name)
                 }
@@ -361,7 +365,7 @@ internal class ConversationSnapshotCache(
                     val list = ArrayList<FileDiff>(ch.length())
                     for (j in 0 until ch.length()) {
                         val d = ch.optJSONObject(j) ?: continue
-                        list += FileDiff(d.optString("p"), d.optString("k"), d.optString("d"))
+                        list += FileDiff(d.optString("p"), d.optString("k"), d.optString("d"), d.optBoolean("w"))
                     }
                     TimelineItem.FileEdit(id = id, changes = list, status = optStatus(o, "st"))
                 }

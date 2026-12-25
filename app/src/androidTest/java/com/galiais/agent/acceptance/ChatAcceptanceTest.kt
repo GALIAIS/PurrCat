@@ -544,14 +544,16 @@ internal class ProtocolFixture(private val app: GaliaisApplication, private val 
     }
     fun reply(id: String): JSONObject? = output.toString(Charsets.UTF_8.name()).lineSequence().filter { it.isNotBlank() }
         .mapNotNull { runCatching { JSONObject(it) }.getOrNull() }.firstOrNull { it.optString("id") == id }
-    fun sent(method: String): List<JSONObject> = output.toString(Charsets.UTF_8.name()).lineSequence()
-        .mapNotNull { runCatching { JSONObject(it) }.getOrNull() }.filter { it.optString("method") == method }.toList()
+    fun sent(method: String? = null): List<JSONObject> = output.toString(Charsets.UTF_8.name()).lineSequence()
+        .mapNotNull { runCatching { JSONObject(it) }.getOrNull() }.filter { method == null || it.optString("method") == method }.toList()
     fun complete(request: JSONObject, result: JSONObject = JSONObject(), error: String? = null) {
         val packet = JSONObject().put("id", request.get("id"))
         if (error == null) packet.put("result", result)
         else packet.put("error", JSONObject().put("code", -32000).put("message", error))
         val method = request.optString("method")
-        val connection = when {
+        val connection = connections.find {
+            request.optString("id").startsWith("android-${getField(it, "connectionId")}-")
+        } ?: when {
             method.startsWith("providers/") -> connections.last()
             method.startsWith("session/") || method.startsWith("mcp/") -> connections[1]
             method.startsWith("git/") || method.startsWith("hostControl/") || method.startsWith("sessions/") || method.startsWith("maintenance/") || method.startsWith("agentConfig/") -> connections[2]

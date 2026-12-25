@@ -8,6 +8,28 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ToolDetailsTest {
+    @Test fun worktreeTotalSurvivesReplayWithoutCountingNativeRowsTwice() {
+        val user = TimelineItem.UserMessage("u", "修改", turnId = "t")
+        val native = FileDiff("/repo/a.kt", "update", "@@ -1 +1 @@\n-prior\n+native\n")
+        val first = TimelineItem.FileEdit("first", listOf(native), ItemStatus.COMPLETED)
+        val second = first.copy(id = "second", changes = listOf(native.copy(diff = "@@ -1 +1 @@\n-native\n+next\n")))
+        val patch = FileDiff("a.kt", "update", "@@ -1 +1,2 @@\n-prior\n+last\n+extra\n", worktree = true)
+        val history = listOf(user, first, second)
+        val merged = history.withTurnEdits(listOf(patch), user.id, "/repo")
+        val cached = merged.associateBy { it.id }
+        for (items in listOf(merged, history.restoreTurnEdits(cached, "/repo"),
+                merged.withTurnEdits(listOf(patch), user.id, "/repo"),
+                merged.withTurnEdits(listOf(native), user.id, "/repo"))) {
+            val block = groupIntoTurnBlocks(items, emptyMap(), false).single()
+            assertEquals(listOf(first, second), block.traceItems)
+            val summary = block.editedFiles.single()
+            assertEquals(2 to 1, summary.added to summary.removed)
+            assertEquals(patch.copy(path = native.path), summary.diffs.single())
+        }
+        val changed = listOf(user.copy(turnId = "other"))
+        assertEquals(changed, changed.restoreTurnEdits(cached, "/repo"))
+    }
+
     @Test fun codexFinalEditsMergeOnlyConfirmedItemsFromThisTurn() {
         val pending = TimelineItem.FileEdit("e", listOf(FileDiff("a.kt", "update", "-old\n+new")), ItemStatus.RUNNING)
         val denied = pending.copy(id = "denied", status = ItemStatus.DECLINED)
@@ -45,6 +67,8 @@ class ToolDetailsTest {
         assertEquals(listOf("app2", "项目 A"), completedShellProjects(listOf(command), projects))
         assertNull(completedShellProjects(listOf(failed, tool.copy(status = ItemStatus.FAILED)), projects))
         assertEquals(listOf("app"), completedShellProjects(listOf(failed, tool), projects))
+        assertNull(completedShellProjects(listOf(tool.copy(result = """{"isError":true}""")), projects))
+        assertNull(completedShellProjects(listOf(tool.copy(result = """{"exitCode":1}""")), projects))
         assertTrue(completedShellProjects(listOf(command), emptyList())!!.isEmpty())
     }
 

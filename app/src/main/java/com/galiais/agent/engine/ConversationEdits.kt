@@ -30,9 +30,17 @@ internal fun List<TimelineItem>.withTurnEdits(
         if (item.id == id) oldIndex = i
         for (file in item.changes) {
             if (fallbackOnly && file.path.isNotBlank()) return this
-            val supplement = missing.remove(local(file.path)) ?: continue
+            val name = local(file.path)
+            val supplement = missing[name] ?: continue
+            if (supplement.worktree && item.id != id) {
+                // Keep the tool row intact. The full patch belongs to the turn, even after replay.
+                missing[name] = supplement.copy(path = file.path)
+                continue
+            }
+            missing.remove(name)
+            if (file.worktree && !supplement.worktree) continue
             if ((file.diff.isBlank() || item.id == id && !preview && !fallbackOnly) &&
-                supplement.diff.isNotBlank() && file.diff != supplement.diff) {
+                supplement.diff.isNotBlank() && (file.diff != supplement.diff || file.worktree != supplement.worktree)) {
                 val list = result ?: toMutableList().also { result = it }
                 val prior = list[i] as TimelineItem.FileEdit
                 list[i] = prior.copy(changes = prior.changes.map { if (it === file) supplement.copy(path = file.path) else it })
@@ -164,7 +172,7 @@ internal fun completedShellProjects(items: List<TimelineItem>, projects: List<St
                 item.cwd.orEmpty() + "\n" + item.command else null
             is TimelineItem.ToolCall -> item.input.takeIf {
                 item.status == ItemStatus.COMPLETED && item.name.substringAfterLast("__").substringAfterLast('.').lowercase() in
-                    setOf("exec_command", "exec", "bash", "shell", "apply_patch", "galiais_file_edit", "galiais_file_create")
+                    setOf("exec_command", "exec", "bash", "shell", "apply_patch", "galiais_file_edit", "galiais_file_create") && item.successfulToolResult()
             }
             else -> null
         }
@@ -181,7 +189,13 @@ internal class ShellTurnEdits(private val repo: ConversationRepository) {
     private data class Start(val cwd: String, val env: String, val baseline: Deferred<JSONObject?>)
     private val starts = mutableMapOf<ConversationKey, Start>()
 
-    fun clear(key: ConversationKey) { starts.remove(key)?.baseline?.cancel() }
+    fun clear(key: ConversationKey) { starts.remove(key) }
+    fun reset() = starts.clear()
+
+    // Collect in parallel with attach. Never let a cancelled or unavailable Git probe cancel a send.
+    suspend fun beforeDispatch(key: ConversationKey) {
+        starts[key]?.baseline?.await()
+    }
 
     private suspend fun request(cwd: String, before: JSONObject? = null, projects: List<String>? = null) = try {
         repo.runtime.hubRequest("git/turnFiles", jsonOf(
@@ -196,10 +210,10 @@ internal class ShellTurnEdits(private val repo: ConversationRepository) {
 
     fun transition(key: ConversationKey, state: ConversationState, restoring: Boolean) {
         val start = starts.remove(key)
-        val cwd = state.summary.cwd ?: return
+        val cwd = state.summary.cwd?.trimEnd('/') ?: return
         if (state.desktop != null || !repo.runtime.hubAvailable || !cwd.startsWith('/')) return
         fun overlaps(dir: String?) = dir != null &&
-            (dir == cwd || dir.startsWith("$cwd/") || cwd.startsWith("$dir/"))
+            (dir.trimEnd('/') == cwd || dir.startsWith("$cwd/") || cwd.startsWith("${dir.trimEnd('/')}/"))
         fun shared() = repo.conversations.value.any { (k, v) ->
             k != key && v.running && v.desktop == null && overlaps(v.summary.cwd)
         }
@@ -215,18 +229,30 @@ internal class ShellTurnEdits(private val repo: ConversationRepository) {
         val range = resolveTurnSliceRange(state.items)
         val user = state.items.getOrNull(range.userIdx) as? TimelineItem.UserMessage ?: return
         val actions = state.items.subList(range.startIdx, range.endExclusive)
+        starts[key] = start
         repo.scope.launch {
-            val before = start.baseline.await() ?: return@launch
-            if (repo.orchestrationEnv != start.env || before.length() == 0) return@launch
-            val projects = completedShellProjects(actions, before.arr("projects").strings())
-            if (projects == null && !before.has("token")) return@launch
-            val raw = request(cwd, before, projects)?.str("diff")?.takeIf { projects != null && it.isNotBlank() } ?: return@launch
-            val changes = withContext(Dispatchers.Default) { splitMultiFileDiff(raw) }
-            val current = repo.state(key) ?: return@launch
-            if (shared() || current.running || current.desktop != null || current.summary.cwd != cwd || repo.orchestrationEnv != start.env ||
-                current.items.lastOrNull { it is TimelineItem.UserMessage }?.id != user.id) return@launch
-            val items = current.items.withTurnEdits(changes, user.id, cwd)
-            if (items !== current.items) repo.update(key) { it.copy(items = items) }
+            try {
+                settle(key, start, user, actions, ::shared)
+            } finally {
+                if (starts[key] === start) starts.remove(key)
+            }
         }
+    }
+
+    private suspend fun settle(key: ConversationKey, start: Start, user: TimelineItem.UserMessage,
+                               actions: List<TimelineItem>, shared: () -> Boolean) {
+        val cwd = start.cwd
+        val before = start.baseline.await() ?: return
+        if (repo.orchestrationEnv != start.env || before.length() == 0) return
+        val projects = completedShellProjects(actions, before.arr("projects").strings())
+        if (projects == null && !before.has("token")) return
+        val raw = request(cwd, before, projects)?.str("diff")?.takeIf { projects != null && it.isNotBlank() } ?: return
+        val changes = withContext(Dispatchers.Default) { splitMultiFileDiff(raw).map { it.copy(worktree = true) } }
+        val current = repo.state(key) ?: return
+        if (starts[key] !== start || shared() || current.running || current.desktop != null ||
+            current.summary.cwd?.trimEnd('/') != cwd || repo.orchestrationEnv != start.env ||
+            current.items.lastOrNull { it is TimelineItem.UserMessage }?.id != user.id) return
+        val items = current.items.withTurnEdits(changes, user.id, cwd)
+        if (items !== current.items) repo.update(key) { it.copy(items = items) }
     }
 }

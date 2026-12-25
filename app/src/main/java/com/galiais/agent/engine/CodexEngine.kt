@@ -1144,6 +1144,7 @@ class CodexEngine(
                 if (needsAttach) {
                     repo.update(key) { st -> if (st.focusText == "正在连接 Codex…") st.copy(focusText = null) else st }
                 }
+                repo.shellEdits.beforeDispatch(key)
                 submission.dispatch()
                 val started = call("turn/start", params)
                 newEmptyThreads -= key.id

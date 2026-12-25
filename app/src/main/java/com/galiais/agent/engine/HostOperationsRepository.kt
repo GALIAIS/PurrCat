@@ -55,6 +55,7 @@ internal suspend fun revertTurnFilesOverRuntime(
             JSONObject()
                 .put("path", spec.path)
                 .put("kind", spec.kind)
+                .put("worktree", spec.diffs.any { it.worktree })
                 .put("diffs", diffsArr),
         )
     }

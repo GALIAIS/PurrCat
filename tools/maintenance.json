@@ -71,7 +71,7 @@
         "engine/*Streaming*", "engine/Model.kt", "engine/*Message*", "engine/*Question*", "engine/ToolDetails*",
         "ui/ToolOrchestrationUi.kt", "ui/TurnFileRevertSelector.kt", "ui/SwarmBoardSheet.kt", "engine/SwarmModels.kt",
         "runtime/agy-swarm-reader.mjs", "runtime/durable-turn-guard.mjs", "runtime/hub-turn-timeline.mjs", "runtime/stream-coalescer.mjs",
-        "tools/test-agy-swarm-reader.mjs", "tools/test-turn-file-revert.mjs", "tools/test-interactive-popup-guard.mjs",
+        "tools/test-agy-swarm-reader.mjs", "tools/turn-hub-fixture.mjs", "tools/test-turn-file-revert.mjs", "tools/test-interactive-popup-guard.mjs",
         "tools/test-agent-protocol-adaptations.mjs", "tools/test-pi-roam-adoptions.mjs",
         "runtime/*history*", "runtime/*claude*",
         "runtime/*subagent*", "runtime/unified-gateway-models.mjs", "runtime/model-input-types.mjs",
@@ -100,7 +100,7 @@
       ],
       "device": [
         "ActivityRowsAcceptanceTest", "ActivityStatusAcceptanceTest", "AsyncQuestionAcceptanceTest",
-        "ChatAcceptanceTest", "ChatImageAcceptanceTest", "ChatTopEdgeTest", "CodexGoalTest", "ConversationForkTest",
+        "ChatAcceptanceTest", "ChatImageAcceptanceTest", "ChatTopEdgeTest", "TurnHubTest", "CodexGoalTest", "ConversationForkTest",
         "DelegationAcceptanceTest", "AgentReloadAcceptanceTest", "ProviderSwitchTest", "ReasoningEffortAcceptanceTest", "ToolDetailsAcceptanceTest",
         "ToolImagePreviewTest"
       ]

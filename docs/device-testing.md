@@ -304,3 +304,9 @@ Run `python3 tools/regressions.py device-plan DesignSystemAcceptanceTest#pluginI
 Build the isolated app and test APKs with `python3 tools/regressions.py device-plan DesignSystemAcceptanceTest BotRoomAcceptanceTest`. The import and marketplace fixtures use temporary responses. Test `pluginImportDropsStaleReviewAndKeepsSignedDraft` for stale reviews and retained text, then `pluginMarketReviewsHistoryAndConfirmsAutomaticUpdates` for trust, historical versions and policy confirmation. Test `pluginDriverSelectionRequiresRebindingAfterUpdate` for driver selection, model choice and invalidation after an update.
 
 On a dedicated test installation, check both Root and PRoot separately. Use a new local Bot template and an event flow. Confirm a local text reply, then change the driver source and check that the next round waits for explicit selection. Check the flow count with an ordinary chat. Exercise draft changes, permission confirmation, failure recovery and snapshot restore. A kernel without the required filters must reject the restricted process. Record the actual ABI, Node version, runtime mode and outcomes. Compiling the APKs alone does not exercise these steps.
+
+## 编辑汇总和真实 Hub
+
+单独运行 `python3 tools/regressions.py device-plan TurnHubTest`。在设备本机的开发 Linux 中运行 `node tools/turn-hub-fixture.mjs`，将输出的端口和一次性随机值作为 `-e fixturePort <port> -e fixtureNonce <nonce>` 附加到该批次。两端需要共享回环网络。保留 `liveRuntime false`，不连接用户的运行时和账号。
+
+验收包回放 Codex 和 Claude Code 的固定事件，临时 HOME 内的真实 Hub 负责 Git 基线、比对和撤销。脚本只修改自建样本，不执行传入的命令。两个引擎均需看到两项汇总，退出页面并从磁盘快照合并回放后统计不变。主机须报告两次撤销验证通过，包含原脏内容和相邻项目核对。按常规导入设备报告。

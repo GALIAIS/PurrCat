@@ -13,6 +13,22 @@ private fun String?.asObject(): JSONObject? = this?.takeIf { it.trimStart().star
     runCatching { JSONObject(it) }.getOrNull()
 }
 
+internal fun TimelineItem.ToolCall.successfulToolResult(): Boolean =
+    verifiedToolResult(result) != null && input.asObject()?.let { it.optBoolean("dryRun") || it.optBoolean("dry_run") } != true
+
+private fun verifiedToolResult(output: String?): JSONObject? {
+    var data = output.asObject()
+    repeat(3) {
+        val obj = data ?: return@repeat
+        if (!obj.optBoolean("ok", true) || !obj.optBoolean("success", true) || obj.optBoolean("isError") ||
+            obj.optBoolean("is_error") || !obj.isNull("error") || obj.optBoolean("unchanged") ||
+            obj.optInt("exitCode", 0) != 0 || obj.optInt("exit_code", 0) != 0 ||
+            !obj.optBoolean("edited", true) || !obj.optBoolean("created", true)) return null
+        data = obj.obj("data") ?: obj.obj("result") ?: obj.obj("structuredContent") ?: obj
+    }
+    return data ?: JSONObject()
+}
+
 /** Only confirmed editor calls become edits. Never search arbitrary shell scripts or log text for patches. */
 internal fun TimelineItem.ToolCall.confirmedEdit(output: String? = result): TimelineItem {
     if (status != ItemStatus.COMPLETED) return this
@@ -20,26 +36,19 @@ internal fun TimelineItem.ToolCall.confirmedEdit(output: String? = result): Time
     if (tool !in editTools) return this
     val args = input.asObject()
     if (args?.optBoolean("dryRun") == true || args?.optBoolean("dry_run") == true) return this
-    var data = output.asObject()
-    repeat(3) {
-        val obj = data ?: return@repeat
-        if (!obj.optBoolean("ok", true) || !obj.optBoolean("success", true) || obj.optBoolean("isError") ||
-            obj.optBoolean("is_error") || !obj.isNull("error") || obj.optBoolean("unchanged") ||
-            !obj.optBoolean("edited", true) || !obj.optBoolean("created", true)) return this
-        data = obj.obj("data") ?: obj.obj("result") ?: obj.obj("structuredContent") ?: obj
-    }
+    val data = verifiedToolResult(output) ?: return this
     if (tool == "apply_patch") {
         val patch = args?.str("patch") ?: args?.str("input") ?: input
         val files = parseAppliedPatch(patch)
         return if (files.isEmpty()) this else TimelineItem.FileEdit(id, files, status)
     }
-    val path = data?.cleanStr("path") ?: args?.cleanStr("path") ?: args?.cleanStr("file_path")
+    val path = data.cleanStr("path") ?: args?.cleanStr("path") ?: args?.cleanStr("file_path")
         ?: args?.cleanStr("filePath") ?: return this
     val create = tool == "galiais_file_create" || tool == "write_file"
-    val diff = data?.str("diff")?.takeIf { it.isNotBlank() }
+    val diff = data.str("diff")?.takeIf { it.isNotBlank() }
     val changes = when {
         diff != null -> listOf(FileDiff(path, if (create && !data.optBoolean("overwritten")) "add" else "update", diff))
-        data?.optBoolean("overwritten") == true -> listOf(FileDiff(path, "update", ""))
+        data.optBoolean("overwritten") -> listOf(FileDiff(path, "update", ""))
         args == null -> return this
         args.has("startLine") && !args.has("oldText") -> listOf(FileDiff(path, "update", ""))
         else -> acpFileDiffs(if (create) "write" else "edit", args, emptyList()).map { it.copy(path = path) }

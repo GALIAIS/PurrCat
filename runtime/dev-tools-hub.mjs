@@ -250,6 +250,8 @@ export function createDevToolsHub({home, baseEnv, notify, prepareSshPtyLaunch = 
 
   // The app receives only a one-use handle. Never send pre-existing worktree contents in a baseline.
   const captures = new Map();
+  // One recently idle slot can supply unchanged text, never a Git status or a reusable token.
+  const idle = Symbol("idle");
   function discardCapture(id) {
     clearTimeout(captures.get(id)?.timer);
     captures.delete(id);
@@ -262,7 +264,12 @@ export function createDevToolsHub({home, baseEnv, notify, prepareSshPtyLaunch = 
       const entry = captures.get(before.token);
       if (!entry || entry.cwd !== cwd) return {diff: ""};
       discardCapture(before.token);
-      if (discard) return {diff: ""};
+      if (discard) {
+        discardCapture(idle);
+        const timer = setTimeout(() => discardCapture(idle), 30_000).unref();
+        captures.set(idle, {cwd, repos: entry.repos, timer});
+        return {diff: ""};
+      }
       let diff = "";
       for (const [project, saved] of entry.repos) {
         if (Date.now() >= deadline) break;
@@ -277,7 +284,9 @@ export function createDevToolsHub({home, baseEnv, notify, prepareSshPtyLaunch = 
     if (!capture || before) return repoFiles(cwd, before);
     if (cwd === home) return {};
     const repos = new Map();
-    const budget = {remaining: 4 * 1024 * 1024, files: 512};
+    const recent = captures.get(idle);
+    discardCapture(idle);
+    const budget = {remaining: 4 * 1024 * 1024, files: 512, reuse: recent?.cwd === cwd ? recent.repos : null};
     try {
       repos.set("", await repoFiles(cwd, null, "", budget, deadline));
     } catch (error) {
@@ -308,7 +317,7 @@ export function createDevToolsHub({home, baseEnv, notify, prepareSshPtyLaunch = 
       if (check.realPath !== file) return null;
       const stat = await fs.lstat(file);
       if (!stat.isFile() || stat.nlink !== 1 || stat.size > limit) return null;
-      const stamp = [stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(":");
+      const stamp = [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(":");
       if (prior?.stamp === stamp) return prior;
       const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       try {
@@ -338,7 +347,8 @@ export function createDevToolsHub({home, baseEnv, notify, prepareSshPtyLaunch = 
       else if (row.startsWith("1 ")) dirty.set(row.split(" ").slice(8).join(" "), false);
       else if (row.startsWith("u ")) dirty.set(row.split(" ").slice(10).join(" "), false);
     }
-    const prefix = (await git(["rev-parse", "--show-prefix"])).replace(/\n$/, "");
+    const root = project || !dirty.size || await fs.lstat(path.join(cwd, ".git")).then(s => s.isDirectory(), () => false);
+    const prefix = root ? "" : (await git(["rev-parse", "--show-prefix"])).replace(/\n$/, "");
     const base = project ? project + "/" : "";
     if (!before) {
       const saved = {head, paths: [...dirty.keys()]};
@@ -351,7 +361,8 @@ export function createDevToolsHub({home, baseEnv, notify, prepareSshPtyLaunch = 
         if (!name.startsWith(prefix) || !/\.(?:[cm]?[jt]sx?|kts?|java|go|py|rb|rs|sh|c|cpp|h|cs|php|swift|vue|css|html|md|txt|xml|gradle|dart|sql)$/i.test(rel)
             || /(?:^|\/)\.|[\r\n\uFFFD]|(?:secret|credential|password|private[-_]?key)/i.test(rel)) continue;
         budget.files--;
-        const prior = await localText(cwd, rel, Math.min(budget.remaining, fresh ? 65536 : 256 * 1024));
+        const prior = await localText(cwd, rel, Math.min(budget.remaining, fresh ? 65536 : 256 * 1024),
+          budget.reuse?.get(project)?.local.get(rel));
         if (prior) { saved.local.set(rel, prior); budget.remaining -= prior.size; }
       }
       return saved;

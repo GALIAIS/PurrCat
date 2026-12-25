@@ -26,7 +26,7 @@ SKILLS = {"android", "regression", "review", "runtime", "maintenance"}
 # marker (for instance an exported function that was never invoked) is insufficient.
 NODE = {
     "tools/test-interactive-popup-guard.mjs": "ALL 4 INTERACTIVE POPUP GUARD TESTS PASSED",
-    "tools/test-turn-file-revert.mjs": "ALL 10 TURN FILE REVERT RUNTIME TESTS PASSED",
+    "tools/test-turn-file-revert.mjs": "ALL 12 TURN FILE REVERT RUNTIME TESTS PASSED",
     "tools/test-plugin-lifecycle.mjs": "PLUGIN_LIFECYCLE_TESTS_PASSED",
     "tools/test-plugin-runtime.mjs": "PLUGIN_RUNTIME_TESTS_PASSED",
     "tools/test-plugin-grants.mjs": "PLUGIN_GRANTS_TESTS_PASSED",

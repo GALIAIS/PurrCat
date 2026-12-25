@@ -1076,6 +1076,7 @@ class ClaudeEngine(
             if (needsConnect) {
                 repo.update(key) { st -> if (st.focusText == "正在连接 Claude Code…") st.copy(focusText = null) else st }
             }
+            repo.shellEdits.beforeDispatch(key)
             submission.dispatch()
             val started = call("turn/start", jsonOf("sessionId" to key.id, "clientMessageId" to outgoing.id, "content" to content))
             newSessions -= key.id

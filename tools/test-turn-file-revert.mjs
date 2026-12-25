@@ -28,6 +28,27 @@ async function runTest(name, fn) {
 }
 
 try {
+  await runTest("idle reuse rechecks dirty text and never reopens a discarded token", async () => {
+    const dir = path.join(tmpRoot, "repeat");
+    await fs.mkdir(dir);
+    execFileSync("git", ["init", "-q"], {cwd: dir});
+    const file = path.join(dir, "draft.kt");
+    const hub = createDevToolsHub({home: tmpRoot});
+    try {
+      await fs.writeFile(file, "first\n");
+      const old = await hub.turnFiles({cwd: dir, capture: true});
+      await hub.turnFiles({cwd: dir, before: old, discard: true});
+      await fs.writeFile(file, "later\n");
+      const fresh = await hub.turnFiles({cwd: dir, capture: true});
+      assert.notEqual(fresh.token, old.token);
+      await fs.writeFile(file, "final\n");
+      assert.equal((await hub.turnFiles({cwd: dir, before: old})).diff, "");
+      const {diff} = await hub.turnFiles({cwd: dir, before: fresh});
+      assert.match(diff, /-later\n\+final/);
+      assert.doesNotMatch(diff, /first/);
+    } finally { await hub.closeAll(); }
+  });
+
   await runTest("turn summary excludes older edits and handles nested projects, deletes and new text", async () => {
     const repo = path.join(tmpRoot, "sample");
     const work = path.join(repo, "nested");
@@ -217,6 +238,23 @@ try {
     const rev = applyUnifiedDiffReverse("", delDiff);
     assert.equal(rev.ok, true);
     assert.equal(rev.text, orig);
+  });
+
+  await runTest("worktree undo rejects later changes instead of falling back to Git or deleting them", async () => {
+    for (const kind of ["update", "add"]) {
+      const name = kind + ".txt";
+      const file = path.join(cwd, name);
+      await fs.writeFile(file, "manual\n");
+      let restored = false;
+      const result = await revertTurnFilesBatch({
+        cwd, allowedRoot: tmpRoot, checkpointRoot: cpRoot, sessionId: "later",
+        files: [{path: name, kind, worktree: true, diffs: [{kind, diff: computeUnifiedDiff(name, kind === "add" ? "" : "prior\n", "final\n")}]}],
+        gitRestore: async () => { restored = true; return {reverted: true}; },
+      });
+      assert.equal(result.failedCount, 1);
+      assert.equal(restored, false);
+      assert.equal(await fs.readFile(file, "utf8"), "manual\n");
+    }
   });
 
   await runTest("revertTurnFilesBatch runs 3-tier cascade, preserves BOM+CRLF, and isolates partial failures", async () => {

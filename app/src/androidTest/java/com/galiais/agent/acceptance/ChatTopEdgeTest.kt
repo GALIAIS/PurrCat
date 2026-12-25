@@ -28,6 +28,64 @@ import org.junit.Rule
 import org.junit.Test
 
 class ChatTopEdgeTest {
+    @Suppress("UNCHECKED_CAST")
+    @Test fun overlappingOrMovedTurnsNeverClaimWorkspaceChanges() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val app = inst.targetContext.applicationContext as GaliaisApplication
+        check(app.packageName == "com.galiais.agent.acceptance")
+        check(InstrumentationRegistry.getArguments().getString("liveRuntime") != "true")
+        val snapshot = getField(app.runtime, "snapshotFlow") as MutableStateFlow<RuntimeSnapshot>
+        val previous = snapshot.value
+        val repo = app.conversations
+        val a = ConversationKey(EngineKind.CODEX, UUID.randomUUID().toString())
+        val b = ConversationKey(EngineKind.CLAUDE, UUID.randomUUID().toString())
+        lateinit var rpc: ProtocolFixture
+        fun start(key: ConversationKey, dir: String) = repo.update(key) { it.copy(
+            summary = it.summary.copy(cwd = dir), loaded = true, running = true,
+            items = listOf(TimelineItem.UserMessage("u", "修改"),
+                TimelineItem.CommandRun("cmd", "echo ok", dir, "", 0, ItemStatus.COMPLETED)),
+        ) }
+        fun capture(index: Int) {
+            compose.waitUntil(4_000) { rpc.sent("git/turnFiles").size > index }
+            val request = rpc.sent("git/turnFiles")[index]
+            check(request.getJSONObject("params").getBoolean("capture"))
+            rpc.complete(request, jsonOf("token" to "sample"))
+        }
+        try {
+            inst.runOnMainSync {
+                rpc = ProtocolFixture(app, ready = true)
+                snapshot.value = snapshot.value.copy(engineInfo = jsonOf("agentHub" to JSONObject()))
+                start(a, "/workspace/sample/")
+            }
+            capture(0)
+            inst.runOnMainSync {
+                start(b, "/workspace/sample/src")
+                repo.update(b) { it.copy(running = false) }
+                repo.update(a) { it.copy(running = false) }
+                start(a, "/workspace/sample")
+            }
+            capture(1)
+            inst.runOnMainSync {
+                repo.update(a) { it.copy(summary = it.summary.copy(cwd = "/workspace/other"), running = false) }
+                start(b, "/workspace/other")
+            }
+            capture(2)
+            inst.runOnMainSync { repo.update(b) { it.copy(running = false) } }
+            compose.waitUntil(4_000) { rpc.sent("git/turnFiles").size == 4 }
+            val delayed = rpc.sent("git/turnFiles").last()
+            inst.runOnMainSync {
+                start(a, "/workspace/other")
+                repo.update(a) { it.copy(running = false) }
+            }
+            rpc.complete(delayed, jsonOf("diff" to "diff --git a/a.kt b/a.kt\n@@ -1 +1 @@\n-a\n+b\n"))
+            compose.waitForIdle()
+            check(rpc.sent("git/turnFiles").size == 4)
+            for (key in listOf(a, b)) check(checkNotNull(repo.state(key)).items.none { it is TimelineItem.FileEdit })
+        } finally {
+            inst.runOnMainSync { repo.remove(a); repo.remove(b); rpc.close(); snapshot.value = previous }
+        }
+    }
+
     @get:Rule val compose = createEmptyComposeRule()
 
     @Test fun lightChatKeepsFirstLineClear() = checkEdge(dark = false)
