@@ -170,6 +170,223 @@ export function isSyntheticNonUserMessageText(text) {
     isOnlySyntheticHarnessWrapperBlocks(s);
 }
 
+const TURN_BLEED_ROLE_LINE_RE = /^(?:user|model|assistant|system)[ \t]*$/i;
+const TURN_BLEED_PREAMBLE_LC = "the following is a <system_message> not actually sent by the user.";
+const TURN_BLEED_ROLE_XML_PREFIXES_LC = [
+  "<system_message>",
+  "<user_request>",
+  "<context_summary>",
+  "<additional_metadata>",
+];
+const TURN_BLEED_CONTROL_PREFIXES_LC = [
+  "<end_of_turn>",
+  "<start_of_turn>",
+];
+const TURN_BLEED_ROLE_WORDS_LC = ["user", "model", "assistant", "system"];
+const TURN_BLEED_SYS_FRAME_LINE_LC = "[message]";
+
+function startsWithOrPrefixOf(lower, target) {
+  if (!lower) return 0;
+  if (lower.startsWith(target)) return 2; // full match
+  if (target.startsWith(lower)) return 1; // partial prefix
+  return 0;
+}
+
+function classifyBleedEnvelopeLine(trimmedLower) {
+  if (!trimmedLower) return 0;
+  const p = startsWithOrPrefixOf(trimmedLower, TURN_BLEED_PREAMBLE_LC);
+  if (p === 2) return 2;
+  let best = p;
+  for (const tag of TURN_BLEED_ROLE_XML_PREFIXES_LC) {
+    const m = startsWithOrPrefixOf(trimmedLower, tag);
+    if (m === 2) return 2;
+    if (m > best) best = m;
+  }
+  for (const tok of TURN_BLEED_CONTROL_PREFIXES_LC) {
+    const m = startsWithOrPrefixOf(trimmedLower, tok);
+    if (m === 2) return 2;
+    if (m > best) best = m;
+  }
+  return best;
+}
+
+function splitLinesWithOffsets(raw) {
+  const lines = [];
+  let start = 0;
+  for (let i = 0; i < raw.length; i++) {
+    if (raw.charCodeAt(i) === 10) {
+      const end = i > start && raw.charCodeAt(i - 1) === 13 ? i - 1 : i;
+      lines.push({start, text: raw.slice(start, end), hasNewline: true});
+      start = i + 1;
+    }
+  }
+  if (start < raw.length) {
+    lines.push({start, text: raw.slice(start), hasNewline: false});
+  }
+  return lines;
+}
+
+/**
+ * 扫描助手文本中是否混入了模型跨轮角色串流（如长上下文下未产出 <end_of_turn> 而自行续写
+ * `user\nThe following is a <SYSTEM_MESSAGE>...` / `<SYSTEM_MESSAGE>\n[Message]...` / `<end_of_turn>`）。
+ * 严格感知 Markdown 代码围栏，绝不误伤围栏代码块或正文内联说明。
+ * 返回 `{status: "clean"}`、`{status: "hold", safeIndex}` 或 `{status: "bleed", cutIndex}`。
+ */
+export function scanAssistantTurnBleed(rawText) {
+  const raw = String(rawText || "");
+  if (!raw) return {status: "clean"};
+  const lines = splitLinesWithOffsets(raw);
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmedStart = line.text.trimStart();
+    const trimmed = trimmedStart.trimEnd();
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmedStart);
+    if (fenceMatch) {
+      const ch = fenceMatch[1][0];
+      const len = fenceMatch[1].length;
+      if (!inFence) {
+        inFence = true;
+        fenceChar = ch;
+        fenceLen = len;
+      } else if (ch === fenceChar && len >= fenceLen && trimmed.slice(len).trim() === "") {
+        inFence = false;
+        fenceChar = "";
+        fenceLen = 0;
+      }
+      continue;
+    }
+    if (inFence || !trimmed) continue;
+
+    const lower = trimmed.toLowerCase();
+    const isLast = i === lines.length - 1;
+
+    // 1. 原始 Gemini/Gemma 轮次控制符泄漏
+    for (const tok of TURN_BLEED_CONTROL_PREFIXES_LC) {
+      const m = startsWithOrPrefixOf(lower, tok);
+      if (m === 2) return {status: "bleed", cutIndex: line.start};
+      if (m === 1 && isLast && !line.hasNewline) return {status: "hold", safeIndex: line.start};
+    }
+
+    // 2. 直接出现 Antigravity <SYSTEM_MESSAGE> 固定前导声明
+    const preambleMatch = startsWithOrPrefixOf(lower, TURN_BLEED_PREAMBLE_LC);
+    if (preambleMatch === 2) return {status: "bleed", cutIndex: line.start};
+    if (preambleMatch === 1 && isLast && !line.hasNewline) return {status: "hold", safeIndex: line.start};
+
+    // 3. 直接出现 <SYSTEM_MESSAGE> 帧（需紧跟 [Message] 或 </SYSTEM_MESSAGE> 确认，避免误伤单独提及）
+    const sysTagMatch = startsWithOrPrefixOf(lower, "<system_message>");
+    if (sysTagMatch === 2) {
+      const afterTag = lower.slice("<system_message>".length).trim();
+      if (afterTag.startsWith(TURN_BLEED_SYS_FRAME_LINE_LC) || afterTag.includes("timestamp=")) {
+        return {status: "bleed", cutIndex: line.start};
+      }
+      let nextIdx = i + 1;
+      while (nextIdx < lines.length && nextIdx <= i + 2 && !lines[nextIdx].text.trim()) nextIdx++;
+      if (nextIdx >= lines.length) return {status: "hold", safeIndex: line.start};
+      const nextLower = lines[nextIdx].text.trim().toLowerCase();
+      const frameMatch = startsWithOrPrefixOf(nextLower, TURN_BLEED_SYS_FRAME_LINE_LC);
+      if (frameMatch === 2 || nextLower.startsWith("</system_message>")) {
+        return {status: "bleed", cutIndex: line.start};
+      }
+      if (frameMatch === 1 && nextIdx === lines.length - 1 && !lines[nextIdx].hasNewline) {
+        return {status: "hold", safeIndex: line.start};
+      }
+    } else if (sysTagMatch === 1 && isLast && !line.hasNewline) {
+      return {status: "hold", safeIndex: line.start};
+    }
+
+    // 4. 独立角色行（user/model/assistant/system）后紧跟系统信封或控制标签
+    if (TURN_BLEED_ROLE_LINE_RE.test(trimmed)) {
+      if (!line.hasNewline) {
+        return {status: "hold", safeIndex: line.start};
+      }
+      let nextIdx = i + 1;
+      while (nextIdx < lines.length && nextIdx <= i + 2 && !lines[nextIdx].text.trim()) nextIdx++;
+      if (nextIdx >= lines.length) {
+        return {status: "hold", safeIndex: line.start};
+      }
+      const nextLower = lines[nextIdx].text.trim().toLowerCase();
+      const envMatch = classifyBleedEnvelopeLine(nextLower);
+      if (envMatch === 2) return {status: "bleed", cutIndex: line.start};
+      if (envMatch === 1 && nextIdx === lines.length - 1 && !lines[nextIdx].hasNewline) {
+        return {status: "hold", safeIndex: line.start};
+      }
+      continue;
+    }
+
+    // 5. 行尾正在流式生成独立角色行前缀（如 "\nu", "\nuse"）
+    if (isLast && !line.hasNewline && lower.length < 10) {
+      for (const word of TURN_BLEED_ROLE_WORDS_LC) {
+        if (word.startsWith(lower)) {
+          return {status: "hold", safeIndex: line.start};
+        }
+      }
+    }
+  }
+  return {status: "clean"};
+}
+
+/** 静态裁剪助手回复中混入的合成跨轮角色串流尾巴（保留合法正文，绝不误伤围栏代码块）。 */
+export function stripSyntheticTurnBleed(text) {
+  const raw = String(text || "");
+  if (!raw) return "";
+  const scan = scanAssistantTurnBleed(raw);
+  if (scan.status === "bleed") {
+    return raw.slice(0, scan.cutIndex).trimEnd();
+  }
+  return raw;
+}
+
+/**
+ * 面向 SSE / ACP 逐 token 流式增量的有状态前瞻过滤器：
+ * - 普通文本 0ms 直通输出；
+ * - 仅在行首命中角色串流前缀时暂存数个字符确认；一旦确认串流立即静默截断，
+ *   后续编造的 `<SYSTEM_MESSAGE>` 碎片彻底丢弃，绝不闪烁上屏也不落盘。
+ */
+export function createAssistantTurnBleedFilter() {
+  let raw = "";
+  let emittedLen = 0;
+  let truncated = false;
+  return {
+    push(chunk) {
+      const s = typeof chunk === "string" ? chunk : "";
+      if (!s || truncated) return "";
+      raw += s;
+      const scan = scanAssistantTurnBleed(raw);
+      if (scan.status === "bleed") {
+        truncated = true;
+        if (scan.cutIndex <= emittedLen) return "";
+        const safe = raw.slice(emittedLen, scan.cutIndex).trimEnd();
+        emittedLen = scan.cutIndex;
+        return safe;
+      }
+      if (scan.status === "hold") {
+        if (scan.safeIndex <= emittedLen) return "";
+        const safe = raw.slice(emittedLen, scan.safeIndex);
+        emittedLen = scan.safeIndex;
+        return safe;
+      }
+      const out = raw.slice(emittedLen);
+      emittedLen = raw.length;
+      return out;
+    },
+    flush() {
+      if (truncated) return "";
+      const clean = stripSyntheticTurnBleed(raw);
+      if (clean.length <= emittedLen) return "";
+      const rest = clean.slice(emittedLen);
+      emittedLen = clean.length;
+      return rest;
+    },
+    isTruncated() {
+      return truncated;
+    },
+  };
+}
+
 function normalizeErrorCompareText(raw) {
   return stripSoftErrorPrefix(raw).replace(/\s+/g, " ").trim();
 }

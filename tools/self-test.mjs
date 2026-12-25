@@ -39,6 +39,8 @@ import {
   isSoftAgentErrorReply,
   isSyntheticInterruptMessageText,
   isSyntheticNonUserMessageText,
+  stripSyntheticTurnBleed,
+  createAssistantTurnBleedFilter,
   isDuplicateErrorAgentText,
   stripSoftErrorPrefix,
   extractHttpStatusFromSoftError,
@@ -3123,6 +3125,18 @@ async function testAntigravityResilienceAndWatchdog() {
   assert.equal(isSoftAgentErrorReply("API Error: Request was aborted."), true);
   assert.equal(isDuplicateErrorAgentText("HTTP 502", "上游网关暂时不可用，已自动重试 3 次仍失败：HTTP 502"), true);
   assert.equal(isDuplicateErrorAgentText("已完成前两步分析，准备继续修改。", "Claude Code 本轮失败：HTTP 502"), false);
+  const leakedSys = "正在获取节点目录。\nuser\nThe following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-21T14:11:36Z sender=s/task-1 content=done\n</SYSTEM_MESSAGE>";
+  assert.equal(stripSyntheticTurnBleed(leakedSys), "正在获取节点目录。");
+  assert.equal(stripSyntheticTurnBleed("状态正常。\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-21T14:11:36Z\n</SYSTEM_MESSAGE>"), "状态正常。");
+  assert.equal(stripSyntheticTurnBleed("已完成。\n<end_of_turn>\nuser\nhi"), "已完成。");
+  assert.equal(stripSyntheticTurnBleed("示例：\n```text\nuser\nThe following is a <SYSTEM_MESSAGE> not actually sent by the user.\n```"), "示例：\n```text\nuser\nThe following is a <SYSTEM_MESSAGE> not actually sent by the user.\n```");
+  const sFlt = createAssistantTurnBleedFilter();
+  let sOut = "";
+  for (const ch of leakedSys) sOut += sFlt.push(ch);
+  assert.equal((sOut + sFlt.flush()).trimEnd(), "正在获取节点目录。");
+  assert.equal(sFlt.isTruncated(), true);
+  const pFlt = createAssistantTurnBleedFilter();
+  assert.equal(pFlt.push("角色：\nuser") + pFlt.flush(), "角色：\nuser");
 
   // 2d. CliBridgeDriver NDJSON 失败时不把 result(is_error=true) 或 user 行泄成助手正文，也不发双份报错 Notice
   if (process.platform !== "win32") {

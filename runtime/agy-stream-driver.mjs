@@ -18,6 +18,8 @@ import {
   computeStallTimeoutMs,
   isAgyModelCatalogError,
   isSoftAgentErrorReply,
+  stripSyntheticTurnBleed,
+  createAssistantTurnBleedFilter,
   parseAgyInternalRetryLine,
   extractStepUpdateDelta,
 } from "./acp-driver.mjs";
@@ -652,8 +654,10 @@ export function createAgyStreamDriverClass(deps = {}) {
         let settled = false;
         const seenTools = new Set();
         const activeTools = new Set();
+        const stepBleedFilters = new Map();
         const {stepThoughtEmitted, stepTextEmitted, onStepError, onInternalRetry} = createAgyStepRecovery(onEvent, () => {
           fullText = fullText.slice(0, committedFullTextLen);
+          stepBleedFilters.clear();
         });
         let timedOutError = null;
         let stalledError = null;
@@ -747,11 +751,25 @@ export function createAgyStreamDriverClass(deps = {}) {
                     isResponseStep && su.text != null ? String(su.text) : null,
                   );
                   if (textDelta) {
-                    fullText += textDelta;
-                    onEvent({kind: "acp-update", update: {sessionUpdate: "agent_message_chunk", content: {type: "text", text: textDelta}}});
+                    let flt = stepBleedFilters.get(stepKey);
+                    if (!flt) { flt = createAssistantTurnBleedFilter(); stepBleedFilters.set(stepKey, flt); }
+                    const cleanDelta = flt.push(textDelta);
+                    if (cleanDelta) {
+                      fullText += cleanDelta;
+                      onEvent({kind: "acp-update", update: {sessionUpdate: "agent_message_chunk", content: {type: "text", text: cleanDelta}}});
+                    }
                   }
                 }
                 if (su.state === "DONE" || su.state === "ERROR") {
+                  const flt = stepBleedFilters.get(stepKey);
+                  if (flt) {
+                    const tail = flt.flush();
+                    stepBleedFilters.delete(stepKey);
+                    if (tail) {
+                      fullText += tail;
+                      onEvent({kind: "acp-update", update: {sessionUpdate: "agent_message_chunk", content: {type: "text", text: tail}}});
+                    }
+                  }
                   stepThoughtEmitted.delete(stepKey);
                   stepTextEmitted.delete(stepKey);
                   if (isThinkingStep) onEvent({kind: "acp-update", update: {sessionUpdate: "agent_thought_complete"}});
@@ -792,8 +810,8 @@ export function createAgyStreamDriverClass(deps = {}) {
               if (obj.result.conversation_id) convId = String(obj.result.conversation_id);
               if (obj.result.usage) usage = obj.result.usage;
               if (resultStatus === "SUCCESS" && !cliError && !fullText && typeof obj.result.response === "string") {
-                fullText = obj.result.response;
-                if (!isSoftErrFn(fullText)) {
+                fullText = stripSyntheticTurnBleed(obj.result.response);
+                if (fullText && !isSoftErrFn(fullText)) {
                   onEvent({kind: "acp-update", update: {sessionUpdate: "agent_message_chunk", content: {type: "text", text: fullText}}});
                 }
               }
@@ -925,8 +943,10 @@ export function createAgyStreamDriverClass(deps = {}) {
         let settled = false;
         const seenTools = new Set();
         const activeTools = new Set();
+        const stepBleedFilters = new Map();
         const {stepThoughtEmitted, stepTextEmitted, onStepError, onInternalRetry} = createAgyStepRecovery(onEvent, () => {
           fullText = fullText.slice(0, committedFullTextLen);
+          stepBleedFilters.clear();
         });
         let stderrLineRemainder = "";
         let stalledError = null;
@@ -1008,11 +1028,25 @@ export function createAgyStreamDriverClass(deps = {}) {
                   isResponseStep && su.text != null ? String(su.text) : null,
                 );
                 if (textDelta) {
-                  fullText += textDelta;
-                  onEvent({kind: "acp-update", update: {sessionUpdate: "agent_message_chunk", content: {type: "text", text: textDelta}}});
+                  let flt = stepBleedFilters.get(stepKey);
+                  if (!flt) { flt = createAssistantTurnBleedFilter(); stepBleedFilters.set(stepKey, flt); }
+                  const cleanDelta = flt.push(textDelta);
+                  if (cleanDelta) {
+                    fullText += cleanDelta;
+                    onEvent({kind: "acp-update", update: {sessionUpdate: "agent_message_chunk", content: {type: "text", text: cleanDelta}}});
+                  }
                 }
               }
               if (su.state === "DONE" || su.state === "ERROR") {
+                const flt = stepBleedFilters.get(stepKey);
+                if (flt) {
+                  const tail = flt.flush();
+                  stepBleedFilters.delete(stepKey);
+                  if (tail) {
+                    fullText += tail;
+                    onEvent({kind: "acp-update", update: {sessionUpdate: "agent_message_chunk", content: {type: "text", text: tail}}});
+                  }
+                }
                 stepThoughtEmitted.delete(stepKey);
                 stepTextEmitted.delete(stepKey);
                 if (isThinkingStep) {
@@ -1066,8 +1100,8 @@ export function createAgyStreamDriverClass(deps = {}) {
             if (obj.result.conversation_id) convId = String(obj.result.conversation_id);
             if (obj.result.usage) usage = obj.result.usage;
             if (resultStatus === "SUCCESS" && !cliError && !fullText && typeof obj.result.response === "string") {
-              fullText = obj.result.response;
-              if (!isSoftErrFn(fullText)) {
+              fullText = stripSyntheticTurnBleed(obj.result.response);
+              if (fullText && !isSoftErrFn(fullText)) {
                 onEvent({kind: "acp-update", update: {sessionUpdate: "agent_message_chunk", content: {type: "text", text: fullText}}});
               }
             }

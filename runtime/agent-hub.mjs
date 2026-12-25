@@ -1,4 +1,6 @@
 import {legacyName} from "./agent-migration.mjs";
+import {DurableTurnGuard} from "./durable-turn-guard.mjs";
+import {RopeSafeTextBuffer} from "./stream-coalescer.mjs";
 import fs from "node:fs/promises";
 import {existsSync, mkdirSync, watch as watchFileSync} from "node:fs";
 import net from "node:net";
@@ -45,6 +47,8 @@ import {
   isSoftAgentErrorReply,
   isSyntheticInterruptMessageText,
   isSyntheticNonUserMessageText,
+  stripSyntheticTurnBleed,
+  createAssistantTurnBleedFilter,
   isDuplicateErrorAgentText,
   stripSoftErrorPrefix,
   extractHttpStatusFromSoftError,
@@ -262,6 +266,10 @@ const installationStates = new Map();
 const authProcs = new Map();       // agentId -> {child, shimDir}
 const sessionApiKeys = new Map();  // `${agentId}:${sessionId}` -> ephemeral API key (memory only)
 const pendingClientReqs = new Map(); // reqId -> {resolve, reject}
+const durableTurnGuard = new DurableTurnGuard({
+  statePath: path.join(HOME, ".galiais", "durable-turns.json"),
+});
+let durableBootRecoveryReport = null;
 let reverseSeq = 0;
 
 function output(packet) {
@@ -1485,12 +1493,48 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
     }
     const upd = evt.update;
     let activeItemId = null;
+    let overrideAgentText = null;
+    const flushActiveAgentMessageFilter = () => {
+      if (!turn?.currentMessageFilter) return;
+      const tail = turn.currentMessageFilter.flush();
+      turn.currentMessageFilter = null;
+      if (tail) {
+        const flushNow = Date.now();
+        if (!turn.currentMessage) {
+          const seq = turn.nextAgentSeq || 0;
+          turn.nextAgentSeq = seq + 1;
+          turn.currentMessage = {
+            id: `agent-${turn.turnId || flushNow}-${seq}`,
+            text: "",
+            ts: flushNow,
+          };
+          turn.timelineOrder.push({type: "agent", ref: turn.currentMessage});
+        }
+        turn.currentMessage.text += tail;
+        turn.text += tail;
+        turn.hasStreamedAgent = true;
+        if (!deletedSessions.has(key)) {
+          notify("agent/event", {
+            agentId: id,
+            sessionId,
+            ...(turn?.turnId ? {turnId: turn.turnId} : {}),
+            kind: "acp-update",
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              itemId: turn.currentMessage.id,
+              content: {type: "text", text: tail},
+            },
+          });
+        }
+      }
+    };
     if (turn && upd) {
       if (upd.sessionUpdate === "agent_thought_chunk") {
         const chunk = typeof upd.content?.text === "string" ? upd.content.text : (typeof upd.text === "string" ? upd.text : "");
         if (chunk) {
           const now = Date.now();
           turn.serverAccepted = true;
+          flushActiveAgentMessageFilter();
           turn.currentMessage = null;
           if (!turn.firstTokenAt) turn.firstTokenAt = now;
           turn.lastTokenAt = now;
@@ -1519,6 +1563,7 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
           turn.currentThought = null;
         }
       } else if (upd.sessionUpdate === "agent_message_complete") {
+        flushActiveAgentMessageFilter();
         turn.currentMessage = null;
       } else if (upd.sessionUpdate === "agent_message_chunk") {
         const now = Date.now();
@@ -1529,10 +1574,12 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
         }
         if (typeof upd.content?.text === "string" && upd.content.text.length > 0) {
           if (isSyntheticInterruptMessageText(upd.content.text)) {
+            turn.currentMessageFilter = null;
             turn.currentMessage = null;
             return;
           }
           if (isSoftAgentErrorReply(upd.content.text)) {
+            turn.currentMessageFilter = null;
             turn.currentMessage = null;
             turn.softError = {
               raw: upd.content.text.trim(),
@@ -1542,26 +1589,56 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
             };
             return;
           }
-          if (upd.content.text.trim()) turn.softError = null;
+          if (!turn.currentMessageFilter) turn.currentMessageFilter = createAssistantTurnBleedFilter();
+          const filteredText = turn.currentMessageFilter.push(upd.content.text);
+          if (!filteredText) {
+            return;
+          }
+          if (filteredText.trim()) turn.softError = null;
           if (!turn.firstTokenAt) turn.firstTokenAt = now;
           turn.lastTokenAt = now;
           if (!turn.stepFirstTokenAt) turn.stepFirstTokenAt = now;
           turn.stepLastTokenAt = now;
-          turn.stepOutChars = (turn.stepOutChars || 0) + upd.content.text.length;
+          turn.stepOutChars = (turn.stepOutChars || 0) + filteredText.length;
           if (!turn.currentMessage) {
             const seq = turn.nextAgentSeq || 0;
             turn.nextAgentSeq = seq + 1;
-            turn.currentMessage = {
+            const msgBuf = new RopeSafeTextBuffer();
+            const msgObj = {
               id: `agent-${turn.turnId || now}-${seq}`,
-              text: "",
               ts: now,
+              get text() { return msgBuf.toString(); },
+              set text(v) {
+                msgBuf.drain();
+                if (v) msgBuf.append(String(v));
+              },
             };
+            Object.defineProperty(msgObj, "_appendChunk", {
+              value: chunk => msgBuf.append(chunk),
+              enumerable: false,
+            });
+            turn.currentMessage = msgObj;
             turn.timelineOrder.push({type: "agent", ref: turn.currentMessage});
           }
-          turn.currentMessage.text += upd.content.text;
-          turn.text += upd.content.text;
+          if (typeof turn.currentMessage._appendChunk === "function") {
+            turn.currentMessage._appendChunk(filteredText);
+          } else {
+            turn.currentMessage.text += filteredText;
+          }
+          if (!turn._turnTextBuf) {
+            const tb = new RopeSafeTextBuffer(turn.text || "");
+            Object.defineProperty(turn, "_turnTextBuf", {value: tb, enumerable: false});
+            Object.defineProperty(turn, "text", {
+              enumerable: true,
+              configurable: true,
+              get() { return tb.toString(); },
+              set(v) { tb.drain(); if (v) tb.append(String(v)); },
+            });
+          }
+          turn._turnTextBuf.append(filteredText);
           turn.hasStreamedAgent = true;
           activeItemId = turn.currentMessage.id;
+          overrideAgentText = filteredText;
         }
       } else if (upd.sessionUpdate === "tool_call" || upd.sessionUpdate === "tool_call_update") {
         const now = Date.now();
@@ -1578,6 +1655,7 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
               turn.currentThought.completedAtMs ||= now;
               turn.currentThought = null;
             }
+            flushActiveAgentMessageFilter();
             turn.currentMessage = null;
           }
           turn.metaToolIds.add(tid);
@@ -1591,15 +1669,33 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
               turn.currentThought.completedAtMs ||= now;
               turn.currentThought = null;
             }
+            flushActiveAgentMessageFilter();
             turn.currentMessage = null;
           }
           const st = String(upd.status || (isStart ? "in_progress" : "")).toLowerCase();
           if (isStart) {
             if (turn.activeTools.size === 0 && !turn.toolActiveSince) turn.toolActiveSince = now;
             turn.activeTools.add(tid);
-          } else if (st === "completed" || st === "failed") {
+            if (turn.durableTurnKey) {
+              try {
+                durableTurnGuard.commitToolIntent(turn.durableTurnKey, tid, {
+                  name: upd.toolName || upd.name || upd.title || "",
+                  input: upd.rawInput ?? null,
+                });
+              } catch {}
+            }
+          }
+          if (st === "completed" || st === "failed") {
             if (upd.toolCallId) turn.activeTools.delete(String(upd.toolCallId));
             else turn.activeTools.clear();
+            if (turn.durableTurnKey) {
+              try {
+                durableTurnGuard.settleToolIntent(turn.durableTurnKey, tid, {
+                  status: st === "failed" ? "failed" : "completed",
+                  ok: st !== "failed",
+                });
+              } catch {}
+            }
             if (turn.activeTools.size === 0 && turn.toolActiveSince > 0) {
               const deltaToolMs = Math.max(0, Date.now() - turn.toolActiveSince);
               turn.toolElapsedMs += deltaToolMs;
@@ -1680,6 +1776,9 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
       }
     }
     let effectiveUpd = enrichAgyUsageUpdate(upd);
+    if (overrideAgentText !== null && effectiveUpd?.sessionUpdate === "agent_message_chunk" && effectiveUpd.content?.text !== overrideAgentText) {
+      effectiveUpd = {...effectiveUpd, content: {...effectiveUpd.content, text: overrideAgentText}};
+    }
     if (upd?.sessionUpdate === "session_info_update" || upd?.sessionUpdate === "session_title_update") {
       const liveRecord = sessions.get(key);
       const titleRes = applyIncomingSessionTitleUpdate(liveRecord, upd, {isAgy: isAgyEngine(id)});
@@ -4054,8 +4153,9 @@ function serializeTurnTimelineEntries(turn, doneAt, turnStartMs, {errorMessage =
       }
     } else if (entry.type === "agent") {
       const ag = entry.ref;
-      const split = splitTrailingSoftAgentError(ag?.text);
-      const candidateText = split ? split.body : ag?.text;
+      const rawAgentText = stripSyntheticTurnBleed(ag?.text ?? entry.text);
+      const split = splitTrailingSoftAgentError(rawAgentText);
+      const candidateText = split ? split.body : rawAgentText;
       const deduped = deduplicateTurnAgentSegment(candidateText, committedTurnAgentTexts);
       const isNoise = !deduped ||
         isSoftAgentErrorReply(deduped) ||
@@ -4064,10 +4164,10 @@ function serializeTurnTimelineEntries(turn, doneAt, turnStartMs, {errorMessage =
       if (!isNoise && !(cancelled && isSoftAgentErrorReply(deduped))) {
         committedTurnAgentTexts.push(deduped);
         entries.push({
-          id: ag.id || `agent-${doneAt}-${agentIdx++}`,
+          id: ag?.id || entry.id || `agent-${doneAt}-${agentIdx++}`,
           role: "agent",
           text: deduped,
-          ts: ag.ts || doneAt,
+          ts: ag?.ts || entry.ts || doneAt,
         });
         replySaved = true;
       }
@@ -4165,7 +4265,15 @@ function recordInTurnSteerMessage(record, activeTurn, agentId, {userMsgId, text,
       update: {sessionUpdate: "agent_thought_complete"},
     });
   }
-  if (activeTurn.currentMessage) {
+  if (activeTurn.currentMessage || activeTurn.currentMessageFilter) {
+    if (activeTurn.currentMessageFilter) {
+      const tail = activeTurn.currentMessageFilter.flush();
+      activeTurn.currentMessageFilter = null;
+      if (tail && activeTurn.currentMessage) {
+        activeTurn.currentMessage.text += tail;
+        activeTurn.text += tail;
+      }
+    }
     activeTurn.currentMessage = null;
     notify("agent/event", {
       agentId,
@@ -4212,29 +4320,33 @@ function normalizeStoredHubMessages(list) {
       continue;
     }
     if (msg.role === "agent" && typeof msg.text === "string") {
-      if (isSyntheticInterruptMessageText(msg.text)) continue;
-      if (isSoftAgentErrorReply(msg.text)) {
+      const cleanBleed = stripSyntheticTurnBleed(msg.text);
+      if (!cleanBleed.trim() || isSyntheticInterruptMessageText(cleanBleed)) continue;
+      const normalizedMsg = cleanBleed === msg.text ? msg : {...msg, text: cleanBleed};
+      if (isSoftAgentErrorReply(normalizedMsg.text)) {
         pass1.push({
-          id: msg.id,
+          id: normalizedMsg.id,
           role: "notice",
-          text: stripSoftErrorPrefix(msg.text) || msg.text.trim(),
+          text: stripSoftErrorPrefix(normalizedMsg.text) || normalizedMsg.text.trim(),
           error: true,
-          ts: msg.ts,
+          ts: normalizedMsg.ts,
         });
         continue;
       }
-      const split = splitTrailingSoftAgentError(msg.text);
+      const split = splitTrailingSoftAgentError(normalizedMsg.text);
       if (split) {
-        pass1.push({...msg, text: split.body});
+        pass1.push({...normalizedMsg, text: split.body});
         pass1.push({
-          id: `${msg.id || "agent"}-err`,
+          id: `${normalizedMsg.id || "agent"}-err`,
           role: "notice",
           text: split.error,
           error: true,
-          ts: msg.ts,
+          ts: normalizedMsg.ts,
         });
         continue;
       }
+      pass1.push(normalizedMsg);
+      continue;
     } else if (msg.role === "notice" && msg.error && typeof msg.text === "string") {
       const stripped = stripSoftErrorPrefix(msg.text);
       if (stripped && stripped !== msg.text) {
@@ -4735,6 +4847,10 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
   if (method === "initialize") {
     await initialUserEnvReady;
     await loadPersistedDelegationJobs();
+    try {
+      const liveTurnKeys = new Set([...activeTurns.values()].map(t => t?.durableTurnKey).filter(Boolean));
+      durableBootRecoveryReport = durableTurnGuard.recoverUnfinishedOnBoot({activeTurnKeys: liveTurnKeys});
+    } catch {}
     if (!pluginKernel.generationId) {
       await pluginKernel.boot();
       await studioOverrideService.refresh().catch(() => {});
@@ -4800,11 +4916,21 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       }
     }
     initialized = true;
-    return {version: "guap-1.0", protocols: ["acp", "pi-rpc", "ndjson", "exec-stream"], capabilities: {asyncPrompt: true, universalSteer: true}, pluginGeneration: pluginKernel.generationId};
+    return {version: "guap-1.0", protocols: ["acp", "pi-rpc", "ndjson", "exec-stream"], capabilities: {asyncPrompt: true, universalSteer: true, durableTurnGuard: true}, pluginGeneration: pluginKernel.generationId, durableRecovery: durableBootRecoveryReport};
   }
   if (!initialized) throw new Error("Agent Hub 尚未初始化");
 
   switch (method) {
+    case "durable/status":
+      return {snapshot: durableTurnGuard.snapshot(), bootRecovery: durableBootRecoveryReport};
+    case "durable/recover": {
+      const liveTurnKeys = new Set([...activeTurns.values()].map(t => t?.durableTurnKey).filter(Boolean));
+      return durableTurnGuard.recoverUnfinishedOnBoot({activeTurnKeys: liveTurnKeys});
+    }
+    case "durable/signal":
+      return durableTurnGuard.deliverSignal(params?.signalKey, params?.payload ?? null);
+    case "durable/pollWakes":
+      return {due: durableTurnGuard.pollDueWakes()};
     case "agentConfig/revision": return await agentConfigStore.revision(params);
     case "agentConfig/list": return await agentConfigStore.list(params);
     case "agentConfig/read": return await agentConfigStore.read(params);
@@ -5551,46 +5677,87 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       if (!text.trim() && !images.length) throw new Error("消息不能为空");
       if (images.length && m.protocol !== "acp" && m.protocol !== "pi-rpc") throw new Error("此 CLI 驱动不支持图片输入");
       const sessKey = `${m.id}:${record.id}`;
-      if (typeof params.apiKey === "string" && params.apiKey.trim()) sessionApiKeys.set(sessKey, params.apiKey.trim());
-      let drv = null;
-      const isAgyPrompt = isAgyEngine(m);
-      const promptBypass = effectiveSessionBypass(record);
-      const basePromptLaunch = {...(record.launchOpts || {}), bypassPermissions: promptBypass};
-      const promptLaunchOpts = images.length && isAgyPrompt && !params.provider?.id
-        ? {...basePromptLaunch, transport: "acp"} : basePromptLaunch;
-      let isAgyStreamJson = isAgyPrompt && (promptLaunchOpts?.transport === "stream-json" || Boolean(params.provider?.id));
+      const turnId = `turn-${randomUUID()}`;
+      const durableReqId = typeof params.requestId === "string" && params.requestId.trim()
+        ? params.requestId.trim().slice(0, 128)
+        : "";
+      let durableTurnKey = `${sessKey}#${turnId}`;
+      let durableAccepted = false;
+      if (durableReqId) {
+        const sub = durableTurnGuard.acceptSubmission(sessKey, durableReqId, {turnId});
+        if (sub.duplicate) {
+          return {
+            accepted: false,
+            duplicate: true,
+            requestId: durableReqId,
+            turnId: sub.turnId,
+            status: sub.status,
+            summary: sub.summary,
+          };
+        }
+        durableAccepted = true;
+        if (sub.turnKey) durableTurnKey = sub.turnKey;
+      }
+      const rollbackPreTurnSubmission = () => {
+        if (durableAccepted) {
+          durableAccepted = false;
+          try { durableTurnGuard.releaseSubmission(sessKey, durableReqId, durableTurnKey); } catch {}
+        }
+      };
+      let savedImages;
       const now = Date.now();
       const userMsgId = (typeof params.clientMessageId === "string" && params.clientMessageId.trim())
         ? params.clientMessageId.trim().slice(0, 128)
         : `user-${now}`;
-      const savedImages = await persistSessionImages(sessionsDirForAgent(m.id), images);
-      if (preparingPrompts.get(sessKey)?.cancelled) throw new Error("已取消发送");
-      record.messages.push({id: userMsgId, role: "user", text, imageCount: savedImages.length, images: savedImages, ts: now, meta: stampTurnOrigin(params, record)});
-      // 首条用户消息仅作为定名前的临时预览；已定名或进入后续轮次后立即锁稳，绝不再被覆盖。
-      const promptPreview = extractPromptTitlePreview(text, isAgyPrompt ? 80 : 60);
-      const userTurnCount = record.messages.filter(msg => msg?.role === "user").length;
-      const firstPreview = isAgyPrompt && !record.firstPromptPreview && !hasSettledSessionTitle(record);
-      if (firstPreview) {
-        record.firstPromptPreview = promptPreview || "[图片]";
-      } else if (!isAgyPrompt && record.title === "新会话" && !hasSettledSessionTitle(record) && promptPreview) {
-        record.title = promptPreview;
-        record.firstPromptPreview = record.firstPromptPreview || promptPreview;
-        record.titleSource = "preview";
-      } else if (!isAgyPrompt && userTurnCount >= 2 && record.titleSource === "preview") {
-        record.titleSource = "auto";
+      let isAgyPrompt;
+      let promptLaunchOpts;
+      let isAgyStreamJson;
+      let drv = null;
+      let firstPreview = false;
+      let key = `${m.id}:${record.id}`;
+      let brainBaseline = null;
+      try {
+        if (typeof params.apiKey === "string" && params.apiKey.trim()) sessionApiKeys.set(sessKey, params.apiKey.trim());
+        isAgyPrompt = isAgyEngine(m);
+        const promptBypass = effectiveSessionBypass(record);
+        const basePromptLaunch = {...(record.launchOpts || {}), bypassPermissions: promptBypass};
+        promptLaunchOpts = images.length && isAgyPrompt && !params.provider?.id
+          ? {...basePromptLaunch, transport: "acp"} : basePromptLaunch;
+        isAgyStreamJson = isAgyPrompt && (promptLaunchOpts?.transport === "stream-json" || Boolean(params.provider?.id));
+        savedImages = await persistSessionImages(sessionsDirForAgent(m.id), images);
+        if (preparingPrompts.get(sessKey)?.cancelled) throw new Error("已取消发送");
+        record.messages.push({id: userMsgId, role: "user", text, imageCount: savedImages.length, images: savedImages, ts: now, meta: stampTurnOrigin(params, record)});
+        // 首条用户消息仅作为定名前的临时预览；已定名或进入后续轮次后立即锁稳，绝不再被覆盖。
+        const promptPreview = extractPromptTitlePreview(text, isAgyPrompt ? 80 : 60);
+        const userTurnCount = record.messages.filter(msg => msg?.role === "user").length;
+        firstPreview = isAgyPrompt && !record.firstPromptPreview && !hasSettledSessionTitle(record);
+        if (firstPreview) {
+          record.firstPromptPreview = promptPreview || "[图片]";
+        } else if (!isAgyPrompt && record.title === "新会话" && !hasSettledSessionTitle(record) && promptPreview) {
+          record.title = promptPreview;
+          record.firstPromptPreview = record.firstPromptPreview || promptPreview;
+          record.titleSource = "preview";
+        } else if (!isAgyPrompt && userTurnCount >= 2 && record.titleSource === "preview") {
+          record.titleSource = "auto";
+        }
+        record.preview = text.trim().slice(0, 120);
+        record.updatedAt = now;
+        await saveSession(record);
+        if (firstPreview) notify("agent/event", {agentId: m.id, sessionId: record.id, kind: "session-title", title: sessionTitle(record)});
+        key = `${m.id}:${record.id}`;
+        brainBaseline = isAgyPrompt && record.remoteSessionId
+          ? await snapshotBrainArtifacts(record.remoteSessionId, m.id).catch(() => new Map())
+          : null;
+        if (deletedSessions.has(key)) throw new Error("会话已删除");
+      } catch (preErr) {
+        rollbackPreTurnSubmission();
+        throw preErr;
       }
-      record.preview = text.trim().slice(0, 120);
-      record.updatedAt = now;
-      await saveSession(record);
-      if (firstPreview) notify("agent/event", {agentId: m.id, sessionId: record.id, kind: "session-title", title: sessionTitle(record)});
-      const key = `${m.id}:${record.id}`;
-      const brainBaseline = isAgyPrompt && record.remoteSessionId
-        ? await snapshotBrainArtifacts(record.remoteSessionId, m.id).catch(() => new Map())
-        : null;
       const isAsync = params.async === true;
-      const turnId = `turn-${randomUUID()}`;
       const turn = {
         turnId,
+        durableTurnKey,
+        durableRequestId: durableReqId,
         userMsgId,
         latestUserMsgId: userMsgId,
         startedAtMs: now,
@@ -5988,7 +6155,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                         if (!isCurrentAttempt()) return;
                         const reasonLabel = formatAcpNetworkReason(info.reason);
                         const focusMsg = `${reasonLabel}，Antigravity 正在重试 · 第 ${info.attempt} 次`;
-                        // 对齐 Antigravity 本体（machine_generate.go / cascade_manager.go）单步重试语义：
+                        // 单步重试语义：
                         // 当前步因流中断（unexpected EOF 等）触发内部重试时，回滚该未提交步骤产生的全部思考与半截回复，杜绝多次重试叠加成重复推理和重复回复。
                         rollbackUncommittedTurnStep(turn);
                         notify("agent/event", {
@@ -6388,6 +6555,31 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
             ? {used: record.lastContextUsed ?? -1, size: effectiveWindow}
             : null;
           const doneAt = Date.now();
+          if (turn.currentMessageFilter) {
+            const tail = turn.currentMessageFilter.flush();
+            turn.currentMessageFilter = null;
+            if (tail) {
+              if (!turn.currentMessage) {
+                const seq = turn.nextAgentSeq || 0;
+                turn.nextAgentSeq = seq + 1;
+                turn.currentMessage = {id: `agent-${turn.turnId || doneAt}-${seq}`, text: "", ts: doneAt};
+                turn.timelineOrder.push({type: "agent", ref: turn.currentMessage});
+              }
+              turn.currentMessage.text += tail;
+              turn.text += tail;
+              turn.hasStreamedAgent = true;
+              if (!deletedSessions.has(key)) {
+                notify("agent/event", {
+                  agentId: m.id,
+                  sessionId: record.id,
+                  turnId,
+                  kind: "acp-update",
+                  update: {sessionUpdate: "agent_message_chunk", itemId: turn.currentMessage.id, content: {type: "text", text: tail}},
+                });
+              }
+            }
+          }
+          replyText = stripSyntheticTurnBleed(replyText);
           const isTurnCancelledCompletion = Boolean(turn.cancelled || stopReason === "cancelled");
           const persisted = persistTurnTimelineEntries(record, turn, doneAt, turnStartMs, {cancelled: isTurnCancelledCompletion});
           replySaved = persisted.replySaved;
@@ -6402,9 +6594,12 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           } else if (replySaved && committedTurnAgentTexts.length === 0 && turn.latestUserMsgId && turn.latestUserMsgId !== userMsgId) {
             replyText = "";
           } else if (!replySaved && replyText && !isSoftAgentErrorReply(replyText) && !isSyntheticInterruptMessageText(replyText)) {
-            record.messages.push({id: `agent-${turnId}-0`, role: "agent", text: replyText, ts: doneAt});
-            replySaved = true;
-            record.preview = replyText.trim().slice(0, 120);
+            const cleanReply = stripSyntheticTurnBleed(replyText);
+            if (cleanReply.trim()) {
+              record.messages.push({id: `agent-${turnId}-0`, role: "agent", text: cleanReply, ts: doneAt});
+              replySaved = true;
+              record.preview = cleanReply.trim().slice(0, 120);
+            }
           }
           record.updatedAt = doneAt;
           const wallDurationMs = Math.max(0, doneAt - turnStartMs);
@@ -6621,8 +6816,9 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
               const persistedPartial = persistTurnTimelineEntries(record, turn, failAt, turnStartMs, {cancelled: true});
               replySaved = persistedPartial.replySaved;
             } else if (turn.text && !replySaved && !isSoftAgentErrorReply(turn.text) && !isSyntheticInterruptMessageText(turn.text)) {
-              const splitPartial = splitTrailingSoftAgentError(turn.text);
-              const partialText = splitPartial ? splitPartial.body : turn.text;
+              const cleanPartialRaw = stripSyntheticTurnBleed(turn.text);
+              const splitPartial = splitTrailingSoftAgentError(cleanPartialRaw);
+              const partialText = splitPartial ? splitPartial.body : cleanPartialRaw;
               if (partialText.trim() && !isSyntheticInterruptMessageText(partialText)) {
                 record.messages.push({id: `agent-${failAt}`, role: "agent", text: partialText, ts: failAt});
               }
@@ -6650,8 +6846,9 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
             const persistedPartial = persistTurnTimelineEntries(record, turn, failAt, turnStartMs, {errorMessage: cleanErrMsg});
             replySaved = persistedPartial.replySaved;
           } else if (turn.text && !replySaved && !isSoftAgentErrorReply(turn.text) && !isSyntheticInterruptMessageText(turn.text) && !isDuplicateErrorAgentText(turn.text, cleanErrMsg)) {
-            const splitPartial = splitTrailingSoftAgentError(turn.text);
-            const partialText = splitPartial ? splitPartial.body : turn.text;
+            const cleanPartialRaw = stripSyntheticTurnBleed(turn.text);
+            const splitPartial = splitTrailingSoftAgentError(cleanPartialRaw);
+            const partialText = splitPartial ? splitPartial.body : cleanPartialRaw;
             if (partialText.trim() && !isSyntheticInterruptMessageText(partialText) && !isDuplicateErrorAgentText(partialText, cleanErrMsg)) {
               record.messages.push({id: `agent-${failAt}`, role: "agent", text: partialText, ts: failAt});
             }
@@ -6666,6 +6863,15 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           if (!isAsync) throw error;
         } finally {
           turn.finished = true;
+          if (turn.durableTurnKey) {
+            try {
+              const termType = terminalEvent?.[0] || "sessions/failed";
+              const settleStatus = termType === "sessions/completed"
+                ? (turn.cancelled ? "cancelled" : "completed")
+                : "failed";
+              durableTurnGuard.settleTurn(turn.durableTurnKey, {status: settleStatus});
+            } catch {}
+          }
           if (activeTurns.get(key) === turn) {
             drivers.get(key)?.bindTurn(null);
             activeTurns.delete(key);
