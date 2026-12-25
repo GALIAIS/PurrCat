@@ -43,6 +43,33 @@ async function testDurableTurnGuard() {
     assert.equal(dup.turnId, "t1");
     assert.equal(g1.commitCount, 1);
 
+    // Restart before a snapshot, during a torn append and after compaction.
+    const journalPath = path.join(dir, "journal.json");
+    const sample = new DurableTurnGuard({statePath: journalPath});
+    const {turnKey} = sample.acceptSubmission("a:s", "r", {turnId: "t"});
+    for (let i = 0; i < 100; ++i) {
+      sample.commitToolIntent(turnKey, String(i), {name: "ls"});
+      sample.settleToolIntent(turnKey, String(i));
+    }
+    assert.ok(fs.statSync(journalPath + ".tools").size < 100000);
+    sample.commitToolIntent(turnKey, "pending", {name: "shell"});
+    const stale = fs.readFileSync(journalPath + ".tools");
+    fs.appendFileSync(journalPath + ".tools", "[202,");
+    const restart = new DurableTurnGuard({statePath: journalPath});
+    assert.equal(restart.snapshot().commitSeq, 202);
+    assert.equal(restart.commitToolIntent(turnKey, "98").alreadySettled, true);
+    assert.deepEqual(restart.recoverUnfinishedOnBoot().interruptedTools.map(t => t.toolCallId), ["pending"]);
+    restart.settleTurn(turnKey);
+    assert.equal(fs.existsSync(journalPath + ".tools"), false);
+    fs.writeFileSync(journalPath + ".tools", stale);
+    const completed = new DurableTurnGuard({statePath: journalPath});
+    assert.equal(completed.acceptSubmission("a:s", "r").status, "completed");
+    assert.equal(completed.snapshot().activeTurns, 0);
+    fs.appendFileSync(journalPath + ".tools", "{broken}\n");
+    const recovered = new DurableTurnGuard({statePath: journalPath});
+    assert.ok(fs.existsSync(recovered.corruptBackupPath));
+    assert.equal(recovered.acceptSubmission("a:s", "r").status, "completed");
+
     // Commit-Before-Execute: 1 safe tool, 1 unsafe side-effect tool, 1 parked tool
     g1.commitToolIntent(sub1.turnKey, "tc-read", {name: "read_file", input: {path: "a.txt"}});
     g1.commitToolIntent(sub1.turnKey, "tc-bash", {name: "run_shell", replay: "unsafe", input: {cmd: "rm foo"}});
@@ -55,8 +82,9 @@ async function testDurableTurnGuard() {
     const g2 = new DurableTurnGuard({statePath, restartLimit: 3, now: () => clock});
     const rec1 = g2.recoverUnfinishedOnBoot();
     assert.equal(rec1.recoveredTurns, 1);
-    assert.equal(rec1.replayedTools.length, 1);
-    assert.equal(rec1.replayedTools[0].toolCallId, "tc-read");
+    assert.equal(rec1.replayedTools.length, 0, "the recovery scan did not run tools");
+    assert.equal(rec1.pendingTools.length, 1);
+    assert.equal(rec1.pendingTools[0].toolCallId, "tc-read");
     assert.equal(rec1.interruptedTools.length, 1);
     assert.equal(rec1.interruptedTools[0].toolCallId, "tc-bash");
     assert.equal(rec1.parkedTools.length, 1);

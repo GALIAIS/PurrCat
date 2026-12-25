@@ -611,33 +611,6 @@ class AgentHubController(val repo: ConversationRepository) {
         runCatching { runtime.hubRequest("agents/authCancel", jsonOf("agentId" to agentId)) }
     }
 
-    suspend fun openPty(
-        cwd: String,
-        sshHostId: String? = null,
-        sshAlias: String? = null,
-        remoteCwd: String = "",
-    ): String {
-        check(runtime.hubAvailable) { "运行环境尚未就绪" }
-        val payload = jsonOf(
-            "cwd" to cwd,
-            "sshHostId" to sshHostId,
-            "sshAlias" to sshAlias,
-            "remoteCwd" to remoteCwd.takeIf { it.isNotBlank() },
-        )
-        val res = runtime.hubRequest("pty/open", payload, timeoutMs = 25_000)
-        return res.getString("ptyId")
-    }
-
-    suspend fun writePty(ptyId: String, data: String) {
-        if (!runtime.hubAvailable) return
-        runtime.hubRequest("pty/write", jsonOf("ptyId" to ptyId, "data" to data))
-    }
-
-    suspend fun closePty(ptyId: String) {
-        if (!runtime.hubAvailable) return
-        runCatching { runtime.hubRequest("pty/close", jsonOf("ptyId" to ptyId)) }
-    }
-
     suspend fun getGitSshKey(): String {
         check(runtime.hubAvailable) { "运行环境未就绪，请先启动运行环境" }
         val res = runtime.hubRequest("git/sshKey", JSONObject(), 20_000)
@@ -3253,10 +3226,6 @@ class AgentHubController(val repo: ConversationRepository) {
         return res.optInt("imported", 0)
     }
 
-    /** 列举 Antigravity 当前会话关联的子代理会话（`conversation_parents` / 索引库）。 */
-    suspend fun listAgySubagents(key: ConversationKey): List<Pair<String, String>> =
-        listAgySubagentDescriptors(key).map { it.id to it.title }
-
     /** 列举 Antigravity 当前会话（含历史轮转远端会话）关联的子代理完整描述符。 */
     suspend fun listAgySubagentDescriptors(key: ConversationKey): List<SubagentDescriptor> {
         val remoteId = repo.state(key)?.remoteSessionId
@@ -4027,6 +3996,7 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
             val res = runtime.hubRequest("sessions/prompt", jsonOf(
                 "agentId" to kind.id,
                 "sessionId" to key.id,
+                "requestId" to clientId,
                 "expectedBotPermissions" to if (current != null && (kind.isOpenCodeFamily || kind.isOmpFamily)) {
                     jsonOf("mode" to current.permissionMode, "bypassPermissions" to current.bypassPermissions)
                 } else null,
@@ -4041,6 +4011,14 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
             if (res.optBoolean("accepted", false)) {
                 hub.turnTracker.markAccepted(key, clientId, res.str("turnId"))
                 return null
+            }
+            if (res.optBoolean("duplicate")) {
+                // A settled or interrupted request has no second completion event. Reload its actual history.
+                hub.finishTurn(key, null, turnId = res.str("turnId"), targetUserMessageId = clientId)
+                repo.open(key, reload = true)
+                val status = res.str("status") ?: "unknown"
+                repo.notify(if (status == "completed") "该消息已处理，正在刷新会话记录" else "该消息已提交，正在核对执行结果")
+                return HubTurnOutcome(res.str("turnId"), "duplicate", "")
             }
             if (res.has("remoteSessionId")) res.str("remoteSessionId")?.let { remoteSessionId ->
                 repo.update(key) { it.copy(remoteSessionId = remoteSessionId) }

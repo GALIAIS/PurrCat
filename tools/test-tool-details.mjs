@@ -1,20 +1,10 @@
+import {recordTurnToolUpdate as record} from "../runtime/hub-turn-timeline.mjs";
 import assert from "node:assert/strict";
-import fs from "node:fs/promises";
 import path from "node:path";
-import vm from "node:vm";
 import {fileURLToPath} from "node:url";
 import {agyFailureMessage, agyToolDetails, derivedToolDiffBlocks, toolInputObject, toolInputEchoTexts, toolOutputText, toolOutputTextWithoutEchoTexts, toolOutputTextWithoutInputEcho} from "../runtime/tool-details.mjs";
-import {normalizeAcpMetaToolName, isAcpMetaToolName, computeUnifiedDiff} from "../runtime/acp-driver.mjs";
-import {normalizePlanStepStatus, parsePlanSteps, parsePlanChecklist, advancePlanFocus} from "../runtime/plan-progress.mjs";
 
 export async function testToolDetails() {
-  const source = await fs.readFile(new URL("../runtime/agent-hub.mjs", import.meta.url), "utf8");
-  const start = source.indexOf("function upsertTurnPlan(");
-  const end = source.indexOf("\nfunction buildContextBridgedPrompt(", start);
-  const record = vm.runInNewContext(source.slice(start, end) + "\nrecordTurnToolUpdate", {
-    path, toolInputObject, toolInputEchoTexts, toolOutputText, toolOutputTextWithoutEchoTexts, derivedToolDiffBlocks, normalizeAcpMetaToolName, isAcpMetaToolName, computeUnifiedDiff,
-    normalizePlanStepStatus, parsePlanSteps, parsePlanChecklist, advancePlanFocus, extractHubPlanTitle: () => "Plan",
-  });
   const turn = {toolMap: new Map(), timelineOrder: []};
   // Native agy 1.5.18 event shapes, captured against an isolated local model.
   const steps = [

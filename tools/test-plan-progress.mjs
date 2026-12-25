@@ -1,11 +1,10 @@
-import {toolInputObject, toolOutputText} from "../runtime/tool-details.mjs";
+import {recordTurnPlanUpdate, recordTurnToolUpdate} from "../runtime/hub-turn-timeline.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
 import vm from "node:vm";
 import {fileURLToPath} from "node:url";
 import {normalizePlanStepStatus, parsePlanSteps, parsePlanChecklist, advancePlanFocus} from "../runtime/plan-progress.mjs";
-import {normalizeAcpMetaToolName, isAcpMetaToolName} from "../runtime/acp-driver.mjs";
 
 export async function testPlanProgress() {
   assert.equal(normalizePlanStepStatus("IN-PROGRESS"), "in_progress");
@@ -27,14 +26,10 @@ export async function testPlanProgress() {
     ["completed", "in_progress", "pending"]);
 
   const hubSource = await fs.readFile(new URL("../runtime/agent-hub.mjs", import.meta.url), "utf8");
-  const start = hubSource.indexOf("function upsertTurnPlan(");
-  const end = hubSource.indexOf("\nfunction buildContextBridgedPrompt(", start);
+  const timeline = await fs.readFile(new URL("../runtime/hub-turn-timeline.mjs", import.meta.url), "utf8");
+  const start = timeline.indexOf("function upsertTurnPlan(");
+  const end = timeline.indexOf("function buildContextBridgedPrompt(", start);
   assert.ok(start >= 0 && end > start);
-  const {recordTurnPlanUpdate, recordTurnToolUpdate} = vm.runInNewContext(
-    hubSource.slice(start, end) + "\n({recordTurnPlanUpdate, recordTurnToolUpdate})",
-    {toolInputObject, toolOutputText, path, normalizePlanStepStatus, parsePlanSteps, parsePlanChecklist, advancePlanFocus, normalizeAcpMetaToolName, isAcpMetaToolName,
-      extractHubPlanTitle: () => "Task list"},
-  );
   const turn = {planMap: new Map(), toolMap: new Map(), timelineOrder: [], planSteps: steps};
   recordTurnToolUpdate(turn, "steps", {title: "Run update_steps", status: "in_progress"}, 1);
   recordTurnToolUpdate(turn, "steps", {status: "completed", rawInput: {steps: [
@@ -74,9 +69,9 @@ export async function testPlanProgress() {
   // and clears record.plan when a turn completes without emitting its own plan.
   assert.ok(hubSource.includes("planSteps: [],\n        planExplanation: null,\n        hasPlanUpdate: false,"),
     "New turns must start with empty planSteps and hasPlanUpdate=false");
-  assert.ok(hubSource.includes("record.planUserMsgId = turn.latestUserMsgId || turn.userMsgId || null;"),
+  assert.ok(timeline.includes("record.planUserMsgId = turn.latestUserMsgId || turn.userMsgId || null;"),
     "Completed turn plans must record their owning planUserMsgId");
-  assert.ok(hubSource.includes("record.plan = []; record.planExplanation = null; record.planUserMsgId = null;"),
+  assert.ok(timeline.includes("record.plan = []; record.planExplanation = null; record.planUserMsgId = null;"),
     "Turns without plan updates must clear stale record.plan");
 
   const claudeSource = await fs.readFile(new URL("../runtime/claude-host.mjs", import.meta.url), "utf8");

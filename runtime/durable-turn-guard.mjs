@@ -1,7 +1,7 @@
 /**
  * Pi Durable 启发式崩毁续跑与工具提交守卫（Commit-Before-Execute，已加固）：
  * - `requestId` 幂等提交去重 + `releaseSubmission()` 预检失败回滚，杜绝死锁 `requestId`；
- * - 工具执行前先原子落盘 `executing` 意图，重启恢复时仅 `replay: "safe"` 可重放，非安全工具确定性收敛为 `interrupted`；
+ * - 记录工具开始和结束事件。重启扫描只报告候选，不自动执行工具；
  * - `recoverUnfinishedOnBoot({activeTurnKeys})` 自动跳过当前仍在活跃运行的 Turn，防误杀活任务；
  * - 损坏状态文件自动保留 `.corrupt.<ts>` 备份而非静默清空；
  * - 有界 `_state.signals`（LRU 上限 256）并保护活跃 `"accepted"` 提交不被提前驱逐。
@@ -36,7 +36,7 @@ function writeFileAtomicSync(filePath, text) {
   const fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
   try {
     fs.writeFileSync(fd, text, "utf8");
-    try { fs.fsyncSync(fd); } catch {}
+    fs.fsyncSync(fd);
   } finally {
     fs.closeSync(fd);
   }
@@ -63,6 +63,18 @@ export class DurableTurnGuard {
     this.commitCount = 0;
     this.corruptBackupPath = null;
     this._state = this._loadInitial();
+    this._journalBytes = 0;
+    if (this.statePath) {
+      try { this._restoreJournal(); }
+      catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+        // Preserve the corrupt suffix and the last complete, validated state. Never dispatch a tool here.
+        const file = this.statePath + ".tools";
+        this.corruptBackupPath = file + ".corrupt." + Date.now();
+        fs.copyFileSync(file, this.corruptBackupPath);
+        this._commit();
+      }
+    }
   }
 
   _emptyState() {
@@ -136,14 +148,59 @@ export class DurableTurnGuard {
     }
   }
 
-  _commit() {
-    this._state.commitSeq = (Number(this._state.commitSeq) || 0) + 1;
-    this.commitCount += 1;
-    this._pruneIfNeeded();
-    if (this.statePath) {
-      writeFileAtomicSync(this.statePath, JSON.stringify(this._state, null, 2) + "\n");
+  // A snapshot is written before its journal is retired. Stale entries are harmless after a crash.
+  _restoreJournal() {
+    const file = this.statePath + ".tools";
+    let raw;
+    try { raw = fs.readFileSync(file); }
+    catch (error) { if (error.code === "ENOENT") return; throw error; }
+    const end = raw.lastIndexOf(10) + 1;
+    if (end !== raw.length) fs.truncateSync(file, end);
+    this._journalBytes = end;
+    for (const line of raw.toString("utf8", 0, end).split("\n")) {
+      if (!line) continue;
+      const row = JSON.parse(line);
+      if (!Array.isArray(row) || !Number.isSafeInteger(row[0])) throw new SyntaxError("无效的工具日志");
+      const [seq, key, tool] = row;
+      if (seq <= this._state.commitSeq) continue;
+      const turn = this._state.turns[key];
+      if (!Object.hasOwn(this._state.turns, key) || !turn?.tools || typeof tool?.toolCallId !== "string" ||
+          !tool.toolCallId || tool.toolCallId === "__proto__" || seq !== this._state.commitSeq + 1) {
+        throw new SyntaxError("工具日志与会话快照不一致");
+      }
+      turn.tools[tool.toolCallId] = tool;
+      turn.updatedAt = tool.updatedAt;
+      this._state.commitSeq = seq;
     }
-    return this._state.commitSeq;
+  }
+
+  _commit(key, tool) {
+    const seq = ++this._state.commitSeq;
+    this.commitCount++;
+    const append = tool && this._journalBytes < 512 * 1024;
+    if (!append) this._pruneIfNeeded();
+    if (!this.statePath) return seq;
+    const file = this.statePath + ".tools";
+    if (append) {
+      const line = JSON.stringify([seq, key, tool]) + "\n";
+      const fd = fs.openSync(file, "a", 0o600);
+      try {
+        fs.writeFileSync(fd, line, "utf8");
+        this._journalBytes += Buffer.byteLength(line);
+        // Flush intent before execution. Settlements are included in the next intent or snapshot.
+        if (tool.status === "executing") fs.fsyncSync(fd);
+      } catch (error) {
+        this._journalBytes = Infinity; // Replace any torn tail with a snapshot on the next successful write.
+        throw error;
+      } finally { fs.closeSync(fd); }
+    } else {
+      writeFileAtomicSync(this.statePath, JSON.stringify(this._state) + "\n");
+      if (this._journalBytes) {
+        fs.rmSync(file, {force: true});
+        this._journalBytes = 0;
+      }
+    }
+    return seq;
   }
 
   isSafeReplayTool(toolName, explicitReplay) {
@@ -194,8 +251,13 @@ export class DurableTurnGuard {
       updatedAt: now,
       tools: {},
     };
-    const seq = this._commit();
-    return {accepted: true, duplicate: false, turnKey, commitSeq: seq};
+    try {
+      return {accepted: true, duplicate: false, turnKey, commitSeq: this._commit()};
+    } catch (error) {
+      delete this._state.submissions[subKey];
+      delete this._state.turns[turnKey];
+      throw error;
+    }
   }
 
   /**
@@ -227,7 +289,8 @@ export class DurableTurnGuard {
     if (!tk || !tid) return null;
     const now = this._now();
     let turn = this._state.turns[tk];
-    if (!turn) {
+    const newTurn = !turn;
+    if (newTurn) {
       turn = {
         sessionKey: tk.split("#")[0] || tk,
         turnId: tk.split("#")[1] || tk,
@@ -266,7 +329,7 @@ export class DurableTurnGuard {
     };
     turn.tools[tid] = rec;
     turn.updatedAt = now;
-    const commitSeq = this._commit();
+    const commitSeq = newTurn ? this._commit() : this._commit(tk, rec);
     return {alreadySettled: false, record: rec, commitSeq};
   }
 
@@ -354,7 +417,7 @@ export class DurableTurnGuard {
     rec.outcome = {ok: Boolean(ok), summary: summary ?? null, settledAt: now};
     rec.updatedAt = now;
     turn.updatedAt = now;
-    return this._commit();
+    return this._commit(turnKey, rec);
   }
 
   settleTurn(turnKey, {status = "completed", summary = null} = {}) {
@@ -398,6 +461,7 @@ export class DurableTurnGuard {
       recoveredTurns: 0,
       skippedLiveTurns: 0,
       replayedTools: [],
+      pendingTools: [],
       interruptedTools: [],
       parkedTools: [],
       circuitBrokenTurns: [],
@@ -437,11 +501,11 @@ export class DurableTurnGuard {
       }
 
       for (const rec of Object.values(turn.tools || {})) {
-        if (rec.status === "executing") {
+        if (rec.status === "executing" || rec.status === "pending_replay") {
           if (rec.replay === "safe") {
             rec.status = "pending_replay";
             rec.updatedAt = now;
-            report.replayedTools.push({turnKey, toolCallId: rec.toolCallId, name: rec.name, attempts: rec.attempts});
+            report.pendingTools.push({turnKey, toolCallId: rec.toolCallId, name: rec.name, attempts: rec.attempts});
           } else {
             rec.status = "interrupted";
             rec.outcome = {ok: false, summary: "interrupted_on_restart", settledAt: now};

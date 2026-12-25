@@ -4271,6 +4271,9 @@ async function testCacheStabilityAndTelemetryFixes() {
     clearLoggedRpcs();
     const sentImage = {mimeType: "image/png", base64: Buffer.from("fixture image").toString("base64")};
     await agyRpc("sessions/prompt", {agentId: "antigravity", sessionId: sid, clientMessageId: "image-user", text: "", images: [sentImage]});
+    const repeated = await agyRpc("sessions/prompt", {agentId: "antigravity", sessionId: sid, clientMessageId: "image-user", text: "", images: [sentImage]});
+    assert.equal(repeated.duplicate, true, "Repeated clientMessageId must not dispatch another prompt");
+    assert.equal(repeated.status, "completed");
     const resumeMismatchRpcs = readLoggedRpcs();
     assert.equal(resumeMismatchRpcs.filter(r => r.method === "session/set_model").length, 1, `Expected 1 set_model on resume, got ${JSON.stringify(resumeMismatchRpcs)}`);
     assert.equal(resumeMismatchRpcs.find(r => r.method === "session/set_model")?.params?.modelId, "gemini-4-neon-low");
