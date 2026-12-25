@@ -261,10 +261,6 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         preloadedSnapshots.remove(key)
     }
 
-    private fun clearPreloadedSnapshot(key: ConversationKey) {
-        synchronized(preloadedSnapshots) { preloadedSnapshots.remove(key) }
-    }
-
     internal suspend fun retainSentImages(key: ConversationKey, id: String, text: String, attachments: List<ImageAttachment>): TimelineItem.UserMessage =
         withContext(Dispatchers.IO) {
             messageImages.retain(key, TimelineItem.UserMessage(id, com.galiais.agent.engine.browser.InAppBrowserPromptFormatter.stripAmbientContext(text), attachments.size, images = attachments.map { it.messageImage() }, timestampMs = System.currentTimeMillis()))
@@ -283,7 +279,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
 
     internal fun invalidateSnapshot(key: ConversationKey) {
         snapshotSaveJobs.remove(key)?.cancel()
-        clearPreloadedSnapshot(key)
+        takePreloadedSnapshot(key)
         scope.launch(Dispatchers.IO) { snapshotCache.delete(key) }
     }
 
@@ -1133,7 +1129,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         loadingJobs.remove(key)?.cancel()
         snapshotSaveJobs.remove(key)?.cancel()
         autoDrainJobs.remove(key)?.cancel()
-        clearPreloadedSnapshot(key)
+        takePreloadedSnapshot(key)
         loadedOrder.remove(key)
         delegation.clearSession(key)
         val current = conversationsFlow.value
@@ -1385,17 +1381,8 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         else if (loadingJobs[key]?.isActive == true) return
         // 若冷启动后台已预水合最近会话快照，在点击瞬间零磁盘 IO 同步注入（PrepCache 也已命中），避免转场期异步再触发重组。
         if (!reload && current != null && current.items.isEmpty() && !current.loaded) {
-            val preloaded = takePreloadedSnapshot(key)
-            if (preloaded != null && preloaded.items.isNotEmpty()) {
-                update(key, restoringHistory = true) { st ->
-                    if (st.items.isNotEmpty() || st.loaded) st
-                    else st.copy(
-                        items = preloaded.items,
-                        model = st.model ?: preloaded.model,
-                        turnDurations = if (st.turnDurations.isEmpty()) preloaded.turnDurations else st.turnDurations,
-                        historyCursor = st.historyCursor ?: preloaded.historyCursor,
-                    )
-                }
+            takePreloadedSnapshot(key)?.let { snapshot ->
+                update(key, restoringHistory = true) { it.withPreview(snapshot) }
             }
         }
         val job = launchOperation("打开会话失败") {
@@ -1404,24 +1391,14 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             }
             // 秒开快照预水合：在远端/运行时加载完成前先用本地分块快照秒出首屏，并先完成时间线分组/AST 预热再发布状态
             if (!reload && state(key)?.items.isNullOrEmpty() && state(key)?.loaded != true) {
-                val snap = takePreloadedSnapshot(key) ?: withContext(Dispatchers.IO) { snapshotCache.load(key) }
-                if (snap != null && snap.items.isNotEmpty()) {
-                    val curNow = state(key)
-                    if (curNow == null || (curNow.items.isEmpty() && !curNow.loaded)) {
-                        val hydrated = withContext(Dispatchers.IO) {
-                            snap.items.map { restoreMessageMetadata(key, it) }
-                        }
-                        prewarmTimelinePreview(key, hydrated, snap.turnDurations, running = false)
-                        update(key, restoringHistory = true) { st ->
-                            if (st.items.isNotEmpty() || st.loaded) st
-                            else st.copy(
-                                items = hydrated,
-                                model = st.model ?: snap.model,
-                                turnDurations = if (st.turnDurations.isEmpty()) snap.turnDurations else st.turnDurations,
-                                historyCursor = st.historyCursor ?: snap.historyCursor,
-                            )
-                        }
+                val snap = takePreloadedSnapshot(key) ?: withContext(Dispatchers.IO) {
+                    snapshotCache.load(key)?.let { raw ->
+                        raw.copy(items = raw.items.map { restoreMessageMetadata(key, it) })
                     }
+                }
+                if (snap != null && snap.items.isNotEmpty() && state(key)?.items.isNullOrEmpty() && state(key)?.loaded != true) {
+                    prewarmTimelinePreview(key, snap.items, snap.turnDurations, running = false)
+                    update(key, restoringHistory = true) { it.withPreview(snap) }
                 }
             }
             try {

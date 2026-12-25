@@ -25,6 +25,15 @@ internal data class ConversationSnapshot(
     val historyCursor: String? = null,
 )
 
+/** A cached preview can fill an empty screen, but never replace a newer live response. */
+internal fun ConversationState.withPreview(snapshot: ConversationSnapshot): ConversationState =
+    if (items.isNotEmpty() || loaded || snapshot.items.isEmpty()) this else copy(
+        items = snapshot.items,
+        model = model ?: snapshot.model,
+        turnDurations = turnDurations.ifEmpty { snapshot.turnDurations },
+        historyCursor = historyCursor ?: snapshot.historyCursor,
+    )
+
 internal class ConversationSnapshotCache(
     private val rootDir: File,
     private val chunkSizeBytes: Int = DEFAULT_CHUNK_BYTES,

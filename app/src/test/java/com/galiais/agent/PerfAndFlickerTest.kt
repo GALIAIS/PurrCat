@@ -1,6 +1,8 @@
 package com.galiais.agent
 
 import com.galiais.agent.engine.ConversationKey
+import com.galiais.agent.engine.ConversationSnapshot
+import com.galiais.agent.engine.withPreview
 import com.galiais.agent.engine.ConversationSnapshotCache
 import com.galiais.agent.engine.ConversationState
 import com.galiais.agent.engine.ConversationSummary
@@ -168,6 +170,21 @@ class PerfAndFlickerTest {
         assertTrue(UiTimeFormat.formatTimeSec(millis).count { it == ':' } == 2)
         assertTrue(UiTimeFormat.formatFullDateTime(millis).startsWith(sampleDay))
         assertEquals(null, UiTimeFormat.parseDateIso("not-a-date"))
+    }
+
+    @Test fun cachedPreviewNeverOverwritesALiveReplyOrNewerMetadata() {
+        val key = ConversationKey(EngineKind.CODEX, "preview")
+        val state = ConversationState(ConversationSummary(key, "", "", "/repo", 0))
+        val snap = ConversationSnapshot(1, 1, 5, "old", listOf(TimelineItem.UserMessage("u", "旧")),
+            mapOf("u" to 50L), "older")
+        val fresh = state.copy(model = "fresh", historyCursor = "new", turnDurations = mapOf("u" to 20L))
+        assertEquals(fresh.copy(items = snap.items), fresh.withPreview(snap))
+        assertEquals("old", state.withPreview(snap).model)
+        val loaded = state.copy(loaded = true)
+        val live = state.copy(items = listOf(TimelineItem.AgentMessage("a", "新")))
+        assertSame(loaded, loaded.withPreview(snap))
+        assertSame(live, live.withPreview(snap))
+        assertSame(state, state.withPreview(snap.copy(items = emptyList())))
     }
 
     @Test
