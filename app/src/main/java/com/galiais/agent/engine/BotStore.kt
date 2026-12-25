@@ -10,7 +10,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.TimeZone
 
-// 旧版有些会话只存在于步骤或成员绑定中，不能仅凭已知会话表隐藏它们。
+// 只有会话归属完整时，首页才能跳过房间和轮次。
 internal fun BotSpace.canDeferHistory(): Boolean =
     routines.none { it.enabled } && rounds.asReversed().none { it.active } &&
         rooms.all { room -> room.memberThreads.values.all { it.key in knownSessions } } &&
@@ -333,40 +333,14 @@ internal object BotCodec {
     }
 }
 
-/**
- * SQLite v2 Bot 存储：
- * - 独立分表保存 profiles / rooms / rounds / routines / known_sessions，按房间与序数建索引；
- * - 保留 legacy `records` 兼容表，支持 v1->v2 事务无损迁移与旧测试直接注入迁移样本。
- */
 internal class BotDatabase(context: Context) : SQLiteOpenHelper(context, "bot-rooms.db", null, 2), BotStore {
     private val databaseFile = context.getDatabasePath("bot-rooms.db")
 
-    // 兼容现存 v2 数据库。旧版程序写入同一数据库时也必须使空闲标记失效。
     override fun onOpen(db: SQLiteDatabase) {
-        super.onOpen(db)
-        if (db.isReadOnly) return
-        val installed = db.rawQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name='bot_idle_env'", null)
-            .use { it.moveToFirst() }
-        if (installed) return
-        // 仅首次打开安装，表和触发器必须一起提交。
-        db.beginTransaction()
-        try {
-            db.execSQL("CREATE TABLE IF NOT EXISTS bot_idle_env(env TEXT PRIMARY KEY NOT NULL)")
-            for (table in listOf("bot_rooms", "bot_rounds", "bot_routines", "bot_known_sessions", "records")) {
-                for (event in listOf("INSERT", "UPDATE", "DELETE")) {
-                    val row = if (event == "DELETE") "OLD" else "NEW"
-                    db.execSQL("CREATE TRIGGER IF NOT EXISTS invalidate_${table}_$event AFTER $event ON $table " +
-                        "BEGIN DELETE FROM bot_idle_env WHERE env=$row.env; END")
-                }
-            }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
-        }
+        if (!db.isReadOnly) db.execSQL("CREATE TABLE IF NOT EXISTS bot_idle_env(env TEXT PRIMARY KEY NOT NULL)")
     }
 
-    private fun createV2Tables(db: SQLiteDatabase) {
-        db.execSQL("CREATE TABLE IF NOT EXISTS records(env TEXT, kind TEXT, id TEXT, body TEXT NOT NULL, PRIMARY KEY(env,kind,id))")
+    override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE IF NOT EXISTS bot_profiles(env TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(env,id))")
         db.execSQL("CREATE TABLE IF NOT EXISTS bot_rooms(env TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(env,id))")
         db.execSQL("CREATE TABLE IF NOT EXISTS bot_rounds(env TEXT NOT NULL, id TEXT NOT NULL, room_id TEXT NOT NULL, seq INTEGER NOT NULL, created_at INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(env,id))")
@@ -375,47 +349,7 @@ internal class BotDatabase(context: Context) : SQLiteOpenHelper(context, "bot-ro
         db.execSQL("CREATE TABLE IF NOT EXISTS bot_known_sessions(env TEXT NOT NULL, engine TEXT NOT NULL, session_id TEXT NOT NULL, PRIMARY KEY(env,engine,session_id))")
     }
 
-    override fun onCreate(db: SQLiteDatabase) = createV2Tables(db)
-
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        if (oldVersion == 1 && newVersion == 2) {
-            createV2Tables(db)
-            db.rawQuery("SELECT env, kind, id, body FROM records ORDER BY rowid", null).use { c ->
-                while (c.moveToNext()) {
-                    val env = c.getString(0)
-                    val kind = c.getString(1)
-                    val id = c.getString(2)
-                    val body = c.getString(3)
-                    when (kind) {
-                        "bot" -> db.execSQL("INSERT OR REPLACE INTO bot_profiles(env,id,body) VALUES(?,?,?)", arrayOf(env, id, body))
-                        "room" -> db.execSQL("INSERT OR REPLACE INTO bot_rooms(env,id,body) VALUES(?,?,?)", arrayOf(env, id, body))
-                        "routine" -> {
-                            val roomId = runCatching { JSONObject(body).optString("room") }.getOrDefault("")
-                            db.execSQL("INSERT OR REPLACE INTO bot_routines(env,id,room_id,body) VALUES(?,?,?,?)", arrayOf(env, id, roomId, body))
-                        }
-                        "round" -> {
-                            val obj = runCatching { JSONObject(body) }.getOrNull()
-                            val roomId = obj?.optString("room").orEmpty()
-                            val seq = obj?.optInt("seq", 0) ?: 0
-                            val created = obj?.optLong("created", 0L) ?: 0L
-                            db.execSQL("INSERT OR REPLACE INTO bot_rounds(env,id,room_id,seq,created_at,body) VALUES(?,?,?,?,?,?)",
-                                arrayOf(env, id, roomId, seq, created, body))
-                        }
-                    }
-                }
-            }
-            db.delete("records", null, null)
-        } else {
-            error("未知的 Bot 数据版本：$oldVersion -> $newVersion")
-        }
-    }
-
-    override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        for (table in listOf("bot_idle_env", "records", "bot_profiles", "bot_rooms", "bot_rounds", "bot_routines", "bot_known_sessions")) {
-            db.execSQL("DROP TABLE IF EXISTS $table")
-        }
-        createV2Tables(db)
-    }
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = onCreate(db)
 
     private fun knownSessions(db: SQLiteDatabase, env: String): Set<ConversationKey> =
         db.rawQuery("SELECT engine, session_id FROM bot_known_sessions WHERE env=?", arrayOf(env)).use { rows ->
@@ -440,46 +374,17 @@ internal class BotDatabase(context: Context) : SQLiteOpenHelper(context, "bot-ro
         }
     }
 
-    private fun markIdle(db: SQLiteDatabase, space: BotSpace) {
-        if (space.canDeferHistory()) {
-            db.execSQL("INSERT OR IGNORE INTO bot_idle_env(env) VALUES(?)", arrayOf(space.env))
-        }
-    }
-
     override suspend fun load(env: String): BotSpace = withContext(Dispatchers.IO) {
         val db = readableDatabase
-        if (db.isReadOnly) return@withContext readSpace(db, env)
-        db.beginTransactionNonExclusive()
-        try {
-            val space = readSpace(db, env)
-            markIdle(db, space)
-            db.setTransactionSuccessful()
-            space
-        } finally {
-            db.endTransaction()
-        }
-    }
-
-    private fun readSpace(db: SQLiteDatabase, env: String): BotSpace {
         fun <T> readTable(table: String, decode: (JSONObject) -> T): List<T> = db.rawQuery(
             "SELECT body FROM $table WHERE env=? ORDER BY rowid", arrayOf(env),
         ).use { rows -> buildList { while (rows.moveToNext()) add(decode(JSONObject(rows.getString(0)))) } }
 
-        fun <T> readLegacy(kind: String, decode: (JSONObject) -> T): List<T> = db.rawQuery(
-            "SELECT body FROM records WHERE env=? AND kind=? ORDER BY rowid", arrayOf(env, kind),
-        ).use { rows -> buildList { while (rows.moveToNext()) add(decode(JSONObject(rows.getString(0)))) } }
-
-        fun <T> mergeById(primary: List<T>, legacy: List<T>, id: (T) -> String): List<T> {
-            if (legacy.isEmpty()) return primary
-            val seen = primary.map(id).toSet()
-            return primary + legacy.filter { id(it) !in seen }
-        }
-
-        val profiles = mergeById(readTable("bot_profiles", BotCodec::profile), readLegacy("bot", BotCodec::profile), BotProfile::id)
-        val rooms = mergeById(readTable("bot_rooms", BotCodec::room), readLegacy("room", BotCodec::room), BotRoom::id)
-        val rounds = mergeById(readTable("bot_rounds", BotCodec::round), readLegacy("round", BotCodec::round), BotRound::id)
-        val routines = mergeById(readTable("bot_routines", BotCodec::routine), readLegacy("routine", BotCodec::routine), BotRoutine::id)
-        return BotSpace(env, profiles, rooms, rounds, routines, knownSessions(db, env))
+        BotSpace(
+            env, readTable("bot_profiles", BotCodec::profile), readTable("bot_rooms", BotCodec::room),
+            readTable("bot_rounds", BotCodec::round), readTable("bot_routines", BotCodec::routine),
+            knownSessions(db, env),
+        )
     }
 
     override suspend fun save(before: BotSpace, after: BotSpace) = withContext(Dispatchers.IO) {
@@ -494,14 +399,13 @@ internal class BotDatabase(context: Context) : SQLiteOpenHelper(context, "bot-ro
         }
         db.beginTransaction()
         try {
-            val hasLegacy = db.rawQuery("SELECT 1 FROM records WHERE env=? LIMIT 1", arrayOf(after.env)).use { it.moveToFirst() }
             fun <T : Any> diffSimple(table: String, old: List<T>, new: List<T>, id: (T) -> String) {
-                if (old === new && !hasLegacy) return
+                if (old === new) return
                 val removed = old.associateBy(id).toMutableMap()
                 for (item in new) {
                     val key = id(item)
                     val prior = removed.remove(key)
-                    if (item == prior && !hasLegacy) continue
+                    if (item == prior) continue
                     val cv = ContentValues().apply { put("body", BotCodec.encode(item)) }
                     upsert(table, key, cv, prior != null)
                 }
@@ -509,11 +413,11 @@ internal class BotDatabase(context: Context) : SQLiteOpenHelper(context, "bot-ro
             }
             diffSimple("bot_profiles", before.profiles, after.profiles, BotProfile::id)
             diffSimple("bot_rooms", before.rooms, after.rooms, BotRoom::id)
-            if (before.rounds !== after.rounds || hasLegacy) {
+            if (before.rounds !== after.rounds) {
                 val removed = before.rounds.associateBy(BotRound::id).toMutableMap()
                 for (item in after.rounds) {
                     val prior = removed.remove(item.id)
-                    if (item == prior && !hasLegacy) continue
+                    if (item == prior) continue
                     val cv = ContentValues().apply {
                         put("room_id", item.room)
                         put("seq", item.seq)
@@ -524,11 +428,11 @@ internal class BotDatabase(context: Context) : SQLiteOpenHelper(context, "bot-ro
                 }
                 for (key in removed.keys) db.delete("bot_rounds", "env=? AND id=?", arrayOf(after.env, key))
             }
-            if (before.routines !== after.routines || hasLegacy) {
+            if (before.routines !== after.routines) {
                 val removed = before.routines.associateBy(BotRoutine::id).toMutableMap()
                 for (item in after.routines) {
                     val prior = removed.remove(item.id)
-                    if (item == prior && !hasLegacy) continue
+                    if (item == prior) continue
                     val cv = ContentValues().apply {
                         put("room_id", item.room)
                         put("body", BotCodec.encode(item))
@@ -547,8 +451,11 @@ internal class BotDatabase(context: Context) : SQLiteOpenHelper(context, "bot-ro
                         arrayOf(after.env, key.engine.id, key.id))
                 }
             }
-            if (hasLegacy) db.delete("records", "env=?", arrayOf(after.env))
-            markIdle(db, after)
+            if (after.canDeferHistory()) {
+                db.execSQL("INSERT OR IGNORE INTO bot_idle_env(env) VALUES(?)", arrayOf(after.env))
+            } else {
+                db.delete("bot_idle_env", "env=?", arrayOf(after.env))
+            }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()

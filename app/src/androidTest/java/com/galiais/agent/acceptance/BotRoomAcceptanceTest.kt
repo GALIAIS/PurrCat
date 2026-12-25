@@ -167,7 +167,7 @@ class BotRoomAcceptanceTest {
             val migrated = BotDatabase(app).use { database ->
                 for (profile in profiles) {
                     val legacy = JSONObject(BotCodec.encode(profile)).apply { remove("avatar") }
-                    database.writableDatabase.execSQL("INSERT INTO records(env,kind,id,body) VALUES(?,'bot',?,?)",
+                    database.writableDatabase.execSQL("INSERT INTO bot_profiles(env,id,body) VALUES(?,?,?)",
                         arrayOf(env, profile.id, legacy.toString()))
                 }
                 check(database.load(env).profiles == profiles)
@@ -857,9 +857,13 @@ class BotRoomAcceptanceTest {
                 val indexed = saved.copy(knownSessions = saved.allTrackedBotSessions())
                 it.save(saved, indexed)
                 check(it.idleSessions(env) == indexed.knownSessions)
-                it.writableDatabase.execSQL("UPDATE bot_rounds SET body=body WHERE env=?", arrayOf(env))
+                val running = first.copy(knownSessions = indexed.knownSessions)
+                it.save(indexed, running)
                 check(it.idleSessions(env) == null)
+                check(it.load(env) == running)
+                it.save(running, indexed)
                 check(it.load(env) == indexed && it.idleSessions(env) == indexed.knownSessions)
+                check(it.idleSessions(b.env) == null)
                 it.save(indexed, a)
                 check(it.load(env) == a && it.load(b.env) == second)
             }
