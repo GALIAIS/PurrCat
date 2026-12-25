@@ -202,18 +202,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
-internal data class PendingEditResend(
-    val target: TimelineItem.UserMessage,
-    val newText: String,
-    val attachments: List<ImageAttachment>,
-    val laterTurnCount: Int,
-    val hasFileEdits: Boolean,
-    val isRegenerate: Boolean,
-    val missingImageCount: Int = 0,
-    val documents: List<PendingClaudeDocument>? = null,
-    val editedFiles: List<FileChangeSummary> = emptyList(),
-)
-
 internal var lastKnownChatDockHeightPx: Int = 0
 internal var lastKnownChatLivePlanDockHeightPx: Int = 0
 
@@ -279,7 +267,6 @@ internal class ChatSessionUiState {
     var pendingEditConfirm by mutableStateOf<PendingEditResend?>(null)
     var editRevertFilesEnabled by mutableStateOf(false)
     var editRevertSelectedPaths by mutableStateOf<Set<String>>(emptySet())
-    var editSubmitting by mutableStateOf(false)
     var dynamicCommands by mutableStateOf<List<SlashCommand>>(emptyList())
     var showSubagentsSheet by mutableStateOf(false)
     var subagentInitialTarget by mutableStateOf<com.galiais.agent.engine.SubagentInspectTarget?>(null)
@@ -308,8 +295,9 @@ internal class ChatDraftUiState(initialCachedDraft: DraftAttachmentSnapshot?) {
     var previewingDocument by mutableStateOf<PendingClaudeDocument?>(null)
     var previewingSentDocument by mutableStateOf<Pair<String, com.galiais.agent.engine.MessageDocument>?>(null)
     var draftAttachmentsLoaded by mutableStateOf(initialCachedDraft != null)
-    var sendingMessage by mutableStateOf(false)
-    var sendingDoc by mutableStateOf(false)
+    var submission by mutableStateOf<ComposerPrimaryAction?>(null)
+    val submitting get() = submission != null
+    val editSubmitting get() = submission == ComposerPrimaryAction.RESEND
     var draftAttachmentSnapshot by mutableStateOf<DraftAttachmentSnapshot?>(initialCachedDraft)
     var attachmentRouteMigrated by mutableStateOf(false)
     var attachmentScreenActive by mutableStateOf(true)

@@ -1494,13 +1494,20 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         }
     }
 
+    private fun checkMessageSize(text: String, images: List<ImageAttachment>, documents: List<PendingClaudeDocument> = emptyList()) {
+        require(images.size <= DraftAttachmentStore.MAX_IMAGES && documents.size <= DraftAttachmentStore.MAX_FILES &&
+            images.sumOf { it.base64.length.toLong() } + text.toByteArray().size < 7 * 1024 * 1024) {
+            "消息附件过大，请减少图片或降低图片大小"
+        }
+    }
+
     private suspend fun sendRecoverably(
         key: ConversationKey, text: String, attachments: List<ImageAttachment>, followUp: Boolean = false,
         submit: suspend () -> Unit = { adapter(key.engine).send(key, text, attachments) },
     ) {
         try {
             withSend(key, waitForPrevious = followUp) {
-                require(attachments.size <= DraftAttachmentStore.MAX_IMAGES && attachments.sumOf { it.base64.length.toLong() } + text.toByteArray(Charsets.UTF_8).size < 7 * 1024 * 1024) { "消息附件过大，请减少图片或降低图片大小" }
+                checkMessageSize(text, attachments)
                 submit()
             }
         } catch (cancel: CancellationException) { throw cancel }
@@ -1557,21 +1564,20 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
 
     internal fun sendComposer(key: ConversationKey, operationId: String, text: String,
         images: List<ImageAttachment>, documents: List<PendingClaudeDocument>, steerTurnId: String?,
-        onStaged: (DraftAttachmentSnapshot) -> Unit,
+        onStaged: (DraftAttachmentSnapshot?) -> Unit,
     ): Job {
         composerOperations[operationId]?.let { return it.job }
         val operation = ComposerSend(key)
         val clientId = newAttachmentClientId(key, operationId)
         val job = launchOperation("发送失败") {
-            val staged = withContext(Dispatchers.IO) {
+            val staged = if (images.isEmpty() && documents.isEmpty()) null else withContext(Dispatchers.IO) {
                 composerDrafts.beginSendFiles(key.route, operationId, images, documents, clientId)
             }
             try {
                 onStaged(staged)
                 withSend(key, waitForPrevious = steerTurnId != null) {
                     operation.submission.checkPreparing()
-                    require(images.size <= DraftAttachmentStore.MAX_IMAGES && documents.size <= DraftAttachmentStore.MAX_FILES &&
-                        images.sumOf { it.base64.length.toLong() } + text.toByteArray().size < 7 * 1024 * 1024) { "消息附件过大" }
+                    checkMessageSize(text, images, documents)
                     autoDrainSuppressed -= key
                     val trimmedBang = if (steerTurnId == null && images.isEmpty() && documents.isEmpty()) text.trim() else ""
                     val isInlineShell = trimmedBang.startsWith("!") && trimmedBang.length > 1 &&
@@ -1594,10 +1600,10 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             } catch (unknown: SubmitResultUnknown) {
                 throw unknown
             } catch (accepted: TurnFailedAfterDeliveryException) {
-                withContext(Dispatchers.IO) { composerDrafts.completeSendFiles(key.route, operationId) }
+                if (staged != null) withContext(Dispatchers.IO) { composerDrafts.completeSendFiles(key.route, operationId) }
                 throw accepted
             } catch (failure: Exception) {
-                withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                if (staged != null) withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
                     composerDrafts.completeSendFiles(key.route, operationId, images, documents)
                 }
                 if (text.isNotEmpty()) update(key) { st ->
@@ -1606,7 +1612,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                 }
                 throw failure
             }
-            withContext(Dispatchers.IO) { composerDrafts.completeSendFiles(key.route, operationId) }
+            if (staged != null) withContext(Dispatchers.IO) { composerDrafts.completeSendFiles(key.route, operationId) }
         }
         operation.job = job
         composerOperations[operationId] = operation
@@ -2077,13 +2083,13 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         revertFiles: List<RevertFileSpec> = emptyList(),
         editedDocuments: List<PendingClaudeDocument>? = null,
         onMigrated: suspend (ConversationKey) -> Unit = {},
-        onFailedBeforeSend: (String) -> Unit = {},
+        restoreEditDraft: () -> Boolean = { false },
         onFinished: () -> Unit = {},
     ) = scope.launch {
         var reverted = false
         var activeTargetKey = key
         var pendingClientId: String? = null
-        var staged = false
+        var staged: DraftAttachments? = null
         var restoreAttachments = true
         var outcomeUnknown = false
         val operationId = com.galiais.agent.newId()
@@ -2092,15 +2098,14 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             val documents = editedDocuments ?: withContext(Dispatchers.IO) { messageImages.restoreDocuments(key, original) }
             val cleanText = newText.trim()
             require(cleanText.isNotEmpty() || attachments.isNotEmpty() || documents.isNotEmpty()) { "消息内容不能为空" }
-            require(
-                attachments.size <= DraftAttachmentStore.MAX_IMAGES && documents.size <= DraftAttachmentStore.MAX_FILES &&
-                    attachments.sumOf { it.base64.length.toLong() } + cleanText.toByteArray(Charsets.UTF_8).size < 7 * 1024 * 1024,
-            ) { "消息附件过大，请减少图片或降低图片大小" }
+            checkMessageSize(cleanText, attachments, documents)
             ensureConversationProviderAvailable(key)
             val clientMessageId = newAttachmentClientId(key, operationId)
-            if (attachments.isNotEmpty()) {
-                withContext(Dispatchers.IO) { composerDrafts.beginSend(key.route, operationId, attachments, null, clientMessageId) }
-                staged = true
+            if (attachments.isNotEmpty() || documents.isNotEmpty()) {
+                withContext(Dispatchers.IO) {
+                    composerDrafts.beginSendFiles(key.route, operationId, attachments, documents, clientMessageId, consumeDraft = false)
+                }
+                staged = DraftAttachments.of(attachments, documents)
             }
             val outcome = revertBeforeTurnInternal(
                 key = key,
@@ -2141,11 +2146,12 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             val reason = error.message ?: error.javaClass.simpleName
             Log.w("GALIAIS", "编辑重发失败", error)
             notify("编辑重发失败：$reason")
-            if (!reverted) onFailedBeforeSend(reason)
+            if (!reverted) restoreAttachments = !restoreEditDraft()
         } finally {
             try {
-                if (staged && !outcomeUnknown) withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
-                    composerDrafts.completeSend(activeTargetKey.route, operationId, if (restoreAttachments) attachments else emptyList())
+                if (staged != null && !outcomeUnknown) withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                    val failed = staged.takeIf { restoreAttachments }
+                    composerDrafts.completeSendFiles(activeTargetKey.route, operationId, failed?.images.orEmpty(), failed?.documents.orEmpty())
                 }
             } finally { onFinished() }
         }

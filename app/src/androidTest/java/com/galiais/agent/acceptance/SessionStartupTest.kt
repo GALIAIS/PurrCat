@@ -26,6 +26,7 @@ class SessionStartupTest {
     @get:Rule val compose = createEmptyComposeRule()
 
     @Test fun localHistorySurvivesOptionalProbe() = measure(InstrumentationRegistry.getArguments().getString("scenario") ?: "failure")
+    @Test fun rejectedEditRestoresDocumentForExplicitRetryAfterSwitch() = measure("edit")
     @Test fun hubRecoveryKeepsApprovalAndNeverResendsUnknownSubmission() = measure("recovery")
 
     @Suppress("UNCHECKED_CAST")
@@ -66,12 +67,18 @@ class SessionStartupTest {
                         jsonOf("data" to JSONArray((first until end).map(::thread)), "nextCursor" to end.toString().takeIf { end < count })
                     }
                     "sessions/list" -> jsonOf("sessions" to JSONArray())
-                    "thread/read", "thread/resume" -> jsonOf("thread" to thread(0))
+                    "env/effective" -> jsonOf("env" to JSONObject())
+                    "model/list" -> JSONObject("""{"data":[{"id":"fixture","model":"fixture","isDefault":true}]}""")
+                    "thread/revert", "thread/read", "thread/resume" -> jsonOf("thread" to thread(0))
                     "thread/turns/list" -> JSONObject("""{"data":[{"id":"turn","status":"completed"}]}""")
                     "thread/items/list" -> JSONObject("""{"data":[
                         {"type":"userMessage","id":"q","content":[{"type":"text","text":"示例问题"}]},
                         {"type":"agentMessage","id":"a","text":"启动验收回答","phase":"final_answer"}]}""")
                     else -> JSONObject()
+                }
+                if (method == "turn/start" && scenario == "edit") {
+                    rpc.complete(request, jsonOf("turn" to jsonOf("id" to "retry")), "rejected".takeIf { rpc.sent(method).size == 1 })
+                    continue
                 }
                 rpc.complete(request, result, "offline".takeIf {
                     scenario == "recovery" && method == "hub/configure" && rpc.sent(method).size > 1
@@ -140,6 +147,33 @@ class SessionStartupTest {
                     }
                     check(repo.state(key)?.items?.any { it.id == unknown.id } == true)
                 }
+                if (scenario == "edit") {
+                    val key = checkNotNull(destination.value)
+                    val repo = app.conversations
+                    val doc = PendingClaudeDocument("notes.txt", "text/plain", "document-$prefix", false)
+                    lateinit var edit: kotlinx.coroutines.Job
+                    inst.runOnMainSync {
+                        destination.value = null
+                        repo.update(key) { it.copy(model = "fixture") }
+                        val user = repo.state(key)!!.items.filterIsInstance<TimelineItem.UserMessage>().single()
+                        edit = repo.editAndResend(key, user.id, "修改后的问题", editedDocuments = listOf(doc))
+                    }
+                    compose.waitUntil(12_000) { pump(); edit.isCompleted }
+                    check(rpc.sent("thread/revert").size == 1 && rpc.sent("turn/start").size == 1) { rpc.sent().map { it.optString("method") } }
+                    val recovered = repo.composerDrafts.snapshot(key.route).attachments.documents
+                    check(recovered == listOf(doc)) { "Expected one recovered document, got ${recovered.size}" }
+                    inst.runOnMainSync { destination.value = key }
+                    compose.waitUntil(8_000) {
+                        pump()
+                        compose.onAllNodes(hasSetTextAction() and hasText("修改后的问题")).fetchSemanticsNodes(false).isNotEmpty()
+                    }
+                    check(rpc.sent("turn/start").size == 1)
+                    compose.onNodeWithContentDescription("发送").assertIsEnabled().performSemanticsAction(SemanticsActions.OnClick)
+                    compose.waitUntil(8_000) { pump(); rpc.sent("turn/start").size == 2 && repo.state(key)?.items?.filterIsInstance<TimelineItem.UserMessage>()?.lastOrNull()?.turnId == "retry" }
+                    val retry = rpc.sent("turn/start").last().getJSONObject("params")
+                    check(retry.getString("threadId") == key.id && retry.toString().contains(doc.data))
+                    check(repo.composerDrafts.snapshot(key.route).attachments.documents.isEmpty())
+                }
                 val before = processed
                 val idle = args.getString("idle") == "true"
                 if (idle) {
@@ -148,7 +182,8 @@ class SessionStartupTest {
                 }
                 val methods = rpc.sent().map { it.optString("method") }
                 check(methods.indexOf("remote/list") in 0 until methods.indexOf("thread/list"))
-                check(methods.none { it == "turn/start" })
+                if (scenario == "edit") check(methods.count { it == "turn/start" } == 2)
+                else check(methods.none { it == "turn/start" })
                 if (scenario != "recovery") {
                     check(methods.indexOf("cli/status") > methods.indexOf("thread/list"))
                     check(methods.count { it == "plugins/list" } <= 1 && methods.count { it == "extensions/sync" } <= 1) { methods }

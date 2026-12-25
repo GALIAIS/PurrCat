@@ -162,7 +162,7 @@ import com.galiais.agent.engine.CustomProvider
 import com.galiais.agent.engine.EngineKind
 import com.galiais.agent.engine.DiffHistoryCache
 import com.galiais.agent.engine.DraftAttachmentStore
-import com.galiais.agent.engine.PendingClaudeDocument
+import com.galiais.agent.engine.newAttachmentClientId
 import com.galiais.agent.engine.restoreMessageDocumentsSafe
 import com.galiais.agent.engine.MessageImage
 import com.galiais.agent.engine.FileDiff
@@ -193,7 +193,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import java.io.File
 import java.util.Base64
-import java.util.UUID
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
@@ -599,7 +598,7 @@ fun ChatScreen(
         hasText = draft.isNotBlank(),
         hasImages = attachments.isNotEmpty(),
         hasDocument = composer.documents.isNotEmpty(),
-        submitting = sessionUi.editSubmitting || draftUi.sendingDoc || draftUi.sendingMessage,
+        submitting = draftUi.submitting,
         hasPastedText = composer.pastedTexts.isNotEmpty(),
         preparingImages = draftUi.importingImageCount > 0 || draftUi.importingFileCount > 0,
         visionUnsupported = isModelVisionUnsupported(currentModelOption).also { latestVisionUnsupported = it },
@@ -610,8 +609,8 @@ fun ChatScreen(
         delay(280)
         app.settings.setConversationDraft(key.route, draft)
     }
-    LaunchedEffect(key, state?.unsentMessage?.id, draftUi.sendingMessage, sessionUi.editSubmitting, draftUi.draftAttachmentsLoaded) {
-        if (draftUi.sendingMessage || sessionUi.editSubmitting || !draftUi.draftAttachmentsLoaded) return@LaunchedEffect
+    LaunchedEffect(key, state?.unsentMessage?.id, draftUi.submitting, draftUi.draftAttachmentsLoaded) {
+        if (draftUi.submitting || !draftUi.draftAttachmentsLoaded) return@LaunchedEffect
         val failed = state?.unsentMessage ?: return@LaunchedEffect
         recoverSubmittedText(TextFieldValue(failed.text))
         if (composer.editingMessageId != null) {
@@ -728,7 +727,7 @@ fun ChatScreen(
             timelineUi.transitionFallbackElapsed = true
         }
     }
-    val hasConfirmedEmpty = state?.loaded == true && items.isEmpty() && state.reverting != true && !sessionUi.editSubmitting
+    val hasConfirmedEmpty = state?.loaded == true && items.isEmpty() && state.reverting != true && !draftUi.editSubmitting
     val hasReadyInitialTimeline = hasConfirmedEmpty || (turnBlocksUpToDate && turnBlocks.isNotEmpty())
     if (!timelineUi.timelineMountedInitialized) {
         timelineUi.timelineMountedInitialized = true
@@ -757,7 +756,7 @@ fun ChatScreen(
             0
         } else {
             val isEmptyNow = state?.loaded == true && state.historyCursor == null && items.isEmpty() && requests.isEmpty() &&
-                state.reverting != true && !sessionUi.editSubmitting
+                state.reverting != true && !draftUi.editSubmitting
             val showAllCapNow = state?.loaded == true && firstVisible == 0 && !hasEarlierHistory &&
                 turnBlocks.size >= com.galiais.agent.engine.INITIAL_HISTORY_TURNS
             val canEditNow = state?.running != true
@@ -1562,22 +1561,10 @@ fun ChatScreen(
     }
 
     fun beginEditMessage(target: TimelineItem.UserMessage) {
-        if (draftUi.sendingMessage || draftUi.sendingDoc || sessionUi.editSubmitting) return
-        if (composer.editingMessageId == null) {
-            composer.stash = composer.value
-            composer.stashedImages = attachments.toList()
-            composer.stashedDocuments = composer.documents.toList()
-            composer.stashedPastedTexts = composer.pastedTexts.toList()
-        }
-        composer.editingMessageId = target.id
+        if (draftUi.submitting) return
+        val body = com.galiais.agent.engine.browser.InAppBrowserPromptFormatter.stripAmbientContext(target.text)
+        composer.beginEdit(target.id, ChatSubmission(TextFieldValue(body, TextRange(body.length))))
         sessionUi.pendingEditConfirm = null
-        sessionUi.editRevertFilesEnabled = false
-        sessionUi.editRevertSelectedPaths = emptySet()
-        composer.missingImages = 0
-        attachments.clear()
-        composer.documents.clear()
-        composer.pastedTexts.clear()
-        replaceDraft(com.galiais.agent.engine.browser.InAppBrowserPromptFormatter.stripAmbientContext(target.text))
         composerFocus.requestFocus()
         keyboard?.show()
         if (target.imageCount > 0 || target.images.isNotEmpty() || target.documents.isNotEmpty()) {
@@ -1597,23 +1584,8 @@ fun ChatScreen(
     }
 
     fun cancelEditMode() {
-        val restorePics = composer.stashedImages
-        val restoreDocs = composer.stashedDocuments
-        val restorePasted = composer.stashedPastedTexts
-        composer.documents.clear()
-        composer.documents.addAll(restoreDocs)
-        composer.stashedDocuments = emptyList()
         composer.exitEdit()
         sessionUi.pendingEditConfirm = null
-        sessionUi.editRevertFilesEnabled = false
-        sessionUi.editRevertSelectedPaths = emptySet()
-        composer.missingImages = 0
-        composer.stashedImages = emptyList()
-        composer.stashedPastedTexts = emptyList()
-        attachments.clear()
-        attachments.addAll(restorePics)
-        composer.pastedTexts.clear()
-        composer.pastedTexts.addAll(restorePasted)
     }
 
     LaunchedEffect(key, editingId, editingTarget?.id, state?.loaded) {
@@ -1650,174 +1622,95 @@ fun ChatScreen(
         onReplaceConversation(nextKey)
     }
 
+    fun startSubmission(action: ComposerPrimaryAction, anchor: Boolean, target: String? = null): AnchorRequest? {
+        draftUi.submission = action
+        clearAnchor()
+        val pin = anchor && settings.anchorTopStreaming && timelineUi.initialPositioned
+        sessionUi.followLatest = !pin
+        if (!pin) return null
+        val previous = if (target != null) emptySet() else latestTurnBlocks.mapNotNull { it.userMessage?.id }.toSet()
+        return timelineUi.anchorRequests.arm(previous, target)
+    }
+
+    fun finishSubmission(anchor: AnchorRequest?) {
+        draftUi.submission = null
+        if (!draftUi.attachmentScreenActive || anchor == null || timelineUi.anchorRequests.pending != anchor) return
+        val tail = app.conversations.state(key)?.items?.lastOrNull { it is TimelineItem.UserMessage }
+        if (!anchor.accepts(tail?.id)) {
+            clearAnchor()
+            sessionUi.followLatest = true
+        }
+    }
+
     fun executeEditAndResend(
         req: PendingEditResend,
         rewindClaudeFiles: Boolean = false,
         revertFiles: List<com.galiais.agent.engine.RevertFileSpec> = emptyList(),
     ) {
-        val retainedDraft = if (composer.editingMessageId != null) composer.stash ?: TextFieldValue() else composer.value
-        val retainedAttachments = drafts.editableAttachments()
-        val retainedPasted = if (composer.editingMessageId != null) composer.stashedPastedTexts else composer.pastedTexts.toList()
-        composer.documents.clear()
-        composer.documents.addAll(retainedAttachments.documents)
-        composer.stashedDocuments = emptyList()
-        composer.editingMessageId = null
-        sessionUi.pendingEditConfirm = null
-        sessionUi.editRevertFilesEnabled = false
-        sessionUi.editRevertSelectedPaths = emptySet()
-        composer.missingImages = 0
-        composer.stash = null
-        composer.stashedImages = emptyList()
-        composer.stashedPastedTexts = emptyList()
-        if (!req.isRegenerate && settings.anchorTopStreaming && timelineUi.initialPositioned) {
-            clearAnchor()
-            timelineUi.anchorRequests.arm(latestTurnBlocks.mapNotNull { it.userMessage?.id }.toSet())
-            sessionUi.followLatest = false
-        } else {
-            clearAnchor()
-            sessionUi.followLatest = true
-        }
-        composer.value = retainedDraft
-        app.settings.setConversationDraft(key.route, retainedDraft.text)
-        attachments.clear()
-        attachments.addAll(retainedAttachments.images)
-        composer.pastedTexts.clear()
-        composer.pastedTexts.addAll(retainedPasted)
-        val resendAnchor = timelineUi.anchorRequests.pending
-        sessionUi.editSubmitting = true
+        if (draftUi.submitting) return
+        cancelEditMode()
+        val retainedDraft = composer.value.text
+        app.settings.setConversationDraft(key.route, retainedDraft)
+        val anchor = startSubmission(ComposerPrimaryAction.RESEND, !req.isRegenerate)
+        val sent = req.submission
         app.conversations.editAndResend(
             key = key,
             userMessageId = req.target.id,
-            newText = req.newText,
-            attachments = req.attachments,
+            newText = sent.text,
+            attachments = sent.images,
             rewindClaudeFiles = rewindClaudeFiles,
             revertFiles = revertFiles,
-            editedDocuments = req.documents,
+            editedDocuments = sent.documents.takeUnless { req.isRegenerate },
             onMigrated = { nextKey ->
-                if (draftUi.attachmentScreenActive && nextKey != key) handleConversationMigrated(nextKey, retainedDraft.text)
+                if (draftUi.attachmentScreenActive && nextKey != key) handleConversationMigrated(nextKey, retainedDraft)
             },
-            onFailedBeforeSend = {
+            restoreEditDraft = {
                 if (draftUi.attachmentScreenActive && !req.isRegenerate) {
                     clearAnchor()
-                    composer.stash = composer.value
-                    composer.stashedImages = attachments.toList()
-                    composer.stashedDocuments = composer.documents.toList()
-                    composer.stashedPastedTexts = composer.pastedTexts.toList()
-                    composer.documents.clear()
-                    req.documents?.let(composer.documents::addAll)
-                    composer.pastedTexts.clear()
-                    composer.editingMessageId = req.target.id
-                    composer.missingImages = req.missingImageCount
-                    replaceDraft(req.newText)
-                    attachments.clear()
-                    attachments.addAll(req.attachments)
-                }
+                    composer.beginEdit(req.target.id, sent)
+                    true
+                } else req.isRegenerate
             },
-            onFinished = {
-                sessionUi.editSubmitting = false
-                if (resendAnchor != null && timelineUi.anchorRequests.pending == resendAnchor) {
-                    val tail = app.conversations.state(key)?.items?.lastOrNull { it is TimelineItem.UserMessage }
-                    if (!resendAnchor.accepts(tail?.id)) {
-                        clearAnchor()
-                        sessionUi.followLatest = true
-                    }
-                }
-            },
+            onFinished = { finishSubmission(anchor) },
         )
     }
 
-    fun triggerRegenerate(target: TimelineItem.UserMessage) {
-        if (draftUi.sendingMessage || draftUi.sendingDoc || sessionUi.editSubmitting) return
-        val text = target.text.trim()
-        val hasImages = target.imageCount > 0 || target.images.isNotEmpty()
-        if (text.isEmpty() && !hasImages) {
-            beginEditMessage(target)
+    fun requestResend(target: TimelineItem.UserMessage, sent: ChatSubmission, regenerate: Boolean) {
+        if (!draftUi.attachmentScreenActive || draftUi.submitting) return
+        if (sent.empty) {
+            if (regenerate) beginEditMessage(target)
             return
         }
-        fun launchWithAttachments(restoredPics: List<ImageAttachment>, missingCount: Int) {
-            if (text.isEmpty() && restoredPics.isEmpty()) {
-                beginEditMessage(target)
-                return
-            }
-            val impact = computeEditImpact(target)
-            val req = PendingEditResend(
-                target = target,
-                newText = text,
-                attachments = restoredPics,
-                laterTurnCount = impact.laterTurnCount,
-                hasFileEdits = impact.hasFileEdits,
-                isRegenerate = true,
-                missingImageCount = missingCount,
-                editedFiles = impact.editedFiles,
-            )
-            if (impact.laterTurnCount > 0 || impact.hasFileEdits || missingCount > 0) {
-                sessionUi.editRevertFilesEnabled = false
-                sessionUi.editRevertSelectedPaths = impact.editedFiles.mapTo(LinkedHashSet()) { it.path }
-                sessionUi.pendingEditConfirm = req
-            } else {
-                executeEditAndResend(req)
-            }
+        val req = PendingEditResend(target, sent, computeEditImpact(target), regenerate)
+        if (!req.needsConfirmation) return executeEditAndResend(req)
+        sessionUi.editRevertFilesEnabled = false
+        sessionUi.editRevertSelectedPaths = req.impact.editedFiles.mapTo(LinkedHashSet()) { it.path }
+        sessionUi.pendingEditConfirm = req
+    }
+
+    fun triggerRegenerate(target: TimelineItem.UserMessage) {
+        if (draftUi.submitting) return
+        val original = TextFieldValue(target.text)
+        if (target.imageCount == 0 && target.images.isEmpty()) {
+            requestResend(target, ChatSubmission(original), regenerate = true)
+            return
         }
-        if (hasImages) {
-            scope.launch {
-                val restored = runCatching { app.conversations.loadMessageImageAttachments(key, target) }
-                    .getOrElse { com.galiais.agent.engine.RestoredImageAttachments(emptyList(), target.imageCount) }
-                launchWithAttachments(restored.attachments, restored.missingCount)
-            }
-        } else {
-            launchWithAttachments(emptyList(), 0)
+        scope.launch {
+            val restored = try { app.conversations.loadMessageImageAttachments(key, target) }
+            catch (cancel: CancellationException) { throw cancel }
+            catch (_: Exception) { com.galiais.agent.engine.RestoredImageAttachments(emptyList(), target.imageCount) }
+            requestResend(target, ChatSubmission(original, restored.attachments, missingImages = restored.missingCount), regenerate = true)
         }
     }
 
-    fun sendComposerDraft(docs: List<PendingClaudeDocument> = emptyList(), steerTurnId: String? = null) {
-        val originalDraft = composer.value
-        val pastedSnapshot = composer.pastedTexts.toList()
-        val text = mergePromptWithPastedTexts(originalDraft.text.trim(), pastedSnapshot)
-        val deferImagesForNoVision = docs.isNotEmpty() && isModelVisionUnsupported(currentModelOption)
-        val pics = if (deferImagesForNoVision) emptyList() else attachments.toList()
-        val operationId = UUID.randomUUID().toString()
-        draftUi.sendingDoc = docs.isNotEmpty()
-        draftUi.sendingMessage = docs.isEmpty()
-        if (settings.anchorTopStreaming && steerTurnId == null && timelineUi.initialPositioned) {
-            clearAnchor()
-            val target = when {
-                key.engine.isCodexFamily -> "local-$operationId"
-                key.engine.isClaudeFamily -> operationId
-                else -> "user-$operationId"
-            }
-            timelineUi.anchorRequests.arm(emptySet(), target)
-            sessionUi.followLatest = false
-        } else {
-            clearAnchor()
-            sessionUi.followLatest = true
-        }
-        val sendAnchor = timelineUi.anchorRequests.pending
-        val baseline = drafts.editableAttachments()
-        val operation = app.conversations.sendComposer(key, operationId, text, pics, docs, steerTurnId) { saved ->
-            drafts.applyAttachmentSnapshot(saved, baseline)
-            if (draftUi.attachmentScreenActive && pastedSnapshot.isNotEmpty()) {
-                val sentIds = pastedSnapshot.mapTo(HashSet()) { it.id }
-                composer.pastedTexts.removeAll { it.id in sentIds }
-            }
-            if (draftUi.attachmentScreenActive && composer.value == originalDraft) replaceDraft("")
-            if (app.settings.conversationDraft(key.route) == originalDraft.text.take(com.galiais.agent.engine.CHAT_DRAFT_MAX_CHARS)) app.settings.setConversationDraft(key.route, "")
-        }
-        scope.launch {
-            try {
-                operation.join()
-                if (sendAnchor != null && timelineUi.anchorRequests.pending == sendAnchor) {
-                    val tail = app.conversations.state(key)?.items?.lastOrNull { it is TimelineItem.UserMessage }
-                    if (!sendAnchor.accepts(tail?.id)) {
-                        clearAnchor()
-                        sessionUi.followLatest = true
-                    }
-                }
-            }
-            finally {
-                draftUi.sendingMessage = false
-                draftUi.sendingDoc = false
-            }
-        }
+    fun sendComposerDraft(steerTurnId: String? = null) {
+        val sent = composer.submission(isModelVisionUnsupported(currentModelOption))
+        if (sent.empty || draftUi.submitting || composer.editingMessageId != null || (steerTurnId != null && sent.documents.isNotEmpty())) return
+        val operationId = com.galiais.agent.newId()
+        val anchor = if (steerTurnId == null) {
+            startSubmission(ComposerPrimaryAction.SEND, true, app.conversations.newAttachmentClientId(key, operationId))
+        } else startSubmission(ComposerPrimaryAction.STEER, false)
+        drafts.send(sent, operationId, steerTurnId).invokeOnCompletion { finishSubmission(anchor) }
     }
 
     fun openGoalCommand(): Boolean {
@@ -1833,7 +1726,7 @@ fun ChatScreen(
     }
 
     fun submitSteer() {
-        if (!composerState.canSendPrimary || composerState.primaryAction != ComposerPrimaryAction.STEER || draftUi.sendingMessage) return
+        if (!composerState.canSendPrimary || composerState.primaryAction != ComposerPrimaryAction.STEER || draftUi.submitting) return
         haptics.confirm()
         if (openGoalCommand()) return
         val expectedTurnId = state?.activeTurnId ?: if (key.engine.isCodexFamily) return else "active"
@@ -1841,20 +1734,11 @@ fun ChatScreen(
     }
 
     fun submitQueue() {
-        val queuedDocs = composer.documents.toList()
-        val queuedPasted = composer.pastedTexts.toList()
-        val queuedText = mergePromptWithPastedTexts(composer.value.text.trim(), queuedPasted)
-        val deferImagesForNoVision = queuedDocs.isNotEmpty() && isModelVisionUnsupported(currentModelOption)
-        val queuedPics = if (deferImagesForNoVision) emptyList() else attachments.toList()
-        if ((queuedText.isEmpty() && queuedPics.isEmpty() && queuedDocs.isEmpty()) || !composerState.canQueue) return
+        if (!composerState.canQueue || draftUi.submitting || composer.editingMessageId != null) return
+        val sent = composer.submission(isModelVisionUnsupported(currentModelOption))
+        if (sent.empty) return
         haptics.confirm()
-        if (openGoalCommand()) return
-        replaceDraft("")
-        app.settings.setConversationDraft(key.route, "")
-        if (queuedDocs.isNotEmpty()) composer.documents.clear()
-        if (queuedPics.isNotEmpty()) attachments.clear()
-        if (queuedPasted.isNotEmpty()) composer.pastedTexts.clear()
-        app.conversations.enqueue(key, queuedText, queuedPics, documents = queuedDocs)
+        if (!openGoalCommand()) drafts.enqueue(sent)
     }
 
     fun copyMarkdownArchive() {
@@ -2005,40 +1889,17 @@ fun ChatScreen(
     }
 
     fun submitMessage() {
-        if (!composerState.canSendPrimary || draftUi.sendingDoc || draftUi.sendingMessage || sessionUi.editSubmitting) return
+        if (!composerState.canSendPrimary || draftUi.submitting) return
         haptics.confirm()
-        val text = draft.trim()
-        val pics = attachments.toList()
         if (editingId != composer.editingMessageId || composer.editBodyMissing) return
-        val activeEdit = editingId?.let { id ->
-            app.conversations.state(key)?.items?.firstOrNull { it.id == id } as? TimelineItem.UserMessage ?: return
+        if (editingId != null) {
+            val target = app.conversations.state(key)?.items?.firstOrNull { it.id == editingId } as? TimelineItem.UserMessage ?: return
+            return requestResend(target, composer.submission(), regenerate = false)
         }
-        if (activeEdit != null) {
-            val impact = computeEditImpact(activeEdit)
-            val editText = mergePromptWithPastedTexts(text, composer.pastedTexts.toList())
-            val req = PendingEditResend(
-                target = activeEdit,
-                newText = editText,
-                attachments = pics,
-                laterTurnCount = impact.laterTurnCount,
-                hasFileEdits = impact.hasFileEdits,
-                isRegenerate = false,
-                missingImageCount = composer.missingImages,
-                documents = composer.documents.toList(),
-                editedFiles = impact.editedFiles,
-            )
-            if (impact.laterTurnCount > 0 || impact.hasFileEdits) {
-                sessionUi.editRevertFilesEnabled = false
-                sessionUi.editRevertSelectedPaths = impact.editedFiles.mapTo(LinkedHashSet()) { it.path }
-                sessionUi.pendingEditConfirm = req
-            } else {
-                executeEditAndResend(req)
-            }
-            return
-        }
+        val text = composer.value.text.trim()
         if (openGoalCommand()) return
         val normalizedSlashText = if (text.startsWith('／')) "/" + text.substring(1) else text
-        if (pics.isEmpty() && composer.documents.isEmpty() && composer.pastedTexts.isEmpty() && normalizedSlashText.startsWith("/") && !normalizedSlashText.contains('\n')) {
+        if (attachments.isEmpty() && composer.documents.isEmpty() && composer.pastedTexts.isEmpty() && normalizedSlashText.startsWith("/") && !normalizedSlashText.contains('\n')) {
             val parts = normalizedSlashText.removePrefix("/").trim().split(Regex("\\s+"), limit = 2)
             val cmdName = parts.firstOrNull().orEmpty().lowercase()
             val cmdArg = parts.getOrNull(1)?.trim().orEmpty()
@@ -2066,7 +1927,7 @@ fun ChatScreen(
                 }
             }
         }
-        sendComposerDraft(docs = composer.documents.toList())
+        sendComposerDraft()
     }
 
     InWindowPopoverHost(Modifier.fillMaxSize()) {
@@ -2177,7 +2038,7 @@ fun ChatScreen(
                         )
                     }
                     val readingHistory = state == null || (!state.loaded && state.historyError == null)
-                    HeaderProgressSlot(runtime.ready && (readingHistory || state.reverting || sessionUi.editSubmitting))
+                    HeaderProgressSlot(runtime.ready && (readingHistory || state.reverting || draftUi.editSubmitting))
                     ChatAgentReloadNotice(app, key, cwd, runtime.ready && !readingHistory, state?.running == true) { ui.showInfo = true }
                     val arenaSiblings = state?.arenaGroupId?.let { arenaGroups[it] }.orEmpty()
                     if (arenaSiblings.size > 1) {
@@ -2383,7 +2244,7 @@ fun ChatScreen(
                 }
             }
             // 回退/重发提交瞬态不卸载底部操作栏与气泡按钮，防止整屏列表在点击重试瞬间发生两次垂直跳动；点击回调内部门控互斥即可。
-            val latestMutatingTurn by rememberUpdatedState(state?.reverting == true || sessionUi.editSubmitting)
+            val latestMutatingTurn by rememberUpdatedState(state?.reverting == true || draftUi.editSubmitting)
             val allowUndo = state?.running != true
             val allowFork = AgentCatalog.capabilitiesOf(key.engine).fork
             val inPlanMode = when {
@@ -2557,7 +2418,7 @@ fun ChatScreen(
                         state.items.isEmpty() &&
                         requests.isEmpty() &&
                         state.reverting != true &&
-                        !sessionUi.editSubmitting
+                        !draftUi.editSubmitting
                     Box(
                         Modifier
                             .fillMaxSize()
@@ -3335,7 +3196,7 @@ fun ChatScreen(
                                 ) {
                                     run {
                                         val idle = !isRunning
-                                        val canOpenAttach = fieldEnabled && draftUi.draftAttachmentsLoaded && !draftUi.sendingDoc && !draftUi.sendingMessage
+                                        val canOpenAttach = fieldEnabled && draftUi.draftAttachmentsLoaded && !draftUi.submitting
                                         Box {
                                             ComposerBorderlessIconButton(
                                                 icon = GaliaisIcons.Add,
@@ -4174,14 +4035,14 @@ fun ChatScreen(
 
     sessionUi.pendingEditConfirm?.let { req ->
         val title = if (req.isRegenerate) "重新生成此轮回复？" else "确认编辑并重发？"
-        val scopeHint = if (req.laterTurnCount > 0) {
-            "将移除此轮及后续 ${req.laterTurnCount} 轮对话记录，并以${if (req.isRegenerate) "原消息" else "修改后的消息"}重新发送。"
+        val scopeHint = if (req.impact.laterTurnCount > 0) {
+            "将移除此轮及后续 ${req.impact.laterTurnCount} 轮对话记录，并以${if (req.isRegenerate) "原消息" else "修改后的消息"}重新发送。"
         } else {
             "将重置本轮回复，并以${if (req.isRegenerate) "原消息" else "修改后的消息"}重新发送。"
         }
         val allowPerFile = state?.desktop == null
-        val showFileRevert = req.editedFiles.isNotEmpty() && (allowPerFile || key.engine.isClaudeFamily)
-        val selectedSpecs = buildSelectedRevertSpecs(req.editedFiles, sessionUi.editRevertFilesEnabled, sessionUi.editRevertSelectedPaths)
+        val showFileRevert = req.impact.editedFiles.isNotEmpty() && (allowPerFile || key.engine.isClaudeFamily)
+        val selectedSpecs = buildSelectedRevertSpecs(req.impact.editedFiles, sessionUi.editRevertFilesEnabled, sessionUi.editRevertSelectedPaths)
         val fileHint = turnFileRevertSummaryHint(showFileRevert, sessionUi.editRevertFilesEnabled, allowPerFile, selectedSpecs.size, forEditResend = true)
         val imageHint = if (req.isRegenerate && req.missingImageCount > 0) {
             "\n${req.missingImageCount} 张原图无本地缓存，直接重发将略过，补传请编辑重选。"
@@ -4194,7 +4055,7 @@ fun ChatScreen(
                     Text(scopeHint + fileHint + imageHint, style = SolTheme.typography.bodyMedium, color = G.inkMuted)
                     if (showFileRevert) {
                         TurnFileRevertSelector(
-                            editedFiles = req.editedFiles,
+                            editedFiles = req.impact.editedFiles,
                             cwd = cwd,
                             enabled = sessionUi.editRevertFilesEnabled,
                             onEnabledChange = { sessionUi.editRevertFilesEnabled = it },
@@ -4208,7 +4069,7 @@ fun ChatScreen(
             confirmButton = {
                 CompactActionButton(text = if (req.isRegenerate) "重新生成" else "确认重发", primary = true, onClick = {
                     val enabled = showFileRevert && sessionUi.editRevertFilesEnabled
-                    val allSelected = !allowPerFile || isFullRevertSelection(req.editedFiles, sessionUi.editRevertSelectedPaths)
+                    val allSelected = !allowPerFile || isFullRevertSelection(req.impact.editedFiles, sessionUi.editRevertSelectedPaths)
                     val useClaudeRewind = key.engine.isClaudeFamily && enabled && allSelected && (selectedSpecs.isNotEmpty() || !allowPerFile)
                     executeEditAndResend(req, rewindClaudeFiles = useClaudeRewind, revertFiles = if (allowPerFile && enabled) selectedSpecs else emptyList())
                 })

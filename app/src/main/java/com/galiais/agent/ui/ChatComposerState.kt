@@ -13,6 +13,28 @@ import com.galiais.agent.engine.ImageAttachment
 import com.galiais.agent.engine.PendingClaudeDocument
 import com.galiais.agent.engine.TimelineItem
 
+/** One snapshot for send, steer, queue and retry. Keep the original selection and paste chips for failed edits. */
+internal class ChatSubmission(
+    val draft: TextFieldValue,
+    val images: List<ImageAttachment> = emptyList(),
+    val documents: List<PendingClaudeDocument> = emptyList(),
+    val pasted: List<PastedTextAttachment> = emptyList(),
+    val missingImages: Int = 0,
+) {
+    val text = mergePromptWithPastedTexts(draft.text.trim(), pasted)
+    val empty get() = text.isEmpty() && images.isEmpty() && documents.isEmpty()
+}
+
+internal class PendingEditResend(
+    val target: TimelineItem.UserMessage,
+    val submission: ChatSubmission,
+    val impact: TurnEditImpact,
+    val isRegenerate: Boolean,
+) {
+    val missingImageCount get() = submission.missingImages
+    val needsConfirmation get() = impact.laterTurnCount > 0 || impact.hasFileEdits || (isRegenerate && missingImageCount > 0)
+}
+
 /** Only metadata from this session enters Activity saved state. */
 internal class ChatDraftSession(val route: String, val handle: String = java.util.UUID.randomUUID().toString()) {
     var value by mutableStateOf(TextFieldValue())
@@ -42,11 +64,50 @@ internal class ChatDraftSession(val route: String, val handle: String = java.uti
     fun shouldExitEdit(loaded: Boolean, target: TimelineItem.UserMessage?) =
         loaded && editingMessageId != null && target?.id != editingMessageId
 
+    fun submission(visionUnsupported: Boolean = false) = ChatSubmission(
+        value, if (visionUnsupported && documents.isNotEmpty()) emptyList() else images?.toList().orEmpty(),
+        documents.toList(), pastedTexts.toList(), missingImages,
+    )
+
+    fun beginEdit(id: String, edit: ChatSubmission) {
+        if (editingMessageId == null) {
+            stash = value
+            stashedImages = images?.toList().orEmpty()
+            stashedDocuments = documents.toList()
+            stashedPastedTexts = pastedTexts.toList()
+        }
+        editingMessageId = id
+        editBodyMissing = false
+        value = edit.draft
+        missingImages = edit.missingImages
+        replaceAttachments(edit.images, edit.documents, edit.pasted)
+    }
+
     fun exitEdit() {
+        if (editingMessageId == null) return
         value = stash ?: TextFieldValue()
+        replaceAttachments(stashedImages, stashedDocuments, stashedPastedTexts)
         stash = null
+        stashedImages = emptyList()
+        stashedDocuments = emptyList()
+        stashedPastedTexts = emptyList()
+        missingImages = 0
         editingMessageId = null
         editBodyMissing = false
+    }
+
+    private fun replaceAttachments(pics: List<ImageAttachment>, docs: List<PendingClaudeDocument>, pasted: List<PastedTextAttachment>) {
+        images?.apply { clear(); addAll(pics) }
+        documents.apply { clear(); addAll(docs) }
+        pastedTexts.apply { clear(); addAll(pasted) }
+    }
+
+    fun consumeSubmission(sent: ChatSubmission) {
+        if (value == sent.draft) value = TextFieldValue()
+        if (sent.pasted.isNotEmpty()) {
+            val ids = sent.pasted.mapTo(HashSet()) { it.id }
+            pastedTexts.removeAll { it.id in ids }
+        }
     }
 
     fun metadata(): ArrayList<Any> = arrayListOf(

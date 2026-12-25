@@ -4,6 +4,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.snapshots.SnapshotStateList
 import com.galiais.agent.GaliaisApplication
+import com.galiais.agent.engine.CHAT_DRAFT_MAX_CHARS
 import com.galiais.agent.engine.ConversationKey
 import com.galiais.agent.engine.DraftAttachments
 import com.galiais.agent.engine.DraftAttachmentSnapshot
@@ -64,7 +65,26 @@ internal class ChatDraftAttachments(
         }
     }
 
-    fun editableAttachments() = if (composer.editingMessageId != null) {
+    fun send(sent: ChatSubmission, operationId: String, steerTurnId: String?): kotlinx.coroutines.Job {
+        val baseline = editableAttachments()
+        return app.conversations.sendComposer(key, operationId, sent.text, sent.images, sent.documents, steerTurnId) { saved ->
+            if (saved != null) applyAttachmentSnapshot(saved, baseline)
+            if (draftUi.attachmentScreenActive) composer.consumeSubmission(sent)
+            if (app.settings.conversationDraft(key.route) == sent.draft.text.take(CHAT_DRAFT_MAX_CHARS)) {
+                app.settings.setConversationDraft(key.route, "")
+            }
+        }
+    }
+
+    fun enqueue(sent: ChatSubmission) {
+        composer.consumeSubmission(sent)
+        if (sent.documents.isNotEmpty()) composer.documents.clear()
+        if (sent.images.isNotEmpty()) attachments.clear()
+        app.settings.setConversationDraft(key.route, "")
+        app.conversations.enqueue(key, sent.text, sent.images, documents = sent.documents)
+    }
+
+    private fun editableAttachments() = if (composer.editingMessageId != null) {
         DraftAttachments.of(composer.stashedImages, composer.stashedDocuments)
     } else DraftAttachments.of(attachments.toList(), composer.documents.toList())
 

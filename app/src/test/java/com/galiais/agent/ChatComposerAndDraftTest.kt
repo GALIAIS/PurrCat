@@ -9,6 +9,12 @@ import com.galiais.agent.engine.PendingClaudeDocument
 import com.galiais.agent.engine.QueuedSubmission
 import com.galiais.agent.engine.SlashCommand
 import com.galiais.agent.engine.TimelineItem
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
+import com.galiais.agent.ui.ChatDraftSession
+import com.galiais.agent.ui.ChatSubmission
+import com.galiais.agent.ui.PastedTextAttachment
 import com.galiais.agent.ui.ChatTopBarStatus
 import com.galiais.agent.ui.ChatSearchMatch
 import com.galiais.agent.ui.ComposerPrimaryAction
@@ -335,6 +341,50 @@ class ChatComposerAndDraftTest {
         assertNotNull(failOnly)
         assertTrue(failOnly!!.contains("跳过 1 张"))
         assertTrue(failOnly.contains("2 张读取失败"))
+    }
+
+    @Test fun editRetryKeepsSelectionsChipsAndTheOrdinaryDraftSeparate() {
+        val composer = ChatDraftSession("codex/a")
+        val original = TextFieldValue("ordinary", TextRange(2, 5))
+        val doc = PendingClaudeDocument("file.txt", "text/plain", "body", false)
+        val paste = PastedTextAttachment(name = "paste.txt", text = "payload")
+        composer.value = original
+        composer.images = mutableStateListOf(image("a"))
+        composer.documents.add(doc)
+        composer.pastedTexts.add(paste)
+        val queued = composer.submission(visionUnsupported = true)
+        assertTrue(queued.images.isEmpty())
+        assertEquals(listOf(doc), queued.documents)
+        assertEquals("ordinary\n\n[附件文本：paste.txt · 7 字]\npayload", queued.text)
+        val edit = ChatSubmission(TextFieldValue(" rewrite ", TextRange(3)), listOf(image("b")), listOf(doc), listOf(paste), 1)
+        repeat(2) {
+            composer.beginEdit("msg", edit)
+            assertEquals(edit.text, composer.submission().text)
+            assertEquals(edit.draft, composer.value)
+            assertEquals(1, composer.missingImages)
+            assertEquals(edit.images, composer.images)
+            composer.exitEdit()
+            assertEquals(original, composer.value)
+            assertEquals(listOf(image("a")), composer.images)
+            assertEquals(queued.text, composer.submission().text)
+            assertEquals(0, composer.missingImages)
+        }
+        val newer = paste.copy(id = "newer")
+        composer.pastedTexts.add(newer)
+        composer.value = TextFieldValue("next")
+        composer.consumeSubmission(queued)
+        assertEquals("next", composer.value.text)
+        assertEquals(listOf(newer), composer.pastedTexts)
+    }
+
+    @Test fun editDoesNotConsumeIdenticalDraftFilesAcrossMigration() = withStore { _, store ->
+        val doc = PendingClaudeDocument("file.txt", "text/plain", "body", false)
+        val before = store.save("old", listOf(image("a")), doc)
+        val staged = store.beginSendFiles("old", "edit", before.attachments.images, listOf(doc), consumeDraft = false)
+        assertEquals(before, staged)
+        store.migrateRoute("old", "new")
+        assertEquals(before.attachments, store.completeSendFiles("new", "edit").attachments)
+        assertEquals(DraftAttachments(), store.snapshot("old").attachments)
     }
 
     @Test fun successfulOldSendAndDelayedSaveCannotWipeANewerEditableDraft() = withStore { directory, store ->

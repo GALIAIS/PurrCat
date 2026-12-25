@@ -4,6 +4,13 @@
 
 每节的 JVM 和设备行列出相对 `com.galiais.agent` 和 `com.galiais.agent.acceptance` 的测试方法。Node 行列出脚本路径，Python 行列出维护工具测试类和方法。设备行只代表必须验收的入口。
 
+## 编辑重发被拒绝后草稿丢失文档
+
+2026-12-25 在独立验收包里离开聊天页，模拟 Codex 回退成功、首次提交被拒绝，1 份文档恢复了 0 份。编辑重发曾只暂存图片。现在图片与文档一起暂存，编辑时保留普通草稿，明确失败后按会话恢复。重开后只有手动发送才会再次提交，核对目标会话和文档内容。未知结果继续等待历史回执。
+
+- JVM `ChatComposerAndDraftTest.editRetryKeepsSelectionsChipsAndTheOrdinaryDraftSeparate` `ChatComposerAndDraftTest.editDoesNotConsumeIdenticalDraftFilesAcrossMigration`
+- 设备 `SessionStartupTest.rejectedEditRestoresDocumentForExplicitRetryAfterSwitch`
+
 ## 安装状态失败后本地会话列表为空
 
 2026-12-25 已握手的 Codex 在 `cli/status` 失败时仍被安装状态过滤，列表等了 12 秒也没有会话。初次网络回调还会抢在刷新列表前重复同步扩展。现在先用服务完成握手的通道，保留服务商同步和桌面路由确认，在列表后读取版本、环境和扩展，再恢复工单。另一个引擎的探测失败不能抹去已重连的通道。聊天页订阅插件快照，插件列表返回残缺数据时拒绝更新。Hub 重启后检查原生审批和结果未知的消息，禁止自动重发。

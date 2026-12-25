@@ -144,21 +144,21 @@ class DraftAttachmentStore(private val baseDir: File) {
         images: List<ImageAttachment>,
         documents: List<PendingClaudeDocument>,
         clientMessageId: String = operationId,
+        consumeDraft: Boolean = true,
     ): DraftAttachmentSnapshot = synchronized(lock) {
         val state = ledger(route)
         check(!state.retired && operationId !in state.inFlight) { "附件发送操作已失效" }
+        // Edited messages own their own payload, even when the ordinary draft has identical files.
         val current = editable(route, state)
-        val sentIds = images.mapTo(hashSetOf()) { it.id }
-        val remainingDocs = current.documents.toMutableList()
-        documents.forEach { sentDoc ->
-            val idx = remainingDocs.indexOf(sentDoc)
-            if (idx >= 0) remainingDocs.removeAt(idx)
-        }
-        val remaining = DraftAttachments.of(current.images.filterNot { it.id in sentIds }, remainingDocs)
         if (images.isNotEmpty() || documents.isNotEmpty()) {
             writeDraft(route, DraftAttachments.of(images, documents), pendingDirectory(route, operationId), operationId, clientMessageId)
         }
-        val saved = commit(route, state, remaining)
+        val saved = if (consumeDraft) {
+            val sentIds = images.mapTo(hashSetOf()) { it.id }
+            val remainingDocs = current.documents.toMutableList()
+            documents.forEach { remainingDocs.remove(it) }
+            commit(route, state, DraftAttachments.of(current.images.filterNot { it.id in sentIds }, remainingDocs))
+        } else snapshot(route)
         state.inFlight[operationId] = saved.revision
         saved
     }
