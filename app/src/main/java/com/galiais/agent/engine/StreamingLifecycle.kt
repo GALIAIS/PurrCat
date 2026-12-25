@@ -20,7 +20,7 @@ internal fun TimelineItem.appendStreamingText(delta: String, summaryIndex: Int? 
 }
 
 internal fun TimelineItem.finishStreaming(endedAt: Long): TimelineItem = when {
-    this is TimelineItem.AgentMessage && streaming -> copy(streaming = false)
+    this is TimelineItem.AgentMessage && streaming -> copy(streaming = false, timestampMs = timestampMs ?: endedAt)
     this is TimelineItem.Reasoning && streaming -> copy(streaming = false, completedAtMs = completedAtMs ?: endedAt)
     this is TimelineItem.Plan && streaming -> copy(streaming = false)
     else -> this

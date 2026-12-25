@@ -5,6 +5,10 @@ import com.galiais.agent.ui.ds.SolTextRole
 import android.content.ClipData
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.VisibilityThreshold
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -29,6 +33,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyItemScope
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -39,6 +44,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
@@ -74,6 +80,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.fs.externalDisplayPath
@@ -205,6 +212,7 @@ fun ConversationListScreen(
     var fullTextHits by remember { mutableStateOf<List<com.galiais.agent.engine.HistorySearchHit>>(emptyList()) }
     var historySearchTruncated by remember { mutableStateOf(false) }
     var codexSearchHits by remember { mutableStateOf<List<ConversationSummary>>(emptyList()) }
+    var locallyDeletedRoutes by remember { mutableStateOf<Set<String>>(emptySet()) }
     var searchingHistory by remember { mutableStateOf(false) }
     var searchGeneration by remember { mutableStateOf(0) }
     var syncingAgy by remember { mutableStateOf(false) }
@@ -232,6 +240,7 @@ fun ConversationListScreen(
         historySearchTruncated = false
         codexSearchHits = emptyList()
         if (!runtime.ready || clean.length < 2 || !allowsHistorySearch) {
+            if (clean.isEmpty() && locallyDeletedRoutes.isNotEmpty()) locallyDeletedRoutes = emptySet()
             searchingHistory = false
             return@LaunchedEffect
         }
@@ -306,19 +315,47 @@ fun ConversationListScreen(
     val filterChips = remember(scopedSummaries, pendingKeys, selectedFilter) {
         ensureSelectedFilterChip(buildConversationFilterChips(scopedSummaries, pendingKeys, selectedFilter), selectedFilter)
     }
-    val syncFiltered = remember(scopedSummaries, selectedFilter, query, pendingKeys) {
-        if (scopedSummaries.size <= 300) filterConversations(scopedSummaries, selectedFilter, query, pendingKeys) else null
+    val syncProjection = remember(scopedSummaries, selectedFilter, query, pendingKeys, settings.projects, activeFilterOrSearch) {
+        if (shouldComputeConversationProjectionSync(scopedSummaries.size, query)) {
+            buildConversationListProjection(
+                scopedSummaries = scopedSummaries,
+                filterKey = selectedFilter,
+                query = query,
+                pendingKeys = pendingKeys,
+                configuredProjects = settings.projects,
+                activeFilterOrSearch = activeFilterOrSearch,
+                unassignedProjectKey = UNASSIGNED_PROJECT,
+            )
+        } else null
     }
-    val filtered = syncFiltered ?: rememberRetainedBackgroundValue(
-        emptyList<ConversationSummary>(), Unit, scopedSummaries, selectedFilter, query, pendingKeys,
+    val projection = syncProjection ?: rememberRetainedBackgroundValue(
+        ConversationListProjection(),
+        Unit,
+        scopedSummaries,
+        selectedFilter,
+        query,
+        pendingKeys,
+        settings.projects,
+        activeFilterOrSearch,
     ) {
-        filterConversations(scopedSummaries, selectedFilter, query, pendingKeys)
+        buildConversationListProjection(
+            scopedSummaries = scopedSummaries,
+            filterKey = selectedFilter,
+            query = query,
+            pendingKeys = pendingKeys,
+            configuredProjects = settings.projects,
+            activeFilterOrSearch = activeFilterOrSearch,
+            unassignedProjectKey = UNASSIGNED_PROJECT,
+        )
     }.value
+    val filtered = projection.filtered
+    val projectGroups = projection.projectGroups
     val extraHistorySearchHits by rememberRetainedBackgroundValue(
         emptyList<Pair<ConversationSummary, com.galiais.agent.engine.HistorySearchHit?>>(),
         Unit,
         fullTextHits,
         codexSearchHits,
+        locallyDeletedRoutes,
         summaries,
         filtered,
         selectedFilter,
@@ -332,7 +369,7 @@ fun ConversationListScreen(
             val merged = linkedMapOf<String, Pair<ConversationSummary, com.galiais.agent.engine.HistorySearchHit?>>()
             for (hit in fullTextHits) {
                 val key = ConversationKey(EngineKind.of(hit.engine), hit.sessionId)
-                if (key.route in localRoutes || key.route in merged) continue
+                if ((key.route in locallyDeletedRoutes && key.route !in currentByRoute) || key.route in localRoutes || key.route in merged) continue
                 val live = currentByRoute[key.route]
                 val summary = live?.copy(
                     preview = hit.snippet.ifBlank { live.preview },
@@ -346,7 +383,7 @@ fun ConversationListScreen(
                 merged[key.route] = summary to hit
             }
             for (hit in codexSearchHits) {
-                if (hit.key.route in localRoutes || hit.key.route in merged) continue
+                if ((hit.key.route in locallyDeletedRoutes && hit.key.route !in currentByRoute) || hit.key.route in localRoutes || hit.key.route in merged) continue
                 val enriched = currentByRoute[hit.key.route]?.let { hit.copy(running = it.running) } ?: hit
                 merged[hit.key.route] = enriched to null
             }
@@ -359,14 +396,6 @@ fun ConversationListScreen(
             merged.values.filter { it.first.key.route in allowedRoutes }
         }
     }
-    val syncProjectGroups = remember(filtered, settings.projects, activeFilterOrSearch) {
-        if (filtered.size <= 300) groupConversationsByProject(filtered, settings.projects, activeFilterOrSearch, UNASSIGNED_PROJECT) else null
-    }
-    val projectGroups = syncProjectGroups ?: rememberRetainedBackgroundValue(
-        emptyList<Pair<String, List<ConversationSummary>>>(), Unit, filtered, settings.projects, activeFilterOrSearch,
-    ) {
-        groupConversationsByProject(filtered, settings.projects, activeFilterOrSearch, UNASSIGNED_PROJECT)
-    }.value
 
     LaunchedEffect(pendingCreate) {
         if (pendingCreate != null) {
@@ -563,6 +592,33 @@ fun ConversationListScreen(
             var deferredCardReady by remember(runtime.ready, deferRuntimeCard) { mutableStateOf(false) }
             LaunchedEffect(runtime.ready, deferRuntimeCard) { if (deferRuntimeCard) { delay(450L); deferredCardReady = true } }
             val listState = rememberLazyListState()
+            val reducedMotion = LocalReducedMotion.current
+            val currentFilterScopeKey = "$selectedFilter|${settings.activeWorkspaceScope}"
+            var settledFilterScopeKey by remember { mutableStateOf(currentFilterScopeKey) }
+            val filterChangedThisFrame = settledFilterScopeKey != currentFilterScopeKey
+            SideEffect { settledFilterScopeKey = currentFilterScopeKey }
+            val animateListPlacement = shouldAnimateConversationListPlacement(
+                initialSyncDone = initialSyncDone,
+                reducedMotion = reducedMotion,
+                query = query,
+                filterChangedThisFrame = filterChangedThisFrame,
+            )
+            val rowFadeInSpec = remember { tween<Float>(durationMillis = 135, easing = GaliaisMotion.SnappyEaseOut) }
+            val rowFadeOutSpec = remember { tween<Float>(durationMillis = 110, easing = GaliaisMotion.SnappyEaseExit) }
+            val rowPlacementSpec = remember {
+                spring<IntOffset>(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = 820f,
+                    visibilityThreshold = IntOffset.VisibilityThreshold,
+                )
+            }
+            fun LazyItemScope.rowPlacementModifier(): Modifier =
+                if (!animateListPlacement) Modifier
+                else Modifier.animateItem(
+                    fadeInSpec = rowFadeInSpec,
+                    placementSpec = rowPlacementSpec,
+                    fadeOutSpec = rowFadeOutSpec,
+                )
             LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize().solLazyListEdgeFade(listState),
@@ -776,40 +832,42 @@ fun ConversationListScreen(
                     val expanded = activeFilterOrSearch || dir !in settings.collapsedProjects
                     val canRemove = dir != UNASSIGNED_PROJECT && (settings.projects.size > 1 || dir != settings.defaultCwd) && sessions.isEmpty()
                     item(key = "project-hdr-$dir", contentType = "project_header") {
-                        ProjectGroupHeader(
-                            path = dir,
-                            sessionCount = sessions.size,
-                            showParent = projectDisplayName(dir, trees) in duplicateProjectNames,
-                            expanded = expanded,
-                            hasRunning = sessions.any { it.running },
-                            hasPending = sessions.any { it.key in pendingKeys },
-                            isDefault = dir == settings.defaultCwd,
-                            canRemove = canRemove,
-                            runtimeReady = runtime.ready,
-                            onToggle = { app.settings.toggleProjectCollapsed(dir) },
-                            onNewChat = { creating = PendingCreate(dir) },
-                            onOrchestrate = if (dir != UNASSIGNED_PROJECT) ({ superAgentBoardCwd = dir; showSuperAgentBoard = true }) else null,
-                            onBrowseFiles = if (dir != UNASSIGNED_PROJECT) ({ onOpenDirectory(dir) }) else null,
-                            onExportZip = if (dir != UNASSIGNED_PROJECT) ({
-                                exportingDir = dir
-                                exportZipLauncher.launch("${projectDisplayName(dir, trees)}.zip")
-                            }) else null,
-                            onSetDefault = if (dir != UNASSIGNED_PROJECT) ({
-                                app.settings.setDefaultCwd(dir)
-                                app.conversations.notify("已将「${projectDisplayName(dir, trees)}」设为默认项目")
-                            }) else null,
-                            onRemove = if (canRemove) ({
-                                app.settings.removeProject(dir)
-                                app.conversations.notify("已从项目列表移除「${projectDisplayName(dir, trees)}」")
-                            }) else null,
-                        )
+                        Box(rowPlacementModifier()) {
+                            ProjectGroupHeader(
+                                path = dir,
+                                sessionCount = sessions.size,
+                                showParent = projectDisplayName(dir, trees) in duplicateProjectNames,
+                                expanded = expanded,
+                                hasRunning = sessions.any { it.running },
+                                hasPending = sessions.any { it.key in pendingKeys },
+                                isDefault = dir == settings.defaultCwd,
+                                canRemove = canRemove,
+                                runtimeReady = runtime.ready,
+                                onToggle = { app.settings.toggleProjectCollapsed(dir) },
+                                onNewChat = { creating = PendingCreate(dir) },
+                                onOrchestrate = if (dir != UNASSIGNED_PROJECT) ({ superAgentBoardCwd = dir; showSuperAgentBoard = true }) else null,
+                                onBrowseFiles = if (dir != UNASSIGNED_PROJECT) ({ onOpenDirectory(dir) }) else null,
+                                onExportZip = if (dir != UNASSIGNED_PROJECT) ({
+                                    exportingDir = dir
+                                    exportZipLauncher.launch("${projectDisplayName(dir, trees)}.zip")
+                                }) else null,
+                                onSetDefault = if (dir != UNASSIGNED_PROJECT) ({
+                                    app.settings.setDefaultCwd(dir)
+                                    app.conversations.notify("已将「${projectDisplayName(dir, trees)}」设为默认项目")
+                                }) else null,
+                                onRemove = if (canRemove) ({
+                                    app.settings.removeProject(dir)
+                                    app.conversations.notify("已从项目列表移除「${projectDisplayName(dir, trees)}」")
+                                }) else null,
+                            )
+                        }
                     }
                     if (expanded) {
                         if (sessions.isEmpty()) {
                             item(key = "project-empty-$dir", contentType = "project_empty") {
                                 val canTapStart = !runtime.ready && runtime.bound && !runtime.busy
                                 Surface(
-                                    modifier = Modifier
+                                    modifier = rowPlacementModifier()
                                         .fillMaxWidth()
                                         .padding(start = 10.dp)
                                         .clickable(enabled = (runtime.ready && dir != UNASSIGNED_PROJECT) || canTapStart) {
@@ -879,7 +937,7 @@ fun ConversationListScreen(
                                         else -> CardGroupPos.MIDDLE
                                     }
                                 } else CardGroupPos.SINGLE
-                                Box(rowPadMod) {
+                                Box(rowPlacementModifier().then(rowPadMod)) {
                                     ConversationRow(
                                         app = app,
                                         summary = summary,
@@ -899,9 +957,11 @@ fun ConversationListScreen(
                             }
                             if (hasMore && !activeFilterOrSearch) {
                                 item(key = "project-more-$dir", contentType = "project_more") {
-                                    CompactActionButton(text = if (showAll) "收起" else "展开其余 ${sessions.size - visibleCount} 个会话", ghost = true, onClick = {
-                                        expandedLists = if (showAll) expandedLists - dir else expandedLists + dir
-                                    })
+                                    Box(rowPlacementModifier()) {
+                                        CompactActionButton(text = if (showAll) "收起" else "展开其余 ${sessions.size - visibleCount} 个会话", ghost = true, onClick = {
+                                            expandedLists = if (showAll) expandedLists - dir else expandedLists + dir
+                                        })
+                                    }
                                 }
                             }
                         }
@@ -1045,7 +1105,19 @@ fun ConversationListScreen(
             confirmText = "删除",
             danger = true,
             onConfirm = {
+                val deletedRoute = target.key.route
                 deletingTarget = null
+                locallyDeletedRoutes = (locallyDeletedRoutes + deletedRoute).let { set ->
+                    if (set.size > 128) set.drop(set.size - 96).toSet() else set
+                }
+                if (fullTextHits.isNotEmpty()) {
+                    fullTextHits = fullTextHits.filterNot { hit ->
+                        ConversationKey(EngineKind.of(hit.engine), hit.sessionId).route == deletedRoute
+                    }
+                }
+                if (codexSearchHits.isNotEmpty()) {
+                    codexSearchHits = codexSearchHits.filterNot { it.key.route == deletedRoute }
+                }
                 app.conversations.delete(target.key)
             },
             onDismiss = { deletingTarget = null },
@@ -1210,6 +1282,18 @@ private fun ConversationRow(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(end = D.space(6.dp)),
                 )
+                val exactUpdated = exactConversationTime(summary.updatedAt)
+                if (exactUpdated.isNotEmpty()) {
+                    Text(
+                        exactUpdated,
+                        style = SolTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                        color = G.inkSubtle,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(end = D.space(6.dp)),
+                    )
+                }
                 val snippet = remember(summary.preview, searchQuery) {
                     val term = searchQuery.trim()
                     val match = if (term.isEmpty()) -1 else summary.preview.indexOf(term, ignoreCase = true)
@@ -1277,6 +1361,45 @@ private fun ConversationRow(
                 softWrap = false,
             )
             ConversationOverflowMenu("「${summary.title}」的会话操作", menu, { menu = it }) {
+                val updatedExact = exactConversationTime(summary.updatedAt)
+                val createdExact = exactConversationTime(summary.createdAt)
+                if (updatedExact.isNotEmpty() || createdExact.isNotEmpty()) {
+                    val timeCopyText = formatConversationTimestampsCopy(summary.updatedAt, summary.createdAt)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(D.shape(8.dp))
+                            .clickable(role = Role.Button, onClickLabel = "复制会话精确时间") {
+                                menu = false
+                                scope.launch {
+                                    clipboard.setClipEntry(ClipData.newPlainText("session-time", timeCopyText).toClipEntry())
+                                    app.conversations.notify("已复制会话时间")
+                                }
+                            }
+                            .padding(horizontal = 11.dp, vertical = 7.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        if (updatedExact.isNotEmpty()) {
+                            Text(
+                                "更新  $updatedExact",
+                                style = SolTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                color = G.inkMuted,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                        if (createdExact.isNotEmpty()) {
+                            Text(
+                                "创建  $createdExact",
+                                style = SolTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                color = G.inkSubtle,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                    MenuDivider()
+                }
                 GaliaisMenuRow(title = "重命名", icon = GaliaisIcons.Edit, onClick = { menu = false; onRename() })
                 GaliaisMenuRow(
                     title = "复制会话到其他环境",
@@ -1850,8 +1973,16 @@ private fun NewConversationSheet(
     }
 }
 
+fun exactConversationTime(millis: Long): String = UiTimeFormat.formatExactOrEmpty(millis)
+
+fun formatConversationTimestampsCopy(updatedAt: Long, createdAt: Long): String = buildList {
+    exactConversationTime(updatedAt).takeIf { it.isNotEmpty() }?.let { add("最近更新：$it") }
+    exactConversationTime(createdAt).takeIf { it.isNotEmpty() }?.let { add("创建时间：$it") }
+}.joinToString("\n")
+
 fun relativeTime(millis: Long): String {
-    val delta = (System.currentTimeMillis() - millis) / 1000
+    if (millis <= 0L) return ""
+    val delta = ((System.currentTimeMillis() - millis) / 1000).coerceAtLeast(0L)
     return when {
         delta < 60 -> "刚刚"
         delta < 3600 -> "${delta / 60} 分钟前"

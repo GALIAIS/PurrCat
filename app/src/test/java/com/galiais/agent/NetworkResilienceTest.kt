@@ -38,6 +38,7 @@ import com.galiais.agent.engine.stripCurrentTurnInterruptAgentMessages
 import com.galiais.agent.engine.stripCurrentTurnSoftErrorAgentMessages
 import com.galiais.agent.engine.stripDuplicateErrorAgentMessages
 import com.galiais.agent.engine.stripSoftErrorPrefix
+import com.galiais.agent.engine.stripSyntheticAssistantTurnBleed
 import com.galiais.agent.ui.groupIntoTurnBlocks
 import com.galiais.agent.ui.hasBackgroundableClaudeForegroundTask
 import java.nio.file.Files
@@ -725,5 +726,34 @@ class NetworkResilienceTest {
         } finally {
             tmpDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun syntheticTurnBleedSystemMessageIsStrippedWithoutTouchingCodeFences() {
+        val leaked = "正在从 EasyTier 官方配置生成器获取实时公共节点目录。\n" +
+            "user\n" +
+            "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n" +
+            "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-21T14:11:36Z sender=cid/task-215 priority=MESSAGE_PRIORITY_HIGH content=done\n</SYSTEM_MESSAGE>"
+        assertEquals("正在从 EasyTier 官方配置生成器获取实时公共节点目录。", stripSyntheticAssistantTurnBleed(leaked))
+        assertEquals(
+            listOf(TimelineItem.AgentMessage("a-bleed", "正在从 EasyTier 官方配置生成器获取实时公共节点目录。", streaming = false)),
+            normalizeSoftErrorAgentMessage("a-bleed", leaked),
+        )
+        assertEquals(
+            emptyList<TimelineItem>(),
+            normalizeSoftErrorAgentMessage(
+                "a-bleed-only",
+                "user\nThe following is a <SYSTEM_MESSAGE> not actually sent by the user.\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-21T14:11:36Z\n</SYSTEM_MESSAGE>",
+            ),
+        )
+        assertEquals(
+            "已完成。\n",
+            stripSyntheticAssistantTurnBleed("已完成。\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-21T14:11:36Z\n</SYSTEM_MESSAGE>") + "\n",
+        )
+        assertEquals("完毕。", stripSyntheticAssistantTurnBleed("完毕。\n<end_of_turn>\nuser\nnext"))
+        val fenced = "示例代码：\n```text\nuser\nThe following is a <SYSTEM_MESSAGE> not actually sent by the user.\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-21T14:11:36Z\n</SYSTEM_MESSAGE>\n```"
+        assertEquals(fenced, stripSyntheticAssistantTurnBleed(fenced))
+        val normalProse = "说明：正文里提到 `<SYSTEM_MESSAGE>` 或角色列表：\nuser\nadmin\nguest"
+        assertEquals(normalProse, stripSyntheticAssistantTurnBleed(normalProse))
     }
 }

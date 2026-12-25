@@ -745,7 +745,7 @@ async function listStoredSessions(agentId, reportUnreadable) {
       catch (error) {
         if (error.code !== "ENOENT" && !(error instanceof SyntaxError)) console.error("读取会话摘要索引失败", error.code);
       }
-      if (cached?.v === 2 && cached?.stamp === stamp && cached.record?.id === id && cached.record.agentId === agentId && typeof cached.record.allowDelegation === "boolean") {
+      if (cached?.v === 3 && cached?.stamp === stamp && cached.record?.id === id && cached.record.agentId === agentId && typeof cached.record.allowDelegation === "boolean") {
         result.push(cached.record);
         continue;
       }
@@ -754,6 +754,7 @@ async function listStoredSessions(agentId, reportUnreadable) {
       const summary = {
         id, agentId, title: sessionTitle(data), preview: data.preview,
         remoteSessionId: data.remoteSessionId, archived: data.archived, cwd: data.cwd,
+        createdAt: Number(data.createdAt) || (stat.birthtimeMs > 0n ? Math.trunc(Number(stat.birthtimeMs)) : 0) || data.updatedAt || 0,
         updatedAt: data.updatedAt, driverName: data.driverName, model: data.model, mode: data.mode, providerId: data.providerId,
         allowDelegation: data.allowDelegation !== false,
         parentSessionId: data.parentSessionId || null,
@@ -763,7 +764,7 @@ async function listStoredSessions(agentId, reportUnreadable) {
       const tmp = indexFile + "." + randomUUID() + ".part";
       try {
         await fs.mkdir(indexDir, {recursive:true, mode:0o700});
-        await fs.writeFile(tmp, JSON.stringify({v: 2, stamp, record:summary}), {mode:0o600});
+        await fs.writeFile(tmp, JSON.stringify({v: 3, stamp, record:summary}), {mode:0o600});
         await fs.rename(tmp, indexFile);
       } catch (error) { console.error("写入会话摘要索引失败", error.code); }
       finally { await fs.rm(tmp, {force:true}).catch(error => console.error("清理摘要暂存文件失败", error.code)); }
@@ -5514,7 +5515,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           title: isAgyM ? null : "新会话",
           preview: "",
           cwd,
-          updatedAt: Date.now(),
+          createdAt: Date.now(), updatedAt: Date.now(),
           providerId: params.provider?.id || null,
           ...(officialIdentity?.activeKey ? {accountKey: officialIdentity.activeKey} : {}),
           ...(officialIdentity?.rtHash ? {accountRtHash: officialIdentity.rtHash} : {}),
@@ -7510,7 +7511,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           : defaultTitle,
         nativeTitle: null,
         firstPromptPreview,
-        updatedAt: Date.now(),
+        createdAt: Date.now(), updatedAt: Date.now(),
         messages: clonedMsgs,
         pendingContextBridge: nativeForkRemoteId ? false : hasHistory,
         additionalDirectories: Array.isArray(source.additionalDirectories) ? [...source.additionalDirectories] : [],

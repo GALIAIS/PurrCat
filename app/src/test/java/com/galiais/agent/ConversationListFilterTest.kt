@@ -2,6 +2,7 @@ package com.galiais.agent
 
 import com.galiais.agent.engine.ConversationKey
 import com.galiais.agent.engine.ConversationSummary
+import com.galiais.agent.engine.preserveUserImages
 import com.galiais.agent.engine.EngineKind
 import com.galiais.agent.ui.ConversationFilterChip
 import com.galiais.agent.ui.FILTER_ACTIVE
@@ -456,6 +457,96 @@ class ConversationListFilterTest {
                 unassignedProjectKey = UNASSIGNED,
             ),
         )
+    }
+
+    @Test
+    fun `exactConversationTime formats full date and time to seconds and guards zero`() {
+        val originalTz = java.util.TimeZone.getDefault()
+        try {
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Asia/Shanghai"))
+            // 2026-12-20 22:09:15 GMT+8 == 2026-12-20T14:09:15Z
+            val millis = java.time.Instant.parse("2026-12-20T14:09:15Z").toEpochMilli()
+            assertEquals("2026-12-20 22:09:15", com.galiais.agent.ui.exactConversationTime(millis))
+            assertEquals("", com.galiais.agent.ui.exactConversationTime(0L))
+            assertEquals("", com.galiais.agent.ui.exactConversationTime(-5L))
+        } finally {
+            java.util.TimeZone.setDefault(originalTz)
+        }
+    }
+
+    @Test
+    fun `relativeTime guards zero and future timestamps without epoch fallback`() {
+        assertEquals("", com.galiais.agent.ui.relativeTime(0L))
+        assertEquals("", com.galiais.agent.ui.relativeTime(-100L))
+        assertEquals("刚刚", com.galiais.agent.ui.relativeTime(System.currentTimeMillis() + 60_000L))
+    }
+
+    @Test
+    fun `formatConversationTimestampsCopy formats updated and created timestamps cleanly`() {
+        val originalTz = java.util.TimeZone.getDefault()
+        try {
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Asia/Shanghai"))
+            val updated = java.time.Instant.parse("2026-12-20T14:09:15Z").toEpochMilli()
+            val created = java.time.Instant.parse("2026-12-19T05:15:02Z").toEpochMilli()
+            assertEquals(
+                "最近更新：2026-12-20 22:09:15\n创建时间：2026-12-19 13:15:02",
+                com.galiais.agent.ui.formatConversationTimestampsCopy(updated, created),
+            )
+            assertEquals(
+                "最近更新：2026-12-20 22:09:15",
+                com.galiais.agent.ui.formatConversationTimestampsCopy(updated, 0L),
+            )
+        } finally {
+            java.util.TimeZone.setDefault(originalTz)
+        }
+    }
+
+    @Test
+    fun `parseTimestampMs normalizes epoch seconds millis and ISO-8601 strings across all agents`() {
+        val expected = java.time.Instant.parse("2026-12-20T14:09:15Z").toEpochMilli()
+        assertEquals(expected, com.galiais.agent.engine.parseTimestampMs(expected))
+        assertEquals(expected, com.galiais.agent.engine.parseTimestampMs(expected / 1000L))
+        assertEquals(expected, com.galiais.agent.engine.parseTimestampMs("2026-12-20T14:09:15Z"))
+        assertEquals(expected, com.galiais.agent.engine.parseTimestampMs("2026-12-20T22:09:15+08:00"))
+        assertEquals(expected + 123L, com.galiais.agent.engine.parseTimestampMs("2026-12-20T14:09:15.123Z"))
+        assertEquals(null, com.galiais.agent.engine.parseTimestampMs(0L))
+        assertEquals(null, com.galiais.agent.engine.parseTimestampMs(""))
+        assertEquals(null, com.galiais.agent.engine.parseTimestampMs(null))
+    }
+
+    @Test
+    fun `all three agent message parsers extract per-message timestampMs and preserve across echoes`() {
+        val ts = java.time.Instant.parse("2026-12-20T14:09:15Z").toEpochMilli()
+        val hubUser = com.galiais.agent.engine.hubUserMessage(
+            org.json.JSONObject().put("id", "u1").put("text", "构建安装").put("ts", ts),
+        )
+        assertEquals(ts, hubUser.timestampMs)
+
+        val claudeUser = com.galiais.agent.engine.claudeUserMessage(
+            org.json.JSONObject()
+                .put("uuid", "c1")
+                .put("timestamp", "2026-12-20T14:09:15Z")
+                .put("message", org.json.JSONObject().put("content", "检查日志")),
+        )
+        assertEquals(ts, claudeUser?.timestampMs)
+
+        val codexUser = com.galiais.agent.engine.codexUserMessage(
+            org.json.JSONObject()
+                .put("id", "x1")
+                .put("startedAtMs", ts)
+                .put("content", org.json.JSONArray().put(org.json.JSONObject().put("type", "text").put("text", "运行测试"))),
+        )
+        assertEquals(ts, codexUser.timestampMs)
+
+        val codexAgent = com.galiais.agent.engine.codexAgentMessage(
+            org.json.JSONObject().put("id", "a1").put("text", "完成").put("completedAtMs", ts + 5000L),
+            live = false,
+        )
+        assertEquals(ts + 5000L, codexAgent.timestampMs)
+
+        val echoWithoutTs = com.galiais.agent.engine.TimelineItem.UserMessage("u1", "构建安装")
+        val merged = echoWithoutTs.preserveUserImages(hubUser) as com.galiais.agent.engine.TimelineItem.UserMessage
+        assertEquals(ts, merged.timestampMs)
     }
 
     private fun summary(

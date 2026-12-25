@@ -196,7 +196,7 @@ class ClaudeEngine(
                     updatedAt = normalizeTime(info.optLong("lastModified")),
                     archived = archived,
                     tag = info.str("tag"),
-                    gitBranch = info.str("gitBranch"),
+                    gitBranch = info.str("gitBranch"), createdAt = normalizeTime(info.optLong("createdAt")).coerceAtLeast(0L),
                 )
                 summaries[item.key] = item
             }
@@ -379,7 +379,7 @@ class ClaudeEngine(
                                     } else if (isApiErr) {
                                         if (txt.isNotBlank()) upsertLocal(TimelineItem.Notice(id, stripSoftErrorPrefix(txt).ifBlank { txt.trim() }, error = true))
                                     } else {
-                                        normalizeSoftErrorAgentMessage(id, txt).forEach(::upsertLocal)
+                                        normalizeSoftErrorAgentMessage(id, txt, timestampMs = parseTimestampMs(message.opt("timestamp"))).forEach(::upsertLocal)
                                     }
                                 }
                                 "thinking" -> block.str("thinking")?.takeIf { it.isNotBlank() }?.let { thinkingText ->
@@ -981,7 +981,7 @@ class ClaudeEngine(
                 repo.state(key)?.items?.lastOrNull { it.id == id } as? TimelineItem.UserMessage
             }
             val isSynthetic = isSyntheticNetworkContinuationPrompt(text)
-            val outgoing = if (isSynthetic) TimelineItem.UserMessage(outgoingId, text) else (existingOutgoing ?: repo.retainSentImages(key, outgoingId, text, attachments))
+            val outgoing = if (isSynthetic) TimelineItem.UserMessage(outgoingId, text, timestampMs = System.currentTimeMillis()) else (existingOutgoing ?: repo.retainSentImages(key, outgoingId, text, attachments))
             val preview = com.galiais.agent.engine.browser.InAppBrowserPromptFormatter.stripAmbientContext(text).lineSequence().firstOrNull { it.isNotBlank() }?.take(60) ?: if (attachments.isNotEmpty()) "[图片]" else repo.state(key)?.summary?.title.orEmpty()
             submission.checkPreparing()
             startTurn(key, submission, outgoing, content, preview, preInserted = existingOutgoing != null || isSynthetic)
@@ -1129,13 +1129,14 @@ class ClaudeEngine(
     }
 
     override suspend fun delete(key: ConversationKey) {
+        val targetState = repo.state(key) ?: repo.deletingSnapshot(key)
         userInterruptedSessions += key.id
         turnSawUserInterruptMarker.remove(key.id)
         cancelNetworkRetry(key.id)
         runCatching { call("session/close", jsonOf("sessionId" to key.id)) }
         connected -= key.id; pinnedTitleSessions.remove(key.id)
-        if (key.id !in brandNewLocalSessions && repo.state(key)?.desktop == null) {
-            call("session/delete", jsonOf("sessionId" to key.id, "cwd" to repo.state(key)?.summary?.cwd))
+        if (key.id !in brandNewLocalSessions && targetState?.desktop == null) {
+            call("session/delete", jsonOf("sessionId" to key.id, "cwd" to targetState?.summary?.cwd))
         }
         newSessions -= key.id
         brandNewLocalSessions -= key.id
@@ -2685,7 +2686,7 @@ class ClaudeEngine(
                         "text" -> {
                             val txt = block.optString("text")
                             if (!isSyntheticInterruptMarkerText(txt)) {
-                                repo.upsertItem(key, TimelineItem.AgentMessage(id, txt, aborted = isAborted), beforeItemId = preSteerBoundaryId)
+                                repo.upsertItem(key, TimelineItem.AgentMessage(id, txt, aborted = isAborted, timestampMs = parseTimestampMs(message.opt("timestamp")) ?: (repo.findItem(key, id) as? TimelineItem.AgentMessage)?.timestampMs ?: if (live) System.currentTimeMillis() else null), beforeItemId = preSteerBoundaryId)
                                 if (live) recordClaudeUuidItem(key.id, msgUuid, id)
                             }
                         }

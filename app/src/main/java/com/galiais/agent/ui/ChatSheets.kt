@@ -257,6 +257,47 @@ fun SessionInfoSheet(
                     modifier = Modifier.weight(1f),
                 )
             }
+            val updatedAtMs = state?.summary?.updatedAt ?: 0L
+            val createdAtMs = state?.summary?.createdAt ?: 0L
+            val updatedExact = exactConversationTime(updatedAtMs)
+            val createdExact = exactConversationTime(createdAtMs)
+            if (updatedExact.isNotEmpty() || createdExact.isNotEmpty()) {
+                val copyPayload = formatConversationTimestampsCopy(updatedAtMs, createdAtMs)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(D.shape(10.dp))
+                        .background(G.surfaceSubtle)
+                        .clickable(role = Role.Button, onClickLabel = "复制会话精确时间") {
+                            sheetScope.launch {
+                                clipboard.setClipEntry(ClipData.newPlainText("session-time", copyPayload).toClipEntry())
+                                app.conversations.notify("已复制会话时间")
+                            }
+                        }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    if (updatedExact.isNotEmpty()) {
+                        val rel = relativeTime(updatedAtMs)
+                        Text(
+                            if (rel.isNotEmpty()) "最近更新：$updatedExact（$rel）" else "最近更新：$updatedExact",
+                            style = SolTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                            color = G.inkMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (createdExact.isNotEmpty()) {
+                        Text(
+                            "创建时间：$createdExact",
+                            style = SolTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                            color = G.inkSubtle,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
 
             CrispCard(padding = PaddingValues(0.dp)) {
                 ChatAgentReloadActions(app, key, state?.summary?.cwd)
@@ -1686,7 +1727,32 @@ fun ArchivedThreadsSheet(
                                     s.cwd?.let {
                                         Text(it, style = SolTextRole.CodeCaption.style(), color = G.inkSubtle, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
-                                    Text(relativeTime(s.updatedAt), style = SolTheme.typography.labelSmall, color = G.inkMuted)
+                                    val updatedExact = exactConversationTime(s.updatedAt)
+                                    val rel = relativeTime(s.updatedAt)
+                                    val timeLine = when {
+                                        updatedExact.isNotEmpty() && rel.isNotEmpty() -> "$updatedExact · $rel"
+                                        updatedExact.isNotEmpty() -> updatedExact
+                                        else -> rel
+                                    }
+                                    if (timeLine.isNotEmpty()) {
+                                        Text(
+                                            timeLine,
+                                            style = SolTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                            color = G.inkMuted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    val createdExact = exactConversationTime(s.createdAt)
+                                    if (createdExact.isNotEmpty() && createdExact != updatedExact) {
+                                        Text(
+                                            "创建于 $createdExact",
+                                            style = SolTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                            color = G.inkSubtle,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                 }
                                 PrimaryPillButton(
                                     text = if (busy) "恢复中…" else "恢复",

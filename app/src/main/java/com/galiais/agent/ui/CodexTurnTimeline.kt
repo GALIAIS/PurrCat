@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -658,13 +659,17 @@ fun LazyListScope.turnBlockItems(
     }
 
     val answerText = block.finalMessage?.takeIf { !it.streaming && it.text.isNotBlank() }?.text
+    val replyTimestampMs = block.finalMessage?.takeIf { !it.streaming }?.timestampMs
+        ?: block.userMessage?.timestampMs?.takeIf { it > 0L }?.let { start ->
+            block.durationMs?.takeIf { it >= 0L }?.let { start + it }
+        }
     val canEditUser = editableUser != null && actions.onEditResend != null
     val regenUser = editableUser?.takeIf {
         it.text.isNotBlank() || it.imageCount > 0 || it.images.isNotEmpty()
     }
     val canRegenUser = regenUser != null && actions.onRegenerate != null
     val turnFailed = block.trailingNotices.any { it.error }
-    val hasFooterTrigger = answerText != null || canEditUser || canRegenUser
+    val hasFooterTrigger = answerText != null || canEditUser || canRegenUser || replyTimestampMs != null
     if (!block.inProgress && hasFooterTrigger) {
         item(key = "a-${block.id}", contentType = "turn_footer") {
             val quoteCb = remember(answerText, actions.onQuote) {
@@ -689,6 +694,7 @@ fun LazyListScope.turnBlockItems(
                 onEditResend = editCb,
                 onRegenerate = regenCb,
                 emphasizeRetry = turnFailed,
+                replyTimestampMs = replyTimestampMs,
             )
         }
     }
@@ -1342,7 +1348,25 @@ private fun EditedFileSummaryRow(
     }
 }
 
-/** 极简轻量单轮操作栏（34dp 舒适触控热区 + 弹簧微缩放与轻触震感反馈：复制 / 引用 / 编辑重发 / 重新生成）。 */
+@Composable
+internal fun MessageTimestampCaption(
+    timestampMs: Long?,
+    modifier: Modifier = Modifier,
+) {
+    val label = timestampMs?.let(::exactConversationTime).orEmpty()
+    if (label.isEmpty()) return
+    Text(
+        text = label,
+        style = SolTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+        color = G.inkSubtle,
+        maxLines = 1,
+        softWrap = false,
+        overflow = TextOverflow.Ellipsis,
+        modifier = modifier,
+    )
+}
+
+/** 极简轻量单轮操作栏（34dp 舒适触控热区 + 弹簧微缩放与轻触震感反馈：复制 / 引用 / 编辑重发 / 重新生成 + 右侧精确时间）。 */
 @Composable
 private fun TurnFooterActionBar(
     copyText: String?,
@@ -1351,13 +1375,16 @@ private fun TurnFooterActionBar(
     onRegenerate: (() -> Unit)?,
     onForkAt: (() -> Unit)? = null,
     emphasizeRetry: Boolean = false,
+    replyTimestampMs: Long? = null,
 ) {
     val clipboard = LocalClipboard.current
     val haptics = rememberGaliaisHaptics()
     val scope = rememberCoroutineScope()
+    val fontScale = androidx.compose.ui.platform.LocalDensity.current.fontScale
     var copied by remember { mutableStateOf(false) }
     LaunchedEffect(copied) { if (copied) { delay(1500); copied = false } }
 
+    Column(Modifier.fillMaxWidth()) {
     Row(
         modifier = Modifier.fillMaxWidth().padding(top = 0.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1469,7 +1496,8 @@ private fun TurnFooterActionBar(
         }
 
         val pluginFooter = LocalPluginMessageFooter.current
-        if (!copyText.isNullOrBlank() && pluginFooter != null) {
+        val hasPluginFooter = !copyText.isNullOrBlank() && pluginFooter != null && pluginFooter.first.isNotEmpty()
+        if (hasPluginFooter) {
             pluginFooter.first.take(3).forEach { slot ->
                 Row(
                     modifier = Modifier
@@ -1487,6 +1515,15 @@ private fun TurnFooterActionBar(
                 }
             }
         }
+        val inlineTimestamp = replyTimestampMs != null && fontScale <= 1.25f && !hasPluginFooter
+        if (inlineTimestamp) {
+            Spacer(Modifier.weight(1f))
+            MessageTimestampCaption(replyTimestampMs, Modifier.padding(end = 2.dp))
+        }
+    }
+    if (replyTimestampMs != null && (fontScale > 1.25f || (!copyText.isNullOrBlank() && LocalPluginMessageFooter.current?.first?.isNotEmpty() == true))) {
+        MessageTimestampCaption(replyTimestampMs, Modifier.padding(start = 6.dp, top = 2.dp))
+    }
     }
 }
 

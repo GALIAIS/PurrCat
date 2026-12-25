@@ -451,7 +451,113 @@ internal fun splitTrailingSoftAgentError(text: String): Pair<String, String>? {
     return body to stripSoftErrorPrefix(tail).ifBlank { tail }
 }
 
-/** 将一条静态 `AgentMessage` 规范化为正常回复或错误 `Notice`（含末尾拼接错误拆分为两条；过滤纯合成中断/空响应占位文本）。 */
+private val TURN_BLEED_ROLE_LINE_RE = Regex("^(?:user|model|assistant|system)[ \\t]*$", RegexOption.IGNORE_CASE)
+private val TURN_BLEED_FENCE_RE = Regex("^(`{3,}|~{3,})")
+private const val TURN_BLEED_PREAMBLE_LC = "the following is a <system_message> not actually sent by the user."
+private val TURN_BLEED_ROLE_XML_PREFIXES_LC = listOf(
+    "<system_message>",
+    "<user_request>",
+    "<context_summary>",
+    "<additional_metadata>",
+)
+private val TURN_BLEED_CONTROL_PREFIXES_LC = listOf(
+    "<end_of_turn>",
+    "<start_of_turn>",
+)
+
+/**
+ * 剥离模型在长上下文轮次边界发生角色串流时续写进助手正文的伪造系统信封
+ *（如 `\nuser\nThe following is a <SYSTEM_MESSAGE> not actually sent by the user...`、
+ * `<SYSTEM_MESSAGE>\n[Message] ...` 或 `<end_of_turn>`），严格感知 Markdown 代码围栏避免误伤代码块。
+ */
+internal fun stripSyntheticAssistantTurnBleed(text: String): String {
+    if (text.isEmpty()) return text
+    if (
+        !text.contains("<SYSTEM_MESSAGE>", ignoreCase = true) &&
+        !text.contains("<USER_REQUEST>", ignoreCase = true) &&
+        !text.contains("<CONTEXT_SUMMARY>", ignoreCase = true) &&
+        !text.contains("<ADDITIONAL_METADATA>", ignoreCase = true) &&
+        !text.contains("<end_of_turn>", ignoreCase = true) &&
+        !text.contains("<start_of_turn>", ignoreCase = true)
+    ) {
+        return text
+    }
+    data class LineSeg(val start: Int, val content: String)
+    val lines = ArrayList<LineSeg>()
+    var start = 0
+    for (i in text.indices) {
+        if (text[i] == '\n') {
+            val end = if (i > start && text[i - 1] == '\r') i - 1 else i
+            lines += LineSeg(start, text.substring(start, end))
+            start = i + 1
+        }
+    }
+    if (start < text.length) lines += LineSeg(start, text.substring(start))
+
+    var inFence = false
+    var fenceChar = '\u0000'
+    var fenceLen = 0
+    for (i in lines.indices) {
+        val seg = lines[i]
+        val trimmedStart = seg.content.trimStart()
+        val trimmed = trimmedStart.trimEnd()
+        val fm = TURN_BLEED_FENCE_RE.find(trimmedStart)
+        if (fm != null) {
+            val ch = fm.value[0]
+            val len = fm.value.length
+            if (!inFence) {
+                inFence = true
+                fenceChar = ch
+                fenceLen = len
+            } else if (ch == fenceChar && len >= fenceLen && trimmed.substring(len).trim().isEmpty()) {
+                inFence = false
+                fenceChar = '\u0000'
+                fenceLen = 0
+            }
+            continue
+        }
+        if (inFence || trimmed.isEmpty()) continue
+        val lower = trimmed.lowercase()
+
+        if (TURN_BLEED_CONTROL_PREFIXES_LC.any { lower.startsWith(it) }) {
+            return text.substring(0, seg.start).trimEnd()
+        }
+        if (lower.startsWith(TURN_BLEED_PREAMBLE_LC)) {
+            return text.substring(0, seg.start).trimEnd()
+        }
+        if (lower.startsWith("<system_message>")) {
+            val afterTag = lower.removePrefix("<system_message>").trim()
+            if (afterTag.startsWith("[message]") || afterTag.contains("timestamp=")) {
+                return text.substring(0, seg.start).trimEnd()
+            }
+            var j = i + 1
+            while (j < lines.size && j <= i + 2 && lines[j].content.isBlank()) j++
+            if (j < lines.size) {
+                val nl = lines[j].content.trim().lowercase()
+                if (nl.startsWith("[message]") || nl.startsWith("</system_message>")) {
+                    return text.substring(0, seg.start).trimEnd()
+                }
+            }
+        }
+        if (TURN_BLEED_ROLE_LINE_RE.matches(trimmed)) {
+            var j = i + 1
+            while (j < lines.size && j <= i + 2 && lines[j].content.isBlank()) j++
+            if (j < lines.size) {
+                val nl = lines[j].content.trim().lowercase()
+                if (
+                    nl.startsWith(TURN_BLEED_PREAMBLE_LC) ||
+                    TURN_BLEED_ROLE_XML_PREFIXES_LC.any { nl.startsWith(it) } ||
+                    TURN_BLEED_CONTROL_PREFIXES_LC.any { nl.startsWith(it) }
+                ) {
+                    return text.substring(0, seg.start).trimEnd()
+                }
+            }
+        }
+    }
+    return text
+}
+
+/** 将一条静态 `AgentMessage` 规范化为正常回复或错误 `Notice`（含末尾拼接错误拆分为两条；过滤纯合成中断/空响应占位文本与跨轮角色串流）。 */
 internal fun normalizeSoftErrorAgentMessage(
     id: String,
     text: String,
@@ -459,23 +565,25 @@ internal fun normalizeSoftErrorAgentMessage(
     delivery: String? = null,
     aborted: Boolean = false,
     questions: List<Question> = emptyList(),
+    timestampMs: Long? = null,
 ): List<TimelineItem> {
+    val sanitized = stripSyntheticAssistantTurnBleed(text)
     if (questions.isNotEmpty()) {
-        return listOf(TimelineItem.AgentMessage(id, text, streaming = false, phase = phase, questions = questions, aborted = aborted, delivery = delivery))
+        return listOf(TimelineItem.AgentMessage(id, sanitized, streaming = false, phase = phase, questions = questions, aborted = aborted, delivery = delivery, timestampMs = timestampMs))
     }
-    if (isSyntheticInterruptMarkerText(text)) {
+    if (sanitized.isBlank() || isSyntheticInterruptMarkerText(sanitized)) {
         return emptyList()
     }
-    if (isSoftAgentErrorMessage(text)) {
-        return listOf(TimelineItem.Notice(id, stripSoftErrorPrefix(text).ifBlank { text.trim() }, error = true))
+    if (isSoftAgentErrorMessage(sanitized)) {
+        return listOf(TimelineItem.Notice(id, stripSoftErrorPrefix(sanitized).ifBlank { sanitized.trim() }, error = true))
     }
-    splitTrailingSoftAgentError(text)?.let { (body, err) ->
+    splitTrailingSoftAgentError(sanitized)?.let { (body, err) ->
         return listOf(
-            TimelineItem.AgentMessage(id, body, streaming = false, phase = phase, aborted = aborted, delivery = delivery),
+            TimelineItem.AgentMessage(id, body, streaming = false, phase = phase, aborted = aborted, delivery = delivery, timestampMs = timestampMs),
             TimelineItem.Notice("$id-err", err, error = true),
         )
     }
-    return listOf(TimelineItem.AgentMessage(id, text, streaming = false, phase = phase, aborted = aborted, delivery = delivery))
+    return listOf(TimelineItem.AgentMessage(id, sanitized, streaming = false, phase = phase, aborted = aborted, delivery = delivery, timestampMs = timestampMs))
 }
 
 private val MID_TURN_TRACE_NOTICE_PREFIXES = listOf(

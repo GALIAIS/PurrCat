@@ -156,7 +156,7 @@ class CodexEngine(
             normalizeTime(thread.optLong("updatedAt", thread.optLong("createdAt"))),
             running = thread.obj("status")?.optString("type") == "active",
             parent = resolvedParent,
-            parentKind = resolvedParentKind)
+            parentKind = resolvedParentKind, createdAt = normalizeTime(thread.optLong("createdAt")).coerceAtLeast(0L))
     }
 
     private val gatewayWire = "galiais"
@@ -760,6 +760,8 @@ class CodexEngine(
             var runningTurn: String? = null
             for (turn in turns) {
                 val tid = turn.str("id")
+                val turnStartMs = parseTimestampMs(turn.opt("startedAt"))
+                val turnEndMs = parseTimestampMs(turn.opt("completedAt"))
                 val durMs = if (turn.has("durationMs") && !turn.isNull("durationMs")) turn.optLong("durationMs", -1L).takeIf { it >= 0L } else null
                 if (tid != null && durMs != null) durs[tid] = durMs
                 if (durMs != null) turn.str("clientTurnId")?.let { durs[it] = durMs }
@@ -770,11 +772,12 @@ class CodexEngine(
                     val mapped = mapItem(key, raw, live = liveOutput)?.let { repo.restoreHistoryMessage(key, it) } ?: return@forEachIndexed
                     if (mapped is TimelineItem.UserMessage && tid != null) {
                         val withDur = if (!attachedDur && durMs != null) {
-                            attachedDur = true
-                            durs[mapped.id] = durMs
-                            mapped.copy(turnId = tid, durationMs = durMs)
-                        } else mapped.copy(turnId = tid)
+                            attachedDur = true; durs[mapped.id] = durMs
+                            mapped.copy(turnId = tid, durationMs = durMs, timestampMs = mapped.timestampMs ?: turnStartMs)
+                        } else mapped.copy(turnId = tid, timestampMs = mapped.timestampMs ?: turnStartMs)
                         list += withDur
+                    } else if (mapped is TimelineItem.AgentMessage) {
+                        list += mapped.copy(timestampMs = mapped.timestampMs ?: turnEndMs ?: turnStartMs)
                     } else list += mapped
                 }
                 turn.obj("error")?.let { list += TimelineItem.Notice("error-${turn.optString("id")}", formatCodexTurnError(it, it.optString("message")), error = true) }
@@ -1998,6 +2001,7 @@ class CodexEngine(
                 preview = row.str("snippet") ?: th.optString("preview"),
                 cwd = th.str("cwd"),
                 updatedAt = normalizeTime(th.optLong("updatedAt", System.currentTimeMillis())),
+                createdAt = normalizeTime(th.optLong("createdAt")).coerceAtLeast(0L),
             )
         }
     }
@@ -3223,7 +3227,7 @@ class CodexEngine(
                         questions = if (!item.has("questions") && previous is TimelineItem.AgentMessage) previous.questions else mapped.questions,
                         delivery = mapped.delivery ?: (previous as? TimelineItem.AgentMessage)?.delivery,
                         questionAnswers = mapped.questionAnswers ?: (previous as? TimelineItem.AgentMessage)?.questionAnswers,
-                        pendingQuestionReply = (previous as? TimelineItem.AgentMessage)?.pendingQuestionReply,
+                        pendingQuestionReply = (previous as? TimelineItem.AgentMessage)?.pendingQuestionReply, timestampMs = mapped.timestampMs ?: (previous as? TimelineItem.AgentMessage)?.timestampMs ?: System.currentTimeMillis().takeIf { event.method == "item/completed" },
                     )
                     mapped is TimelineItem.Reasoning -> {
                         val prior = previous as? TimelineItem.Reasoning

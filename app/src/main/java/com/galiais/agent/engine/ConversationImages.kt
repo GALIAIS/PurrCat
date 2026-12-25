@@ -53,6 +53,7 @@ internal fun codexUserMessage(item: JSONObject): TimelineItem.UserMessage {
         imageCount = blocks.count { it.optString("type") in setOf("image", "localImage", "input_image", "image_url") },
         images = images,
         documents = documents,
+        timestampMs = parseTimestampMs(item.opt("startedAtMs")) ?: parseTimestampMs(item.opt("completedAtMs")) ?: parseTimestampMs(item.opt("timestamp")),
     )
 }
 
@@ -79,10 +80,11 @@ internal fun claudeUserMessage(message: JSONObject): TimelineItem.UserMessage? {
     ) return null
     val content = message.optJSONObject("message")?.opt("content") ?: return null
     val id = message.str("uuid") ?: newId()
+    val ts = parseTimestampMs(message.opt("timestamp"))
     if (content is String) {
         val stripped = InAppBrowserPromptFormatter.stripAmbientContext(content)
         return stripped.takeIf { it.isNotBlank() && !isSyntheticNonUserTimelineMessage(it) }
-            ?.let { TimelineItem.UserMessage(id, it) }
+            ?.let { TimelineItem.UserMessage(id, it, timestampMs = ts) }
     }
     val blocks = (content as? JSONArray)?.objects() ?: return null
     val images = blocks.filter { it.optString("type") == "image" }
@@ -109,7 +111,7 @@ internal fun claudeUserMessage(message: JSONObject): TimelineItem.UserMessage? {
         if (documents.isNotEmpty()) documents.joinToString("\n") { it.name.ifBlank { "[文档]" } } else ""
     }
     if (text.isBlank() && images.isEmpty() && documents.isEmpty()) return null
-    return TimelineItem.UserMessage(id, text, imageCount = images.size, images = messageImages(images), documents = documents)
+    return TimelineItem.UserMessage(id, text, imageCount = images.size, images = messageImages(images), documents = documents, timestampMs = ts)
 }
 
 internal fun hubUserMessage(message: JSONObject): TimelineItem.UserMessage {
@@ -120,6 +122,7 @@ internal fun hubUserMessage(message: JSONObject): TimelineItem.UserMessage {
         imageCount = maxOf(message.optInt("imageCount"), message.arr("images").length()),
         images = messageImages(message.arr("images").objects()),
         documents = extractAttachedFileDocuments(rawText),
+        timestampMs = parseTimestampMs(message.opt("ts")) ?: parseTimestampMs(message.opt("createdAt")),
     )
 }
 
@@ -128,5 +131,5 @@ internal fun TimelineItem.preserveUserImages(previous: TimelineItem?): TimelineI
     if (this !is TimelineItem.UserMessage || previous !is TimelineItem.UserMessage || id != previous.id) return this
     return copy(documents = previous.documents.ifEmpty { documents }, images = images.ifEmpty { previous.images }, imageCount = maxOf(imageCount, previous.imageCount, images.size),
         turnId = turnId ?: previous.turnId, durationMs = durationMs ?: previous.durationMs,
-        executionPlan = previous.executionPlan ?: executionPlan)
+        executionPlan = previous.executionPlan ?: executionPlan, timestampMs = timestampMs ?: previous.timestampMs)
 }

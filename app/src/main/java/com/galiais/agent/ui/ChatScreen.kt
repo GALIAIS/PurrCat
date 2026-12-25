@@ -236,7 +236,6 @@ fun ChatScreen(
     navTransitionSettled: Boolean = true,
 ) {
     val stateHolder = remember(key) { app.conversations.observeConversation(key) }.collectAsStateWithLifecycle(initialValue = app.conversations.state(key))
-    val state = stateHolder.value
     val arenaGroups by app.conversations.arenaGroups.collectAsStateWithLifecycle()
     val requests by remember(key) { app.conversations.observeRequests(key) }.collectAsStateWithLifecycle(
         initialValue = remember(key) { app.conversations.requests.value.filter { it.conversation == key } },
@@ -248,6 +247,11 @@ fun ChatScreen(
     val agentsDrawerState = rememberRightAgentsDrawerState()
     val ui = remember { ChatUiOverlayState() }
     val sessionUi = remember(key) { ChatSessionUiState() }
+    val liveState = stateHolder.value
+    if (liveState != null && !sessionUi.isDeletingExit) {
+        sessionUi.retainedDeleteState = liveState
+    }
+    val state = if (sessionUi.isDeletingExit) (sessionUi.retainedDeleteState ?: liveState) else liveState
     LaunchedEffect(key) { agentsDrawerState.snapProgress(0f) }
     val extRegistry by app.extensions.registry.collectAsStateWithLifecycle()
     val hostPlugins by app.extensions.hostPlugins.collectAsStateWithLifecycle()
@@ -4445,8 +4449,10 @@ fun ChatScreen(
             danger = true,
             onConfirm = {
                 ui.deleting = false
-                app.conversations.delete(key)
+                sessionUi.retainedDeleteState = liveState ?: sessionUi.retainedDeleteState
+                sessionUi.isDeletingExit = true
                 onBack()
+                app.conversations.delete(key)
             },
             onDismiss = { ui.deleting = false },
         )

@@ -115,3 +115,40 @@ internal fun groupConversationsByProject(
         else directory to sessions
     }
 }
+
+@androidx.compose.runtime.Immutable
+internal data class ConversationListProjection(
+    val filtered: List<ConversationSummary> = emptyList(),
+    val projectGroups: List<Pair<String, List<ConversationSummary>>> = emptyList(),
+)
+
+/** 单次原子计算过滤结果与项目分组，消除删除会话时多级异步状态分帧提交造成的列表撕裂。 */
+internal fun buildConversationListProjection(
+    scopedSummaries: List<ConversationSummary>,
+    filterKey: String,
+    query: String,
+    pendingKeys: Set<ConversationKey>,
+    configuredProjects: List<String>,
+    activeFilterOrSearch: Boolean,
+    unassignedProjectKey: String,
+): ConversationListProjection {
+    val filtered = filterConversations(scopedSummaries, filterKey, query, pendingKeys)
+    val groups = groupConversationsByProject(filtered, configuredProjects, activeFilterOrSearch, unassignedProjectKey)
+    return ConversationListProjection(filtered = filtered, projectGroups = groups)
+}
+
+internal fun shouldComputeConversationProjectionSync(
+    itemCount: Int,
+    query: String,
+): Boolean = if (query.isBlank()) itemCount <= 2_000 else itemCount <= 600
+
+/**
+ * 仅在稳态列表增删/折叠时开启临界阻尼位移动效；
+ * 冷启动首屏、系统减弱动效、输入搜索词以及切换筛选/工作区范围的当帧保持零延迟直切，防止整屏卡片乱飞。
+ */
+internal fun shouldAnimateConversationListPlacement(
+    initialSyncDone: Boolean,
+    reducedMotion: Boolean,
+    query: String,
+    filterChangedThisFrame: Boolean,
+): Boolean = initialSyncDone && !reducedMotion && query.isBlank() && !filterChangedThisFrame

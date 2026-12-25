@@ -532,7 +532,7 @@ class AgentHubController(val repo: ConversationRepository) {
                 updatedAt = normalizeTime(s.optLong("updatedAt", System.currentTimeMillis())),
                 running = turnTracker.restoreRunning(key, s.optBoolean("running"), s.str("activeTurnId")) || turnTracker.hasActiveTurn(key),
                 parent = parentId?.let { ConversationKey(engineKind, it) },
-                parentKind = resolvedParentKind,
+                parentKind = resolvedParentKind, createdAt = normalizeTime(s.optLong("createdAt")).coerceAtLeast(0L),
             ).asIndependentCopy()
         }
         return SessionList(sessions, res.optInt("unreadableCount"))
@@ -1899,7 +1899,7 @@ class AgentHubController(val repo: ConversationRepository) {
 
     private fun appendUserChunk(key: ConversationKey, id: String, text: String) {
         if (isSyntheticNonUserTimelineMessage(text)) return
-        repo.appendStreamingDelta(key, id, text, "user") { TimelineItem.UserMessage(id, "") }
+        repo.appendStreamingDelta(key, id, text, "user") { TimelineItem.UserMessage(id, "", timestampMs = System.currentTimeMillis()) }
     }
 
     private fun streamSlotKey(key: ConversationKey, turnId: String?): Pair<ConversationKey, String> =
@@ -2640,7 +2640,7 @@ class AgentHubController(val repo: ConversationRepository) {
                                 )
                             ) {
                                 val beforeItemId = resolveInsertBeforeItemId(key, turnId, targetUserId)
-                                normalizeSoftErrorAgentMessage("agent-" + newId(), finalText).forEach { synthesized ->
+                                normalizeSoftErrorAgentMessage("agent-" + newId(), finalText, timestampMs = System.currentTimeMillis()).forEach { synthesized ->
                                     if (synthesized is TimelineItem.Notice) addTurnNotice(key, synthesized, targetUserMessageId = targetUserId)
                                     else repo.upsertItem(key, synthesized, beforeItemId = beforeItemId)
                                 }
@@ -3409,7 +3409,7 @@ class AgentHubController(val repo: ConversationRepository) {
                     title = defaultForkTitle(session.str("title"), 120) ?: "新会话",
                     preview = session.optString("preview"),
                     cwd = session.str("cwd") ?: current?.summary?.cwd,
-                    updatedAt = System.currentTimeMillis(),
+                    updatedAt = System.currentTimeMillis(), createdAt = normalizeTime(session.optLong("createdAt", System.currentTimeMillis())).coerceAtLeast(0L),
                 ),
                 loaded = false,
                 providerId = session.str("providerId") ?: current?.providerId,
@@ -3748,7 +3748,7 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
                 updatedAt = normalizeTime(s.optLong("updatedAt", System.currentTimeMillis())),
                 running = hub.turnTracker.restoreRunning(key, s.optBoolean("running"), s.str("activeTurnId")) || hub.turnTracker.hasActiveTurn(key),
                 parent = parentId?.let { ConversationKey(kind, it) },
-                parentKind = resolvedParentKind,
+                parentKind = resolvedParentKind, createdAt = normalizeTime(s.optLong("createdAt")).coerceAtLeast(0L),
             ).asIndependentCopy()
         }
     }
@@ -3918,7 +3918,7 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
                                 status = st,
                             ))
                         }
-                        "agent" -> addAll(normalizeSoftErrorAgentMessage(id, text))
+                        "agent" -> addAll(normalizeSoftErrorAgentMessage(id, text, timestampMs = parseTimestampMs(m.opt("ts"))))
                         "notice" -> {
                             val isErr = m.optBoolean("error")
                             add(TimelineItem.Notice(id, if (isErr) stripSoftErrorPrefix(text).ifBlank { text } else text, isErr))
@@ -4009,7 +4009,7 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
         val (createdMode, createdBypass) = extractHubSessionPermissions(kind, session, defaultMode ?: "default", requestedBypass)
         repo.update(key) {
             ConversationState(
-                summary = ConversationSummary(key, session.str("title") ?: "新会话", "", normCwd, System.currentTimeMillis(), parent = options.parent, parentKind = options.parentKind),
+                summary = ConversationSummary(key, session.str("title") ?: "新会话", "", normCwd, System.currentTimeMillis(), parent = options.parent, parentKind = options.parentKind, createdAt = normalizeTime(session.optLong("createdAt", System.currentTimeMillis())).coerceAtLeast(0L)),
                 loaded = true,
                 desktop = desktop,
                 providerId = resolvedProviderId,
@@ -4233,7 +4233,7 @@ class UniversalAgentAdapter(private val hub: AgentHubController, override val ki
                 )
             ) {
                 val beforeItemId = hub.resolveInsertBeforeItemId(key, turnId, clientId)
-                normalizeSoftErrorAgentMessage("agent-" + newId(), finalText).forEach { synthesized ->
+                normalizeSoftErrorAgentMessage("agent-" + newId(), finalText, timestampMs = System.currentTimeMillis()).forEach { synthesized ->
                     if (synthesized is TimelineItem.Notice) hub.addTurnNotice(key, synthesized, targetUserMessageId = clientId)
                     else repo.upsertItem(key, synthesized, beforeItemId = beforeItemId)
                 }

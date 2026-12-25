@@ -30,6 +30,7 @@ fun codexAgentMessage(item: JSONObject, live: Boolean): TimelineItem.AgentMessag
     id = item.optString("id"), text = item.optString("text"),
     streaming = live && item.str("delivery") != "async", phase = item.str("phase"),
     delivery = item.str("delivery"), questions = parseAsyncUserQuestions(item.optJSONArray("questions")),
+    timestampMs = parseTimestampMs(item.opt("completedAtMs")) ?: parseTimestampMs(item.opt("startedAtMs")) ?: parseTimestampMs(item.opt("timestamp")),
 )
 
 fun formatAsyncQuestionAnswer(questions: List<Question>, answers: Map<String, List<String>>): String {

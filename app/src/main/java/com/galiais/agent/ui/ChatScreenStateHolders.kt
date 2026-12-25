@@ -281,6 +281,8 @@ internal class ChatSessionUiState {
     var dynamicCommands by mutableStateOf<List<SlashCommand>>(emptyList())
     var showSubagentsSheet by mutableStateOf(false)
     var subagentInitialTarget by mutableStateOf<com.galiais.agent.engine.SubagentInspectTarget?>(null)
+    var isDeletingExit by mutableStateOf(false)
+    var retainedDeleteState by mutableStateOf<com.galiais.agent.engine.ConversationState?>(null)
     var stopHoldProgress by mutableFloatStateOf(0f)
     var revertRewindClaudeFiles by mutableStateOf(false)
     var studioEntry by mutableStateOf<StudioArtifactEntry?>(null)

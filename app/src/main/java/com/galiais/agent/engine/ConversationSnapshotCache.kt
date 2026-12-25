@@ -10,8 +10,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * 超长会话秒开快照与分块落库引擎（融合 Claude `snapshot_headers/snapshot_messages` 指纹差量
- * 与 ChatGPT `DBMessageChunk` 定长分块 BLOB 思想）：
+ * 超长会话秒开快照与分块落库引擎（结合指纹差量与定长分块 BLOB 存储策略）：
  * - 按稳定 64-bit FNV-1a 指纹校验，内容未变化时零磁盘写入；
  * - 将尾窗快照切分为定长 256 KB 分块文件顺序读写，彻底规避单条超大消息/工具日志阻塞主线程或触发缓冲区膨胀；
  * - 切入大历史会话时 <10ms 首帧预水合，后台异步无感同步权威时间线，实现零白屏秒开。
@@ -82,10 +81,10 @@ internal class ConversationSnapshotCache(
             mixStr(item.id)
             when (item) {
                 is TimelineItem.UserMessage -> {
-                    mix(1L); mixStr(item.text); mix(item.imageCount.toLong()); mixStr(item.turnId)
+                    mix(1L); mixStr(item.text); mix(item.imageCount.toLong()); mixStr(item.turnId); mix(item.timestampMs ?: 0L)
                 }
                 is TimelineItem.AgentMessage -> {
-                    mix(2L); mixStr(item.text); mix(if (item.streaming) 1L else 0L); mixStr(item.phase)
+                    mix(2L); mixStr(item.text); mix(if (item.streaming) 1L else 0L); mixStr(item.phase); mix(item.timestampMs ?: 0L)
                 }
                 is TimelineItem.Reasoning -> {
                     mix(3L); mixStr(item.summaryText); mix(if (item.streaming) 1L else 0L)
@@ -273,11 +272,13 @@ internal class ConversationSnapshotCache(
                     .put("imgCount", item.imageCount)
                     .put("turnId", item.turnId ?: JSONObject.NULL)
                     .put("dur", item.durationMs ?: JSONObject.NULL)
+                    .put("ts", item.timestampMs ?: JSONObject.NULL)
                 is TimelineItem.AgentMessage -> o
                     .put("t", "agent")
                     .put("text", item.text.take(MAX_TEXT_FIELD))
                     .put("phase", item.phase ?: JSONObject.NULL)
                     .put("delivery", item.delivery ?: JSONObject.NULL)
+                    .put("ts", item.timestampMs ?: JSONObject.NULL)
                 is TimelineItem.Reasoning -> o
                     .put("t", "reasoning")
                     .put("text", item.summaryText.take(MAX_TOOL_FIELD))
@@ -363,6 +364,7 @@ internal class ConversationSnapshotCache(
                         imageCount = imgCount,
                         turnId = optStr(o, "turnId"),
                         durationMs = optLong(o, "dur"),
+                        timestampMs = optLong(o, "ts"),
                     )
                 }
                 "agent" -> {
@@ -372,6 +374,7 @@ internal class ConversationSnapshotCache(
                             text = o.optString("text"),
                             phase = optStr(o, "phase"),
                             delivery = optStr(o, "delivery"),
+                            timestampMs = optLong(o, "ts"),
                         ),
                     )
                     continue

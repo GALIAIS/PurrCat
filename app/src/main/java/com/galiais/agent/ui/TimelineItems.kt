@@ -406,6 +406,7 @@ internal fun UserMessageBubble(
                 }
             }
         }
+        MessageTimestampCaption(item.timestampMs, Modifier.padding(end = 6.dp, top = 3.dp))
         AnimatedExpandable(expanded = showActions) {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
@@ -1159,20 +1160,89 @@ internal fun describeToolCall(rawName: String, input: String, kindHint: String? 
             ToolCallMeta("子代理动态", str("summary", "status", "agent") ?: plainFallback ?: cleanName, "claude", ToolCallKind.SUBAGENT)
         lower == "run_workflow" ->
             ToolCallMeta("工作流", str("Description", "description", "ScriptPath") ?: plainFallback ?: cleanName, "claude", ToolCallKind.SUBAGENT)
-        lower == "swarm" ->
-            ToolCallMeta("多代理集群", str("action", "name", "title", "brief") ?: plainFallback ?: cleanName, "claude", ToolCallKind.SUBAGENT)
+        lower == "swarm" -> {
+            val swarmAction = str("action")?.lowercase().orEmpty()
+            val memberName = str("name")
+            val swarmModel = str("model")
+            val swarmTitle = str("title")
+            val swarmChannel = str("channel")
+            val channelOp = str("op")?.lowercase().orEmpty()
+            val tasksCount = obj?.optJSONArray("tasks")?.length() ?: 0
+            val copyCount = obj?.optInt("n", 0) ?: 0
+            val shardCount = if (tasksCount > 1) tasksCount else if (copyCount > 1) copyCount else 0
+            val summary = when (swarmAction) {
+                "add" -> buildString {
+                    append("添加 ")
+                    append(memberName ?: "成员")
+                    if (shardCount > 1) append(" × $shardCount")
+                    if (!swarmModel.isNullOrBlank()) append(" · $swarmModel")
+                }
+                "kill" -> "结束 ${memberName ?: "成员"}"
+                "model" -> buildString {
+                    append("切换模型 ")
+                    append(memberName ?: "当前成员")
+                    if (!swarmModel.isNullOrBlank()) append(" → $swarmModel")
+                }
+                "title" -> swarmTitle?.let { "命名 · $it" } ?: "设置集群标题"
+                "channel" -> {
+                    val opLabel = when (channelOp) {
+                        "create" -> "创建"
+                        "archive" -> "归档"
+                        "subscribe" -> "订阅"
+                        "unsubscribe" -> "退订"
+                        "list" -> "列出"
+                        else -> channelOp.ifBlank { "管理" }
+                    }
+                    if (!swarmChannel.isNullOrBlank()) "频道$opLabel #$swarmChannel" else "频道$opLabel"
+                }
+                "status" -> "查看集群状态"
+                "models" -> "查询可用模型"
+                else -> str("action", "name", "title", "brief") ?: plainFallback ?: cleanName
+            }
+            ToolCallMeta("多代理集群", summary, "claude", ToolCallKind.SUBAGENT)
+        }
+        lower == "post_message" -> {
+            val ch = str("channel")?.takeIf { it.isNotBlank() && it != "main" }
+            val body = str("text", "message")?.replace(Regex("\\s+"), " ")?.take(72)
+            val summary = listOfNotNull(ch?.let { "#$it" }, body).joinToString(" · ").ifBlank { plainFallback ?: "发送看板消息" }
+            ToolCallMeta("集群看板发言", summary, "claude", ToolCallKind.SUBAGENT)
+        }
+        lower == "read_board" -> {
+            val showStatus = obj?.optBoolean("status", false) == true
+            val ch = str("channel")?.takeIf { it.isNotBlank() }
+            val sinceSeq = obj?.optInt("since", -1) ?: -1
+            val summary = when {
+                showStatus -> "查看成员状态表"
+                !ch.isNullOrBlank() && sinceSeq >= 0 -> "#$ch · #$sinceSeq 之后"
+                !ch.isNullOrBlank() -> "读取 #$ch"
+                sinceSeq >= 0 -> "读取 #$sinceSeq 之后"
+                else -> plainFallback ?: "读取最新看板"
+            }
+            ToolCallMeta("读取集群看板", summary, "accent", ToolCallKind.SUBAGENT)
+        }
+        lower == "swarm_wait" -> {
+            val sinceSeq = obj?.optInt("since", -1) ?: -1
+            val wake = str("wake")?.lowercase().orEmpty()
+            val wakeLabel = when (wake) {
+                "any" -> "任意消息"
+                "mentioned" -> "仅 @提及"
+                else -> null
+            }
+            val summary = listOfNotNull(
+                sinceSeq.takeIf { it >= 0 }?.let { "#$it 之后" },
+                wakeLabel,
+            ).joinToString(" · ").ifBlank { plainFallback ?: "等待新消息唤醒" }
+            ToolCallMeta("集群休眠等待", summary, "accent", ToolCallKind.SUBAGENT, runningLabel = "正在等待集群消息")
+        }
         lower == "manage_task" ->
             ToolCallMeta("后台任务", str("Action", "action", "TaskId") ?: plainFallback ?: cleanName, "codex", ToolCallKind.TERMINAL)
         lower == "send_message" ->
             ToolCallMeta("代理通信", str("Recipient", "recipient", "Message", "message") ?: plainFallback ?: cleanName, "claude", ToolCallKind.SUBAGENT)
         lower == "ask_question" || lower == "askuserquestion" || lower == "question" || lower == "ask" ->
             ToolCallMeta("向用户提问", str("question", "header", "prompt") ?: plainFallback ?: "等待用户确认", "accent", ToolCallKind.GENERIC)
-        lower == "batch" ->
-            ToolCallMeta("批量调用", str("description") ?: plainFallback ?: "并行执行多工具", "accent", ToolCallKind.GENERIC)
-        lower == "calc" ->
-            ToolCallMeta("表达式计算", str("expression", "expr") ?: plainFallback ?: cleanName, "accent", ToolCallKind.GENERIC)
-        lower == "websearch" || lower.contains("web_search") || lower.contains("search_web") || lower.contains("google_search") || name == "网页搜索" ->
-            ToolCallMeta("网页搜索", str("query", "q") ?: plainFallback ?: cleanName, "claude", ToolCallKind.WEB_SEARCH)
+        lower == "batch" -> ToolCallMeta("批量调用", str("description") ?: plainFallback ?: "并行执行多工具", "accent", ToolCallKind.GENERIC)
+        lower == "calc" -> ToolCallMeta("表达式计算", str("expression", "expr") ?: plainFallback ?: cleanName, "accent", ToolCallKind.GENERIC)
+        lower == "websearch" || lower.contains("web_search") || lower.contains("search_web") || lower.contains("google_search") || name == "网页搜索" -> ToolCallMeta("网页搜索", str("query", "q") ?: plainFallback ?: cleanName, "claude", ToolCallKind.WEB_SEARCH)
         lower == "webfetch" || lower.contains("web_fetch") || lower.contains("fetch") || lower.contains("read_url") || lower.contains("browser") ->
             ToolCallMeta("网页读取", str("url", "uri") ?: plainFallback ?: cleanName, "claude", ToolCallKind.WEB_FETCH)
         lower == "grep" || lower == "rg" || lower == "ast_grep" || (lower.contains("search") && !lower.contains("web")) ->
@@ -1189,8 +1259,10 @@ internal fun describeToolCall(rawName: String, input: String, kindHint: String? 
             ToolCallMeta("技能", str("skill", "name") ?: plainFallback ?: cleanName, "warning", ToolCallKind.SKILL)
         lower == "todowrite" || lower.contains("todo") || lower == "update_plan" || lower == "update_steps" || lower == "update_focus" || lower == "task_boundary" || lower == "plan" ->
             ToolCallMeta("任务清单", str("focus", "explanation", "title") ?: "更新执行计划", "accent", ToolCallKind.PLAN_TODO)
-        lower.contains("image") || lower.contains("screenshot") ->
-            ToolCallMeta("查看图片", str("path", "file_path", "url")?.substringAfterLast('/') ?: plainFallback ?: cleanName, "claude", ToolCallKind.IMAGE, imagePath())
+        lower == "generate_audio" || lower == "generateaudio" -> ToolCallMeta("生成音频", str("audio_name", "prompt", "mode") ?: plainFallback ?: cleanName, "claude", ToolCallKind.GENERIC)
+        lower == "generate_video" || lower == "generatevideo" -> ToolCallMeta("生成视频", str("video_name", "prompt", "resolution") ?: plainFallback ?: cleanName, "claude", ToolCallKind.GENERIC)
+        lower == "generate_image" || lower == "generateimage" -> ToolCallMeta("生成图片", str("ImageName", "prompt") ?: plainFallback ?: cleanName, "claude", ToolCallKind.IMAGE, imagePath())
+        lower.contains("image") || lower.contains("screenshot") -> ToolCallMeta("查看图片", str("path", "file_path", "url")?.substringAfterLast('/') ?: plainFallback ?: cleanName, "claude", ToolCallKind.IMAGE, imagePath())
         else -> ToolCallMeta("工具", str("file_path", "path", "command", "query", "pattern", "description") ?: plainFallback ?: cleanName, "accent", ToolCallKind.GENERIC)
     }
 }

@@ -197,6 +197,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                 val existing = settings.desktopClaudeSessions().firstOrNull { it.second.matches(endpoint) }
                 if (existing != null) {
                     val key = existing.first
+                    deletingConversations.clear(key)
                     if (state(key) == null) update(key) { it.copy(summary = it.summary.copy(title = target.name)) }
                     return@withDesktop key
                 }
@@ -246,6 +247,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     }
 
     private fun putPreloadedSnapshot(key: ConversationKey, snapshot: ConversationSnapshot) {
+        if (deletingConversations.isBlocked(key)) return
         synchronized(preloadedSnapshots) {
             preloadedSnapshots[key] = snapshot
             while (preloadedSnapshots.size > 4) {
@@ -265,7 +267,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
 
     internal suspend fun retainSentImages(key: ConversationKey, id: String, text: String, attachments: List<ImageAttachment>): TimelineItem.UserMessage =
         withContext(Dispatchers.IO) {
-            messageImages.retain(key, TimelineItem.UserMessage(id, com.galiais.agent.engine.browser.InAppBrowserPromptFormatter.stripAmbientContext(text), attachments.size, images = attachments.map { it.messageImage() }))
+            messageImages.retain(key, TimelineItem.UserMessage(id, com.galiais.agent.engine.browser.InAppBrowserPromptFormatter.stripAmbientContext(text), attachments.size, images = attachments.map { it.messageImage() }, timestampMs = System.currentTimeMillis()))
         }
 
     internal suspend fun loadMessageImageAttachments(key: ConversationKey, message: TimelineItem.UserMessage): RestoredImageAttachments =
@@ -778,7 +780,12 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         val title = ConversationTitlePolicy.mergeTitle(listed.title, previous?.summary?.title, current.summary.title)
         val resolvedParent = listed.parent ?: current.summary.parent
         val resolvedParentKind = if (resolvedParent == null) null else current.summary.parentKind ?: listed.parentKind
-        return current.copy(summary = listed.copy(title = title, parent = resolvedParent, parentKind = resolvedParentKind).asIndependentCopy())
+        val resolvedCreatedAt = when {
+            listed.createdAt > 0L && current.summary.createdAt > 0L -> minOf(listed.createdAt, current.summary.createdAt)
+            listed.createdAt > 0L -> listed.createdAt
+            else -> current.summary.createdAt
+        }
+        return current.copy(summary = listed.copy(title = title, parent = resolvedParent, parentKind = resolvedParentKind, createdAt = resolvedCreatedAt).asIndependentCopy())
     }
 
     internal suspend fun refreshNativeList(engine: EngineAdapter) {
@@ -802,7 +809,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                 (target != null && state.desktop?.matches(target) == true && state.loaded && state.items.isEmpty())
         }.toMutableMap()
         for (summary in listed) {
-            if (summary.key in deletingConversations) continue
+            if (deletingConversations.isBlocked(summary.key)) continue
             if (summary.key in previous && summary.key !in current) continue
             val existing = merged[summary.key]
             val item = mergeListedSummary(summary, previous[summary.key], existing)
@@ -846,7 +853,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                             hubListed.unreadableCount > 0 || k.engine.id in nativeEngineIds || k !in previous || k in keepKeys
                         }.toMutableMap()
                         for (summary in hubListed.sessions) {
-                            if (summary.key in deletingConversations) continue
+                            if (deletingConversations.isBlocked(summary.key)) continue
                             if (summary.key in previous && summary.key !in current) continue
                             val existing = merged[summary.key]
                             merged[summary.key] = mergeListedSummary(summary, previous[summary.key], existing)
@@ -936,7 +943,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         beforeItemId: String? = null,
         create: () -> TimelineItem?,
     ) {
-        if (delta.isEmpty()) return
+        if (delta.isEmpty() || deletingConversations.isBlocked(key)) return
         val mappedKind = when (kind) {
             "user" -> StreamDeltaKind.USER_TEXT
             "agent" -> StreamDeltaKind.AGENT_TEXT
@@ -973,6 +980,10 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     }
 
     fun flushStreamingDeltas(key: ConversationKey) {
+        if (deletingConversations.isBlocked(key)) {
+            pendingDeltas.remove(key)
+            return
+        }
         val buckets = pendingDeltas.remove(key) ?: return
         if (buckets.isEmpty()) return
         lastFlushAtMs[key] = System.currentTimeMillis()
@@ -987,7 +998,14 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             val idx = items.indexOfLast { it.id == b.itemId }
             val base = if (idx >= 0) items[idx] else (b.create() ?: continue)
             val next = when (b.kind) {
-                StreamDeltaKind.USER_TEXT, StreamDeltaKind.AGENT_TEXT, StreamDeltaKind.REASONING_TEXT -> base.appendStreamingText(chunk)
+                StreamDeltaKind.AGENT_TEXT -> {
+                    val appended = base.appendStreamingText(chunk)
+                    if (appended is TimelineItem.AgentMessage) {
+                        val cleaned = stripSyntheticAssistantTurnBleed(appended.text)
+                        if (cleaned != appended.text) appended.copy(text = cleaned) else appended
+                    } else appended
+                }
+                StreamDeltaKind.USER_TEXT, StreamDeltaKind.REASONING_TEXT -> base.appendStreamingText(chunk)
                 StreamDeltaKind.REASONING_PART -> base.appendStreamingText(chunk, b.summaryIndex)
                 StreamDeltaKind.PLAN_TEXT -> if (base is TimelineItem.Plan) {
                     val nextText = base.text + chunk
@@ -1020,6 +1038,10 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     }
 
     fun update(key: ConversationKey, restoringHistory: Boolean = false, block: (ConversationState) -> ConversationState) {
+        if (deletingConversations.isBlocked(key)) {
+            pendingDeltas.remove(key)
+            return
+        }
         flushStreamingDeltas(key)
         val current = conversationsFlow.value
         val existing = current[key] ?: initialState(ConversationSummary(key, "新会话", "", null, System.currentTimeMillis()))
@@ -1070,7 +1092,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         // 通用队列自动续跑：非 Codex 引擎（Codex 由服务端原生排空）在一轮正常完成后自动弹出队首发送
         if (existing.running && !next.running && !restoringHistory && !key.engine.isCodexFamily &&
             !next.paused && !next.reverting && next.queuedSubmissions.isNotEmpty() &&
-            key !in stoppingConversations && key !in deletingConversations && key !in autoDrainSuppressed
+            key !in stoppingConversations && !deletingConversations.isBlocked(key) && key !in autoDrainSuppressed
         ) {
             val endedWithError = next.items.lastOrNull()?.let { item ->
                 item is TimelineItem.Notice && item.error && existing.items.lastOrNull()?.id != item.id
@@ -1088,7 +1110,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             delay(140L)
             val st = state(key) ?: return@launch
             if (st.running || st.paused || st.reverting || key in stoppingConversations ||
-                key in deletingConversations || key in autoDrainSuppressed
+                deletingConversations.isBlocked(key) || key in autoDrainSuppressed
             ) return@launch
             val head = st.queuedSubmissions.firstOrNull() ?: return@launch
             update(key) { cur -> cur.copy(queuedSubmissions = cur.queuedSubmissions.filterNot { it.id == head.id }) }
@@ -1122,11 +1144,20 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         lastFlushAtMs.remove(key)
         loadingJobs.remove(key)?.cancel()
         snapshotSaveJobs.remove(key)?.cancel()
+        autoDrainJobs.remove(key)?.cancel()
+        clearPreloadedSnapshot(key)
         loadedOrder.remove(key)
         delegation.clearSession(key)
-        publishConversations(conversationsFlow.value - key)
-        requestsFlow.value = requestsFlow.value.filter { it.conversation != key }
-        arenaGroupsFlow.value = arenaGroupsFlow.value.mapValues { it.value - key }.filterValues { it.size > 1 }
+        val current = conversationsFlow.value
+        if (key in current) publishConversations(current - key)
+        val curRequests = requestsFlow.value
+        if (curRequests.any { it.conversation == key }) {
+            requestsFlow.value = curRequests.filter { it.conversation != key }
+        }
+        val curArena = arenaGroupsFlow.value
+        if (curArena.values.any { key in it }) {
+            arenaGroupsFlow.value = curArena.mapValues { it.value - key }.filterValues { it.size > 1 }
+        }
     }
 
     internal fun finishStreamingItems(key: ConversationKey, endedAt: Long = System.currentTimeMillis(), matches: (TimelineItem) -> Boolean = { true }) {
@@ -1330,7 +1361,10 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             check(profile != null || !AgentCatalog.isClonedProfile(engine.id)) { "分身已删除或不存在" }
             val effective = options.withProfileDefaults(profile)
             adapter(engine).create(cwd, effective.copy(allowDelegation = options.allowDelegation && current.delegationEnabled))
-                .also(::persistOptions)
+                .also { createdKey ->
+                    deletingConversations.clear(createdKey)
+                    persistOptions(createdKey)
+                }
         }
 
     /** 多 Agent 并行对比（Arena）：在同一工作目录为多个已安装 Agent 同时创建兄弟会话并并发下发同一任务。 */
@@ -1351,6 +1385,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     }
 
     fun open(key: ConversationKey, reload: Boolean = false) {
+        if (deletingConversations.isBlocked(key)) return
         val current = state(key)
         if (current?.reverting == true || ((delegation.owns(key) || key in stoppingConversations) &&
                 !(reload && current?.items.orEmpty().any { it is TimelineItem.UserMessage && it.submissionUnknown }))) return
@@ -1535,14 +1570,16 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             .stateIn(scope, kotlinx.coroutines.flow.SharingStarted.Eagerly, updateBlocked())
     }
     private val switchingProviders = mutableSetOf<ConversationKey>()
-    private val stoppingConversations = mutableSetOf<ConversationKey>()
-    private val deletingConversations = mutableSetOf<ConversationKey>()
+    private val stoppingConversations = java.util.concurrent.ConcurrentHashMap.newKeySet<ConversationKey>()
+    internal val deletingConversations = ConversationDeleteTombstoneTracker()
+
+    internal fun deletingSnapshot(key: ConversationKey): ConversationState? = deletingConversations.snapshot(key)
 
     internal fun isConversationBusy(key: ConversationKey): Boolean =
         key in stoppingConversations || key in switchingProviders || state(key)?.reverting == true
 
     internal fun canSubmitFromPanel(key: ConversationKey): Boolean =
-        key !in sending && key !in deletingConversations && !isConversationBusy(key) && !delegation.owns(key) &&
+        key !in sending && !deletingConversations.isBlocked(key) && !isConversationBusy(key) && !delegation.owns(key) &&
             runCatching { ensureConversationProviderAvailable(key) }.isSuccess
 
     private fun ensureUserCanModify(key: ConversationKey) {
@@ -1556,7 +1593,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     internal fun agentBusy(id: String): Boolean =
         requests.value.any { it.engine.id == id } || sending.keys.any { it.engine.id == id } ||
             conversations.value.any { (key, state) ->
-                key.engine.id == id && (state.blocksAgentReload() || isConversationBusy(key) || key in deletingConversations)
+                key.engine.id == id && (state.blocksAgentReload() || isConversationBusy(key) || deletingConversations.isInFlight(key))
             }
 
     private suspend fun withSend(key: ConversationKey, waitForPrevious: Boolean, block: suspend () -> Unit) {
@@ -2268,22 +2305,26 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         when {
             key.engine.isCodexFamily -> {
                 codexFor(key.engine).archive(key)
+                deletingConversations.markTombstone(key)
                 remove(key)
                 notify("会话已归档")
             }
             key.engine.isClaudeFamily -> {
                 claudeFor(key.engine).archive(key)
+                deletingConversations.markTombstone(key)
                 remove(key)
                 notify("Claude 会话已归档")
             }
             else -> {
                 runtime.hubRequest("sessions/archive", jsonOf("agentId" to key.engine.id, "sessionId" to key.id, "archived" to true))
+                deletingConversations.markTombstone(key)
                 remove(key)
                 notify("会话已归档")
             }
         }
     }
     fun unarchive(key: ConversationKey) = launchOperation("取消归档失败") {
+        deletingConversations.clear(key)
         when {
             key.engine.isCodexFamily -> {
                 codexFor(key.engine).unarchive(key)
@@ -2529,6 +2570,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                         cwd = s.str("cwd"),
                         updatedAt = normalizeTime(s.optLong("updatedAt", System.currentTimeMillis())),
                         archived = true,
+                        createdAt = normalizeTime(s.optLong("createdAt")).coerceAtLeast(0L),
                     )
                 }
             }
@@ -3067,12 +3109,13 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         check(stoppingConversations.add(key)) { "会话正在停止或删除，请稍候" }
         val prevState = conversationsFlow.value[key]
         val prevArena = arenaGroupsFlow.value
-        deletingConversations.add(key)
+        deletingConversations.beginDelete(key, prevState)
         snapshotSaveJobs.remove(key)?.cancel()
-        // 乐观秒删：立即从列表状态摘除，避免等待 IPC / 磁盘 I/O 期间会话卡片卡死或与弹窗退场冲突
-        arenaGroupsFlow.value = prevArena
+        // 乐观秒删：立即从列表状态摘除，并在墓碑期内拦截一切迟到事件或并发刷新把已删会话闪回列表
+        val nextArena = prevArena
             .mapValues { (_, list) -> list.filterNot { it == key } }
             .filterValues { it.size >= 2 }
+        if (nextArena != prevArena) arenaGroupsFlow.value = nextArena
         remove(key)
         var backendDeleted = false
         try {
@@ -3084,13 +3127,16 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             settings.removeConversationOptions(key)
             delegation.confirmInterrupted(key)
         } catch (error: Throwable) {
-            if (!backendDeleted && prevState != null && key !in conversationsFlow.value) {
-                publishConversations(conversationsFlow.value + (key to prevState))
-                arenaGroupsFlow.value = prevArena
+            if (!backendDeleted) {
+                deletingConversations.rollbackDelete(key)
+                if (prevState != null && key !in conversationsFlow.value) {
+                    publishConversations(conversationsFlow.value + (key to prevState))
+                    arenaGroupsFlow.value = prevArena
+                }
             }
             throw error
         } finally {
-            deletingConversations.remove(key)
+            deletingConversations.finishDelete(key)
             stoppingConversations.remove(key)
         }
     }
@@ -3268,4 +3314,71 @@ internal fun relocatePendingSteerUserMessage(
     reordered += merged
     reordered.addAll(remainingPending)
     return reordered
+}
+
+/**
+ * 会话删除在途态与短期墓碑守卫：
+ * - 在乐观秒删与后端 IPC 落盘期间保留 `prevState` 快照，供引擎层（如 Claude `session/delete`）读取原始 `cwd` 与 `desktop`；
+ * - 在删除进行中及完成后短期墓碑窗口（默认 15s）内，拦截在途流式残片、关闭事件回执、后台快照预热及并发 `refresh()` 将已删会话闪回列表；
+ * - 显式新建、恢复归档或复用同 Key 会话时立即清除墓碑。
+ */
+internal class ConversationDeleteTombstoneTracker(
+    private val ttlMs: Long = 15_000L,
+) {
+    private val inFlight = java.util.concurrent.ConcurrentHashMap.newKeySet<ConversationKey>()
+    private val snapshots = java.util.concurrent.ConcurrentHashMap<ConversationKey, ConversationState>()
+    private val tombstoneUntilMs = java.util.concurrent.ConcurrentHashMap<ConversationKey, Long>()
+
+    fun beginDelete(
+        key: ConversationKey,
+        prevState: ConversationState?,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        if (prevState != null) snapshots[key] = prevState
+        inFlight.add(key)
+        markTombstone(key, nowMs)
+    }
+
+    fun markTombstone(key: ConversationKey, nowMs: Long = System.currentTimeMillis()) {
+        pruneExpired(nowMs)
+        tombstoneUntilMs[key] = nowMs + ttlMs
+    }
+
+    fun finishDelete(key: ConversationKey) {
+        inFlight.remove(key)
+        snapshots.remove(key)
+    }
+
+    fun rollbackDelete(key: ConversationKey) {
+        inFlight.remove(key)
+        snapshots.remove(key)
+        tombstoneUntilMs.remove(key)
+    }
+
+    fun clear(key: ConversationKey) {
+        inFlight.remove(key)
+        snapshots.remove(key)
+        tombstoneUntilMs.remove(key)
+    }
+
+    fun isInFlight(key: ConversationKey): Boolean = key in inFlight
+
+    fun snapshot(key: ConversationKey): ConversationState? = snapshots[key]
+
+    fun isBlocked(key: ConversationKey, nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (key in inFlight) return true
+        val until = tombstoneUntilMs[key] ?: return false
+        if (nowMs <= until) return true
+        tombstoneUntilMs.remove(key, until)
+        return false
+    }
+
+    private fun pruneExpired(nowMs: Long) {
+        if (tombstoneUntilMs.size < 64) return
+        val it = tombstoneUntilMs.entries.iterator()
+        while (it.hasNext()) {
+            val e = it.next()
+            if (nowMs > e.value && e.key !in inFlight) it.remove()
+        }
+    }
 }

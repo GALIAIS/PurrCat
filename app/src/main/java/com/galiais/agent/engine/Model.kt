@@ -132,6 +132,7 @@ data class ConversationSummary(
     val archived: Boolean = false,
     val tag: String? = null,
     val gitBranch: String? = null,
+    val createdAt: Long = 0L,
 ) {
     /**
      * 解析会话的父子关系语义（区分“子代理委派”与“用户分支”）：
@@ -818,6 +819,7 @@ sealed interface TimelineItem {
         val executionPlan: ExecutionPlanOutput? = null,
         val documents: List<MessageDocument> = emptyList(),
         val submissionUnknown: Boolean = false,
+        val timestampMs: Long? = null,
     ) : TimelineItem
 
     /** [phase]: Codex v2 `commentary`（过程旁白）/ `partial_answer` / `final_answer`。 */
@@ -832,6 +834,7 @@ sealed interface TimelineItem {
         val questionAnswers: Map<String, List<String>>? = null,
         val pendingQuestionReply: String? = null,
         val aborted: Boolean = false,
+        val timestampMs: Long? = null,
     ) : TimelineItem {
         val questionSubmitting get() = pendingQuestionReply != null
     }
@@ -1556,3 +1559,17 @@ internal data class ConversationOptions(
 
 /** 秒或毫秒时间戳统一为毫秒。 */
 fun normalizeTime(value: Long): Long = if (value in 1 until 100_000_000_000L) value * 1000 else value
+
+/** 解析各 Agent 返回的毫秒/秒时间戳或 ISO-8601 字符串，无效或 <=0 返回 null。 */
+fun parseTimestampMs(raw: Any?): Long? = when (raw) {
+    null, org.json.JSONObject.NULL -> null
+    is Number -> raw.toLong().takeIf { it > 0L }?.let(::normalizeTime)
+    is String -> {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) null
+        else trimmed.toLongOrNull()?.takeIf { it > 0L }?.let(::normalizeTime)
+            ?: runCatching { java.time.Instant.parse(trimmed).toEpochMilli() }.getOrNull()?.takeIf { it > 0L }
+            ?: runCatching { java.time.OffsetDateTime.parse(trimmed).toInstant().toEpochMilli() }.getOrNull()?.takeIf { it > 0L }
+    }
+    else -> null
+}
