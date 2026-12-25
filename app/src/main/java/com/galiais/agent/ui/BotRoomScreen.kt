@@ -37,6 +37,7 @@ internal fun BotRoomScreen(
 ) {
     val manager = app.conversations.bots
     val state by manager.state.collectAsState()
+    LaunchedEffect(manager, state.idle?.env) { if (state.idle != null) manager.openDetails() }
     val data = state.space
     val room = data?.rooms?.find { it.id == id }
     val action = rememberBotAction(snackbar)

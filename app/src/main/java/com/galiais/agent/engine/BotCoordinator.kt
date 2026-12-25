@@ -12,7 +12,10 @@ import java.util.TimeZone
 
 internal const val BOT_DISCUSSION_ROLE = "Bot 讨论"
 
-internal data class BotState(val space: BotSpace? = null, val failure: String? = null)
+internal data class BotInbox(val env: String, val sessions: Set<ConversationKey>, val activeCount: Int = 0)
+internal data class BotState(val space: BotSpace? = null, val failure: String? = null, val idle: BotInbox? = null) {
+    val env get() = space?.env ?: idle?.env
+}
 
 /** All dispatch decisions run on the repository scope. Disk commits precede publication and side effects. */
 internal class BotCoordinator(
@@ -25,6 +28,9 @@ internal class BotCoordinator(
     private val mutex = Mutex()
     private val mutable = MutableStateFlow(BotState())
     val state = mutable.asStateFlow()
+    val inbox = state.map { current ->
+        current.idle ?: current.space?.let { BotInbox(it.env, it.allTrackedBotSessions(), it.rounds.count { r -> r.active }) }
+    }.distinctUntilChanged().flowOn(Dispatchers.Default)
     private val jobs = mutableMapOf<Pair<String, String>, Job>()
     private var epoch = 0L
     private var online = false
@@ -36,23 +42,46 @@ internal class BotCoordinator(
             combine(host.snapshot, host.settingsState, sync) { snapshot, settings, ready ->
                 Triple(host.environment, snapshot.ready && ready, settings.maxParallelWorkers)
             }.distinctUntilChanged().collect { (env, ready) ->
-                if (env != state.value.space?.env || ready != online) connect(env, ready) else pump()
+                if (env != state.value.env || ready != online) restore(env, ready, deferIdle = true) else pump()
             }
         }
     }
 
-    suspend fun connect(env: String = host.environment, ready: Boolean = host.snapshot.value.ready) {
+    suspend fun openDetails() {
+        val idle = state.first { it.env == host.environment || it.failure != null }.idle ?: return
+        restore(idle.env, expectedIdle = idle)
+    }
+
+    suspend fun connect(env: String = host.environment, ready: Boolean = host.snapshot.value.ready) =
+        restore(env, ready)
+
+    private suspend fun restore(
+        env: String, ready: Boolean? = null, deferIdle: Boolean = false, expectedIdle: BotInbox? = null,
+    ) {
         var syncedRoutines = emptyList<BotRoutine>()
         mutex.withLock {
-            epoch++
-            online = false
-            wake?.cancel()
+            if (host.environment != env || (expectedIdle != null && state.value.idle !== expectedIdle)) return
             val previous = state.value.space
-            val oldJobs = jobs.values.toList()
-            jobs.clear()
-            oldJobs.forEach { it.cancel() }
-            if (env != previous?.env) mutable.value = BotState()
+            // 打开详情只读空闲环境，页面取消加载时要保留观察器同步的在线状态。
+            if (expectedIdle == null) {
+                epoch++
+                online = false
+                wake?.cancel()
+                val oldJobs = jobs.values.toList()
+                jobs.clear()
+                oldJobs.forEach { it.cancel() }
+                if (env != state.value.env) mutable.value = BotState()
+            }
             try {
+                if (deferIdle && previous?.env != env) {
+                    val idle = state.value.idle ?: disk.idleSessions(env)?.let { BotInbox(env, it) }
+                    if (host.environment != env) return
+                    if (idle != null) {
+                        mutable.value = BotState(idle = idle)
+                        online = ready ?: online
+                        return@withLock
+                    }
+                }
                 val saved = if (previous?.env == env) previous else disk.load(env)
                 val restored = if (saved === previous) saved else saved.repairAvatars()
                 val next = if (restored.rounds.any { it.active }) {
@@ -62,16 +91,17 @@ internal class BotCoordinator(
                 if (host.environment != env) return
                 mutable.value = BotState(next)
                 syncedRoutines = next.routines
-                online = ready
+                online = ready ?: online
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
+                online = false
                 mutable.value = BotState(failure = "无法读取 Bot 数据，原记录已保留")
                 return
             }
         }
         host.scheduleBotWakeups(syncedRoutines)
-        if (ready && syncedRoutines.any { it.enabled && it.triggerKind == BotTriggerKind.GIT_COMMIT }) {
+        if (online && syncedRoutines.any { it.enabled && it.triggerKind == BotTriggerKind.GIT_COMMIT }) {
             host.refreshBotWatches()
         }
         pump()

@@ -54,6 +54,7 @@ internal fun BotCenterScreen(
 ) {
     val manager = app.conversations.bots
     val state by manager.state.collectAsState()
+    LaunchedEffect(manager, state.idle?.env) { if (state.idle != null) manager.openDetails() }
     val data = state.space
     val action = rememberBotAction(snackbar)
     val ready by app.conversations.initialSyncDone.collectAsState()

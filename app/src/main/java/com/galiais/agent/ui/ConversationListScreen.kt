@@ -294,13 +294,10 @@ fun ConversationListScreen(
         }
     }
     val pendingKeys = remember(requests) { requests.mapNotNull { it.conversation }.toSet() }
-    val botState by app.conversations.bots.state.collectAsState()
-    val botSessions = remember(botState.space) {
-        botState.space?.allTrackedBotSessions().orEmpty()
-    }
-    val botBusyCount = remember(botState.space?.rounds) {
-        botState.space?.rounds?.count { it.active } ?: 0
-    }
+    val bots = app.conversations.bots
+    val botInbox by bots.inbox.collectAsStateWithLifecycle(initialValue = bots.state.value.idle)
+    val botSessions = botInbox?.sessions.orEmpty()
+    val botBusyCount = botInbox?.activeCount ?: 0
     // Keep the regular inbox compact. Requests, explicit searches and filters still expose raw sessions.
     val scopedSummaries = remember(summaries, settings.activeWorkspaceScope, settings.agentProfiles, settings.linuxEnvs,
         botSessions, activeFilterOrSearch, pendingKeys) {

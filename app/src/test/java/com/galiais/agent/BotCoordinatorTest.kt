@@ -3,6 +3,7 @@ package com.galiais.agent
 import com.galiais.agent.engine.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -63,7 +64,14 @@ class BotCoordinatorTest {
         var createGate: CompletableDeferred<Unit>? = null
         var saveGate: CompletableDeferred<Unit>? = null
         var writes = 0
-        override suspend fun load(env: String) = disk[env] ?: BotSpace(env)
+        override suspend fun idleSessions(env: String) = disk[env]?.takeIf { it.canDeferHistory() }?.knownSessions
+        var loadGate: CompletableDeferred<Unit>? = null
+        var loads = 0
+        override suspend fun load(env: String): BotSpace {
+            loads++
+            loadGate?.await()
+            return disk[env] ?: BotSpace(env)
+        }
         override suspend fun save(before: BotSpace, after: BotSpace) {
             writes++
             saveGate?.await()
@@ -129,6 +137,68 @@ class BotCoordinatorTest {
         try {
             f.manager.connect()
             f.block()
+        } finally { f.scope.coroutineContext.job.cancelAndJoin() }
+    }
+
+    @Test fun idleBotInboxDoesNotLoadRoomHistoryUntilOpened() = runBlocking {
+        val f = Fixture(this)
+        try {
+            val key = ConversationKey(EngineKind.CODEX, "worker")
+            f.disk[f.environment] = f.disk.getValue(f.environment).copy(knownSessions = setOf(key))
+            val sync = MutableStateFlow(false)
+            f.manager.observe(sync)
+            f.waitFor { f.manager.state.value.env == f.environment }
+            sync.value = true
+            assertEquals(setOf(key), f.manager.inbox.first()?.sessions)
+            assertEquals("opening the inbox must not load room history", 0, f.loads)
+            coroutineScope { repeat(3) { launch { f.manager.openDetails() } } }
+            assertEquals(1, f.loads)
+            assertEquals(f.disk.getValue(f.environment).rooms, f.data.rooms)
+            assertEquals(setOf(key), f.manager.inbox.first()?.sessions)
+        } finally { f.scope.coroutineContext.job.cancelAndJoin() }
+    }
+
+    @Test fun cancellingRoomLoadDoesNotTakeTheNextVisitOffline() = runBlocking {
+        val f = Fixture(this)
+        try {
+            f.manager.observe(MutableStateFlow(true))
+            f.waitFor { f.manager.state.value.idle != null }
+            f.loadGate = CompletableDeferred()
+            val firstVisit = launch { f.manager.openDetails() }
+            f.waitFor { f.loads == 1 }
+            firstVisit.cancelAndJoin()
+            f.loadGate = null
+            f.manager.openDetails()
+            f.send(room = f.direct)
+            f.waitCalls(1)
+            f.active.single().complete("完成")
+            f.idle()
+        } finally { f.scope.coroutineContext.job.cancelAndJoin() }
+    }
+
+    @Test fun botStartupRecoversLiveWorkAndDoesNotHideLegacyKeysOrSkipScheduledWork() = runBlocking {
+        val f = Fixture(this)
+        try {
+            val bot = f.bots.first()
+            val step = BotStep(bot.id, bot.name, bot.route, BotPhase.RUNNING, "legacy-worker")
+            val round = BotRound(room = f.group.id, prompt = "核对", mode = BotMode.PARALLEL, steps = listOf(step), created = 1)
+            val routine = BotRoutine(room = f.group.id, prompt = "核对", mode = BotMode.PARALLEL,
+                targets = emptyList(), minutes = 5, repeat = true, due = Long.MAX_VALUE, binding = "test",
+                triggerKind = BotTriggerKind.GIT_COMMIT)
+            val saved = f.disk.getValue(f.environment).copy(rounds = listOf(round))
+            val done = saved.copy(rounds = listOf(round.stopped(true)))
+            assertFalse(done.canDeferHistory())
+            val indexed = done.copy(knownSessions = setOf(requireNotNull(step.key)))
+            assertTrue(indexed.canDeferHistory())
+            assertFalse(indexed.copy(routines = listOf(routine)).canDeferHistory())
+            assertFalse(indexed.copy(routines = listOf(routine.copy(triggerKind = BotTriggerKind.INTERVAL, due = 5_000))).canDeferHistory())
+            f.disk[f.environment] = saved.copy(routines = listOf(routine))
+            f.manager.observe(MutableStateFlow(true))
+            f.waitFor { f.manager.state.value.space != null }
+            assertEquals(BotPhase.INTERRUPTED, f.data.rounds.single().steps.single().phase)
+            assertEquals("bot:" + routine.id, f.manager.commitWatchSpecs().single().getString("id"))
+            assertEquals(setOf(step.key), f.manager.inbox.first()?.sessions)
+            assertTrue(f.calls.isEmpty())
         } finally { f.scope.coroutineContext.job.cancelAndJoin() }
     }
 

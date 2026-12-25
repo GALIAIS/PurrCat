@@ -147,6 +147,7 @@ class BotLiveAcceptanceTest {
 
         suspend fun prepare(display: IsolatedTestDisplay) {
             check(repo.hub.isInstalled("codex") && repo.hub.isInstalled("claude"))
+            withContext(Dispatchers.Main) { bots.openDetails() }
             bots.state.first { it.space?.env == env }
             files.createDirectory(room.cwd)
             created = true

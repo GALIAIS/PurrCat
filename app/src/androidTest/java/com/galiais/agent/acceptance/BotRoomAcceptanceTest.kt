@@ -33,6 +33,10 @@ class BotRoomAcceptanceTest {
         check(InstrumentationRegistry.getArguments().getString("liveRuntime") != "true")
     }
 
+    private fun openBotDetails(bots: BotCoordinator) = runBlocking(Dispatchers.Main) {
+        withTimeout(8_000) { bots.openDetails() }
+    }
+
     @Test fun pluginDriverSelectionRequiresRebindingAfterUpdate() {
         val host = app
         val plugin = HostPluginInfo("demo.bot", "本地工具", "1.0.0", "", enabled = true, status = "active",
@@ -190,6 +194,7 @@ class BotRoomAcceptanceTest {
     @Test fun avatarPreviewCancelsSavesAndGivesCopiesANewFace() {
         val owner = app
         val bots = owner.conversations.bots
+        openBotDetails(bots)
         compose.waitUntil(8_000) { bots.state.value.space != null }
         val env = checkNotNull(bots.state.value.space).env
         val member = BotProfile(name = "规划师", route = RoleRouteConfig("codex", "", "Qwen3.8-Flash-Next"),
@@ -336,6 +341,7 @@ class BotRoomAcceptanceTest {
     @Test fun centerKeepsEachSearchWhenTabsChangeQuickly() {
         val owner = app
         val bots = owner.conversations.bots
+        openBotDetails(bots)
         compose.waitUntil(8_000) { bots.state.value.space != null }
         val flow = getField(bots, "mutable") as MutableStateFlow<BotState>
         val previous = flow.value
@@ -403,6 +409,7 @@ class BotRoomAcceptanceTest {
     @Test fun savingNewBotKeepsTypedModelWithoutAnExtraApplyStep() {
         val owner = app
         val bots = owner.conversations.bots
+        openBotDetails(bots)
         compose.waitUntil(8_000) { bots.state.value.space != null }
         val space = checkNotNull(bots.state.value.space)
         val draft = BotProfile(name = "草稿" + UUID.randomUUID().toString().take(8), route = RoleRouteConfig("codex", "", "initial"))
@@ -489,6 +496,7 @@ class BotRoomAcceptanceTest {
     @Test fun roomChooserUsesOrderedRecipientsAndKeepsSchedulingSeparateFromSending() {
         val owner = app
         val bots = owner.conversations.bots
+        openBotDetails(bots)
         compose.waitUntil(10_000) { bots.state.value.space != null }
         val env = checkNotNull(bots.state.value.space).env
         val suffix = UUID.randomUUID().toString().take(8)
@@ -543,6 +551,7 @@ class BotRoomAcceptanceTest {
     @Test fun roomPolicyRequiresSaveAndSurvivesReopenWithoutSending() {
         val owner = app
         val bots = owner.conversations.bots
+        openBotDetails(bots)
         compose.waitUntil(10_000) { bots.state.value.space != null }
         val env = checkNotNull(bots.state.value.space).env
         val p = BotProfile(name = "执行" + UUID.randomUUID().toString().take(8), route = RoleRouteConfig("codex"))
@@ -652,6 +661,7 @@ class BotRoomAcceptanceTest {
     @Test fun panelHighlightsChairAndOpensTheirSession() {
         val owner = app
         val bots = owner.conversations.bots
+        openBotDetails(bots)
         compose.waitUntil(8_000) { bots.state.value.space != null }
         val flow = getField(bots, "mutable") as MutableStateFlow<BotState>
         val previous = flow.value
@@ -759,6 +769,7 @@ class BotRoomAcceptanceTest {
     @Test fun narrowRoomFollowsLiveEventsAndKeepsOneSpeaker() {
         val owner = app
         val repo = owner.conversations
+        openBotDetails(repo.bots)
         compose.waitUntil(8_000) { repo.bots.state.value.space != null }
         val rooms = getField(repo.bots, "mutable") as MutableStateFlow<BotState>
         val chats = getField(repo, "conversationsFlow") as MutableStateFlow<Map<ConversationKey, ConversationState>>
@@ -836,13 +847,20 @@ class BotRoomAcceptanceTest {
         try {
             BotDatabase(app).use {
                 it.save(a, first)
+                check(it.idleSessions(env) == null)
                 it.save(b, second)
                 it.save(first, first.replace(round.update(step.copy(phase = BotPhase.DONE, text = "完成"))))
             }
             BotDatabase(app).use {
                 val saved = it.load(env)
                 check(saved.round(round.id).completed && saved.round(round.id).steps.single().session == "fixture")
-                it.save(saved, a)
+                val indexed = saved.copy(knownSessions = saved.allTrackedBotSessions())
+                it.save(saved, indexed)
+                check(it.idleSessions(env) == indexed.knownSessions)
+                it.writableDatabase.execSQL("UPDATE bot_rounds SET body=body WHERE env=?", arrayOf(env))
+                check(it.idleSessions(env) == null)
+                check(it.load(env) == indexed && it.idleSessions(env) == indexed.knownSessions)
+                it.save(indexed, a)
                 check(it.load(env) == a && it.load(b.env) == second)
             }
         } finally {

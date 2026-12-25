@@ -10,7 +10,15 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.TimeZone
 
+// 旧版有些会话只存在于步骤或成员绑定中，不能仅凭已知会话表隐藏它们。
+internal fun BotSpace.canDeferHistory(): Boolean =
+    routines.none { it.enabled } && rounds.asReversed().none { it.active } &&
+        rooms.all { room -> room.memberThreads.values.all { it.key in knownSessions } } &&
+        rounds.all { round -> round.steps.all { it.key?.let(knownSessions::contains) != false } }
+
 internal interface BotStore {
+    // null 表示需要完整恢复，空集合表示已确认没有需要隐藏的会话。
+    suspend fun idleSessions(env: String): Set<ConversationKey>? = null
     suspend fun load(env: String): BotSpace
     suspend fun save(before: BotSpace, after: BotSpace)
 }
@@ -331,6 +339,32 @@ internal object BotCodec {
  * - 保留 legacy `records` 兼容表，支持 v1->v2 事务无损迁移与旧测试直接注入迁移样本。
  */
 internal class BotDatabase(context: Context) : SQLiteOpenHelper(context, "bot-rooms.db", null, 2), BotStore {
+    private val databaseFile = context.getDatabasePath("bot-rooms.db")
+
+    // 兼容现存 v2 数据库。旧版程序写入同一数据库时也必须使空闲标记失效。
+    override fun onOpen(db: SQLiteDatabase) {
+        super.onOpen(db)
+        if (db.isReadOnly) return
+        val installed = db.rawQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name='bot_idle_env'", null)
+            .use { it.moveToFirst() }
+        if (installed) return
+        // 仅首次打开安装，表和触发器必须一起提交。
+        db.beginTransaction()
+        try {
+            db.execSQL("CREATE TABLE IF NOT EXISTS bot_idle_env(env TEXT PRIMARY KEY NOT NULL)")
+            for (table in listOf("bot_rooms", "bot_rounds", "bot_routines", "bot_known_sessions", "records")) {
+                for (event in listOf("INSERT", "UPDATE", "DELETE")) {
+                    val row = if (event == "DELETE") "OLD" else "NEW"
+                    db.execSQL("CREATE TRIGGER IF NOT EXISTS invalidate_${table}_$event AFTER $event ON $table " +
+                        "BEGIN DELETE FROM bot_idle_env WHERE env=$row.env; END")
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     private fun createV2Tables(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE IF NOT EXISTS records(env TEXT, kind TEXT, id TEXT, body TEXT NOT NULL, PRIMARY KEY(env,kind,id))")
         db.execSQL("CREATE TABLE IF NOT EXISTS bot_profiles(env TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(env,id))")
@@ -377,14 +411,56 @@ internal class BotDatabase(context: Context) : SQLiteOpenHelper(context, "bot-ro
     }
 
     override fun onDowngrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        for (table in listOf("records", "bot_profiles", "bot_rooms", "bot_rounds", "bot_routines", "bot_known_sessions")) {
+        for (table in listOf("bot_idle_env", "records", "bot_profiles", "bot_rooms", "bot_rounds", "bot_routines", "bot_known_sessions")) {
             db.execSQL("DROP TABLE IF EXISTS $table")
         }
         createV2Tables(db)
     }
 
+    private fun knownSessions(db: SQLiteDatabase, env: String): Set<ConversationKey> =
+        db.rawQuery("SELECT engine, session_id FROM bot_known_sessions WHERE env=?", arrayOf(env)).use { rows ->
+            buildSet {
+                while (rows.moveToNext()) add(ConversationKey(EngineKind.of(rows.getString(0)), rows.getString(1)))
+            }
+        }
+
+    override suspend fun idleSessions(env: String): Set<ConversationKey>? = withContext(Dispatchers.IO) {
+        if (!databaseFile.exists()) return@withContext emptySet()
+        val db = readableDatabase
+        if (db.isReadOnly) return@withContext null
+        // 标记和归属在同一读快照中，LEFT JOIN 保留无会话的空闲环境。
+        db.rawQuery("SELECT k.engine,k.session_id FROM bot_idle_env i LEFT JOIN bot_known_sessions k " +
+            "ON k.env=i.env WHERE i.env=?", arrayOf(env)).use { rows ->
+            if (!rows.moveToFirst()) return@withContext null
+            buildSet {
+                do {
+                    if (!rows.isNull(0)) add(ConversationKey(EngineKind.of(rows.getString(0)), rows.getString(1)))
+                } while (rows.moveToNext())
+            }
+        }
+    }
+
+    private fun markIdle(db: SQLiteDatabase, space: BotSpace) {
+        if (space.canDeferHistory()) {
+            db.execSQL("INSERT OR IGNORE INTO bot_idle_env(env) VALUES(?)", arrayOf(space.env))
+        }
+    }
+
     override suspend fun load(env: String): BotSpace = withContext(Dispatchers.IO) {
         val db = readableDatabase
+        if (db.isReadOnly) return@withContext readSpace(db, env)
+        db.beginTransactionNonExclusive()
+        try {
+            val space = readSpace(db, env)
+            markIdle(db, space)
+            db.setTransactionSuccessful()
+            space
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    private fun readSpace(db: SQLiteDatabase, env: String): BotSpace {
         fun <T> readTable(table: String, decode: (JSONObject) -> T): List<T> = db.rawQuery(
             "SELECT body FROM $table WHERE env=? ORDER BY rowid", arrayOf(env),
         ).use { rows -> buildList { while (rows.moveToNext()) add(decode(JSONObject(rows.getString(0)))) } }
@@ -403,14 +479,7 @@ internal class BotDatabase(context: Context) : SQLiteOpenHelper(context, "bot-ro
         val rooms = mergeById(readTable("bot_rooms", BotCodec::room), readLegacy("room", BotCodec::room), BotRoom::id)
         val rounds = mergeById(readTable("bot_rounds", BotCodec::round), readLegacy("round", BotCodec::round), BotRound::id)
         val routines = mergeById(readTable("bot_routines", BotCodec::routine), readLegacy("routine", BotCodec::routine), BotRoutine::id)
-        val known = db.rawQuery("SELECT engine, session_id FROM bot_known_sessions WHERE env=?", arrayOf(env)).use { rows ->
-            buildSet {
-                while (rows.moveToNext()) {
-                    add(ConversationKey(EngineKind.of(rows.getString(0)), rows.getString(1)))
-                }
-            }
-        }
-        BotSpace(env, profiles, rooms, rounds, routines, known)
+        return BotSpace(env, profiles, rooms, rounds, routines, knownSessions(db, env))
     }
 
     override suspend fun save(before: BotSpace, after: BotSpace) = withContext(Dispatchers.IO) {
@@ -479,6 +548,7 @@ internal class BotDatabase(context: Context) : SQLiteOpenHelper(context, "bot-ro
                 }
             }
             if (hasLegacy) db.delete("records", "env=?", arrayOf(after.env))
+            markIdle(db, after)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
