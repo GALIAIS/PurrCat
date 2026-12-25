@@ -77,6 +77,7 @@ import {testClaudeTurnLifecycle} from "./test-claude-turn-lifecycle.mjs";
 import {testPlanProgress} from "./test-plan-progress.mjs";
 import {testPcUsbAutodetect} from "./test-pc-usb-autodetect.mjs";
 import {testDesktopParity} from "./test-desktop-parity.mjs";
+import {testPiRoamAdoptions} from "./test-pi-roam-adoptions.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
@@ -5359,6 +5360,7 @@ await testColabCliBridge();
 const {testLongTurnLifecycle} = await import("./test-long-turn-lifecycle.mjs");
 await testLongTurnLifecycle();
 await runRegisteredRegression("tools/test-desktop-parity.mjs", testDesktopParity);
+await runRegisteredRegression("tools/test-pi-roam-adoptions.mjs", testPiRoamAdoptions);
 await runRegisteredRegression("tools/test-pc-usb-autodetect.mjs", testPcUsbAutodetect);
 await runRegisteredRegression("tools/test-agent-cloning-and-linux-envs.mjs", () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "purrcat-clone-home-"));
