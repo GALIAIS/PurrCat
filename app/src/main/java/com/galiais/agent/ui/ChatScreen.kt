@@ -1631,13 +1631,20 @@ fun ChatScreen(
         ui.inlineFileMatches = remote
     }
 
-    fun computeEditImpact(target: TimelineItem.UserMessage): Triple<Int, Int, Boolean> {
+    fun computeEditImpact(target: TimelineItem.UserMessage): TurnEditImpact {
         val currentBlocks = latestTurnBlocks
         val blockIdx = currentBlocks.indexOfFirst { it.userMessage?.id == target.id }
         val turnNumber = if (blockIdx >= 0) blockIdx + 1 else 1
         val laterTurnCount = if (blockIdx >= 0) (currentBlocks.lastIndex - blockIdx).coerceAtLeast(0) else 0
-        val hasFileEdits = if (blockIdx >= 0) currentBlocks.drop(blockIdx).any { it.editedFiles.isNotEmpty() } else false
-        return Triple(turnNumber, laterTurnCount, hasFileEdits)
+        val editedFiles = if (blockIdx >= 0) aggregateEditedFilesFromBlocks(currentBlocks, blockIdx) else emptyList()
+        return TurnEditImpact(turnNumber, laterTurnCount, editedFiles)
+    }
+
+    fun openRevertDialog(target: TimelineItem.UserMessage) {
+        val impact = computeEditImpact(target)
+        sessionUi.revertFilesEnabled = false
+        sessionUi.revertSelectedPaths = impact.editedFiles.mapTo(LinkedHashSet()) { it.path }
+        sessionUi.revertTarget = target
     }
 
     fun beginEditMessage(target: TimelineItem.UserMessage) {
@@ -1650,7 +1657,8 @@ fun ChatScreen(
         }
         composer.editingMessageId = target.id
         sessionUi.pendingEditConfirm = null
-        sessionUi.editRewindClaudeFiles = false
+        sessionUi.editRevertFilesEnabled = false
+        sessionUi.editRevertSelectedPaths = emptySet()
         composer.missingImages = 0
         attachments.clear()
         composer.documents.clear()
@@ -1683,7 +1691,8 @@ fun ChatScreen(
         composer.stashedDocuments = emptyList()
         composer.exitEdit()
         sessionUi.pendingEditConfirm = null
-        sessionUi.editRewindClaudeFiles = false
+        sessionUi.editRevertFilesEnabled = false
+        sessionUi.editRevertSelectedPaths = emptySet()
         composer.missingImages = 0
         composer.stashedImages = emptyList()
         composer.stashedPastedTexts = emptyList()
@@ -1727,7 +1736,11 @@ fun ChatScreen(
         onReplaceConversation(nextKey)
     }
 
-    fun executeEditAndResend(req: PendingEditResend, rewindFiles: Boolean) {
+    fun executeEditAndResend(
+        req: PendingEditResend,
+        rewindClaudeFiles: Boolean = false,
+        revertFiles: List<com.galiais.agent.engine.RevertFileSpec> = emptyList(),
+    ) {
         val retainedDraft = if (composer.editingMessageId != null) composer.stash ?: TextFieldValue() else composer.value
         val retainedAttachments = editableAttachments()
         val retainedPasted = if (composer.editingMessageId != null) composer.stashedPastedTexts else composer.pastedTexts.toList()
@@ -1736,7 +1749,8 @@ fun ChatScreen(
         composer.stashedDocuments = emptyList()
         composer.editingMessageId = null
         sessionUi.pendingEditConfirm = null
-        sessionUi.editRewindClaudeFiles = false
+        sessionUi.editRevertFilesEnabled = false
+        sessionUi.editRevertSelectedPaths = emptySet()
         composer.missingImages = 0
         composer.stash = null
         composer.stashedImages = emptyList()
@@ -1762,7 +1776,8 @@ fun ChatScreen(
             userMessageId = req.target.id,
             newText = req.newText,
             attachments = req.attachments,
-            rewindClaudeFiles = rewindFiles,
+            rewindClaudeFiles = rewindClaudeFiles,
+            revertFiles = revertFiles,
             editedDocuments = req.documents,
             onMigrated = { nextKey ->
                 if (draftUi.attachmentScreenActive && nextKey != key) handleConversationMigrated(nextKey, retainedDraft.text)
@@ -1810,21 +1825,23 @@ fun ChatScreen(
                 beginEditMessage(target)
                 return
             }
-            val (_, laterTurnCount, hasFileEdits) = computeEditImpact(target)
+            val impact = computeEditImpact(target)
             val req = PendingEditResend(
                 target = target,
                 newText = text,
                 attachments = restoredPics,
-                laterTurnCount = laterTurnCount,
-                hasFileEdits = hasFileEdits,
+                laterTurnCount = impact.laterTurnCount,
+                hasFileEdits = impact.hasFileEdits,
                 isRegenerate = true,
                 missingImageCount = missingCount,
+                editedFiles = impact.editedFiles,
             )
-            if (laterTurnCount > 0 || hasFileEdits || missingCount > 0) {
-                sessionUi.editRewindClaudeFiles = false
+            if (impact.laterTurnCount > 0 || impact.hasFileEdits || missingCount > 0) {
+                sessionUi.editRevertFilesEnabled = false
+                sessionUi.editRevertSelectedPaths = impact.editedFiles.mapTo(LinkedHashSet()) { it.path }
                 sessionUi.pendingEditConfirm = req
             } else {
-                executeEditAndResend(req, rewindFiles = false)
+                executeEditAndResend(req)
             }
         }
         if (hasImages) {
@@ -1997,8 +2014,7 @@ fun ChatScreen(
                 if (lastUser == null) {
                     app.conversations.notify("当前会话暂无可回退的消息")
                 } else {
-                    sessionUi.revertRewindClaudeFiles = false
-                    sessionUi.revertTarget = lastUser
+                    openRevertDialog(lastUser)
                 }
             }
             "artifact" -> {
@@ -2083,23 +2099,25 @@ fun ChatScreen(
             app.conversations.state(key)?.items?.firstOrNull { it.id == id } as? TimelineItem.UserMessage ?: return
         }
         if (activeEdit != null) {
-            val (_, laterTurnCount, hasFileEdits) = computeEditImpact(activeEdit)
+            val impact = computeEditImpact(activeEdit)
             val editText = mergePromptWithPastedTexts(text, composer.pastedTexts.toList())
             val req = PendingEditResend(
                 target = activeEdit,
                 newText = editText,
                 attachments = pics,
-                laterTurnCount = laterTurnCount,
-                hasFileEdits = hasFileEdits,
+                laterTurnCount = impact.laterTurnCount,
+                hasFileEdits = impact.hasFileEdits,
                 isRegenerate = false,
                 missingImageCount = composer.missingImages,
                 documents = composer.documents.toList(),
+                editedFiles = impact.editedFiles,
             )
-            if (laterTurnCount > 0 || hasFileEdits) {
-                sessionUi.editRewindClaudeFiles = false
+            if (impact.laterTurnCount > 0 || impact.hasFileEdits) {
+                sessionUi.editRevertFilesEnabled = false
+                sessionUi.editRevertSelectedPaths = impact.editedFiles.mapTo(LinkedHashSet()) { it.path }
                 sessionUi.pendingEditConfirm = req
             } else {
-                executeEditAndResend(req, rewindFiles = false)
+                executeEditAndResend(req)
             }
             return
         }
@@ -2525,7 +2543,7 @@ fun ChatScreen(
                     onQuote = stableQuoteAction,
                     onEditResend = if (allowUndo) ({ user -> if (!latestMutatingTurn) beginEditMessage(user) }) else null,
                     onRegenerate = if (allowUndo) ({ user -> if (!latestMutatingTurn) triggerRegenerate(user) }) else null,
-                    onUndoTurn = if (allowUndo) ({ user -> if (!latestMutatingTurn) { sessionUi.revertRewindClaudeFiles = false; sessionUi.revertTarget = user } }) else null,
+                    onUndoTurn = if (allowUndo) ({ user -> if (!latestMutatingTurn) openRevertDialog(user) }) else null,
                     onRewindFiles = if (allowUndo && key.engine.isClaudeFamily) ({ user ->
                         if (!latestMutatingTurn) {
                             scope.launch {
@@ -3124,7 +3142,9 @@ fun ChatScreen(
                         Column(Modifier.padding(start = 15.dp, end = 11.dp, top = 12.dp, bottom = 9.dp)) {
                             AnimatedVisibility(visible = isEditingMode) {
                                 editingTarget?.let { target ->
-                                    val (turnNum, laterCount, _) = remember(target.id, turnBlocks.size) { computeEditImpact(target) }
+                                    val impact = remember(target.id, turnBlocks.size) { computeEditImpact(target) }
+                                    val turnNum = impact.turnNumber
+                                    val laterCount = impact.laterTurnCount
                                     Surface(
                                         modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
                                         shape = D.shape(10.dp),
@@ -4243,11 +4263,10 @@ fun ChatScreen(
         } else {
             "将重置本轮回复，并以${if (req.isRegenerate) "原消息" else "修改后的消息"}重新发送。"
         }
-        val fileHint = if (key.engine.isClaudeFamily && req.hasFileEdits && sessionUi.editRewindClaudeFiles) {
-            "已勾选同时回滚工作区磁盘文件变更。"
-        } else {
-            "本地工作区文件不会被修改。"
-        }
+        val allowPerFile = state?.desktop == null
+        val showFileRevert = req.editedFiles.isNotEmpty() && (allowPerFile || key.engine.isClaudeFamily)
+        val selectedSpecs = buildSelectedRevertSpecs(req.editedFiles, sessionUi.editRevertFilesEnabled, sessionUi.editRevertSelectedPaths)
+        val fileHint = turnFileRevertSummaryHint(showFileRevert, sessionUi.editRevertFilesEnabled, allowPerFile, selectedSpecs.size, forEditResend = true)
         val imageHint = if (req.isRegenerate && req.missingImageCount > 0) {
             "\n${req.missingImageCount} 张原图无本地缓存，直接重发将略过，补传请编辑重选。"
         } else ""
@@ -4257,28 +4276,25 @@ fun ChatScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(scopeHint + fileHint + imageHint, style = SolTheme.typography.bodyMedium, color = G.inkMuted)
-                    if (key.engine.isClaudeFamily && req.hasFileEdits) {
-                        Surface(
-                            shape = D.shape(10.dp),
-                            color = G.surfaceSubtle,
-                            border = BorderStroke(0.75.dp, G.border),
-                        ) {
-                            Box(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
-                                SettingsToggleRow(
-                                    title = "同时回滚磁盘文件改动",
-                                    subtitle = "基于 Claude 检查点恢复此轮之后修改的文件",
-                                    checked = sessionUi.editRewindClaudeFiles,
-                                    onCheckedChange = { sessionUi.editRewindClaudeFiles = it },
-                                )
-                            }
-                        }
+                    if (showFileRevert) {
+                        TurnFileRevertSelector(
+                            editedFiles = req.editedFiles,
+                            cwd = cwd,
+                            enabled = sessionUi.editRevertFilesEnabled,
+                            onEnabledChange = { sessionUi.editRevertFilesEnabled = it },
+                            selectedPaths = sessionUi.editRevertSelectedPaths,
+                            onSelectedPathsChange = { sessionUi.editRevertSelectedPaths = it },
+                            allowPerFileSelection = allowPerFile,
+                        )
                     }
                 }
             },
             confirmButton = {
                 CompactActionButton(text = if (req.isRegenerate) "重新生成" else "确认重发", primary = true, onClick = {
-                    val rewind = key.engine.isClaudeFamily && req.hasFileEdits && sessionUi.editRewindClaudeFiles
-                    executeEditAndResend(req, rewindFiles = rewind)
+                    val enabled = showFileRevert && sessionUi.editRevertFilesEnabled
+                    val allSelected = !allowPerFile || isFullRevertSelection(req.editedFiles, sessionUi.editRevertSelectedPaths)
+                    val useClaudeRewind = key.engine.isClaudeFamily && enabled && allSelected && (selectedSpecs.isNotEmpty() || !allowPerFile)
+                    executeEditAndResend(req, rewindClaudeFiles = useClaudeRewind, revertFiles = if (allowPerFile && enabled) selectedSpecs else emptyList())
                 })
             },
             dismissButton = {
@@ -4296,41 +4312,41 @@ fun ChatScreen(
     }
 
     sessionUi.revertTarget?.let { target ->
-        val (_, _, targetHasFileEdits) = remember(target.id, state?.items) { computeEditImpact(target) }
-        val showRewindOpt = key.engine.isClaudeFamily && targetHasFileEdits
+        val impact = remember(target.id, state?.items) { computeEditImpact(target) }
+        val allowPerFile = state?.desktop == null
+        val showFileRevert = impact.editedFiles.isNotEmpty() && (allowPerFile || key.engine.isClaudeFamily)
+        val selectedSpecs = buildSelectedRevertSpecs(impact.editedFiles, sessionUi.revertFilesEnabled, sessionUi.revertSelectedPaths)
+        val fileHint = turnFileRevertSummaryHint(showFileRevert, sessionUi.revertFilesEnabled, allowPerFile, selectedSpecs.size, forEditResend = false)
         GaliaisAlertDialog(
             onDismissRequest = { sessionUi.revertTarget = null },
             title = "回退到此轮前？",
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        "将移除此轮及之后的会话记录，并将这条消息的内容放回输入框。" +
-                            (if (showRewindOpt && sessionUi.revertRewindClaudeFiles) "已勾选同时恢复磁盘文件检查点。" else "本地工作区文件不会还原。") +
+                        "将移除此轮及之后的会话记录，并将这条消息的内容放回输入框。" + fileHint +
                             if (target.imageCount > 0) "已缓存的原消息图片将一并恢复。" else "",
                         style = SolTheme.typography.bodyMedium,
                         color = G.inkMuted,
                     )
-                    if (showRewindOpt) {
-                        Surface(
-                            shape = D.shape(10.dp),
-                            color = G.surfaceSubtle,
-                            border = BorderStroke(0.75.dp, G.border),
-                        ) {
-                            Box(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
-                                SettingsToggleRow(
-                                    title = "同时回滚磁盘文件改动",
-                                    subtitle = "基于 Claude 检查点恢复此轮之后修改的文件",
-                                    checked = sessionUi.revertRewindClaudeFiles,
-                                    onCheckedChange = { sessionUi.revertRewindClaudeFiles = it },
-                                )
-                            }
-                        }
+                    if (showFileRevert) {
+                        TurnFileRevertSelector(
+                            editedFiles = impact.editedFiles,
+                            cwd = cwd,
+                            enabled = sessionUi.revertFilesEnabled,
+                            onEnabledChange = { sessionUi.revertFilesEnabled = it },
+                            selectedPaths = sessionUi.revertSelectedPaths,
+                            onSelectedPathsChange = { sessionUi.revertSelectedPaths = it },
+                            allowPerFileSelection = allowPerFile,
+                        )
                     }
                 }
             },
             confirmButton = {
                 CompactActionButton(text = "确认回退", primary = true, onClick = {
-                    val doRewind = showRewindOpt && sessionUi.revertRewindClaudeFiles
+                    val enabled = showFileRevert && sessionUi.revertFilesEnabled
+                    val allSelected = !allowPerFile || isFullRevertSelection(impact.editedFiles, sessionUi.revertSelectedPaths)
+                    val useClaudeRewind = key.engine.isClaudeFamily && enabled && allSelected && (selectedSpecs.isNotEmpty() || !allowPerFile)
+                    val filesToRevert = if (allowPerFile && enabled) selectedSpecs else emptyList()
                     sessionUi.revertTarget = null
                     if (composer.editingMessageId == target.id) cancelEditMode()
                     clearAnchor()
@@ -4339,7 +4355,8 @@ fun ChatScreen(
                     app.conversations.revertBeforeTurn(
                         key = key,
                         userMessageId = target.id,
-                        rewindClaudeFiles = doRewind,
+                        rewindClaudeFiles = useClaudeRewind,
+                        revertFiles = filesToRevert,
                         onMigrated = { nextKey -> handleConversationMigrated(nextKey, currentDraftText) },
                     )
                 })
@@ -4467,8 +4484,11 @@ fun ChatScreen(
                     scope.launch {
                         try {
                             val res = app.conversations.rewindClaudeFiles(key, userMsgId, dryRun = false)
-                            if (res.canRewind) app.conversations.notify("已撤销 ${res.filesChanged.size} 个文件的磁盘改动")
-                            else app.conversations.notify(res.error ?: "撤销失败")
+                            if (res.canRewind) {
+                                val skipCount = maxOf(res.skippedLinks, res.skippedForFailedBackup)
+                                val skipNote = if (skipCount > 0) "（跳过 $skipCount 个链接或备份异常文件）" else ""
+                                app.conversations.notify("已撤销 ${res.filesChanged.size} 个文件的磁盘改动$skipNote")
+                            } else app.conversations.notify(res.error ?: "撤销失败")
                         } catch (e: Exception) {
                             app.conversations.notify("撤销失败：${e.message}")
                         }
@@ -4480,8 +4500,9 @@ fun ChatScreen(
             val count = preview.filesChanged.size
             val listPreview = preview.filesChanged.take(4).joinToString("\n") { "• ${it.substringAfterLast('/')}" }
             val more = if (count > 4) "\n… 等共 $count 个文件" else ""
+            val backupWarn = if (preview.skippedForFailedBackup > 0) "\n\n注意：另有 ${preview.skippedForFailedBackup} 个文件因检查点备份失败将保持原状。" else ""
             Text(
-                "将按 Claude 检查点恢复以下文件，新增 ${preview.insertions} 行，删除 ${preview.deletions} 行。\n\n$listPreview$more",
+                "将按 Claude 检查点恢复以下文件，新增 ${preview.insertions} 行，删除 ${preview.deletions} 行。\n\n$listPreview$more$backupWarn",
                 style = SolTheme.typography.bodyMedium,
                 color = G.inkMuted,
             )

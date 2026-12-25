@@ -1949,6 +1949,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         val restoredAttachments: List<ImageAttachment>,
         val missingImageCount: Int,
         val optimisticClientMessageId: String? = null,
+        val fileRevertResult: TurnFilesRevertResult? = null,
     )
 
     private fun rollbackOptimisticMessageIfStillPending(key: ConversationKey, clientMessageId: String) {
@@ -1970,6 +1971,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         key: ConversationKey,
         userMessageId: String,
         rewindClaudeFiles: Boolean,
+        revertFiles: List<RevertFileSpec> = emptyList(),
         restoreToComposer: Boolean,
         optimisticResend: OptimisticResendPayload? = null,
         onMigrated: suspend (ConversationKey) -> Unit = {},
@@ -2010,6 +2012,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
             val restoredImages = if (restoreToComposer && (message.imageCount > 0 || message.images.isNotEmpty())) {
                 loadMessageImageAttachments(key, message)
             } else RestoredImageAttachments(emptyList(), 0)
+            val useClaudeNativeRewind = key.engine.isClaudeFamily && rewindClaudeFiles && (revertFiles.isEmpty() || current.desktop != null || claudeFor(key.engine).isConnected(key))
             when {
                 key.engine.isCodexFamily -> {
                     val targetTurnId = message.turnId ?: current.items.drop(turnStart + 1)
@@ -2075,7 +2078,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                         currentCursor = current.historyCursor,
                         retainedItems = retained,
                         retainedDurations = retainedDurations,
-                        rewindFiles = rewindClaudeFiles,
+                        rewindFiles = useClaudeNativeRewind,
                         restoreMessage = if (restoreToComposer) message else null,
                         restoreAttachments = if (restoreToComposer) restoredImages.attachments else emptyList(),
                         optimisticResend = optimisticResend,
@@ -2139,6 +2142,10 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                     if (nextItems.isEmpty() && !needsSinglePageRefill) invalidateSnapshot(key)
                 }
             }
+            val fileRevertResult = if (revertFiles.isNotEmpty() && !useClaudeNativeRewind && current.desktop == null) {
+                val targetCwd = current.summary.cwd?.takeIf { it.isNotBlank() } ?: settings.state.value.defaultCwd
+                revertTurnFilesSafe(runtime, key.id, targetCwd, message.timestampMs, revertFiles)
+            } else null
             // 若回退的是当前页最早一轮且前方仍有未加载历史，仅补拉最近 1 页（非全量）避免界面空白。
             if (needsSinglePageRefill) {
                 runCatching { adapter(resolvedKey.engine).load(resolvedKey) }
@@ -2185,6 +2192,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                 restoredAttachments = restoredImages.attachments,
                 missingImageCount = restoredImages.missingCount,
                 optimisticClientMessageId = optimisticResend?.clientMessageId,
+                fileRevertResult = fileRevertResult,
             )
         } finally {
             deferredOldKeyCleanup?.invoke()
@@ -2197,24 +2205,18 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         key: ConversationKey,
         userMessageId: String,
         rewindClaudeFiles: Boolean = false,
+        revertFiles: List<RevertFileSpec> = emptyList(),
         onMigrated: suspend (ConversationKey) -> Unit = {},
     ) = launchOperation("回退轮次失败") {
         val outcome = revertBeforeTurnInternal(
             key = key,
             userMessageId = userMessageId,
             rewindClaudeFiles = rewindClaudeFiles,
+            revertFiles = revertFiles,
             restoreToComposer = true,
             onMigrated = onMigrated,
         )
-        notify(
-            when {
-                outcome.missingImageCount > 0 -> "会话已回退，原消息有 ${outcome.missingImageCount} 张图片未缓存，需重新添加"
-                outcome.restoredAttachments.isNotEmpty() && rewindClaudeFiles -> "会话、原图与工作区文件已回退到此轮前"
-                outcome.restoredAttachments.isNotEmpty() -> "会话已回退到此轮前，已恢复原消息文字与图片"
-                rewindClaudeFiles -> "会话与工作区文件已回退到此轮前"
-                else -> "会话已回退到此轮前，本地文件未改动"
-            },
-        )
+        notify(formatTurnRevertNotice(outcome.missingImageCount, outcome.restoredAttachments.isNotEmpty(), rewindClaudeFiles && outcome.fileRevertResult == null, outcome.fileRevertResult))
     }
 
     /**
@@ -2228,6 +2230,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         newText: String,
         attachments: List<ImageAttachment> = emptyList(),
         rewindClaudeFiles: Boolean = false,
+        revertFiles: List<RevertFileSpec> = emptyList(),
         editedDocuments: List<PendingClaudeDocument>? = null,
         onMigrated: suspend (ConversationKey) -> Unit = {},
         onFailedBeforeSend: (String) -> Unit = {},
@@ -2259,6 +2262,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                 key = key,
                 userMessageId = userMessageId,
                 rewindClaudeFiles = rewindClaudeFiles,
+                revertFiles = revertFiles,
                 restoreToComposer = false,
                 optimisticResend = OptimisticResendPayload(clientMessageId, cleanText, attachments),
                 onMigrated = { replacement ->
@@ -2270,6 +2274,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                 },
             )
             reverted = true
+            outcome.fileRevertResult?.takeIf { it.totalCount > 0 }?.let { notify(it.formatNotice("重发前已回退")) }
             activeTargetKey = outcome.targetKey
             pendingClientId = outcome.optimisticClientMessageId
             sendRecoverably(outcome.targetKey, cleanText, attachments) {

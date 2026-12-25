@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import {execFile} from "node:child_process";
 import {promisify} from "node:util";
-import {resolveSafeHomePath} from "./safe-file-io.mjs";
+import {resolveSafeHomePath, revertTurnFilesBatch} from "./safe-file-io.mjs";
 import {listAgyGrants, revokeAgyGrant} from "./agent-config.mjs";
 import {
   resolveControlBaseEngine,
@@ -695,6 +695,7 @@ export function createOpsRpcDispatcher(ctx) {
         if (!rawPath) throw new Error("缺少要回滚的文件路径");
         const target = await resolveSafeHomePath(rawPath, {cwd: baseCwd, allowedRoot: HOME, allowMissing: true});
         const sid = String(params?.sessionId || "default");
+        const sinceTs = Number(params?.sinceTs) > 0 ? Number(params.sinceTs) : 0;
         try {
           return {
             handled: true,
@@ -702,6 +703,7 @@ export function createOpsRpcDispatcher(ctx) {
               sessionId: sid,
               checkpointId: String(params?.checkpointId || ""),
               filePath: target,
+              sinceTs,
             }),
           };
         } catch (cpErr) {
@@ -727,6 +729,42 @@ export function createOpsRpcDispatcher(ctx) {
             throw new Error(`未找到「${path.basename(target)}」的修改前快照且当前目录非 Git 跟踪文件：${cpErr.message}`);
           }
         }
+      }
+
+      case "files/revertBatch": {
+        const baseCwd = await resolveSafeHomePath(String(params?.cwd || path.join(HOME, "workspace")), {
+          cwd: HOME, allowedRoot: HOME, allowMissing: false,
+        });
+        const sid = String(params?.sessionId || "default");
+        const sinceTs = Number(params?.sinceTs) > 0 ? Number(params.sinceTs) : 0;
+        const files = Array.isArray(params?.files) ? params.files : [];
+        let gitInside = null;
+        const gitRestore = async target => {
+          const rel = path.relative(baseCwd, target);
+          if (!rel || rel === "." || rel.startsWith("..") || path.isAbsolute(rel)) return null;
+          if (gitInside === null) {
+            gitInside = await execFileAsync("git", ["rev-parse", "--is-inside-work-tree"], {cwd: baseCwd, timeout: 4000})
+              .then(() => true, () => false);
+          }
+          if (!gitInside) return null;
+          const tracked = await execFileAsync("git", ["ls-files", "--error-unmatch", "--", rel], {cwd: baseCwd, timeout: 4000})
+            .then(() => true, () => false);
+          if (!tracked) return null;
+          const undoCp = await captureFileCheckpoint(target, {sessionId: sid}).catch(() => null);
+          await execFileAsync("git", ["checkout", "--", rel], {cwd: baseCwd, timeout: 8000});
+          return {reverted: true, action: "git_restored", method: "git", filePath: target, undoCheckpointId: undoCp?.id || null};
+        };
+        return {
+          handled: true,
+          value: await revertTurnFilesBatch({
+            cwd: baseCwd,
+            allowedRoot: HOME,
+            sessionId: sid,
+            sinceTs,
+            files,
+            gitRestore,
+          }),
+        };
       }
 
       case "computerUse/hosts":

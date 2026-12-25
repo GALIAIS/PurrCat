@@ -10,6 +10,111 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
+data class RevertFileSpec(
+    val path: String,
+    val kind: String = "update",
+    val diffs: List<FileDiff> = emptyList(),
+)
+
+data class TurnFilesRevertResult(
+    val revertedCount: Int,
+    val failedCount: Int,
+    val totalCount: Int,
+    val failedSummaries: List<String> = emptyList(),
+) {
+    fun formatNotice(prefix: String): String = when {
+        totalCount <= 0 -> prefix
+        failedCount == 0 && revertedCount > 0 -> "$prefix，已撤回 $revertedCount 个编辑文件"
+        revertedCount > 0 && failedCount > 0 -> {
+            val detail = failedSummaries.take(2).joinToString("、")
+            "$prefix；已撤回 $revertedCount/$totalCount 个文件（$failedCount 个未还原${if (detail.isNotBlank()) "：$detail" else ""}）"
+        }
+        else -> {
+            val detail = failedSummaries.take(2).joinToString("、")
+            "$prefix；$failedCount 个文件未能自动还原${if (detail.isNotBlank()) "（$detail）" else ""}"
+        }
+    }
+}
+
+internal suspend fun revertTurnFilesOverRuntime(
+    runtime: RuntimeClient,
+    sessionId: String,
+    cwd: String,
+    sinceTs: Long?,
+    files: List<RevertFileSpec>,
+    timeoutMs: Long = 30_000,
+): TurnFilesRevertResult {
+    if (files.isEmpty()) return TurnFilesRevertResult(0, 0, 0)
+    val filesArr = JSONArray()
+    for (spec in files) {
+        val diffsArr = JSONArray()
+        for (d in spec.diffs) {
+            diffsArr.put(JSONObject().put("kind", d.kind).put("diff", d.diff))
+        }
+        filesArr.put(
+            JSONObject()
+                .put("path", spec.path)
+                .put("kind", spec.kind)
+                .put("diffs", diffsArr),
+        )
+    }
+    val params = JSONObject()
+        .put("sessionId", sessionId)
+        .put("cwd", cwd)
+        .put("files", filesArr)
+    if (sinceTs != null && sinceTs > 0L) params.put("sinceTs", sinceTs)
+    val res = runtime.hubRequest("files/revertBatch", params, timeoutMs = timeoutMs)
+    val failedNames = mutableListOf<String>()
+    val resultsArr = res.optJSONArray("results")
+    if (resultsArr != null) {
+        for (i in 0 until resultsArr.length()) {
+            val item = resultsArr.optJSONObject(i) ?: continue
+            if (!item.optBoolean("reverted", false)) {
+                val p = item.optString("path").substringAfterLast('/').ifBlank { item.optString("path") }
+                if (p.isNotBlank()) failedNames += p
+            }
+        }
+    }
+    return TurnFilesRevertResult(
+        revertedCount = res.optInt("revertedCount", 0),
+        failedCount = res.optInt("failedCount", failedNames.size),
+        totalCount = res.optInt("totalCount", files.size),
+        failedSummaries = failedNames,
+    )
+}
+
+internal suspend fun revertTurnFilesSafe(
+    runtime: RuntimeClient,
+    sessionId: String,
+    cwd: String,
+    sinceTs: Long?,
+    files: List<RevertFileSpec>,
+): TurnFilesRevertResult = runCatching {
+    revertTurnFilesOverRuntime(runtime, sessionId, cwd, sinceTs, files)
+}.getOrElse { err ->
+    android.util.Log.w("GALIAIS", "批量撤回编辑文件失败", err)
+    TurnFilesRevertResult(0, files.size, files.size, listOf(err.message?.take(48) ?: "执行失败"))
+}
+
+internal fun formatTurnRevertNotice(
+    missingImageCount: Int,
+    hasRestoredAttachments: Boolean,
+    usedNativeRewind: Boolean,
+    fileRevertResult: TurnFilesRevertResult?,
+): String {
+    val base = when {
+        missingImageCount > 0 -> "会话已回退，原消息有 $missingImageCount 张图片未缓存，需重新添加"
+        hasRestoredAttachments && usedNativeRewind -> "会话、原图与工作区文件已回退到此轮前"
+        hasRestoredAttachments -> "会话已回退到此轮前，已恢复原消息文字与图片"
+        usedNativeRewind -> "会话与工作区文件已回退到此轮前"
+        fileRevertResult != null && fileRevertResult.totalCount > 0 -> "会话已回退到此轮前"
+        else -> "会话已回退到此轮前，本地文件未改动"
+    }
+    return if (fileRevertResult != null && fileRevertResult.totalCount > 0) {
+        fileRevertResult.formatNotice(base)
+    } else base
+}
+
 /**
  * 宿主控制面与配置/自构建/文件撤回/插件浮层偏好的统一仓库边界，
  * 收口 Compose UI 层此前直调 `app.runtime.hubRequest(...)` 与 `getSharedPreferences(...)` 的全部越界调用。
@@ -96,6 +201,14 @@ class HostOperationsRepository(
             jsonOf("sessionId" to sessionId, "filePath" to filePath, "cwd" to cwd),
             timeoutMs = timeoutMs,
         )
+
+    suspend fun revertTurnFiles(
+        sessionId: String,
+        cwd: String,
+        sinceTs: Long?,
+        files: List<RevertFileSpec>,
+        timeoutMs: Long = 30_000,
+    ): TurnFilesRevertResult = revertTurnFilesOverRuntime(runtime, sessionId, cwd, sinceTs, files, timeoutMs)
 
     suspend fun selfBuildRequest(action: String, params: JSONObject, timeoutMs: Long = 30_000): JSONObject =
         runtime.hubRequest("selfBuild/$action", params, timeoutMs = timeoutMs)

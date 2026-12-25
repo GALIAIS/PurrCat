@@ -211,6 +211,7 @@ internal data class PendingEditResend(
     val isRegenerate: Boolean,
     val missingImageCount: Int = 0,
     val documents: List<PendingClaudeDocument>? = null,
+    val editedFiles: List<FileChangeSummary> = emptyList(),
 )
 
 internal var lastKnownChatDockHeightPx: Int = 0
@@ -276,7 +277,8 @@ internal class ChatSessionUiState {
     var providerSwitchError by mutableStateOf<String?>(null)
     var revertTarget by mutableStateOf<TimelineItem.UserMessage?>(null)
     var pendingEditConfirm by mutableStateOf<PendingEditResend?>(null)
-    var editRewindClaudeFiles by mutableStateOf(false)
+    var editRevertFilesEnabled by mutableStateOf(false)
+    var editRevertSelectedPaths by mutableStateOf<Set<String>>(emptySet())
     var editSubmitting by mutableStateOf(false)
     var dynamicCommands by mutableStateOf<List<SlashCommand>>(emptyList())
     var showSubagentsSheet by mutableStateOf(false)
@@ -284,7 +286,8 @@ internal class ChatSessionUiState {
     var isDeletingExit by mutableStateOf(false)
     var retainedDeleteState by mutableStateOf<com.galiais.agent.engine.ConversationState?>(null)
     var stopHoldProgress by mutableFloatStateOf(0f)
-    var revertRewindClaudeFiles by mutableStateOf(false)
+    var revertFilesEnabled by mutableStateOf(false)
+    var revertSelectedPaths by mutableStateOf<Set<String>>(emptySet())
     var studioEntry by mutableStateOf<StudioArtifactEntry?>(null)
     var followLatest by mutableStateOf(true)
     var inspectRetry by mutableIntStateOf(0)

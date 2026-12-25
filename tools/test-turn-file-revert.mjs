@@ -1,0 +1,203 @@
+#!/usr/bin/env node
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import {
+  applyUnifiedDiffReverse,
+  captureFileCheckpoint,
+  computeUnifiedDiff,
+  revertFileCheckpoint,
+  revertTurnFilesBatch,
+  reverseApplyUnifiedDiffs,
+} from "../runtime/safe-file-io.mjs";
+
+const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "purrcat-turn-revert-"));
+const cwd = path.join(tmpRoot, "project");
+const cpRoot = path.join(tmpRoot, "checkpoints");
+await fs.mkdir(cwd, {recursive: true});
+await fs.mkdir(cpRoot, {recursive: true});
+
+let passed = 0;
+async function runTest(name, fn) {
+  await fn();
+  passed++;
+  console.log(`PASS: ${name}`);
+}
+
+try {
+  await runTest("forceNotExisted checkpoint deletes newly created file and saves undo backup", async () => {
+    const file = path.join(cwd, "brand-new.txt");
+    await fs.writeFile(file, "created by agent\n", "utf8");
+    const cp = await captureFileCheckpoint(file, {
+      checkpointRoot: cpRoot,
+      sessionId: "s-add",
+      forceNotExisted: true,
+    });
+    assert.equal(cp.existed, false);
+
+    const res = await revertFileCheckpoint({
+      checkpointRoot: cpRoot,
+      sessionId: "s-add",
+      filePath: file,
+    });
+    assert.equal(res.reverted, true);
+    assert.equal(res.action, "deleted");
+    assert.ok(res.undoCheckpointId, "should capture undo checkpoint before deleting");
+    await assert.rejects(() => fs.stat(file), {code: "ENOENT"});
+
+    // Undo checkpoint can restore the deleted file safely
+    const undoRes = await revertFileCheckpoint({
+      checkpointRoot: cpRoot,
+      sessionId: "s-add",
+      checkpointId: res.undoCheckpointId,
+      filePath: file,
+    });
+    assert.equal(undoRes.reverted, true);
+    assert.equal(await fs.readFile(file, "utf8"), "created by agent\n");
+  });
+
+  await runTest("revertFileCheckpoint with sinceTs picks earliest pre-turn snapshot across multiple edits", async () => {
+    const file = path.join(cwd, "multi-edit.txt");
+    await fs.writeFile(file, "v0\n", "utf8");
+    const turnStart = Date.now();
+    await captureFileCheckpoint(file, {checkpointRoot: cpRoot, sessionId: "s-multi"});
+    await fs.writeFile(file, "v1\n", "utf8");
+    await new Promise(r => setTimeout(r, 15));
+    await captureFileCheckpoint(file, {checkpointRoot: cpRoot, sessionId: "s-multi"});
+    await fs.writeFile(file, "v2\n", "utf8");
+
+    const res = await revertFileCheckpoint({
+      checkpointRoot: cpRoot,
+      sessionId: "s-multi",
+      filePath: file,
+      sinceTs: turnStart,
+      allowFallbackLatest: false,
+    });
+    assert.equal(res.reverted, true);
+    assert.equal(await fs.readFile(file, "utf8"), "v0\n");
+  });
+
+  await runTest("applyUnifiedDiffReverse handles multi-hunk edits and preserves unrelated earlier edits", async () => {
+    const base = Array.from({length: 30}, (_, i) => `line-${i + 1}`).join("\n") + "\n";
+    const edited = base
+      .replace("line-4\n", "line-4-changed\nline-4-extra\n")
+      .replace("line-24\nline-25\n", "line-24-25-merged\n");
+    const diff = computeUnifiedDiff("demo.txt", base, edited);
+
+    const rev = applyUnifiedDiffReverse(edited, diff);
+    assert.equal(rev.ok, true);
+    assert.equal(rev.text, base);
+
+    // Unrelated edit at top shifts line numbers slightly; offset search should still reverse cleanly
+    const withEarlierEdit = "user-header-1\nuser-header-2\n" + edited;
+    const revShifted = applyUnifiedDiffReverse(withEarlierEdit, diff);
+    assert.equal(revShifted.ok, true);
+    assert.equal(revShifted.text, "user-header-1\nuser-header-2\n" + base);
+  });
+
+  await runTest("reverseApplyUnifiedDiffs unwinds chained edits in reverse chronological order", async () => {
+    const v0 = "alpha\nbeta\ngamma\ndelta\n";
+    const v1 = "alpha\nbeta-1\ngamma\ndelta\n";
+    const v2 = "alpha\nbeta-2\ngamma\ndelta-2\n";
+    const d1 = computeUnifiedDiff("chain.txt", v0, v1);
+    const d2 = computeUnifiedDiff("chain.txt", v1, v2);
+
+    const rev = reverseApplyUnifiedDiffs(v2, [{kind: "update", diff: d1}, {kind: "update", diff: d2}]);
+    assert.equal(rev.ok, true);
+    assert.equal(rev.text, v0);
+  });
+
+  await runTest("applyUnifiedDiffReverse preserves CRLF, no-trailing-newline, and fails closed on mismatch", async () => {
+    const v0 = "first\r\nsecond\r\nthird";
+    const v1 = "first\r\nSECOND\r\nthird";
+    const diff = "--- a/win.txt\n+++ b/win.txt\n@@ -1,3 +1,3 @@\n first\n-second\n+SECOND\n third\n\\ No newline at end of file\n";
+    const rev = applyUnifiedDiffReverse(v1, diff);
+    assert.equal(rev.ok, true);
+    assert.equal(rev.text, v0);
+
+    // Conflicting modification on disk must fail closed
+    const conflict = applyUnifiedDiffReverse("first\r\nCOMPLETELY_DIFFERENT\r\nthird", diff);
+    assert.equal(conflict.ok, false);
+  });
+
+  await runTest("applyUnifiedDiffReverse recreates deleted file with trailing newline", async () => {
+    const orig = "hello\nworld\n";
+    const delDiff = computeUnifiedDiff("gone.txt", orig, "");
+    const rev = applyUnifiedDiffReverse("", delDiff);
+    assert.equal(rev.ok, true);
+    assert.equal(rev.text, orig);
+  });
+
+  await runTest("revertTurnFilesBatch runs 3-tier cascade, preserves BOM+CRLF, and isolates partial failures", async () => {
+    // 1. Tier 1: checkpoint file
+    const fCp = path.join(cwd, "tier1.txt");
+    await fs.writeFile(fCp, "before-turn\n", "utf8");
+    const sinceTs = Date.now();
+    await captureFileCheckpoint(fCp, {checkpointRoot: cpRoot, sessionId: "s-batch"});
+    await fs.writeFile(fCp, "after-turn\n", "utf8");
+
+    // 2. Tier 2: reverse diff on UTF-8 BOM + CRLF file (no checkpoint)
+    const fDiff = path.join(cwd, "tier2-bom.txt");
+    const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+    const origText = "a\nb\nc\n";
+    const modText = "a\nb-edited\nc\n";
+    await fs.writeFile(fDiff, Buffer.concat([bom, Buffer.from(modText.replace(/\n/g, "\r\n"), "utf8")]));
+    const fDiffPatch = computeUnifiedDiff("tier2-bom.txt", origText, modText);
+
+    // 3. Tier 2: added file deletion + already-absent added file
+    const fAdded = path.join(cwd, "tier2-added.txt");
+    await fs.writeFile(fAdded, "new file\n", "utf8");
+    const fAlreadyGone = path.join(cwd, "tier2-added-then-deleted.txt");
+
+    // 4. Tier 3: gitRestore callback fallback
+    const fGit = path.join(cwd, "tier3-git.txt");
+    await fs.writeFile(fGit, "dirty-unmatched\n", "utf8");
+
+    // 5. Partial failure: mismatched file without checkpoint or git
+    const fConflict = path.join(cwd, "conflict.txt");
+    await fs.writeFile(fConflict, "manually-rewritten-by-user\n", "utf8");
+
+    const res = await revertTurnFilesBatch({
+      checkpointRoot: cpRoot,
+      cwd,
+      allowedRoot: tmpRoot,
+      sessionId: "s-batch",
+      sinceTs,
+      files: [
+        {path: "tier1.txt", kind: "update", diffs: []},
+        {path: "tier2-bom.txt", kind: "update", diffs: [{kind: "update", diff: fDiffPatch}]},
+        {path: "tier2-added.txt", kind: "add", diffs: [{kind: "add", diff: ""}]},
+        {path: "tier2-added-then-deleted.txt", kind: "add", diffs: [{kind: "add", diff: ""}]},
+        {path: "tier3-git.txt", kind: "update", diffs: [{kind: "update", diff: "@@ -1,1 +1,1 @@\n-old\n+other\n"}]},
+        {path: "conflict.txt", kind: "update", diffs: [{kind: "update", diff: "@@ -1,1 +1,1 @@\n-old\n+never-matched\n"}]},
+        {path: "../../outside-escape.txt", kind: "update", diffs: []},
+      ],
+      gitRestore: async target => {
+        if (target === fGit) {
+          await fs.writeFile(target, "git-head\n", "utf8");
+          return {reverted: true, action: "git_restored", method: "git", filePath: target};
+        }
+        return null;
+      },
+    });
+
+    assert.equal(res.revertedCount, 5);
+    assert.equal(res.failedCount, 2);
+    assert.equal(res.totalCount, 7);
+
+    // Verify disk states
+    assert.equal(await fs.readFile(fCp, "utf8"), "before-turn\n");
+    const bomBuf = await fs.readFile(fDiff);
+    assert.deepEqual(bomBuf.subarray(0, 3), bom, "UTF-8 BOM should be preserved");
+    assert.equal(bomBuf.subarray(3).toString("utf8"), "a\r\nb\r\nc\r\n", "CRLF should be preserved");
+    await assert.rejects(() => fs.stat(fAdded), {code: "ENOENT"});
+    assert.equal(await fs.readFile(fGit, "utf8"), "git-head\n");
+    // Conflict file MUST remain untouched on disk!
+    assert.equal(await fs.readFile(fConflict, "utf8"), "manually-rewritten-by-user\n");
+  });
+
+  console.log(`\nALL ${passed} TURN FILE REVERT RUNTIME TESTS PASSED`);
+} finally {
+  await fs.rm(tmpRoot, {recursive: true, force: true}).catch(() => {});
+}

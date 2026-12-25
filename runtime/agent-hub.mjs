@@ -1831,6 +1831,7 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
           captureFileCheckpoint(resolvedFile, {
             sessionId,
             originalContent: existedBefore ? oldStr : null,
+            forceNotExisted: !existedBefore,
           }).catch(() => {});
         }
         return {

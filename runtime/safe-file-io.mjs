@@ -906,6 +906,7 @@ export async function captureFileCheckpoint(targetPath, {
   maxPerSession = DEFAULT_CHECKPOINT_MAX_PER_SESSION,
   maxTotalBytes = DEFAULT_CHECKPOINT_MAX_TOTAL_BYTES,
   originalContent = null,
+  forceNotExisted = false,
 } = {}) {
   const sDir = path.join(checkpointRoot, sanitizeCheckpointSessionId(sessionId));
   await fs.mkdir(sDir, {recursive: true});
@@ -918,7 +919,9 @@ export async function captureFileCheckpoint(targetPath, {
   let sizeBytes = 0;
   let sha256 = "";
 
-  if (typeof originalContent === "string") {
+  if (forceNotExisted) {
+    existed = false;
+  } else if (typeof originalContent === "string") {
     existed = true;
     const buf = Buffer.from(originalContent, "utf8");
     sizeBytes = buf.length;
@@ -1000,9 +1003,22 @@ export async function revertFileCheckpoint({
   sessionId = "default",
   checkpointId = "",
   filePath = "",
+  sinceTs = 0,
+  allowFallbackLatest = true,
 } = {}) {
   const items = await listFileCheckpoints({checkpointRoot, sessionId, filePath});
-  const chosen = checkpointId ? items.find(c => c.id === checkpointId) : items[0];
+  let chosen = null;
+  if (checkpointId) {
+    chosen = items.find(c => c.id === checkpointId) || null;
+  } else if (Number.isFinite(sinceTs) && sinceTs > 0) {
+    const windowStart = sinceTs - 5000;
+    const inWindow = items.filter(c => Number(c.ts || 0) >= windowStart);
+    // 同一文件在回退区间内可能被多次编辑：取最早的写前快照才能还原到该轮开始前的原始状态
+    if (inWindow.length > 0) chosen = inWindow[inWindow.length - 1];
+    else if (allowFallbackLatest) chosen = items[0] || null;
+  } else {
+    chosen = items[0] || null;
+  }
   if (!chosen) {
     throw new Error(`未找到可回滚的文件检查点：${filePath || checkpointId}`);
   }
@@ -1019,11 +1035,283 @@ export async function revertFileCheckpoint({
 
   if (!chosen.existed) {
     await fs.rm(target, {force: true});
-    return {reverted: true, action: "deleted", filePath: target, checkpointId: chosen.id, undoCheckpointId: undoCheckpoint?.id || null};
+    return {reverted: true, action: "deleted", method: "checkpoint", filePath: target, checkpointId: chosen.id, undoCheckpointId: undoCheckpoint?.id || null};
   }
   const targetMode = Number.isInteger(chosen.mode) ? chosen.mode : 0o644;
   await writeBufferAtomic(target, restoredBuf, targetMode);
-  return {reverted: true, action: "restored", filePath: target, checkpointId: chosen.id, undoCheckpointId: undoCheckpoint?.id || null};
+  return {reverted: true, action: "restored", method: "checkpoint", filePath: target, checkpointId: chosen.id, undoCheckpointId: undoCheckpoint?.id || null};
+}
+
+/**
+ * 纯 JS 严格反向应用单段标准 Unified Diff（将 + 行校验后还原为 - 行，保留文件其他未提交改动）。
+ * 若上下文或新增行无法与当前磁盘正文精确匹配，返回 `{ok: false}` 绝不破坏文件内容。
+ */
+export function applyUnifiedDiffReverse(currentText, diffText) {
+  const rawDiff = String(diffText || "");
+  if (!rawDiff.trim()) return {ok: false, reason: "empty_diff"};
+  const hunks = [];
+  const diffLines = rawDiff.replace(/\r\n/g, "\n").split("\n");
+  let i = 0;
+  while (i < diffLines.length) {
+    const m = /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/.exec(diffLines[i]);
+    if (!m) { i++; continue; }
+    const oldStart = Number(m[1]);
+    const oldCount = m[2] !== undefined ? Number(m[2]) : 1;
+    const newStart = Number(m[3]);
+    const newCount = m[4] !== undefined ? Number(m[4]) : 1;
+    i++;
+    const ops = [];
+    let oldNoTrailingNl = false;
+    let newNoTrailingNl = false;
+    let lastKind = "";
+    while (i < diffLines.length) {
+      const line = diffLines[i];
+      if (line.startsWith("@@ ") || line.startsWith("diff --git ") || line.startsWith("--- ") || line.startsWith("+++ ")) break;
+      if (line.startsWith("\\ No newline at end of file")) {
+        if (lastKind === "-") oldNoTrailingNl = true;
+        else if (lastKind === "+") newNoTrailingNl = true;
+        else { oldNoTrailingNl = true; newNoTrailingNl = true; }
+        i++;
+        continue;
+      }
+      if (line.length === 0) {
+        // 忽略 diff 末尾分割产生的最后一个空串；hunk 内部的空上下文行通常以空格开头，但也兼容裸空行
+        if (i === diffLines.length - 1) { i++; break; }
+        const curNewCnt = ops.filter(o => o.kind !== "-").length;
+        const curOldCnt = ops.filter(o => o.kind !== "+").length;
+        if (curNewCnt >= newCount && curOldCnt >= oldCount) { i++; break; }
+        ops.push({kind: " ", text: ""});
+        lastKind = " ";
+        i++;
+        continue;
+      }
+      const ch = line[0];
+      if (ch === " " || ch === "+" || ch === "-") {
+        ops.push({kind: ch, text: line.slice(1)});
+        lastKind = ch;
+        i++;
+      } else {
+        break;
+      }
+    }
+    if (ops.length > 0) hunks.push({oldStart, oldCount, newStart, newCount, ops, oldNoTrailingNl, newNoTrailingNl});
+  }
+  if (hunks.length === 0) return {ok: false, reason: "no_hunks"};
+
+  const eol = currentText.includes("\r\n") ? "\r\n" : "\n";
+  const hadTrailingNl = currentText.endsWith("\n");
+  const normalized = currentText.replace(/\r\n/g, "\n");
+  const body = hadTrailingNl ? normalized.slice(0, -1) : normalized;
+  const lines = body.length === 0 && !hadTrailingNl ? [] : body.split("\n");
+  const wasEmpty = lines.length === 0 && !hadTrailingNl;
+
+  // 从后向前应用每个 hunk，避免前面行号漂移影响后续 hunk 定位
+  let nextTrailingNl = hadTrailingNl;
+  for (let hIdx = hunks.length - 1; hIdx >= 0; hIdx--) {
+    const h = hunks[hIdx];
+    const expectedNew = h.ops.filter(o => o.kind === " " || o.kind === "+").map(o => o.text);
+    const restoredOld = h.ops.filter(o => o.kind === " " || o.kind === "-").map(o => o.text);
+    const matchesAt = pos => {
+      if (pos < 0 || pos + expectedNew.length > lines.length) return false;
+      for (let k = 0; k < expectedNew.length; k++) {
+        if (lines[pos + k] !== expectedNew[k]) return false;
+      }
+      return true;
+    };
+    const nominal = h.newCount === 0 ? Math.min(lines.length, Math.max(0, h.newStart)) : Math.max(0, h.newStart - 1);
+    let found = -1;
+    if (matchesAt(nominal)) {
+      found = nominal;
+    } else {
+      for (let d = 1; d <= 40; d++) {
+        if (matchesAt(nominal - d)) { found = nominal - d; break; }
+        if (matchesAt(nominal + d)) { found = nominal + d; break; }
+      }
+    }
+    if (found < 0) return {ok: false, reason: `hunk_${hIdx}_mismatch`};
+    lines.splice(found, expectedNew.length, ...restoredOld);
+    if (hIdx === hunks.length - 1) {
+      if (h.oldNoTrailingNl) nextTrailingNl = false;
+      else if (wasEmpty || (h.newNoTrailingNl && !h.oldNoTrailingNl)) nextTrailingNl = true;
+    }
+  }
+  const out = lines.length === 0 ? "" : lines.join(eol) + (nextTrailingNl ? eol : "");
+  return {ok: true, text: out};
+}
+
+/** 按逆时间顺序反向应用一组 Unified Diff（先撤回最后一次编辑，逐次还原至本轮前状态）。 */
+export function reverseApplyUnifiedDiffs(currentText, diffs) {
+  const list = Array.isArray(diffs) ? diffs.filter(d => typeof d === "string" ? d.trim() : String(d?.diff || "").trim()) : [];
+  if (list.length === 0) return {ok: false, reason: "no_diffs"};
+  let cur = String(currentText ?? "");
+  for (let i = list.length - 1; i >= 0; i--) {
+    const diffStr = typeof list[i] === "string" ? list[i] : String(list[i]?.diff || "");
+    const step = applyUnifiedDiffReverse(cur, diffStr);
+    if (!step.ok) return step;
+    cur = step.text;
+  }
+  return {ok: true, text: cur};
+}
+
+/**
+ * 批量撤回多文件修改（三层安全还原：精确写前检查点 → 反向 Unified Diff 精准补丁 → Git 单文件回退）。
+ * 每个文件落盘前均先捕获 undoCheckpoint，任何单文件失败不会中断其余文件还原。
+ */
+export async function revertTurnFilesBatch({
+  checkpointRoot = defaultCheckpointRoot(),
+  cwd,
+  allowedRoot,
+  sessionId = "default",
+  sinceTs = 0,
+  files = [],
+  gitRestore = null,
+} = {}) {
+  const list = Array.isArray(files) ? files : [];
+  const results = [];
+  let revertedCount = 0;
+  let failedCount = 0;
+
+  for (const spec of list) {
+    const rawPath = String(spec?.path || "").trim();
+    if (!rawPath) continue;
+    let target = "";
+    try {
+      target = await resolveSafeHomePath(rawPath, {cwd, allowedRoot, allowMissing: true});
+    } catch (err) {
+      failedCount++;
+      results.push({path: rawPath, reverted: false, error: err?.message || "路径越界"});
+      continue;
+    }
+
+    const diffs = Array.isArray(spec?.diffs) ? spec.diffs : [];
+    const firstKind = String(diffs[0]?.kind || spec?.kind || "update").toLowerCase();
+    const lastKind = String(diffs[diffs.length - 1]?.kind || spec?.kind || "update").toLowerCase();
+
+    // Tier 1: 本轮开始时间窗内的最早写前检查点（100% 字节级精确还原，含新建文件删除）
+    try {
+      const cpRes = await revertFileCheckpoint({
+        checkpointRoot,
+        sessionId,
+        filePath: target,
+        sinceTs: Number(sinceTs) > 0 ? Number(sinceTs) : 0,
+        allowFallbackLatest: !(Number(sinceTs) > 0),
+      });
+      revertedCount++;
+      results.push({path: rawPath, ...cpRes});
+      continue;
+    } catch {}
+
+    // Tier 2: 基于本轮记录的 Unified Diff 精准反向补丁（不破坏同文件更早未提交改动，也兼容非 Git 目录）
+    let diffHandled = false;
+    try {
+      if (firstKind === "add") {
+        let exists = false;
+        try { exists = (await fs.stat(target)).isFile(); } catch {}
+        if (exists) {
+          const undoCp = await captureFileCheckpoint(target, {checkpointRoot, sessionId}).catch(() => null);
+          await fs.rm(target, {force: true});
+          revertedCount++;
+          results.push({path: rawPath, reverted: true, action: "deleted", method: "diff_delete", filePath: target, undoCheckpointId: undoCp?.id || null});
+          diffHandled = true;
+        } else {
+          revertedCount++;
+          results.push({path: rawPath, reverted: true, action: "already_absent", method: "diff_delete", filePath: target, undoCheckpointId: null});
+          diffHandled = true;
+        }
+      } else if (diffs.length > 0) {
+        let curText = "";
+        let curMode = 0o644;
+        let curEncoding = "utf-8";
+        let curLineEnding = "LF";
+        let fileExists = false;
+        let skipDiff = false;
+        try {
+          const st = await fs.stat(target);
+          if (st.isFile()) {
+            fileExists = true;
+            curMode = st.mode & 0o7777;
+            if (st.size > 4 * 1024 * 1024) {
+              skipDiff = true;
+            } else {
+              const rawBuf = await fs.readFile(target);
+              if (looksBinaryBuffer(rawBuf)) {
+                skipDiff = true;
+              } else {
+                const decoded = decodeTextBuffer(rawBuf);
+                curText = decoded.text;
+                curEncoding = decoded.encoding;
+                curLineEnding = decoded.lineEnding;
+              }
+            }
+          }
+        } catch (e) {
+          if (e.code !== "ENOENT") throw e;
+        }
+        if (!skipDiff && (fileExists || lastKind === "delete")) {
+          const rev = reverseApplyUnifiedDiffs(curText, diffs);
+          if (rev.ok) {
+            const undoCp = fileExists ? await captureFileCheckpoint(target, {checkpointRoot, sessionId}).catch(() => null) : null;
+            const outBuf = encodeTextBuffer(rev.text, curEncoding, curLineEnding, rev.text.endsWith("\n"));
+            await writeBufferAtomic(target, outBuf, curMode);
+            revertedCount++;
+            results.push({
+              path: rawPath,
+              reverted: true,
+              action: fileExists ? "restored" : "recreated",
+              method: "diff_reverse",
+              filePath: target,
+              undoCheckpointId: undoCp?.id || null,
+            });
+            diffHandled = true;
+          }
+        }
+      }
+    } catch {}
+    if (diffHandled) continue;
+
+    // Tier 3a: 放宽时间窗兜底检查点
+    if (Number(sinceTs) > 0) {
+      try {
+        const cpRes = await revertFileCheckpoint({
+          checkpointRoot,
+          sessionId,
+          filePath: target,
+          sinceTs: 0,
+          allowFallbackLatest: true,
+        });
+        revertedCount++;
+        results.push({path: rawPath, ...cpRes});
+        continue;
+      } catch {}
+    }
+
+    // Tier 3b: Git 跟踪文件回退（由调用方提供 gitRestore 回调，执行前自动备份）
+    if (typeof gitRestore === "function") {
+      try {
+        const gitRes = await gitRestore(target, rawPath);
+        if (gitRes?.reverted) {
+          revertedCount++;
+          results.push({path: rawPath, ...gitRes});
+          continue;
+        }
+      } catch {}
+    }
+
+    failedCount++;
+    results.push({
+      path: rawPath,
+      reverted: false,
+      error: "文件内容已变化且无可用快照，已跳过以防覆盖",
+    });
+  }
+
+  return {
+    ok: true,
+    revertedCount,
+    failedCount,
+    totalCount: results.length,
+    results,
+  };
 }
 
 // ── 5. 原子写入、精准局部编辑（含超大文件零 OOM 区间补丁）与独占创建 ─────────
