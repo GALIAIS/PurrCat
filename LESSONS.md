@@ -4,6 +4,14 @@
 
 每节的 JVM 和设备行列出相对 `com.galiais.agent` 和 `com.galiais.agent.acceptance` 的测试方法。Node 行列出脚本路径，Python 行列出维护工具测试类和方法。设备行只代表必须验收的入口。
 
+## 轮次重复提交、恢复报告误计与跨分片串文
+
+2026-12-24 Android 的通用引擎只发 clientMessageId，运行时仅读取 requestId，重复发送相同附件会再次启动任务。两端统一提交标识，运行中沿用原轮次，终态回读历史。工具开始和结束写入带序号的增量日志，意图同步落盘，普通终态由下一次意图或完整快照刷盘。启动时校验日志顺序，损坏文件留存，扫描只报告候选，不自动执行。流式回复截断后按消息保留状态，防止下一分片混入伪造的后续轮次。空闲 Bot 房间的分页只用于浏览，写入前恢复所有旧轮次。
+
+- JVM `StreamingLifecycleTest.turnBoundarySurvivesEveryChunkSplitWithoutHidingCode` `BotCoordinatorTest.editsReloadPartialRoomBeforeSavingOlderRounds` `SwarmIntegrationTest.idleBoardDoesNotOccupyTheChatHeader` `SettingsAndProviderUiTest.collapsedToolsRemainSearchableAndDoNotHideControlSurfaces`
+- Node `tools/test-pi-roam-adoptions.mjs`
+- 设备 `BotRoomAcceptanceTest.idleRoomPagesKeepEqualTimestampsAndOtherRoomsSeparate` `ChatTopEdgeTest.codexEditedFilesShowAfterStreaming` `ChatTopEdgeTest.claudeEditedFilesShowAfterStreaming`
+
 ## Codex 和 Claude Code 的已编辑文件缺失或包含未成功的操作
 
 2026-12-24 Codex 的轮次补丁曾只进入差异抽屉，空的完成通知会覆盖预览。Claude Code 主要依赖编辑输入，忽略了工具结果里的实际补丁。时间线还会把拒绝和失败的操作计入汇总。用合成事件复现错误计数，另用重新加载历史的样本复现卡片消失。现在优先使用已完成的原生编辑，按路径补齐轮次差异。解析历史时也用会话目录对齐绝对路径和相对路径，避免同一文件重复计数。重载时只给 ID 匹配的轮次恢复本地补丁。命令行修改在本地 Git 仓库按轮次前后的路径变化补充，排除原有修改和有并发冲突的目录。

@@ -150,6 +150,9 @@ internal fun swarmMemberToInspectTarget(member: SwarmMember): SubagentInspectTar
 
 private val swarmTools = setOf("swarm", "post_message", "read_board", "swarm_wait")
 
+internal fun showSwarmActivity(active: Int, waiting: Int, unread: Int, alerts: Boolean): Boolean =
+    active > 0 || waiting > 0 || unread > 0 || alerts
+
 @Composable
 internal fun SwarmChatHeader(
     app: GaliaisApplication,
@@ -166,7 +169,11 @@ internal fun SwarmChatHeader(
         SwarmSessionProbe(app, key, ready, state?.running == true, hasSignal, sessionUi)
     }
     sessionUi.swarmSnapshot?.let { snapshot ->
-        SwarmActiveTopBanner(snapshot = snapshot, onOpenBoard = { sessionUi.showSwarmBoard = true })
+        val summary = snapshot.summary
+        if (showSwarmActivity(summary.active, summary.waiting, summary.unread,
+                summary.alertCount > 0 || snapshot.systemAttention.isNotEmpty())) {
+            SwarmActiveTopBanner(snapshot = snapshot, onOpenBoard = { sessionUi.showSwarmBoard = true })
+        }
     }
 }
 
@@ -194,13 +201,12 @@ internal fun SwarmSessionProbe(
             return fresh
         }
         var current = pollOnce()
-        val shouldKeepPolling = hasSwarmToolSignal || current != null
-        if (!shouldKeepPolling) return@LaunchedEffect
-        while (isActive) {
-            val fast = sessionRunning || (current?.summary?.active ?: 0) > 0
+        while (isActive && (current != null || hasSwarmToolSignal)) {
+            val summary = current?.summary
+            val fast = sessionRunning || (summary?.active ?: 0) > 0
+            if (!fast && (summary?.waiting ?: 0) == 0) break
             delay(if (fast) 3_500L else 12_000L)
             current = pollOnce()
-            if (current == null && !hasSwarmToolSignal && !sessionRunning) break
         }
     }
 }

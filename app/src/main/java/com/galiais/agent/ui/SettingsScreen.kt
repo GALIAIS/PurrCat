@@ -210,10 +210,15 @@ fun SettingsScreen(
         focusManager.clearFocus()
         query = ""
     }
+    var showAdvanced by rememberSaveable { mutableStateOf(false) }
+    val wiretap by com.galiais.agent.engine.debug.DebugWiretap.enabledFlow.collectAsStateWithLifecycle()
+    val advancedVisible = showAdvanced || wiretap || settings.debugHudEnabled || settings.selfBuild.enabled
+    LaunchedEffect(app, active, runtime.ready, runtime.mode, advancedVisible) {
+        if (active && runtime.ready && advancedVisible) app.toolchains.refreshToolchainsAsync()
+    }
     LaunchedEffect(app, active, runtime.ready, runtime.mode) {
         if (active && runtime.ready) {
             app.computerUse.refreshHostsAsync()
-            app.toolchains.refreshToolchainsAsync()
             app.remoteConnections.refresh()
         }
     }
@@ -254,13 +259,19 @@ fun SettingsScreen(
                     settingsHomeGroups.forEach { (section, entries) ->
                         SectionLabel(section)
                         CrispCard(padding = PaddingValues(0.dp)) {
-                            entries.forEachIndexed { index, entry ->
+                            val visible = if (advancedVisible) entries else entries.filterNot { it.isAdvancedSetting() }
+                            visible.forEachIndexed { index, entry ->
+                                if (index > 0) Hairline(Modifier.padding(start = 58.dp))
                                 SettingsHomeRow(app, settings, entry, onNavigate)
                                 if (entry.route == "settings/extensions" && !toolboxInBar && onOpenToolbox != null) {
                                     Hairline(Modifier.padding(start = 58.dp))
                                     SettingsNavRow(GaliaisIcons.LayoutGrid, "工具箱", "浏览和安装插件", onOpenToolbox)
                                 }
-                                if (index != entries.lastIndex) Hairline(Modifier.padding(start = 58.dp))
+                            }
+                            if (entries.any { it.isAdvancedSetting() } && !wiretap && !settings.debugHudEnabled && !settings.selfBuild.enabled) {
+                                Hairline(Modifier.padding(start = 58.dp))
+                                SettingsNavRow(GaliaisIcons.Wrench, if (showAdvanced) "收起开发工具" else "更多开发工具",
+                                    "工具链、本机构建 APK、调试工具箱", { showAdvanced = !showAdvanced })
                             }
                         }
                     }

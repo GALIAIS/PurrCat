@@ -70,7 +70,7 @@
         "engine/*Engine.kt", "engine/HostPacketRouter.kt", "engine/*Protocol*", "engine/Conversation*", "engine/Delegation*", "engine/*Plan*",
         "engine/*Streaming*", "engine/Model.kt", "engine/*Message*", "engine/*Question*", "engine/ToolDetails*",
         "ui/ToolOrchestrationUi.kt", "ui/TurnFileRevertSelector.kt", "ui/SwarmBoardSheet.kt", "engine/SwarmModels.kt",
-        "runtime/agy-swarm-reader.mjs", "runtime/durable-turn-guard.mjs", "runtime/stream-coalescer.mjs",
+        "runtime/agy-swarm-reader.mjs", "runtime/durable-turn-guard.mjs", "runtime/hub-turn-timeline.mjs", "runtime/stream-coalescer.mjs",
         "tools/test-agy-swarm-reader.mjs", "tools/test-turn-file-revert.mjs", "tools/test-interactive-popup-guard.mjs",
         "tools/test-agent-protocol-adaptations.mjs", "tools/test-pi-roam-adoptions.mjs",
         "runtime/*history*", "runtime/*claude*",

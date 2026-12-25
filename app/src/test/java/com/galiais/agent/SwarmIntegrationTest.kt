@@ -27,6 +27,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SwarmIntegrationTest {
+    @Test fun idleBoardDoesNotOccupyTheChatHeader() {
+        assertFalse(com.galiais.agent.ui.showSwarmActivity(0, 0, 0, false))
+        assertTrue(com.galiais.agent.ui.showSwarmActivity(1, 0, 0, false))
+        assertTrue(com.galiais.agent.ui.showSwarmActivity(0, 1, 0, false))
+        assertTrue(com.galiais.agent.ui.showSwarmActivity(0, 0, 1, false))
+        assertTrue(com.galiais.agent.ui.showSwarmActivity(0, 0, 0, true))
+    }
+
     @Test
     fun swarmInsertionPreservesDraftAndMovesCaret() {
         val draft = com.galiais.agent.ui.ChatDraftSession("test")

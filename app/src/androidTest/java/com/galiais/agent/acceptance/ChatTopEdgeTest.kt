@@ -31,17 +31,25 @@ class ChatTopEdgeTest {
     @Test fun darkChatKeepsFirstLineClear() = checkEdge(dark = true)
     @Test fun streamingChatKeepsFirstLineClear() = checkEdge(dark = true, running = true)
 
+    @Test fun codexEditedFilesShowAfterStreaming() = checkEdge(dark = false, edits = EngineKind.CODEX)
+    @Test fun claudeEditedFilesShowAfterStreaming() = checkEdge(dark = true, edits = EngineKind.CLAUDE)
+
     @Suppress("UNCHECKED_CAST")
-    private fun checkEdge(dark: Boolean, running: Boolean = false) {
+    private fun checkEdge(dark: Boolean, running: Boolean = false, edits: EngineKind? = null) {
         val inst = InstrumentationRegistry.getInstrumentation()
         check(inst.targetContext.packageName == "com.galiais.agent.acceptance")
         check(InstrumentationRegistry.getArguments().getString("liveRuntime") != "true")
         val app = inst.targetContext.applicationContext as GaliaisApplication
-        val key = ConversationKey(EngineKind.CODEX, UUID.randomUUID().toString())
+        val key = ConversationKey(edits ?: EngineKind.CODEX, UUID.randomUUID().toString())
         val original = app.settings.state.value.progressiveGlassChrome
         val snapshot = getField(app.runtime, "snapshotFlow") as MutableStateFlow<RuntimeSnapshot>
         val previous = snapshot.value
-        val history = (1..6).flatMap {
+        val history = if (edits != null) listOf(
+            TimelineItem.UserMessage("request", "更新文件"),
+            TimelineItem.FileEdit("edit", listOf(FileDiff("sample.txt", "update", "@@ -1 +1 @@\n-old\n+new\n")), ItemStatus.COMPLETED),
+            TimelineItem.FileEdit("denied", listOf(FileDiff("other.txt", "add", "+other")), ItemStatus.DECLINED),
+            TimelineItem.AgentMessage("answer", "已完成", phase = "final_answer"),
+        ) else (1..6).flatMap {
             listOf(
                 TimelineItem.UserMessage("request-$it", "第 $it 轮", turnId = "turn-$it"),
                 TimelineItem.AgentMessage("answer-$it", "滚动后第一行文字仍然清晰可读。".repeat(52), phase = "final_answer"),
@@ -50,6 +58,7 @@ class ChatTopEdgeTest {
         var fixture: ProtocolFixture? = null
         try {
             IsolatedTestDisplay().use { display ->
+                val started = android.os.SystemClock.elapsedRealtime()
                 inst.runOnMainSync {
                     fixture = ProtocolFixture(app)
                     app.settings.setProgressiveGlassChrome(false)
@@ -63,7 +72,16 @@ class ChatTopEdgeTest {
                         }
                     }
                 }
-                verifyTimeline(app, dark, running)
+                if (edits == null) verifyTimeline(app, dark, running) else {
+                    val label = "已编辑 1 个文件"
+                    compose.waitUntil(12_000) {
+                        compose.onAllNodesWithText(label, useUnmergedTree = true).fetchSemanticsNodes(false).isNotEmpty()
+                    }
+                    compose.onNodeWithText(label, useUnmergedTree = true).assertIsDisplayed()
+                    val elapsed = android.os.SystemClock.elapsedRealtime() - started
+                    val pss = android.os.Debug.getPss()
+                    DeviceEvidence.write("chat-${edits.id}.txt", "elapsedMs=$elapsed pssKiB=$pss".toByteArray(), "text/plain")
+                }
             }
         } finally {
             inst.runOnMainSync {

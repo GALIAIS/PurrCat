@@ -13,6 +13,7 @@ import com.galiais.agent.ui.addUniqueModelId
 import com.galiais.agent.ui.desktopSelectionSummary
 import com.galiais.agent.ui.mobileControlSummary
 import com.galiais.agent.ui.searchSettingsDestinations
+import com.galiais.agent.ui.isAdvancedSetting
 import com.galiais.agent.ui.settingsHomeGroups
 import com.galiais.agent.ui.settingsSearchCatalog
 import com.galiais.agent.ui.settingsSshHint
@@ -26,6 +27,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SettingsAndProviderUiTest {
+    @Test fun collapsedToolsRemainSearchableAndDoNotHideControlSurfaces() {
+        val tools = settingsHomeGroups.values.flatten().filter { it.isAdvancedSetting() }
+        assertEquals(listOf("settings/toolchains", "settings/selfbuild", "settings/debug"), tools.map { it.route })
+        for (tool in tools) assertTrue(searchSettingsDestinations(tool.title).any { it.destination == tool.route })
+        assertFalse(settingsHomeGroups.getValue("设备与连接").any { it.isAdvancedSetting() })
+    }
+
     @Test fun settingsSearchUnderstandsControlNamesAndScreenChoices() {
         mapOf(
             "副屏" to "settings/mobileuse",

@@ -171,6 +171,10 @@ internal val settingsHomeGroups = settingsSearchCatalog
     .filterNot { it.route == "settings/runtime" || it.route == "settings/about" }
     .groupBy { it.section }
 
+private val advancedSettingsRoutes = setOf("settings/toolchains", "settings/selfbuild", "settings/debug")
+
+internal fun SettingsSearchEntry.isAdvancedSetting() = route in advancedSettingsRoutes
+
 private fun String.searchKey() = filterNot { it.isWhitespace() || it == '-' }.lowercase()
 private val sshQueries = setOf("ssh", "ssh工作台", "终端", "sftp", "terminal", "隧道", "tunnel", "文件传输")
 internal fun settingsSshHint(query: String): Boolean = query.searchKey() in sshQueries
