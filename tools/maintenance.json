@@ -69,7 +69,10 @@
         "ui/RequestCard*", "ui/*Streaming*", "ui/*ToolImages*", "ui/*Message*", "ui/Command*",
         "engine/*Engine.kt", "engine/HostPacketRouter.kt", "engine/*Protocol*", "engine/Conversation*", "engine/Delegation*", "engine/*Plan*",
         "engine/*Streaming*", "engine/Model.kt", "engine/*Message*", "engine/*Question*", "engine/ToolDetails*",
-        "ui/ToolOrchestrationUi.kt",
+        "ui/ToolOrchestrationUi.kt", "ui/TurnFileRevertSelector.kt", "ui/SwarmBoardSheet.kt", "engine/SwarmModels.kt",
+        "runtime/agy-swarm-reader.mjs", "runtime/durable-turn-guard.mjs", "runtime/stream-coalescer.mjs",
+        "tools/test-agy-swarm-reader.mjs", "tools/test-turn-file-revert.mjs", "tools/test-interactive-popup-guard.mjs",
+        "tools/test-agent-protocol-adaptations.mjs", "tools/test-pi-roam-adoptions.mjs",
         "runtime/*history*", "runtime/*claude*",
         "runtime/*subagent*", "runtime/unified-gateway-models.mjs", "runtime/model-input-types.mjs",
         "runtime/*session*", "runtime/*delegat*", "runtime/*agent-hub*", "runtime/*plan*",
@@ -86,6 +89,7 @@
         "ActivityStatusTest", "AsyncUserQuestionsTest", "ChatAgentsDrawerModelTest", "ChatComposerAndDraftTest",
         "ChatEntryPerfTest", "ChatFileLinksTest", "ChatInteractionSuiteTest", "ChatReadingLayoutTest",
         "CodexCollaborationTest", "CodexGoalTest", "CodexImageAndComposerUxTest", "ConversationImagesTest", "ConversationListFilterTest",
+        "ConversationDeleteStabilityTest", "InteractivePopupGuardTest", "SwarmIntegrationTest", "TurnFileRevertTest",
         "ConversationRevertRetryEditTest", "ConversationTitlePolicyTest", "DelegationConfigurationTest", "DelegationCoordinatorTest",
         "DelegationLaunchGuardsTest", "EffortLabelAndTimelineListTest", "ExecutionPlanLifecycleTest",
         "MessageImageGalleryMathTest", "PlanProgressTest", "StreamingLifecycleTest", "StreamingOutputTest",
@@ -151,7 +155,7 @@
         "engine/*Toolchain*", "ui/*Terminal*", "ui/*Ssh*", "ui/*Linux*", "ui/*Runtime*", "ui/*Toolchain*",
         "ui/*Environment*", "ui/Sftp*", "runtime/*.sh", "runtime/*vm-*", "runtime/*terminal*",
         "runtime/*toolchain*", "runtime/*ssh*", "LinuxRuntime.kt", "ManagedRootProcess.kt", "RootShell.kt",
-        "Runtime*.kt", "engine/PortForwardManager.kt", "engine/ssh/*",
+        "runtime/kept-pty-ring.mjs", "Runtime*.kt", "engine/PortForwardManager.kt", "engine/ssh/*",
         "engine/terminal/*", "app/src/test/java/com/galiais/agent/*TerminalEngineTest.kt", "runtime/runtime-migration.sh", "runtime/dev-tools-hub.mjs", "runtime/distro-ops.mjs",
         "tools/test-agent-cloning-and-linux-envs.mjs", "runtime/env-pty-*", "runtime/guest-mux.mjs", "runtime/mux-replay.mjs", "tools/test-keepalive.mjs", "runtime/oci-*", "runtime/project-deps-*",
         "app/src/main/jniLibs/*", "tools/TOOLCHAIN_TESTING.md", "tools/qemu-x86_64/*",
@@ -181,6 +185,8 @@
     "资源库与插件": {
       "paths": [
         "engine/Extension*", "engine/HostPlugin*", "engine/HostOperationsRepository.kt", "engine/MemoryRepository.kt",
+        "engine/PluginSurfaceCache.kt", "engine/SduiDeltaCoalescer.kt", "ui/ToolboxScreen.kt", "ui/HostBridgeProtocol.kt",
+        "runtime/host-bridge-conformance.json", "runtime/host-bridge-v1.mjs", "tools/test-pi-roam-adoptions.mjs",
         "engine/PluginWorkbench*", "engine/PluginTurnInterceptor.kt",
         "ui/*Extension*", "ui/*Plugin*", "plugins/*", "sdk/plugin-sdk/*", "runtime/*extension*",
         "runtime/*plugin*", "runtime/*mcp*", "runtime/skill-*.md", "runtime/studio-overrides.mjs", "runtime/self-build-service.mjs", "runtime/host-control-*",
@@ -188,11 +194,12 @@
         "ui/ArtifactStudioSheet.kt", "ui/MemoryAndPendingSkillsSection.kt", "docs/plugins.md", "runtime/memory-*.mjs", "runtime/skill-crystallize.mjs",
         "runtime/colab-cli-bridge.mjs", "tools/test-colab-cli-bridge.mjs"
       ],
-      "jvm": ["ExtensionResourceSuiteTest", "SelfEvolvingPluginModelTest", "PluginSurfaceStateTest", "PluginWorkbenchTest", "PluginFrameworkV2Test", "BotCoordinatorTest", "MemoryAndCrystallizeModelTest"],
+      "jvm": ["PiRoamAdoptionsTest", "ExtensionResourceSuiteTest", "SelfEvolvingPluginModelTest", "PluginSurfaceStateTest", "PluginWorkbenchTest", "PluginFrameworkV2Test", "BotCoordinatorTest", "MemoryAndCrystallizeModelTest"],
       "device": ["DesignSystemAcceptanceTest", "BotRoomAcceptanceTest"]
     },
     "手机与桌面桥接": {
       "paths": [
+        "runtime/multicursor-swarm.mjs", "runtime/outbox-backup.mjs", "runtime/secret-vault.mjs", "tools/test-pi-roam-adoptions.mjs",
         "engine/mobile/*", "engine/*Computer*", "engine/*Remote*", "engine/*Usb*", "ui/*Mobile*",
         "ui/*Computer*", "ui/*Remote*", "pc-agent/*", "pc-agent-native/*", "runtime/*computer*",
         "runtime/*ctl*", "tools/test-native-ctl.mjs", "runtime/*ui-tree*",
@@ -204,7 +211,7 @@
         "app/src/androidTest/*/IsolatedTestDisplay.kt", "app/src/catalogBenchmark/*/AcceptanceIme.kt"
       ],
       "jvm": [
-        "MobileUseAndParityTest", "DesktopParityAndRemoteTest", "ComputerUseModelTest", "MobileServerAndMcpTest", "MobileAssistArchitectureTest"
+        "PiRoamAdoptionsTest", "MobileUseAndParityTest", "DesktopParityAndRemoteTest", "ComputerUseModelTest", "MobileServerAndMcpTest", "MobileAssistArchitectureTest"
       ],
       "device": ["MobileUseImeTest", "ChatAcceptanceTest", "AsyncQuestionAcceptanceTest", "DesktopConnectTest"]
     },

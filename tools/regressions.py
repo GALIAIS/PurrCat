@@ -25,6 +25,8 @@ SKILLS = {"android", "regression", "review", "runtime", "maintenance"}
 # Each script runs in a separate temporary home. A normal exit without a completion
 # marker (for instance an exported function that was never invoked) is insufficient.
 NODE = {
+    "tools/test-interactive-popup-guard.mjs": "ALL 4 INTERACTIVE POPUP GUARD TESTS PASSED",
+    "tools/test-turn-file-revert.mjs": "ALL 7 TURN FILE REVERT RUNTIME TESTS PASSED",
     "tools/test-plugin-lifecycle.mjs": "PLUGIN_LIFECYCLE_TESTS_PASSED",
     "tools/test-plugin-runtime.mjs": "PLUGIN_RUNTIME_TESTS_PASSED",
     "tools/test-plugin-grants.mjs": "PLUGIN_GRANTS_TESTS_PASSED",
@@ -79,11 +81,13 @@ NODE = {
     "tools/test-model-pinning-stability.mjs": "MODEL_PINNING_STABILITY_PASSED",
     "tools/test-in-app-browser.mjs": "IN_APP_BROWSER_TESTS_PASSED",
 }
-SELF_TESTS = {"tools/test-agent-config.mjs", "tools/test-super-agent-maintenance.mjs", "tools/test-super-agent-worktrees.mjs",
+SELF_TESTS = {"tools/test-agent-protocol-adaptations.mjs", "tools/test-pi-roam-adoptions.mjs",
+              "tools/test-agent-config.mjs", "tools/test-super-agent-maintenance.mjs", "tools/test-super-agent-worktrees.mjs",
               "tools/test-claude-turn-lifecycle.mjs", "tools/test-provider-parameters.mjs",
               "tools/test-agent-control.mjs", "tools/test-agent-cloning-and-linux-envs.mjs",
               "tools/test-desktop-parity.mjs", "tools/test-pc-usb-autodetect.mjs"}
 TAP = [
+    "tools/test-agy-swarm-reader.mjs",
     "tools/test-catalog-frames.mjs",
     "tools/test-cli-watch.mjs",
     "tools/test-sol-system.mjs",

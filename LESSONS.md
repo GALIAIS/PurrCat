@@ -4,6 +4,25 @@
 
 每节的 JVM 和设备行列出相对 `com.galiais.agent` 和 `com.galiais.agent.acceptance` 的测试方法。Node 行列出脚本路径，Python 行列出维护工具测试类和方法。设备行只代表必须验收的入口。
 
+## Codex 原生子代理挤占会话首页
+
+2026-12-24 一轮并行任务会生成多条原生子线程。列表和独立面板将它们逐条展示，项目和进行中计数也包含了这些线程。列表和实时通知统一解析 Codex 的父线程信息。默认只收起同一实例下有明确父级的原生子代理，待审批时显示。保留搜索、详情、普通委派和用户分支，不删除历史。
+
+- JVM `ConversationListFilterTest.nativeCodexChildrenStayOutOfInboxCountsAndProjectsButRemainSearchable` `ConversationListFilterTest.codexSpawnMetadataRecognizesClonesWithoutConfusingCopiesOrOtherAgents` `ConversationListFilterTest.panelHidesCodexWorkersButKeepsApprovalAndExplicitDetail`
+
+## 集群看板插入覆盖草稿、相同版本的明细未展开和桌面策略回读丢失
+
+2026-12-24 看板插入曾替换整份草稿，摘要与详情共用内容版本时可能只显示末尾 80 条。改为在选区插入，按会话、版本、偏移和条数判断是否沿用结果。桌面编队统一写入 concurrencyLimit 并兼容旧字段，暂时收起桌面未执行的组策略控件，清空操作需收到桌面确认。
+
+- JVM `SwarmIntegrationTest.swarmInsertionPreservesDraftAndMovesCaret` `SwarmIntegrationTest.parseSwarmSnapshotHandlesFullAndAbsentPayloads` `PiRoamAdoptionsTest.pcSwarmStateParsesUnlimitedScaleProvidersGroupsAndCursors`
+- Node `tools/test-pi-roam-adoptions.mjs` `tools/test-agy-swarm-reader.mjs` `tools/test-computer-use-guard.mjs`
+
+## 外部 Agent 版本查询拖延会话加载
+
+2026-12-24 Hub 启动时会同步自检更新版 Antigravity，Android 配置 Hub 还会等待所有外部 Agent 返回版本，Hub 重启时任一扩展同步失败也可能阻断历史重开。保留必要配置和本地 CLI 状态读取，先刷新会话或重开历史，后台单独执行版本查询和可选同步。用隔离的测试程序阻塞版本命令，确认 Hub 仍能返回列表，同一安装的两个分身只进行一次首次自检。
+
+- Node `tools/test-agent-hub-configure.mjs`
+
 ## 插件框架安全纵深、微内核解耦与流式能力升级（Wave 0–4）
 
 2026-12-18 多 Agent 架构审查发现插件系统存在四类系统性隐患：1) Android `decodeSduiBitmap` 对 `image` 节点直读任意本地文件路径、`ArtifactStudioSheet` 缺少原生 HTTP CSP 响应头、`CodexTurnTimeline` 双重渲染未限流 `messageFooter` 且手输 `/plugin-cmd` 未接管直接发给模型；2) `plugin-kernel.mjs` 存在多观察者/多钩子覆盖泄漏、卸载后悬垂句柄、`apiVersion` 脆弱子串匹配、`studioOverride` 绕过安全模式、回滚绕过层级校验及无中断换盘/启动死循环自愈；3) 沙箱插件默认落回 `trusted-in-process`、缺少受控 `net.http`/`secrets.local`/`llm.invoke` 能力代理、协议转换器仅返回 `{headers}` 时抹除 `body` 且全量缓冲不支持真 SSE 流式、Codex/Claude 未接通 `hooks.prompt` 与会话事件；4) SDUI 扩展节点 `remember(node)` 按引用失效且 `rememberPluginCards` 忽略 `refreshIntervalMs` 与实时推送、市场目录缺少过期/撤回/密钥轮换治理。现已完成 Wave 0–4 全量改造：拆离 `plugin-store.mjs`/`plugin-broker.mjs`/`plugin-templates.mjs`/`studio-overrides.mjs`/`self-build-service.mjs`/`host-control-server.mjs`/`plugin-translator-bridge.mjs`，补齐 `PluginTurnInterceptor.kt` 跨 6 引擎桥接、SDUI 推送与安全护栏、`purrcat-market-v2` 与 `@purrcat/plugin-sdk` 单一事实来源及三套 `process-isolated` 官方示范插件。
