@@ -2481,6 +2481,7 @@ class AgentHubController(val repo: ConversationRepository) {
                 turnTracker.failAll(IllegalStateException(message))
                 reset()
                 repo.requests.value.filter { restartAffects(EngineKind.HUB, it.engine) }.forEach { repo.removeRequest(it.engine, it.requestId) }
+                cancelAllPendingHostApprovals()
                 repo.conversations.value.keys.filter { restartAffects(EngineKind.HUB, it.engine) }.forEach { key ->
                     repo.update(key) { it.copy(running = false, loaded = false, turnStartedAt = null) }
                     repo.upsertItem(key, TimelineItem.Notice("hub-disconnected", message, error = true))
@@ -2488,6 +2489,7 @@ class AgentHubController(val repo: ConversationRepository) {
                 repo.notify("外部 Agent 服务已断开，请重启运行环境")
             }
             "galiais/requestResolved" -> params.opt("id")?.let { id ->
+                cancelPendingHostApproval(id)
                 repo.requests.value.filter { restartAffects(EngineKind.HUB, it.engine) && it.requestId.toString() == id.toString() }
                     .forEach { repo.removeRequest(it.engine, id) }
             }

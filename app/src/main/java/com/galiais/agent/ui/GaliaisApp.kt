@@ -751,6 +751,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                     else -> "允许本次"
                 },
                 dismissText = if (isSelfBuildInstall || isPanel) "暂不安装" else "拒绝",
+                dismissOnClickOutside = false,
                 onConfirm = { app.mobileUse.resolveApproval(request.id, true) },
                 onDismissRequest = { app.mobileUse.resolveApproval(request.id, false) },
             ) {
@@ -782,6 +783,7 @@ fun GaliaisApp(app: GaliaisApplication) {
             val isCritical = req.riskLevel.equals("critical", ignoreCase = true)
             GaliaisAlertDialog(
                 onDismissRequest = { app.computerUse.resolveApproval(req.id, false) },
+                dismissOnClickOutside = false,
                 title = if (isCritical) "确认极高危电脑操作" else "确认高危电脑操作",
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -808,7 +810,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                             Text(req.summary, fontFamily = Mono, style = SolTheme.typography.bodySmall, color = G.inkMuted)
                         }
                         Text(
-                            "仅本次生效，60 秒超时拒绝；规则可在「电脑操控 → 安全审计」调整。",
+                            "仅本次生效，等待你手动确认；规则可在「电脑操控 → 安全审计」调整。",
                             style = SolTheme.typography.labelSmall,
                             color = G.inkSubtle,
                         )

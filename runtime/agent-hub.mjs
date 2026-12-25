@@ -112,7 +112,7 @@ import {
   readAntigravityNativeTranscript,
 } from "./history-search.mjs";
 import {resolveHarnessCapabilities, pruneUnstartableMcpServers} from "./agent-capabilities.mjs";
-import {handleExtendedHubRpc, createHubAdaptiveController, closeSharedHubExtensions, stampTurnOrigin, markSessionCompacted, resetPromptInjectionState, prepareSessionPromptInjection, scheduleIdleMemoryDream, evaluateHubPreToolUse, buildPermissionDenyDecision, PreToolAction, createProcessStallGuard, getSharedSecurityEventLog} from "./hub-extensions.mjs";
+import {handleExtendedHubRpc, createHubAdaptiveController, closeSharedHubExtensions, stampTurnOrigin, markSessionCompacted, resetPromptInjectionState, prepareSessionPromptInjection, scheduleIdleMemoryDream, evaluateHubPreToolUse, buildPermissionDenyDecision, PreToolAction, createProcessStallGuard, getSharedSecurityEventLog, resolveClientRequestTimeoutMs, resolveAutoBypassPermission} from "./hub-extensions.mjs";
 import {
   AccountPoolStore,
   inspectLiveAgentCredential,
@@ -281,15 +281,9 @@ function notify(method, params) {
 }
 
 function defaultClientTimeoutMs(method, params) {
-  if (method === "mobileUse/execute" && params?.action === "host") return MOBILE_HOST_REPLY_MS;
   const m = String(method || "");
-  if (m === "browser/execute") return 65 * 1000; if (m === "toolchains/aptExec" || m === "selfBuild/installApk") return 10 * 60 * 1000;
-  // 跨 Agent 委派子任务不设固定墙钟上限（0），生命周期由子任务完成、父会话取消/删除或连接关闭自然控制。
   if (m === "agent/delegate" || m.includes("delegate")) return 0;
-  if (m.includes("permission") || m.includes("approve") || m.includes("elicitation") || m.includes("dialog")) {
-    return 15 * 60 * 1000;
-  }
-  return 90 * 1000;
+  return resolveClientRequestTimeoutMs(method, params, {mobileHostReplyMs: MOBILE_HOST_REPLY_MS});
 }
 
 function askClient(method, params, timeoutMs = defaultClientTimeoutMs(method, params)) {
@@ -1755,15 +1749,7 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
     notify("agent/event", {...forwardEvt, agentId: id, sessionId, ...(turn?.turnId ? {turnId: turn.turnId} : {})});
   };
   const liveBypass = () => effectiveSessionBypass(sessions.get(key), launchOpts);
-  const autoAllowPermission = params => {
-    if (!liveBypass()) return null;
-    const options = Array.isArray(params?.options) ? params.options : [];
-    const allow = options.find(option => option.kind === "allow_always")
-      || options.find(option => option.kind === "allow_once")
-      || options.find(option => /allow|approve|accept|yes/i.test(String(option?.name || "")));
-    if (allow?.optionId) return {outcome: {outcome: "selected", optionId: allow.optionId}};
-    return {outcome: {outcome: "cancelled"}};
-  };
+  const autoAllowPermission = params => resolveAutoBypassPermission(params, liveBypass());
   const handlePermissionRequest = async (turn, isCurrent, agentId, params) => {
     const live = sessions.get(key);
     const gate = evaluateHubPreToolUse(params, {
@@ -1805,7 +1791,7 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
       onPermissionRequest: handlePermissionRequest,
       onUserInputRequest: async (turn, isCurrent, agentId, params) => {
         try {
-          const decision = await askClient("agent/requestUserInput", {...params, agentId, sessionId, turnId: turn.turnId});
+          const decision = await askClient("agent/requestUserInput", {...params, agentId, sessionId, ...(turn?.turnId ? {turnId: turn.turnId} : {})});
           if (!isCurrent()) return {cancelled: true, answers: {}};
           if (turn && Array.isArray(turn.timelineOrder)) {
             const entries = [];
@@ -1843,7 +1829,7 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
       },
       onElicitationRequest: async (turn, isCurrent, agentId, params) => {
         try {
-          const decision = await askClient("agent/requestElicitation", {...params, agentId, sessionId, turnId: turn.turnId});
+          const decision = await askClient("agent/requestElicitation", {...params, agentId, sessionId, ...(turn?.turnId ? {turnId: turn.turnId} : {})});
           if (!isCurrent()) return {action: "decline"};
           if (turn && Array.isArray(turn.timelineOrder)) {
             const action = String(decision?.action || "decline");
@@ -1934,12 +1920,14 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
         onEvent(null, evt);
       }
     };
-    if (onPermissionRequest) drv.onPermissionRequest = (...args) => isCurrent()
-      ? onPermissionRequest(turn, isCurrent, ...args) : {outcome: {outcome: "cancelled"}};
-    if (onUserInputRequest) drv.onUserInputRequest = (...args) => isCurrent()
-      ? onUserInputRequest(turn, isCurrent, ...args) : {cancelled: true, answers: {}};
-    if (onElicitationRequest) drv.onElicitationRequest = (...args) => isCurrent()
-      ? onElicitationRequest(turn, isCurrent, ...args) : {action: "decline"};
+    const isDriverLive = () => !drv.closed && drivers.get(key) === drv && drv.driverGeneration === driverGeneration;
+    const canHandleInteractive = () => (turn ? isCurrent() : (isDriverLive() && !activeTurns.has(key)));
+    if (onPermissionRequest) drv.onPermissionRequest = (...args) => canHandleInteractive()
+      ? onPermissionRequest(turn, canHandleInteractive, ...args) : {outcome: {outcome: "cancelled"}};
+    if (onUserInputRequest) drv.onUserInputRequest = (...args) => canHandleInteractive()
+      ? onUserInputRequest(turn, canHandleInteractive, ...args) : {cancelled: true, answers: {}};
+    if (onElicitationRequest) drv.onElicitationRequest = (...args) => canHandleInteractive()
+      ? onElicitationRequest(turn, canHandleInteractive, ...args) : {action: "decline"};
   };
   drv.bindTurn(activeTurns.get(key));
   drv._envKey = envKey;
@@ -1968,7 +1956,13 @@ function ensureDriverIdleTimer() {
     // 熄屏、切后台或离线时更积极释放空闲 ACP 子进程（缩短至 3 分钟），兼顾低耗能与 PRoot 进程数控制
     const effectiveIdleMs = (!clientAttached || clientScreenOff || !clientAppForeground) ? Math.min(IDLE_HIBERNATE_MS, 180_000) : IDLE_HIBERNATE_MS;
     for (const [key, drv] of drivers.entries()) {
-      const busy = drv.activeProcs ? drv.activeProcs.size > 0 : (drv.pending && drv.pending.size > 0);
+      const hasPendingClient = [...pendingClientReqs.values()].some(w => `${w.params?.agentId}:${w.params?.sessionId}` === key);
+      const busy = Boolean(
+        (drv.activeProcs ? drv.activeProcs.size > 0 : (drv.pending && drv.pending.size > 0))
+        || (drv.activeClientRequests || 0) > 0
+        || drv.activePrompt
+        || hasPendingClient,
+      );
       const resumable = !drv.agentCapabilities || drv.agentCapabilities.loadSession === true;
       if (!busy && resumable && !busySessions.has(key) && !activeTurns.has(key) && now - (drv.lastActivity || 0) > effectiveIdleMs) {
         stopSessionDriver(key);

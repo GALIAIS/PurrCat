@@ -790,3 +790,80 @@ export async function handleExtendedControlAction(action, params = {}, ctx = {})
   const out = await handleExtendedHubRpc(method, params, ctx);
   return out;
 }
+
+const INTERACTIVE_CLIENT_METHODS = new Set([
+  "agent/requestpermission",
+  "agent/requestelicitation",
+  "agent/requestuserinput",
+  "computeruse/approvehighrisk",
+  "approval/ask",
+  "galiais/userrequest",
+]);
+
+const INTERACTIVE_METHOD_TOKENS = [
+  "permission",
+  "approve",
+  "elicitation",
+  "userinput",
+  "requestuser",
+  "question",
+  "dialog",
+  "confirm",
+];
+
+/**
+ * 统一计算 Agent Hub 发往宿主反向 RPC 的超时毫秒数：
+ * - 所有人工交互类弹窗（提问、表单 Elicitation、权限审批、高危电脑确认、跨 Agent 委派）一律返回 0（不设墙钟自动超时），
+ *   生命周期完全由用户操作、会话取消/回退/删除或宿主断开自然收口，彻底根除 90 秒超时自动跳过弹窗缺陷；
+ * - 所有 `mobileUse/execute` 请求统一使用 `mobileHostReplyMs` 下限，避免非 host 操作在用户确认期间被提前截断。
+ */
+export function resolveClientRequestTimeoutMs(method, params = {}, {mobileHostReplyMs = 220_000} = {}) {
+  const m = String(method || "").trim().toLowerCase();
+  if (!m) return 90 * 1000;
+  if (m === "agent/delegate" || m.includes("delegate")) return 0;
+  if (INTERACTIVE_CLIENT_METHODS.has(m) || INTERACTIVE_METHOD_TOKENS.some(tok => m.includes(tok))) {
+    return 0;
+  }
+  if (m === "mobileuse/execute") return Math.max(220_000, Number(mobileHostReplyMs) || 220_000);
+  if (m === "browser/execute") return 65 * 1000;
+  if (m === "toolchains/aptexec" || m === "selfbuild/installapk") return 10 * 60 * 1000;
+  return 90 * 1000;
+}
+
+const INTERACTIVE_TOOL_TITLE_RE = /\b(?:ask_question|askuserquestion|request_user_input|requestuserinput|exitplanmode|elicitation|user_dialog|confirm_with_user)\b/i;
+
+/** 判断一条权限/确认请求本质上是否属于必须由人类亲自决策的交互弹窗（方案确认、提问、显式对话框）。 */
+export function isInteractiveUserDialogRequest(params = {}) {
+  if (!params || typeof params !== "object") return false;
+  if (params.isUserDialog === true || params.requireUserInteraction === true) return true;
+  if (Array.isArray(params.questions) && params.questions.length > 0) return true;
+  const toolCall = params.toolCall && typeof params.toolCall === "object" ? params.toolCall : {};
+  const toolKind = String(toolCall.kind || params.kind || "").trim().toLowerCase();
+  const title = String(toolCall.title || params.title || params.toolName || "").trim();
+  const rawInput = toolCall.rawInput && typeof toolCall.rawInput === "object"
+    ? toolCall.rawInput
+    : (params.input && typeof params.input === "object" ? params.input : {});
+  if (toolKind === "plan" || toolKind === "question" || toolKind === "elicitation" || toolKind === "dialog") return true;
+  if (INTERACTIVE_TOOL_TITLE_RE.test(title)) return true;
+  if (rawInput.RequestFeedback === true || rawInput.requestFeedback === true) return true;
+  if (Array.isArray(rawInput.questions) && rawInput.questions.length > 0) return true;
+  if (/plan/i.test(title) && (typeof rawInput.plan === "string" || typeof rawInput.planMarkdown === "string")) return true;
+  return false;
+}
+
+/**
+ * 全自动放行（bypassPermissions）模式下的权限决策器：
+ * - 人工交互弹窗（提问/方案确认/显式对话框）永不静默放行也永不静默取消，一律返回 null 交由 UI 弹窗呈现；
+ * - 未匹配到明确允许选项时一律返回 null 回退到人工弹窗，严禁返回 `{outcome: "cancelled"}` 误跳过自定义选项弹窗。
+ */
+export function resolveAutoBypassPermission(params, bypassEnabled) {
+  if (!bypassEnabled) return null;
+  if (isInteractiveUserDialogRequest(params)) return null;
+  const options = Array.isArray(params?.options) ? params.options : [];
+  if (options.length === 0) return null;
+  const allow = options.find(option => option?.kind === "allow_always")
+    || options.find(option => option?.kind === "allow_once")
+    || options.find(option => /^(?:allow|approve|accept|yes|允许|同意|批准)\b/i.test(String(option?.name || "").trim()));
+  if (allow?.optionId) return {outcome: {outcome: "selected", optionId: allow.optionId}};
+  return null;
+}

@@ -4,8 +4,24 @@ import android.util.Log
 import com.galiais.agent.GaliaisApplication
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
+
+private val pendingHostApprovalJobs = ConcurrentHashMap<String, Job>()
+
+internal fun cancelPendingHostApproval(reqId: Any) {
+    pendingHostApprovalJobs.remove(reqId.toString())?.cancel(CancellationException("审批请求已被运行时取消"))
+}
+
+internal fun cancelAllPendingHostApprovals() {
+    val snapshot = pendingHostApprovalJobs.keys.toList()
+    for (k in snapshot) {
+        pendingHostApprovalJobs.remove(k)?.cancel(CancellationException("外部 Agent 服务已断开"))
+    }
+}
 
 /**
  * 统一路由 Linux 运行时发往 Android 宿主的扩展反向 RPC（`mobileUse/execute`、`browser/execute` 与 `computerUse` 回调），
@@ -62,7 +78,9 @@ internal fun dispatchHostExtensionPacket(
     }
     if (packet.has("id") && method == "computerUse/approveHighRisk") {
         val reqId = packet.get("id")
-        scope.launch {
+        val reqKey = reqId.toString()
+        if (pendingHostApprovalJobs[reqKey]?.isActive == true) return true
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 val cu = (runtime.app as GaliaisApplication).computerUse
                 val decision = cu.requestHighRiskApproval(params)
@@ -74,6 +92,14 @@ internal fun dispatchHostExtensionPacket(
                 runCatching { runtime.hubReject(reqId, -32000, err.message ?: "高危电脑操作审批失败") }
             }
         }
+        val prev = pendingHostApprovalJobs.putIfAbsent(reqKey, job)
+        if (prev != null && prev.isActive) {
+            job.cancel()
+            return true
+        }
+        if (prev != null) pendingHostApprovalJobs[reqKey] = job
+        job.invokeOnCompletion { pendingHostApprovalJobs.remove(reqKey, job) }
+        job.start()
         return true
     }
     if (method == "computerUse/emergencyStop") {

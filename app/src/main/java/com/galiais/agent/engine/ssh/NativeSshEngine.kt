@@ -259,7 +259,7 @@ class NativeSshEngine(
             decision = deferred,
         )
         promptFlow.value = prompt
-        val ok = withTimeoutOrNull(90_000L) { deferred.await() } ?: false
+        val ok = withTimeoutOrNull(300_000L) { deferred.await() } ?: false
         if (promptFlow.value?.id == prompt.id) promptFlow.value = null
         ok
     }
@@ -274,7 +274,7 @@ class NativeSshEngine(
             answer = deferred,
         )
         promptFlow.value = prompt
-        val ans = withTimeoutOrNull(90_000L) { deferred.await() }
+        val ans = withTimeoutOrNull(300_000L) { deferred.await() }
         if (promptFlow.value?.id == prompt.id) promptFlow.value = null
         ans
     }

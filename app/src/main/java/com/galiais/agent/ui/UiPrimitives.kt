@@ -165,9 +165,11 @@ internal fun SyncTransparentModalDialogWindow() {
 internal class InWindowModalEntry(
     val id: Any,
     onDismissRequest: () -> Unit,
+    dismissOnClickOutside: Boolean = true,
     content: @Composable (requestDismiss: () -> Unit) -> Unit,
 ) {
     var onDismissRequest by mutableStateOf(onDismissRequest)
+    var dismissOnClickOutside by mutableStateOf(dismissOnClickOutside)
     var content by mutableStateOf(content)
     var exiting by mutableStateOf(false)
 }
@@ -282,7 +284,7 @@ internal fun InWindowModalOverlay(host: InWindowModalHostState) {
     Box(modifier = Modifier.fillMaxSize().zIndex(100f)) {
         host.entries.forEach { entry ->
             key(entry.id) {
-                BackHandler(enabled = entry === topEntry) {
+                BackHandler(enabled = entry === topEntry && entry.dismissOnClickOutside) {
                     if (!entry.exiting) entry.onDismissRequest()
                 }
                 // The menu owns Back and touch above its card, below any subsequent dialog.
@@ -290,6 +292,7 @@ internal fun InWindowModalOverlay(host: InWindowModalHostState) {
                     GaliaisModalLayer(
                         onDismissRequest = { if (!entry.exiting) entry.onDismissRequest() },
                         exiting = entry.exiting,
+                        dismissOnClickOutside = entry.dismissOnClickOutside,
                         onExited = { host.entries.remove(entry) },
                         content = { requestDismiss -> entry.content(requestDismiss) },
                     )
@@ -303,6 +306,7 @@ internal fun InWindowModalOverlay(host: InWindowModalHostState) {
 private fun GaliaisModalLayer(
     onDismissRequest: () -> Unit,
     exiting: Boolean = false,
+    dismissOnClickOutside: Boolean = true,
     onExited: (() -> Unit)? = null,
     content: @Composable (requestDismiss: () -> Unit) -> Unit,
 ) {
@@ -354,7 +358,7 @@ private fun GaliaisModalLayer(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .solDismissOnEscape(requestAnimatedDismiss)
+            .solDismissOnEscape { if (dismissOnClickOutside) requestAnimatedDismiss() }
             .focusRequester(group)
             .focusProperties {
                 onExit = {
@@ -373,11 +377,11 @@ private fun GaliaisModalLayer(
                 .fillMaxSize()
                 .graphicsLayer { alpha = progress.value }
                 .background(scrimColor)
-                .pointerInput(exiting, reducedMotion) {
+                .pointerInput(exiting, reducedMotion, dismissOnClickOutside) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         down.consume()
-                        requestAnimatedDismiss()
+                        if (dismissOnClickOutside) requestAnimatedDismiss()
                     }
                 },
         )
@@ -485,6 +489,7 @@ private fun GaliaisModalCard(
 @Composable
 internal fun GaliaisModalHostDispatch(
     onDismissRequest: () -> Unit,
+    dismissOnClickOutside: Boolean = true,
     content: @Composable (requestDismiss: () -> Unit) -> Unit,
 ) {
     val host = LocalInWindowModalHost.current
@@ -500,11 +505,13 @@ internal fun GaliaisModalHostDispatch(
             InWindowModalEntry(
                 id = Any(),
                 onDismissRequest = onDismissRequest,
+                dismissOnClickOutside = dismissOnClickOutside,
                 content = content,
             )
         }
         SideEffect {
             entry.onDismissRequest = onDismissRequest
+            entry.dismissOnClickOutside = dismissOnClickOutside
             entry.content = content
         }
         DisposableEffect(targetHost, entry) {
@@ -517,12 +524,15 @@ internal fun GaliaisModalHostDispatch(
             properties = DialogProperties(
                 usePlatformDefaultWidth = false,
                 decorFitsSystemWindows = false,
+                dismissOnClickOutside = dismissOnClickOutside,
+                dismissOnBackPress = dismissOnClickOutside,
             ),
         ) {
             InWindowModalHost(layerOrder = modalOrder) {
                 SyncTransparentModalDialogWindow()
                 GaliaisModalLayer(
                     onDismissRequest = onDismissRequest,
+                    dismissOnClickOutside = dismissOnClickOutside,
                     content = content,
                 )
             }
@@ -761,9 +771,10 @@ fun GaliaisAlertDialog(
     danger: Boolean = false,
     dismissText: String? = "取消",
     scrollable: Boolean = true,
+    dismissOnClickOutside: Boolean = true,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    GaliaisModalHostDispatch(onDismissRequest = onDismissRequest) { requestDismiss ->
+    GaliaisModalHostDispatch(onDismissRequest = onDismissRequest, dismissOnClickOutside = dismissOnClickOutside) { requestDismiss ->
         GaliaisModalCard(
             title = title,
             titleColor = if (danger) G.danger else G.ink,
@@ -799,9 +810,10 @@ fun GaliaisAlertDialog(
     dismissButton: (@Composable () -> Unit)? = null,
     titleColor: Color? = null,
     scrollable: Boolean = true,
+    dismissOnClickOutside: Boolean = true,
     text: @Composable () -> Unit,
 ) {
-    GaliaisModalHostDispatch(onDismissRequest = onDismissRequest) { _ ->
+    GaliaisModalHostDispatch(onDismissRequest = onDismissRequest, dismissOnClickOutside = dismissOnClickOutside) { _ ->
         GaliaisModalCard(
             title = title,
             titleColor = titleColor ?: G.ink,
@@ -1006,12 +1018,19 @@ object UiTimeFormat {
     private val timeSec = ThreadLocal.withInitial { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
     private val fullDateTime = ThreadLocal.withInitial { SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()) }
 
-    fun formatDateIso(millis: Long): String = dateIso.get()!!.format(Date(millis))
+    private fun SimpleDateFormat.formatLocal(millis: Long): String {
+        val tz = java.util.TimeZone.getDefault()
+        if (timeZone.id != tz.id) timeZone = tz
+        return format(Date(millis))
+    }
+
+    fun formatDateIso(millis: Long): String = dateIso.get()!!.formatLocal(millis)
     fun parseDateIso(day: String): Date? = runCatching { dateIso.get()!!.parse(day) }.getOrNull()
-    fun formatMonthDayTime(millis: Long): String = monthDayTime.get()!!.format(Date(millis))
-    fun formatMonthDayTimeSec(millis: Long): String = monthDayTimeSec.get()!!.format(Date(millis))
-    fun formatTimeSec(millis: Long): String = timeSec.get()!!.format(Date(millis))
-    fun formatFullDateTime(millis: Long): String = fullDateTime.get()!!.format(Date(millis))
+    fun formatMonthDayTime(millis: Long): String = monthDayTime.get()!!.formatLocal(millis)
+    fun formatMonthDayTimeSec(millis: Long): String = monthDayTimeSec.get()!!.formatLocal(millis)
+    fun formatTimeSec(millis: Long): String = timeSec.get()!!.formatLocal(millis)
+    fun formatFullDateTime(millis: Long): String = fullDateTime.get()!!.formatLocal(millis)
+    fun formatExactOrEmpty(millis: Long): String = if (millis <= 0L) "" else formatFullDateTime(millis)
 }
 
 /** 全站统一下拉选择字段（替代 4 种风格分裂的选择框）。 */

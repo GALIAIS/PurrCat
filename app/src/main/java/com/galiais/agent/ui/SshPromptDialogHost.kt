@@ -57,6 +57,7 @@ fun SshPromptDialogHost(sshEngine: NativeSshEngine) {
         is PendingSshPrompt.HostKeyVerify -> {
             GaliaisAlertDialog(
                 onDismissRequest = { sshEngine.respondHostKey(p.id, false) },
+                dismissOnClickOutside = false,
                 title = if (p.isChangedMismatch) "SSH 主机密钥已变更，请核实" else "确认 SSH 主机指纹",
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -100,6 +101,7 @@ fun SshPromptDialogHost(sshEngine: NativeSshEngine) {
             var answer by remember(p.id) { mutableStateOf("") }
             GaliaisAlertDialog(
                 onDismissRequest = { sshEngine.respondAuth(p.id, null) },
+                dismissOnClickOutside = false,
                 title = p.title,
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

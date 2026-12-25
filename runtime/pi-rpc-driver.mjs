@@ -783,6 +783,7 @@ export class PiRpcDriver {
             decision = await this.onPermissionRequest(this.agentId, {
               title: req.title || "Pi 确认请求",
               description: req.message || "",
+              isUserDialog: true,
               options: [
                 {optionId: "allow", name: "确认", kind: "allow_once"},
                 {optionId: "reject", name: "取消", kind: "reject_once"},
