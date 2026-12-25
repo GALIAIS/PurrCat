@@ -1039,7 +1039,7 @@ async function runDaemon(channel) {
         scheduleOrphanStop();
         pushClientStateToBackend();
         syncGuardWakeLock(true);
-        if (keepAlive && !terminating && !activeTurn) {
+        if (keepAlive && !terminating) {
           notifyPowerGuard(`CLIENT_DETACHED ${channel}`);
         }
       }

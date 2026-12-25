@@ -350,8 +350,10 @@ internal fun RuntimeKeepAliveSection(
                                 when {
                                     diag.isSystemApp && diag.isPersistentApp ->
                                         "当前以系统常驻应用运行。更新模块后请重启设备。"
+                                    diag.isSystemApp ->
+                                        "当前以可热更系统特权应用运行，免遭上划强杀且支持免重启覆盖安装与构建安装。"
                                     diag.systemModuleInstalled && diag.systemModuleMode == "privapp" ->
-                                        "系统应用模块已安装。安装或卸载后需重启设备。"
+                                        "系统应用模块已安装，首次挂载或卸载后需重启一次，后续构建安装可免重启热更。"
                                     diag.systemModuleInstalled ->
                                         "系统白名单模块已安装，重启设备后生效。"
                                     diag.systemModulePendingRemove ->
@@ -615,6 +617,13 @@ internal fun RuntimeKeepAliveSection(
                                 else -> "普通用户应用"
                             }
                             Text("系统化状态：$sysState", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+                            if (!diag.isSystemApp) {
+                                Text(
+                                    "划卡保护：国产系统手动上划卡片会强杀界面进程，chroot 守护不断连且由守卫自动拉起通知服务；安装系统应用模块可免遭上划强杀。",
+                                    style = SolTheme.typography.labelSmall,
+                                    color = G.inkSubtle,
+                                )
+                            }
                             if (diag.sampleCgroup.isNotBlank()) {
                                 Text("守护 Cgroup：${diag.sampleCgroup}", style = SolTextRole.CodeCaption.style(), color = G.inkMuted)
                             }
@@ -639,7 +648,7 @@ internal fun RuntimeKeepAliveSection(
                         } else {
                             Text(
                                 "• 空闲自动释放唤醒锁与网络锁\n" +
-                                    "• 建议在「最近任务」锁定 $APP_NAME 并设电池为「无限制」\n" +
+                                    "• 建议设电池为「无限制」并在最近任务加锁（防一键清理；部分国产系统手动上划单张卡片仍会终止免 Root 进程）\n" +
                                     "• 连接 USB 调试后可执行下方命令配置权限：",
                                 style = SolTheme.typography.labelSmall,
                                 color = G.inkMuted,
@@ -683,7 +692,7 @@ internal fun RuntimeKeepAliveSection(
                 color = G.ink,
             )
             Text(
-                "启用后不可直接覆盖安装，请使用「从 APK 更新模块」或先卸载重启。启动异常请在 Root 管理器停用模块。",
+                "支持常规覆盖安装与本机「构建安装」免重启热迭代（热更后保留系统应用免杀标记，并自动同步模块基线）。启动异常可在 Root 管理器停用模块。",
                 style = SolTheme.typography.labelSmall,
                 color = G.inkMuted,
             )

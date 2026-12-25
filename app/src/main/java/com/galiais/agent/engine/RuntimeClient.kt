@@ -238,6 +238,8 @@ class RuntimeClient(val app: Application) {
     @Volatile private var autoStartRequested = false
     @Volatile private var autoStartHandled = false
     @Volatile private var forceRuntimeVerifyStart = false
+    @Volatile private var bgRecoverRequested = false
+    @Volatile private var bgRecoverHandled = false
 
     private val settingsState get() = (app as GaliaisApplication).settings.state.value
 
@@ -252,6 +254,7 @@ class RuntimeClient(val app: Application) {
             }
             runtime.setAppForeground(lastAppForeground)
             maybeAutoStart()
+            maybeBackgroundRecover()
         }
         override fun onServiceDisconnected(name: ComponentName) {
             observer?.close(); observer = null; service = null
@@ -432,6 +435,44 @@ class RuntimeClient(val app: Application) {
         autoStartHandled = false
         if (forceForUpdateVerify) forceRuntimeVerifyStart = true
         maybeAutoStart()
+    }
+
+    /**
+     * 宿主被系统后台服务（通知监听 / 无障碍 / 快捷磁贴 / 定时任务）在无 Activity 状态下重新创建时，
+     * 按持久化 runtime-target.state 自动恢复被国产 ROM 划卡强杀的前台运行服务。
+     */
+    fun requestBackgroundRecoverIfNeeded() {
+        bgRecoverRequested = true
+        maybeBackgroundRecover()
+    }
+
+    private fun maybeBackgroundRecover() {
+        val runtime = service ?: return
+        if (autoStartRequested || autoStartHandled || !bgRecoverRequested || bgRecoverHandled) return
+        val chosenMode = settingsState.runtimeMode ?: return
+        bgRecoverHandled = true
+        if (runtime.state != "stopped") return
+        scope.launch {
+            val target = runCatching {
+                val f = java.io.File(app.filesDir, "runtime-target.state")
+                if (!f.isFile) null else f.readText(Charsets.UTF_8).trim()
+            }.getOrNull()
+            val linux = LinuxRuntime(app, chosenMode)
+            val installed = linux.ready && linux.vmProvisioned
+            if (target == "running" && settingsState.keepRuntimeOnExit && installed &&
+                (chosenMode == RUNTIME_MODE_PROOT || linux.hasAnyMuxArtifacts())) {
+                withContext(Dispatchers.Main) {
+                    if (service?.state == "stopped") {
+                        runCatching { start(restartUpdatedRuntime = false) }
+                            .onFailure { Log.w("GALIAIS", "后台自动恢复运行服务受限: ${it.message}") }
+                    }
+                }
+            } else if (target == "standby" && settingsState.residentStandby) {
+                withContext(Dispatchers.Main) {
+                    if (service?.state == "stopped") enterStandby()
+                }
+            }
+        }
     }
 
     private fun maybeAutoStart() {

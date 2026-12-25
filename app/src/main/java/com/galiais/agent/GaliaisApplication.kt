@@ -188,6 +188,10 @@ class GaliaisApplication : Application() {
             }
         }
         runtime.bind()
+        runtime.requestBackgroundRecoverIfNeeded()
+        runCatching {
+            com.galiais.agent.engine.mobile.GaliaisNotificationListenerService.requestRebindIfEnabled(this, force = false)
+        }
         if (settings.state.value.runtimeMode == com.galiais.agent.engine.RUNTIME_MODE_ROOT) {
             runtime.probeRoot()
         }

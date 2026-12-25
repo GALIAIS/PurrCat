@@ -76,6 +76,7 @@ class VmRuntimeService : Service() {
         const val APPROVAL_NOTIFICATION = 3
         internal const val CHANNEL = "linux-runtime"
         private const val NOTIFICATION = 2
+        private const val TASK_REMOVED_REVIVE_REQ = 9402
         private const val RUNTIME_ASSETS = "galiais/runtime"
         private const val MAXIMUM_EVENTS = 8192
         private const val MAXIMUM_EVENT_BYTES = 16 * 1024 * 1024
@@ -295,7 +296,7 @@ class VmRuntimeService : Service() {
     }
 
     internal fun startForegroundSafely(text: String): Boolean =
-        runCatching { startForeground(NOTIFICATION, notification(text)) }.isSuccess
+        runCatching { startForeground(NOTIFICATION, notification(text)) }.onSuccess { writeFgsPidMarker() }.isSuccess
     private val dnsSyncRunnable = Runnable {
         if (destroyed.get() || state != "ready" || stopping.get()) return@Runnable
         val mode = activeMode
@@ -369,6 +370,60 @@ class VmRuntimeService : Service() {
         val f = targetStateFile()
         if (!f.isFile) null else f.readText(Charsets.UTF_8).trim().takeIf { it in setOf("running", "standby", "stopped") }
     }.getOrNull()
+
+    private fun fgsPidFile(): File = File(filesDir, "runtime-fgs.pid")
+
+    private fun writeFgsPidMarker() {
+        runCatching {
+            val myPid = android.os.Process.myPid().toString()
+            val tmp = File(filesDir, "runtime-fgs.pid.tmp")
+            tmp.writeText("$myPid\n", Charsets.UTF_8)
+            if (!tmp.renameTo(fgsPidFile())) {
+                fgsPidFile().writeText("$myPid\n", Charsets.UTF_8)
+                tmp.delete()
+            }
+        }
+        cancelTaskRemovedReviveAlarm()
+    }
+
+    private fun clearFgsPidMarker() {
+        runCatching {
+            val f = fgsPidFile()
+            if (f.isFile && f.readText(Charsets.UTF_8).trim() == android.os.Process.myPid().toString()) {
+                f.delete()
+            }
+        }
+    }
+
+    private fun scheduleTaskRemovedReviveAlarm(targetAction: String, mode: String) {
+        runCatching {
+            val am = getSystemService(android.app.AlarmManager::class.java) ?: return
+            val pi = PendingIntent.getForegroundService(
+                this,
+                TASK_REMOVED_REVIVE_REQ,
+                Intent(this, VmRuntimeService::class.java).setAction(targetAction).putExtra(EXTRA_MODE, mode),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val triggerAt = android.os.SystemClock.elapsedRealtime() + 1_400L
+            am.setWindow(android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, 1_200L, pi)
+        }
+    }
+
+    private fun cancelTaskRemovedReviveAlarm() {
+        runCatching {
+            val am = getSystemService(android.app.AlarmManager::class.java) ?: return
+            val pi = PendingIntent.getForegroundService(
+                this,
+                TASK_REMOVED_REVIVE_REQ,
+                Intent(this, VmRuntimeService::class.java).setAction(START),
+                PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
+            )
+            if (pi != null) {
+                am.cancel(pi)
+                pi.cancel()
+            }
+        }
+    }
 
     @Synchronized
     private fun cancelPendingNotificationUpdate() {
@@ -497,6 +552,7 @@ class VmRuntimeService : Service() {
                     else -> "正在准备本地运行环境"
                 }
                 startForeground(NOTIFICATION, notification(initText))
+                writeFgsPidMarker()
             }
         }
         val stickyMode = if (settings.keepRuntimeOnExit || settings.residentStandby) START_STICKY else START_NOT_STICKY
@@ -563,6 +619,7 @@ class VmRuntimeService : Service() {
             if (!busy) {
                 startedByCommand = false
                 cancelPendingNotificationUpdate()
+                clearFgsPidMarker()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 getSystemService(NotificationManager::class.java).cancel(NOTIFICATION)
                 stopSelf()
@@ -575,6 +632,7 @@ class VmRuntimeService : Service() {
                 getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != false) {
                 surfaceRequests.failed(revision)
                 if (!busy && state != "standby") {
+                    clearFgsPidMarker()
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf(startId)
                 }
@@ -593,28 +651,33 @@ class VmRuntimeService : Service() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         if (state == "standby" && settings.residentStandby) {
             // 轻量化常驻待命模式：划卡不退出宿主待命壳，零 Agent、零唤醒锁。
+            scheduleTaskRemovedReviveAlarm(STANDBY, activeMode)
             super.onTaskRemoved(rootIntent)
             return
         }
         if (busy && !maintaining) {
             if (!settings.keepRuntimeOnExit) stopRuntime()
-            else if (state == "ready") {
-                val bgText = if (activeMode == RUNTIME_MODE_ROOT) {
-                    "Root 后台运行中，可从通知栏返回"
-                } else {
-                    "PRoot 后台运行中，可从通知栏返回"
-                }
-                update("ready", bgText, progress = 1f)
-                // 划卡时 AMS 会重算宿主进程优先级，Root 模式下延迟补一次异步加固
-                if (activeMode == RUNTIME_MODE_ROOT) {
-                    main.postDelayed({
-                        if (!destroyed.get() && !stopping.get() && state == "ready") {
-                            scheduleAsyncRootHardening(activeMode)
-                        }
-                    }, 1200L)
+            else {
+                scheduleTaskRemovedReviveAlarm(START, activeMode)
+                if (state == "ready") {
+                    val bgText = if (activeMode == RUNTIME_MODE_ROOT) {
+                        "Root 后台运行中，可从通知栏返回"
+                    } else {
+                        "PRoot 后台运行中，可从通知栏返回"
+                    }
+                    update("ready", bgText, progress = 1f)
+                    // 划卡时 AMS 会重算宿主进程优先级，Root 模式下延迟补一次异步加固
+                    if (activeMode == RUNTIME_MODE_ROOT) {
+                        main.postDelayed({
+                            if (!destroyed.get() && !stopping.get() && state == "ready") {
+                                scheduleAsyncRootHardening(activeMode)
+                            }
+                        }, 1200L)
+                    }
                 }
             }
         } else if (!busy && !(state == "standby" && settings.residentStandby)) {
+            clearFgsPidMarker()
             stopSelf()
         }
         super.onTaskRemoved(rootIntent)
@@ -1079,8 +1142,10 @@ class VmRuntimeService : Service() {
             "galiais-cli.mjs", "galiais-ctl-client.mjs",
             "security-policy.mjs",
             "env-pty-bridge.mjs",
+            "kept-pty-ring.mjs",
             "terminal-hub.mjs",
             "agent-migration.mjs",
+            "outbox-backup.mjs",
         )
         for (name in assets.list(RUNTIME_ASSETS).orEmpty()) {
             val directory = when {
@@ -1770,6 +1835,7 @@ class VmRuntimeService : Service() {
     private fun requestExitStandby() {
         exitStandbyRequested.set(true)
         lifecycleGen.incrementAndGet()
+        cancelTaskRemovedReviveAlarm()
         writeTargetState("stopped")
         if (busy || daemonPresent(settings.effectiveRuntimeMode)) {
             requestStop(exitStandby = true)
@@ -1781,6 +1847,7 @@ class VmRuntimeService : Service() {
         releaseAllPowerLocks()
         activeTurnRunning = false
         startedByCommand = false
+        clearFgsPidMarker()
         update("stopped", "运行环境已停止", progress = null, step = 0, label = "", postNotification = false)
         stopForeground(STOP_FOREGROUND_REMOVE)
         getSystemService(NotificationManager::class.java).cancel(NOTIFICATION)
@@ -1800,6 +1867,7 @@ class VmRuntimeService : Service() {
         if (maintaining || state == "backing-up") return
         exitStandbyRequested.set(exitStandby)
         lifecycleGen.incrementAndGet()
+        cancelTaskRemovedReviveAlarm()
         val wantStandby = !exitStandby && settings.residentStandby && !destroyed.get()
         writeTargetState(if (wantStandby) "standby" else "stopped")
         pendingMaintenance = null
@@ -1826,6 +1894,7 @@ class VmRuntimeService : Service() {
         } else {
             cancelPendingNotificationUpdate()
             startedByCommand = false
+            clearFgsPidMarker()
             update("stopped", "运行环境已停止", progress = null, step = 0, label = "", postNotification = false)
             stopForeground(STOP_FOREGROUND_REMOVE)
             getSystemService(NotificationManager::class.java).cancel(NOTIFICATION)
@@ -1901,6 +1970,8 @@ class VmRuntimeService : Service() {
         exitStandbyRequested.set(false)
         startedByCommand = false
         cancelPendingNotificationUpdate()
+        cancelTaskRemovedReviveAlarm()
+        clearFgsPidMarker()
         if (finalFailure == null) {
             writeTargetState("stopped")
             update("stopped", "运行环境已停止", progress = null, step = 0, label = "", postNotification = false)
@@ -1916,6 +1987,7 @@ class VmRuntimeService : Service() {
     override fun onDestroy() {
         destroyed.set(true)
         startedByCommand = false
+        clearFgsPidMarker()
         lifecycleGen.incrementAndGet()
         if (activeInstance === this) activeInstance = null
         cancelPendingNotificationUpdate()

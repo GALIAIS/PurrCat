@@ -1,12 +1,5 @@
 #!/system/bin/sh
-# PurrCat Root chroot 系统级保活与低耗能治理中心（兼容 Android 9-16 / Magisk / KernelSU / APatch）
-# 核心能力：
-# 1) cgroup v2 / v1 全控制器逃逸（移出 uid_<app>/apps/background/frozen 组，免受 Android Freezer 冻结与划卡/killUid 连坐）；
-# 2) 内核 oom_score_adj 保护（守护进程 -500 / 守卫 -800，抗 lmkd 内存查杀且绝不威胁 system_server）；
-# 3) 事件驱动零轮询低耗能守卫（guard.ctl FIFO 阻塞等待，空闲 0% CPU / 0 唤醒 / 0 WakeLock 进入真深睡；
-#    仅在杀后台熄屏且存在活跃 Agent 轮次时按需持有 /sys/power/wake_lock，任务结束或超时立即释放）；
-# 4) Android 系统策略加固（Doze 白名单、netpolicy 后台网络豁免、AppOps、Standby Active、可选 PhantomProcessKiller 豁免）；
-# 5) 可选 Magisk/KernelSU/APatch /data/adb/service.d 开机静默预热脚本安装/卸载。
+# PurrCat Root chroot 系统级保活与低耗能治理中心（cgroup 逃逸、oom_score_adj 保护、事件驱动按需内核 WakeLock、系统策略与开机预热）
 set -eu
 
 PKG="com.galiais.agent"
@@ -39,6 +32,7 @@ revive_fail_file="$base/chroot-revive.fail"
 revive_lock_dir="$base/.chroot-revive.lock"
 stop_stamp_file="$base/chroot-intentional-stop.stamp"
 target_state_file="$base/runtime-target.state"
+fgs_pid_file="$base/runtime-fgs.pid"
 phantom_backup="$base/phantom-policy.backup"
 boot_circuit_file="$base/boot-circuit.stamp"
 hardening_disabled_file="$base/system-hardening.disabled"
@@ -95,69 +89,31 @@ v2_has_cpu_controllers() {
     esac
 }
 
-# 将指定 PID 迁出 Android 应用冻结组（严格低耗能分组，严禁将后台守护塞入 top-app / 超大核）：
-# - profile="host"：Android UI 宿主进程仅逃逸独立 freezer/memcg，绝不劫持 AMS 在 v1/v2 下的 cpuctl/cpuset 前后台降级；
-# - profile="daemon"（默认）：chroot 后台守护逃逸 freezer，并显式落入 system-background/background 能效核组（禁用超大核与 top-app 权重）。
 escape_pid_cgroups() {
-    target_pid="$1"
-    profile="${2:-daemon}"
+    target_pid="$1"; profile="${2:-daemon}"
     [ -n "$target_pid" ] && [ -d "/proc/$target_pid" ] || return 0
-    # 1. Cgroup v2：严格区分宿主与守护，防止在 cpu/cpuset 统一层上把进程误提到根组
     if [ "$profile" = "daemon" ]; then
         _v2_moved=0
-        for cg in \
-            /sys/fs/cgroup/system-background/cgroup.procs \
-            /sys/fs/cgroup/background/cgroup.procs \
-            /sys/fs/cgroup/system/cgroup.procs; do
-            if [ -w "$cg" ]; then
-                if printf '%s\n' "$target_pid" > "$cg" 2>/dev/null; then
-                    _v2_moved=1
-                    break
-                fi
-            fi
+        for cg in /sys/fs/cgroup/system-background/cgroup.procs /sys/fs/cgroup/background/cgroup.procs /sys/fs/cgroup/system/cgroup.procs; do
+            if [ -w "$cg" ] && printf '%s\n' "$target_pid" > "$cg" 2>/dev/null; then _v2_moved=1; break; fi
         done
         if [ "$_v2_moved" = 0 ] && ! v2_has_cpu_controllers && [ -w /sys/fs/cgroup/cgroup.procs ]; then
             printf '%s\n' "$target_pid" > /sys/fs/cgroup/cgroup.procs 2>/dev/null || true
         fi
-    else
-        # host 进程仅当 v2 不接管 cpu/cpuset（纯 freezer/uid 冻结层）时才逃逸 v2 根组
-        if ! v2_has_cpu_controllers; then
-            for cg in /sys/fs/cgroup/cgroup.procs /sys/fs/cgroup/system/cgroup.procs; do
-                if [ -w "$cg" ]; then
-                    if printf '%s\n' "$target_pid" > "$cg" 2>/dev/null; then
-                        break
-                    fi
-                fi
-            done
-        fi
+    elif ! v2_has_cpu_controllers; then
+        for cg in /sys/fs/cgroup/cgroup.procs /sys/fs/cgroup/system/cgroup.procs; do
+            if [ -w "$cg" ] && printf '%s\n' "$target_pid" > "$cg" 2>/dev/null; then break; fi
+        done
     fi
-    # 2. Cgroup v1 Freezer / Memory / Blkio 逃逸（防冻结与连坐）
-    for cg in \
-        /dev/freezer/cgroup.procs \
-        /sys/fs/cgroup/freezer/cgroup.procs \
-        /dev/memcg/cgroup.procs \
-        /sys/fs/cgroup/memory/cgroup.procs \
-        /dev/blkio/cgroup.procs; do
-        if [ -w "$cg" ]; then
-            printf '%s\n' "$target_pid" > "$cg" 2>/dev/null || true
-        fi
+    for cg in /dev/freezer/cgroup.procs /sys/fs/cgroup/freezer/cgroup.procs /dev/memcg/cgroup.procs /sys/fs/cgroup/memory/cgroup.procs /dev/blkio/cgroup.procs; do
+        [ -w "$cg" ] && { printf '%s\n' "$target_pid" > "$cg" 2>/dev/null || true; }
     done
-    # 3. 后台守护进程显式归入低耗能能效核与标准权重组（严禁写入 /dev/cpuctl/top-app 或全核 /dev/cpuset）；
-    #    Android 宿主进程交由 AMS 按前后台焦点自动在 top-app <-> background 间切换。
     if [ "$profile" = "daemon" ]; then
         for cg in /dev/cpuctl/system-background/cgroup.procs /dev/cpuctl/background/cgroup.procs /dev/cpuctl/cgroup.procs; do
-            if [ -w "$cg" ]; then
-                if printf '%s\n' "$target_pid" > "$cg" 2>/dev/null; then
-                    break
-                fi
-            fi
+            if [ -w "$cg" ] && printf '%s\n' "$target_pid" > "$cg" 2>/dev/null; then break; fi
         done
         for cg in /dev/cpuset/system-background/cgroup.procs /dev/cpuset/background/cgroup.procs /dev/cpuset/cgroup.procs; do
-            if [ -w "$cg" ]; then
-                if printf '%s\n' "$target_pid" > "$cg" 2>/dev/null; then
-                    break
-                fi
-            fi
+            if [ -w "$cg" ] && printf '%s\n' "$target_pid" > "$cg" 2>/dev/null; then break; fi
         done
     fi
 }
@@ -280,6 +236,22 @@ is_pid_running_same_instance() {
     fi
     # 非 Linux /proc 模拟夹具回退（仅当 /proc/<pid> 目录也不存在时借助 kill -0）
     [ ! -d "/proc/$_ipr_pid" ] && kill -0 "$_ipr_pid" 2>/dev/null
+}
+
+# 判定子壳 worker 是否仍为指定父进程(默认 $$)的存活直系子进程（核验 PPID 与 starttime，杜绝 PID 回绕复用死锁）
+is_child_worker_alive() {
+    _cwa_pid="$1"; _cwa_want_st="${2:-}"; _cwa_pp="${3:-$$}"
+    case "$_cwa_pid" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$_cwa_pid" -gt 1 ] && [ -r "/proc/$_cwa_pid/stat" ] || return 1
+    _cwa_raw=""; IFS= read -r _cwa_raw < "/proc/$_cwa_pid/stat" 2>/dev/null || true
+    [ -n "$_cwa_raw" ] || return 1
+    set -f; _cwa_oifs="${IFS:- }"; IFS=' '; set -- ${_cwa_raw##*) }
+    _cwa_s="${1:-}"; _cwa_p="${2:-}"; _cwa_t=""
+    if [ $# -ge 20 ]; then shift 19; _cwa_t="${1:-}"; fi
+    IFS="$_cwa_oifs"; set +f
+    case "$_cwa_s" in ''|Z|X|x) return 1 ;; esac
+    [ "$_cwa_p" = "$_cwa_pp" ] || return 1
+    [ -z "$_cwa_want_st" ] || [ "$_cwa_want_st" = "0" ] || [ "$_cwa_t" = "$_cwa_want_st" ]
 }
 
 # 严格判定命令行是否为本安装实例的 --guard-loop（按独立参数词匹配，拒绝跨包/跨用户误命中）
@@ -645,59 +617,68 @@ has_any_live_mux_daemon() {
     return 1
 }
 
+is_fgs_service_alive() {
+    _fp=$(read_pid_file "$fgs_pid_file" || true)
+    [ -n "$_fp" ] && is_own_app_proc "$_fp" && is_pid_running_same_instance "$_fp"
+}
+normalize_guard_channel() {
+    case "$1" in
+        gateway|codex|claude|agent-hub|mcp-pool) printf '%s' "$1"; return 0 ;;
+        codex:*|claude:*|codex-*|claude-*)
+            case "$1" in *[!A-Za-z0-9_:-]*) return 1 ;; esac
+            printf '%s' "$1" | tr ':' '-'; return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 revive_app_service_if_needed() {
     _rev_mode="${1:-immediate}"
     [ ! -f "$hardening_disabled_file" ] && [ ! -f "$stop_stamp_file" ] || return 0
     if [ -r "$target_state_file" ]; then
         _ts=$(tr -d '\r\n ' < "$target_state_file" 2>/dev/null || true)
-        case "$_ts" in
-            stopped|standby) return 0 ;;
-        esac
+        case "$_ts" in stopped|standby) return 0 ;; esac
     fi
     apid=$(find_android_app_pid || true)
     if [ -n "$apid" ] && [ -d "/proc/$apid" ]; then
         escape_pid_cgroups "$apid" host
         set_pid_oom "$apid" -700
     fi
-    # 原子目录锁（带所有者存活核验，绝不按固定秒数强抢仍在执行的复活 worker）
+    if is_fgs_service_alive; then return 0; fi
     acquire_dir_lock "$revive_lock_dir" 0 || return 0
     now_rev=$(date +%s 2>/dev/null || echo 0)
-    prev_rev=0
-    if [ -r "$revive_stamp_file" ]; then
-        prev_rev=$(read_proc_int "$revive_stamp_file" 0)
-    fi
-    fail_cnt=0
-    if [ -r "$revive_fail_file" ]; then
-        fail_cnt=$(read_proc_int "$revive_fail_file" 0)
-    fi
-    # 动态节流：lease 且宿主存活 120s；失败退避 15/30/60s；宿主已死且无连续失败 2s 极速拉起，其余 8s。
+    prev_rev=0; [ -r "$revive_stamp_file" ] && prev_rev=$(read_proc_int "$revive_stamp_file" 0)
+    fail_cnt=0; [ -r "$revive_fail_file" ] && fail_cnt=$(read_proc_int "$revive_fail_file" 0)
     _min_gap=8
-    if [ "$_rev_mode" = "lease" ] && [ -n "$apid" ] && [ -d "/proc/$apid" ]; then
+    if [ "$_rev_mode" = "retry" ]; then
+        _min_gap=0
+    elif [ "$_rev_mode" = "lease" ] && [ -n "$apid" ] && [ -d "/proc/$apid" ]; then
         _min_gap=120
-    elif [ "$fail_cnt" -ge 3 ]; then
-        _min_gap=60
-    elif [ "$fail_cnt" -eq 2 ]; then
-        _min_gap=30
-    elif [ "$fail_cnt" -eq 1 ]; then
-        _min_gap=15
-    elif [ -z "$apid" ] || [ ! -d "/proc/$apid" ]; then
+    elif [ "$_rev_mode" != "lease" ] && { [ -z "$apid" ] || [ ! -d "/proc/$apid" ]; }; then
         _min_gap=2
+    elif [ "$fail_cnt" -ge 3 ]; then _min_gap=60
+    elif [ "$fail_cnt" -eq 2 ]; then _min_gap=30
+    elif [ "$fail_cnt" -eq 1 ]; then _min_gap=15
     fi
-    if [ "$now_rev" -gt 0 ] && [ "$prev_rev" -gt 0 ] && [ $((now_rev - prev_rev)) -lt "$_min_gap" ]; then
+    if [ "$_min_gap" -gt 0 ] && [ "$now_rev" -gt 0 ] && [ "$prev_rev" -gt 0 ] && [ $((now_rev - prev_rev)) -lt "$_min_gap" ]; then
         release_dir_lock "$revive_lock_dir"
         return 0
     fi
-    # UID 0 直连 am 拉起前台服务；仅首次失败时补 30s 临时白名单再重试，省去无谓 Binder 延迟。
     _am_ok=0
+    _am_out_f="$revive_lock_dir/am.out"
     for _try in 1 2; do
         if run_bounded 8 am start-foreground-service --user "$user_id" \
             -f 0x00000020 \
             -n "$PKG/com.galiais.agent.VmRuntimeService" \
             -a "com.galiais.agent.START_RUNTIME" \
-            --es "mode" "root" >/dev/null 2>&1; then
-            _am_ok=1
-            break
+            --es "mode" "root" >"$_am_out_f" 2>&1; then
+            _am_err=""
+            [ -r "$_am_out_f" ] && { IFS= read -r _am_err < "$_am_out_f" 2>/dev/null || true; }
+            case "$_am_err" in
+                *Error:*|*Exception:*) ;;
+                *) _am_ok=1; rm -f "$_am_out_f" 2>/dev/null || true; break ;;
+            esac
         fi
+        rm -f "$_am_out_f" 2>/dev/null || true
         if [ "$_try" = 1 ]; then
             run_bounded 6 cmd deviceidle tempwhitelist -d 30000 -u "$user_id" "$PKG" >/dev/null 2>&1 || true
             sleep 0.5 2>/dev/null || sleep 1
@@ -708,8 +689,7 @@ revive_app_service_if_needed() {
     if [ "$_am_ok" = 1 ]; then
         rm -f "$revive_fail_file" 2>/dev/null || true
     else
-        _nf=$((fail_cnt + 1))
-        [ "$_nf" -gt 5 ] && _nf=5
+        _nf=$((fail_cnt + 1)); [ "$_nf" -gt 5 ] && _nf=5
         printf '%s\n' "$_nf" > "$revive_fail_file.tmp.$$" 2>/dev/null || true
         mv -f "$revive_fail_file.tmp.$$" "$revive_fail_file" 2>/dev/null || true
     fi
@@ -840,52 +820,63 @@ run_guard_loop() {
     active_list=""
     expires_at=0
     revive_worker_pid=""
+    revive_worker_start="0"
+    revive_worker_born="0"
     write_guard_state "false" "" 0
 
-    # 父循环级复活 worker 合并调度：同一时间最多 1 个在途复活子壳，已结束则及时 wait 回收
+    # 父循环级复活 worker 合并调度：校验直系 PPID==$$ 与 starttime 防 PID 回绕复用永久死锁，并附带 25s 超时兜底回收
     spawn_revive_worker() {
         _srw_kind="${1:-lease}"
         if [ -n "$revive_worker_pid" ]; then
-            if is_pid_running_same_instance "$revive_worker_pid"; then
-                return 0
+            if is_child_worker_alive "$revive_worker_pid" "$revive_worker_start"; then
+                _srw_now=$(date +%s 2>/dev/null || echo 0)
+                if [ "$_srw_now" -le 0 ] || [ "$revive_worker_born" -le 0 ] || [ $((_srw_now - revive_worker_born)) -lt 25 ]; then
+                    return 0
+                fi
+                kill -KILL "$revive_worker_pid" 2>/dev/null || true
             fi
             wait "$revive_worker_pid" 2>/dev/null || true
-            revive_worker_pid=""
+            revive_worker_pid=""; revive_worker_start="0"; revive_worker_born="0"
         fi
         case "$_srw_kind" in
             turn)
                 (
                     revive_app_service_if_needed immediate
-                    sleep 0.4 2>/dev/null || sleep 1
-                    [ ! -f "$hardening_disabled_file" ] && [ ! -f "$stop_stamp_file" ] || exit 0
-                    has_any_live_mux_daemon || exit 0
-                    revive_app_service_if_needed immediate
+                    for _tw_s in 0.45 1.6; do
+                        sleep "$_tw_s" 2>/dev/null || sleep 1
+                        [ ! -f "$hardening_disabled_file" ] && [ ! -f "$stop_stamp_file" ] || exit 0
+                        is_fgs_service_alive && exit 0
+                        has_any_live_mux_daemon || exit 0
+                        revive_app_service_if_needed retry
+                    done
                 ) >/dev/null 2>&1 &
                 ;;
             detach)
                 (
-                    sleep 0.08 2>/dev/null || sleep 1
-                    [ ! -f "$hardening_disabled_file" ] && [ ! -f "$stop_stamp_file" ] || exit 0
-                    has_any_live_mux_daemon || exit 0
-                    revive_app_service_if_needed immediate
-                    sleep 2 2>/dev/null || sleep 2
-                    [ ! -f "$hardening_disabled_file" ] && [ ! -f "$stop_stamp_file" ] || exit 0
-                    has_any_live_mux_daemon || exit 0
-                    revive_app_service_if_needed immediate
+                    for _dw_s in 0.25 0.9 2; do
+                        sleep "$_dw_s" 2>/dev/null || sleep 1
+                        [ ! -f "$hardening_disabled_file" ] && [ ! -f "$stop_stamp_file" ] || exit 0
+                        is_fgs_service_alive && exit 0
+                        has_any_live_mux_daemon || exit 0
+                        revive_app_service_if_needed retry
+                    done
                 ) >/dev/null 2>&1 &
                 ;;
             *)
-                (
-                    revive_app_service_if_needed lease
-                ) >/dev/null 2>&1 &
+                ( revive_app_service_if_needed lease ) >/dev/null 2>&1 &
                 ;;
         esac
         revive_worker_pid="$!"
+        revive_worker_born=$(date +%s 2>/dev/null || echo 0)
+        revive_worker_start="0"
+        _srw_id=$(read_proc_stat_identity "$revive_worker_pid" || true)
+        if [ -n "$_srw_id" ]; then
+            set -f; _srw_oifs="${IFS:- }"; IFS=' '; set -- $_srw_id; revive_worker_start="${4:-0}"; IFS="$_srw_oifs"; set +f
+        fi
     }
 
     cleanup_guard() {
         trap - TERM INT HUP EXIT
-        # 仅在当前仍为所有权守卫时才清理共享状态与释放内核锁，绝不误删新任守卫的状态或锁
         cur=$(read_pid_file "$guard_pid_file" || true)
         if [ -z "$cur" ] || [ "$cur" = "$$" ]; then
             release_kernel_wakelock
@@ -893,8 +884,7 @@ run_guard_loop() {
         else
             rm -f "$guard_state_file.tmp.$$" "$guard_pid_file.tmp.$$" "$guard_ver_file.tmp.$$" "$guard_meta_file.tmp.$$" 2>/dev/null || true
         fi
-        # 停止在途复活 worker；若自身为独占 setsid 会话组长，则 TERM -> 等待 0.5s -> 强制 KILL 残余同组子进程
-        if [ -n "$revive_worker_pid" ]; then
+        if [ -n "$revive_worker_pid" ] && is_child_worker_alive "$revive_worker_pid" "$revive_worker_start"; then
             kill -TERM "$revive_worker_pid" 2>/dev/null || true
         fi
         if [ "$_self_excl" = "1" ]; then
@@ -902,17 +892,13 @@ run_guard_loop() {
             kill -TERM -- "-$$" 2>/dev/null || kill -TERM "-$$" 2>/dev/null || true
             _cwi=0
             while [ "$_cwi" -lt 5 ]; do
-                if [ -n "$revive_worker_pid" ] && is_pid_running_same_instance "$revive_worker_pid"; then
-                    sleep 0.1 2>/dev/null || sleep 1
-                    _cwi=$((_cwi + 1))
-                else
-                    break
-                fi
+                if [ -n "$revive_worker_pid" ] && is_child_worker_alive "$revive_worker_pid" "$revive_worker_start"; then
+                    sleep 0.1 2>/dev/null || sleep 1; _cwi=$((_cwi + 1))
+                else break; fi
             done
-            if [ -n "$revive_worker_pid" ] && is_pid_running_same_instance "$revive_worker_pid"; then
+            if [ -n "$revive_worker_pid" ] && is_child_worker_alive "$revive_worker_pid" "$revive_worker_start"; then
                 kill -KILL "$revive_worker_pid" 2>/dev/null || true
             fi
-            # 对同组内除自身外的任何残余成员补发 SIGKILL
             if command -v ps >/dev/null 2>&1; then
                 _cg_ps=$(ps -A -o pid,pgid 2>/dev/null || ps -A -o PID,PGID 2>/dev/null || true)
                 if [ -n "$_cg_ps" ]; then
@@ -922,9 +908,9 @@ run_guard_loop() {
                     done
                 fi
             fi
-        elif [ -n "$revive_worker_pid" ]; then
+        elif [ -n "$revive_worker_pid" ] && is_child_worker_alive "$revive_worker_pid" "$revive_worker_start"; then
             sleep 0.2 2>/dev/null || true
-            is_pid_running_same_instance "$revive_worker_pid" && kill -KILL "$revive_worker_pid" 2>/dev/null || true
+            is_child_worker_alive "$revive_worker_pid" "$revive_worker_start" && kill -KILL "$revive_worker_pid" 2>/dev/null || true
         fi
         exit 0
     }
@@ -976,24 +962,24 @@ run_guard_loop() {
 
         case "$cmd" in
             TURN_START)
-                case "$arg1" in gateway|codex|claude|agent-hub) ;; *) continue ;; esac
+                _norm_ch=$(normalize_guard_channel "$arg1" || true)
+                [ -n "$_norm_ch" ] || continue
                 ttl="${arg2:-1800}"
                 case "$ttl" in ''|*[!0-9]*) ttl=1800 ;; esac
                 [ "$ttl" -lt 60 ] && ttl=60
                 [ "$ttl" -gt 7200 ] && ttl=7200
                 case " $active_list " in
-                    *" $arg1 "*) ;;
-                    *) active_list=$(printf '%s %s' "$active_list" "$arg1" | sed 's/^ *//; s/ *$//') ;;
+                    *" $_norm_ch "*) ;;
+                    *) active_list=$(printf '%s %s' "$active_list" "$_norm_ch" | sed 's/^ *//; s/ *$//') ;;
                 esac
                 now=$(date +%s 2>/dev/null || echo 0)
                 expires_at=$((now + ttl))
                 if acquire_kernel_wakelock 90; then
                     wl_held=1
                 fi
-                # 顺带加固该通道，确保任务期间绝不落入后台限流或被冻结；若宿主刚被划卡清理则通过单在途 worker 异步补拉
                 if [ ! -f "$hardening_disabled_file" ] && [ ! -f "$stop_stamp_file" ]; then
                     spawn_revive_worker turn
-                    cpid=$(read_pid_file "$mux_dir/$arg1.pid" || true)
+                    cpid=$(read_pid_file "$mux_dir/$_norm_ch.pid" || true)
                     [ -n "$cpid" ] && harden_pid_and_children "$cpid" -500
                 fi
                 write_guard_state "$([ "$wl_held" = 1 ] && echo true || echo false)" "$active_list" "$expires_at"
@@ -1004,19 +990,17 @@ run_guard_loop() {
                 fi
                 ;;
             TURN_END)
-                case "$arg1" in
-                    all)
-                        active_list=""
-                        ;;
-                    gateway|codex|claude|agent-hub)
-                        next_list=""
-                        for ch in $active_list; do
-                            [ "$ch" = "$arg1" ] || next_list="$next_list $ch"
-                        done
-                        active_list=$(printf '%s' "$next_list" | sed 's/^ *//; s/ *$//')
-                        ;;
-                    *) continue ;;
-                esac
+                if [ "$arg1" = "all" ]; then
+                    active_list=""
+                else
+                    _norm_ch=$(normalize_guard_channel "$arg1" || true)
+                    [ -n "$_norm_ch" ] || continue
+                    next_list=""
+                    for ch in $active_list; do
+                        [ "$ch" = "$_norm_ch" ] || next_list="$next_list $ch"
+                    done
+                    active_list=$(printf '%s' "$next_list" | sed 's/^ *//; s/ *$//')
+                fi
                 if [ -z "$active_list" ]; then
                     release_kernel_wakelock
                     wl_held=0
@@ -1556,6 +1540,16 @@ trusted_dir() {
     return 0
 }
 
+trusted_adb_subdir() {
+    trusted_dir "$adb_dir" || return 1
+    if trusted_dir "$1"; then return 0; fi
+    [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -c %u "$1" 2>/dev/null)" = 0 ] || return 1
+    case "$(stat -c %u:%g:%a "$adb_dir" 2>/dev/null || echo missing)" in
+        0:0:700|0:0:0700) chown 0:0 "$1" 2>/dev/null || true; chmod 0755 "$1" 2>/dev/null || true; trusted_dir "$1" ;;
+        *) return 1 ;;
+    esac
+}
+
 verify_host_entries() {
     trusted_dir "$local_dir" || { echo "不可信的 $local_dir 目录 · $(stat -c '%u:%g:%a' "$local_dir" 2>/dev/null || echo missing)" >&2; return 1; }
     trusted_dir "$host_dir" || { echo "不可信的 $host_dir 目录 · $(stat -c '%u:%g:%a' "$host_dir" 2>/dev/null || echo missing)" >&2; return 1; }
@@ -1599,7 +1593,7 @@ migrate_boot_entries() {
     for module in "$sys_mod_dir" "$sys_mod_update_dir"; do
         service="$module/service.sh"
         [ -f "$service" ] && grep -qF '/vm-runtime/' "$service" 2>/dev/null || continue
-        trusted_dir "$(dirname "$module")" && trusted_dir "$module" && verify_host_entries || {
+        trusted_adb_subdir "$(dirname "$module")" && trusted_dir "$module" && verify_host_entries || {
             echo "不可信的系统模块目录：$module · $(stat -c '%u:%g:%a' "$module" 2>/dev/null || echo missing)" >&2
             return 1
         }
@@ -1677,7 +1671,7 @@ install_boot_script() {
         echo '{"ok":false,"error":"未找到 /data/adb/service.d，请检查 Magisk、KernelSU 或 APatch 的开机脚本支持"}' >&2
         exit 1
     fi
-    trusted_dir "$adb_dir" && trusted_dir "$boot_dir" && verify_host_entries || {
+    trusted_adb_subdir "$boot_dir" && verify_host_entries || {
         echo '{"ok":false,"error":"开机脚本或宿主目录权限校验失败"}' >&2
         exit 126
     }
@@ -1751,12 +1745,12 @@ install_system_module() {
         echo '{"ok":false,"error":"未找到 /data/adb/modules，需要 Magisk、KernelSU 或 APatch"}' >&2
         exit 1
     fi
-    trusted_dir "$adb_dir" && trusted_dir "$modules_dir" && verify_host_entries || {
+    trusted_adb_subdir "$modules_dir" && verify_host_entries || {
         echo '{"ok":false,"error":"模块或宿主目录权限校验失败"}' >&2
         exit 126
     }
     if [ -e "$modules_update_dir" ] || [ -L "$modules_update_dir" ]; then
-        trusted_dir "$modules_update_dir" || {
+        trusted_adb_subdir "$modules_update_dir" || {
             echo '{"ok":false,"error":"modules_update 目录权限校验失败"}' >&2
             exit 126
         }

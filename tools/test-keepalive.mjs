@@ -734,6 +734,17 @@ EOF
       if check_case "$u" "$g" "$m"; then echo "ACCEPTED_BAD:$bad_spec"; exit 1; fi
     done
     if trusted_dir "$tmp/sym"; then echo "ACCEPTED_SYMLINK"; exit 1; fi
+    adb_dir="$tmp/adb_root"
+    sub_dir="$adb_dir/modules"
+    mkdir -p "$sub_dir"
+    _sub_mode=777
+    stat() {
+      _fmt=$2 _p=$3
+      if [ "$_p" = "$adb_dir" ]; then _m=700; else _m="$_sub_mode"; fi
+      case "$_fmt" in %u|%g) echo 0 ;; %a) echo "$_m" ;; %u:%g:%a) echo "0:0:$_m" ;; esac
+    }
+    chmod() { _sub_mode=755; }
+    trusted_adb_subdir "$sub_dir" || { echo "FAILED_NORMALIZE_ADB_SUBDIR"; exit 1; }
     echo "TRUSTED_DIR_OK"
   `], {encoding: "utf8"}).trim();
   assert.equal(trustedDirOut, "TRUSTED_DIR_OK");
@@ -882,6 +893,56 @@ EOF
     am_cnt=$(grep -c '^am start-foreground-service' "$calls")
     wl_cnt=$(grep -c '^cmd deviceidle tempwhitelist' "$calls")
     [ "$am_cnt" = 2 ] && [ "$wl_cnt" = 1 ] && [ ! -f "$revive_fail_file" ]
+
+    # Case E: am exits 0 with "Error: ..." on stdout -> must treat as failure and trigger tempwhitelist retry
+    : > "$calls"
+    now_t=1030
+    emit_am_error_once=1
+    run_bounded() {
+      shift
+      printf '%s\n' "$*" >> "$calls"
+      if [ "$1" = "am" ] && [ "$emit_am_error_once" = 1 ]; then
+        emit_am_error_once=0
+        echo "Error: background start restricted"
+        return 0
+      fi
+      return 0
+    }
+    revive_app_service_if_needed immediate
+    [ "$(grep -c '^am start-foreground-service' "$calls")" = 2 ]
+    [ "$(grep -c '^cmd deviceidle tempwhitelist' "$calls")" = 1 ]
+
+    # Case F: retry mode bypasses _min_gap (multi-wave swipe-kill recovery after ColorOS o-kill(40))
+    : > "$calls"
+    printf '3\n' > "$revive_fail_file"
+    revive_app_service_if_needed retry
+    [ "$(grep -c '^am start-foreground-service' "$calls")" = 1 ]
+
+    # Case G: live runtime-fgs.pid skips am and does not overwrite revive_stamp_file
+    : > "$calls"
+    fgs_pid_file="$tmp/runtime-fgs.pid"
+    printf '%s\n' "$$" > "$fgs_pid_file"
+    is_own_app_proc() { [ "$1" = "$$" ]; }
+    now_t=2000
+    revive_app_service_if_needed retry
+    [ ! -s "$calls" ]
+    [ "$(cat "$revive_stamp_file")" = "1030" ]
+
+    # Case H: is_child_worker_alive immune to PID reuse by non-child PID 1 or mismatched starttime
+    unset -f sleep
+    sleep 15 &
+    child_p="$!"
+    is_child_worker_alive "$child_p" "0" "$$"
+    if is_child_worker_alive 1 "0" "$$"; then kill -KILL "$child_p" 2>/dev/null || true; echo "PID1_FALSE_CHILD"; exit 1; fi
+    if is_child_worker_alive "$child_p" "999999999" "$$"; then kill -KILL "$child_p" 2>/dev/null || true; echo "BAD_STARTTIME_ACCEPTED"; exit 1; fi
+    kill -KILL "$child_p" 2>/dev/null || true
+    wait "$child_p" 2>/dev/null || true
+    if is_child_worker_alive "$child_p" "0" "$$"; then echo "DEAD_CHILD_ACCEPTED"; exit 1; fi
+
+    # Case I: normalize_guard_channel supports cloned profiles and rejects unsafe names
+    [ "$(normalize_guard_channel "codex:cx_alpha")" = "codex-cx_alpha" ]
+    [ "$(normalize_guard_channel "claude-cc_1")" = "claude-cc_1" ]
+    if normalize_guard_channel "codex;id"; then echo "UNSAFE_CHANNEL"; exit 1; fi
     echo "REVIVE_OK"
   `], {encoding: "utf8"}).trim();
   assert.equal(reviveOut, "REVIVE_OK");

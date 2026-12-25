@@ -781,6 +781,31 @@ do_rollback() {
     fi
 }
 
+sync_privapp_system_module_if_installed() {
+    [ -z "${host_suffix:-}" ] || return 0
+    _mod_dir="/data/adb/modules/galiais_systemize"
+    _upd_dir="/data/adb/modules_update/galiais_systemize"
+    _ka_sh="/data/local/galiais-keepalive/chroot-keepalive.sh"
+    [ -f "$_ka_sh" ] && [ ! -L "$_ka_sh" ] || return 0
+    if [ -d "$_mod_dir" ] && { [ -f "$_mod_dir/remove" ] || [ -f "$_mod_dir/disable" ]; }; then
+        return 0
+    fi
+    _is_priv=0
+    for _d in "$_upd_dir" "$_mod_dir"; do
+        [ -d "$_d" ] || continue
+        if [ -f "$_d/system/priv-app/Galiais/Galiais.apk" ]; then
+            _is_priv=1; break
+        fi
+        if [ -r "$_d/.galiais-mode" ] && [ "$(tr -d '\r\n ' < "$_d/.galiais-mode" 2>/dev/null || true)" = "privapp" ]; then
+            _is_priv=1; break
+        fi
+    done
+    [ "$_is_priv" = "1" ] || return 0
+    _sync_out=$(GALIAIS_APP_FILES="$base" GALIAIS_HOST_UID="$app_uid" GALIAIS_HOST_PACKAGE="$PKG" \
+        /system/bin/sh "$_ka_sh" --install-system-module privapp </dev/null 2>&1 || true)
+    [ -n "$_sync_out" ] && printf '[%s] privapp-module-sync: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$_sync_out" >>"$LOG_FILE" 2>/dev/null || true
+}
+
 do_apply() {
     src_apk="$1"
     if [ "$(id -u)" != "0" ]; then
@@ -875,6 +900,7 @@ do_apply() {
         fi
         (
             exec 9<&-
+            sync_privapp_system_module_if_installed || true
             sleep 25
             _co=$({ nice -n 19 cmd package compile -m speed-profile "$PKG" </dev/null 2>&1; } 9<&- || true)
             [ -n "$_co" ] && printf '[%s] dexopt: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$_co" >>"$LOG_FILE" 2>/dev/null || true
@@ -958,6 +984,10 @@ do_install_direct() {
     rm -f "$CANDIDATE_APK" "$CANDIDATE_DM" 2>/dev/null || true
     log_line "pm install direct output: $install_out"
     relaunch_app_safe
+    (
+        exec 9<&-
+        sync_privapp_system_module_if_installed || true
+    ) </dev/null >/dev/null 2>&1 &
     write_status "installed_no_watchdog" "true" "false" "已安装并启动应用，未启用首帧检测"
     exit 0
 }

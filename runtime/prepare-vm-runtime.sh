@@ -123,14 +123,37 @@ ln -sfn "/opt/galiais-codex/official-plan-$PLAN_VERSION/skills/plan" "$skills/op
 mkdir -p "$root/opt/galiais-codex/android"
 while IFS= read -r name; do
     case "$name" in ''|.*|*[!a-zA-Z0-9._-]*) echo "无效的运行组件文件名" >&2; exit 1 ;; esac
-    cp "$source/$name" "$root/opt/galiais-codex/android/$name.next"
-    case "$name" in *.sh) chmod 755 "$root/opt/galiais-codex/android/$name.next" ;; *) chmod 644 "$root/opt/galiais-codex/android/$name.next" ;; esac
-    mv "$root/opt/galiais-codex/android/$name.next" "$root/opt/galiais-codex/android/$name"
+    dst="$root/opt/galiais-codex/android/$name"
+    if [ -f "$dst" ] && cmp -s "$source/$name" "$dst" 2>/dev/null; then
+        continue
+    fi
+    cp "$source/$name" "$dst.next"
+    case "$name" in *.sh) chmod 755 "$dst.next" ;; *) chmod 644 "$dst.next" ;; esac
+    mv "$dst.next" "$dst"
 done < "$source/guest-runtime.list"
 . "$source/runtime-migration.sh"
 remove_previous_launchers "$root"
 find "$root/opt/galiais-codex" ! -type l -exec chmod a+rX {} + 2>/dev/null || true
 
+already_owned=0
+if [ -f "$root/home/agent/.galiais/vm/.provisioned" ] &&
+    [ "$(stat -c '%u:%g' "$root/home/agent" 2>/dev/null || true)" = "$uid:$uid" ] &&
+    [ "$(stat -c '%u:%g' "$root/home/agent/.galiais" 2>/dev/null || true)" = "$uid:$uid" ] &&
+    [ "$(stat -c '%u:%g' "$root/home/agent/workspace" 2>/dev/null || true)" = "$uid:$uid" ]; then
+    already_owned=1
+fi
 printf 'native-direct-v1\n' > "$root/home/agent/.galiais/vm/.provisioned"
-chown -R "$uid:$uid" "$root/home/agent"
+if [ "$already_owned" = "1" ]; then
+    chown -h "$uid:$uid" \
+        "$root/home/agent" \
+        "$root/home/agent/.galiais" \
+        "$root/home/agent/.galiais/vm" \
+        "$root/home/agent/.galiais/vm/.provisioned" \
+        "$root/home/agent/workspace" \
+        "$root/home/agent/.agents" \
+        "$root/home/agent/.agents/skills" \
+        "$root/home/agent/.agents/skills/openai-plan"
+else
+    chown -R "$uid:$uid" "$root/home/agent"
+fi
 echo "GALIAIS_PROGRESS 100 运行环境配置完成"
