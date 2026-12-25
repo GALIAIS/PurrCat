@@ -69,7 +69,7 @@ internal object NativeSvgSupport {
             svg.setDocumentHeight("100%")
             svg.documentPreserveAspectRatio = PreserveAspectRatio.LETTERBOX
             val aspect = (w / h).coerceIn(0.45f, 3.6f)
-            val suggestedHeightDp = (320f / aspect).toInt().coerceIn(120, 300)
+            val suggestedHeightDp = (320f / aspect).toInt().coerceIn(160, 320)
             val scale = 1024.0 / maxOf(w, h)
             val picture = svg.renderToPicture((w * scale).roundToInt().coerceAtLeast(1), (h * scale).roundToInt().coerceAtLeast(1))
             ParsedNativeSvg(picture, suggestedHeightDp)
@@ -102,9 +102,11 @@ internal fun NativeSvgCanvasCard(
                 try {
                     native.clipRect(0f, 0f, size.width, size.height)
                     val picture = parsed.picture
-                    val scale = minOf(size.width / picture.width, size.height / picture.height)
-                    val left = (size.width - picture.width * scale) / 2f
-                    val top = (size.height - picture.height * scale) / 2f
+                    val pw = picture.width.coerceAtLeast(1)
+                    val ph = picture.height.coerceAtLeast(1)
+                    val scale = minOf(size.width / pw, size.height / ph)
+                    val left = (size.width - pw * scale) / 2f
+                    val top = (size.height - ph * scale) / 2f
                     native.drawPicture(picture, RectF(left, top, size.width - left, size.height - top))
                 } finally {
                     native.restore()

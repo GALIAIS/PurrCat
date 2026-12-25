@@ -7,6 +7,8 @@ import com.galiais.agent.BuildConfig.APP_NAME
 import com.galiais.agent.ui.ds.SolTextRole
 import com.galiais.agent.ui.computeStringTableColumnWidthsDp
 import com.galiais.agent.ui.expandTableColumnWidthsToFill
+import com.galiais.agent.ui.rememberMeasuredPlainTableHeaderWidthsDp
+import com.galiais.agent.ui.resolveTableColumnWidthsDp
 import com.galiais.agent.ui.GaliaisTextField
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.currentCoroutineContext
@@ -157,8 +159,18 @@ internal fun CsvTableViewer(file: File, isTsv: Boolean) {
     }
     val hScroll = rememberScrollState()
     val fontScale = LocalDensity.current.fontScale.coerceIn(0.85f, 1.5f)
+    val headerStyle = SolTextRole.Code.style().copy(fontWeight = FontWeight.Bold)
     val rawColWidthsDp = remember(headers, body, fontScale) {
         computeStringTableColumnWidthsDp(headers, body, minColDp = 88f, maxColDp = 240f, fontScale = fontScale)
+    }
+    val measuredHeaderWidthsDp = rememberMeasuredPlainTableHeaderWidthsDp(headers, headerStyle)
+    val adjustedColWidthsDp = remember(rawColWidthsDp, measuredHeaderWidthsDp, fontScale) {
+        resolveTableColumnWidthsDp(
+            baseWidthsDp = rawColWidthsDp,
+            measuredHeaderWidthsDp = measuredHeaderWidthsDp,
+            horizontalPaddingDp = 20f,
+            maxHeaderColDp = 240f * fontScale,
+        )
     }
     Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         SearchBar(value = query, onValueChange = { query = it }, placeholder = "筛选表格 · ${body.size} 行 × ${headers.size} 列")
@@ -170,8 +182,8 @@ internal fun CsvTableViewer(file: File, isTsv: Boolean) {
         ) {
             BoxWithConstraints(Modifier.fillMaxSize()) {
                 val containerWidthDp = maxWidth.value
-                val colWidths = remember(rawColWidthsDp, containerWidthDp) {
-                    expandTableColumnWidthsToFill(rawColWidthsDp, containerWidthDp).map { it.dp }
+                val colWidths = remember(adjustedColWidthsDp, containerWidthDp) {
+                    expandTableColumnWidthsToFill(adjustedColWidthsDp, containerWidthDp).map { it.dp }
                 }
                 val totalWidth = remember(colWidths, maxWidth) {
                     val sum = colWidths.fold(0.dp) { acc, w -> acc + w }
@@ -183,7 +195,7 @@ internal fun CsvTableViewer(file: File, isTsv: Boolean) {
                             Row(Modifier.width(totalWidth).background(G.surfaceSubtle).padding(vertical = 8.dp)) {
                                 headers.forEachIndexed { cIdx, col ->
                                     val w = colWidths.getOrElse(cIdx) { 128.dp }
-                                    Text(col, style = SolTextRole.Code.style(), fontWeight = FontWeight.Bold, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.width(w).padding(horizontal = 10.dp))
+                                    Text(col, style = headerStyle, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.width(w).padding(horizontal = 10.dp))
                                 }
                             }
                         }

@@ -40,6 +40,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import com.galiais.agent.engine.STREAM_ANIM_SMOOTH_FADE
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.UiComposable
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboard
@@ -49,8 +50,11 @@ import androidx.compose.ui.platform.toClipEntry
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.galiais.agent.engine.ArtifactKind
@@ -1310,6 +1314,73 @@ private fun TableView(
 }
 
 @Composable
+internal fun rememberMeasuredTableHeaderWidthsDp(
+    headerRows: List<List<AnnotatedString>>,
+    style: TextStyle,
+): List<Float> {
+    val textMeasurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    return remember(headerRows, style, density, textMeasurer) {
+        val colCount = headerRows.maxOfOrNull { it.size } ?: 0
+        if (colCount == 0) return@remember emptyList()
+        val widths = FloatArray(colCount)
+        headerRows.forEach { row ->
+            row.forEachIndexed { colIdx, text ->
+                if (text.isEmpty()) return@forEachIndexed
+                val layout = textMeasurer.measure(
+                    text = text,
+                    style = style,
+                    softWrap = false,
+                    maxLines = Int.MAX_VALUE,
+                )
+                val dpWidth = layout.size.width / density.density
+                if (dpWidth > widths[colIdx]) widths[colIdx] = dpWidth
+            }
+        }
+        widths.toList()
+    }
+}
+
+@Composable
+internal fun rememberMeasuredPlainTableHeaderWidthsDp(
+    headers: List<String>,
+    style: TextStyle,
+): List<Float> {
+    val textMeasurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    return remember(headers, style, density, textMeasurer) {
+        if (headers.isEmpty()) return@remember emptyList()
+        headers.map { text ->
+            if (text.isEmpty()) 0f
+            else {
+                val layout = textMeasurer.measure(
+                    text = text,
+                    style = style,
+                    softWrap = false,
+                    maxLines = Int.MAX_VALUE,
+                )
+                layout.size.width / density.density
+            }
+        }
+    }
+}
+
+@Composable
+@UiComposable
+internal fun TableSortIndicator(
+    ascending: Boolean,
+    fontScale: Float,
+    tint: Color = G.accent,
+) {
+    SolIcon(
+        imageVector = if (ascending) GaliaisIcons.ArrowUp else GaliaisIcons.ArrowDown,
+        contentDescription = null,
+        tint = tint,
+        modifier = Modifier.size(tableSortIndicatorIconSizeDp(fontScale).dp),
+    )
+}
+
+@Composable
 private fun UnifiedTableView(
     rows: List<RenderedTableRow>,
     compact: Boolean = false,
@@ -1339,6 +1410,9 @@ private fun UnifiedTableView(
     val padH = if (compact) 9.dp else 12.dp
     val padV = if (compact) 6.dp else 9.dp
     val headerStyle = SolTheme.typography.labelMedium.copy(lineHeight = 18.sp)
+    val headerMeasureStyle = remember(headerStyle) {
+        headerStyle.withInlinePillLineHeight().copy(fontWeight = FontWeight.SemiBold)
+    }
     val bodyCellStyle = SolTheme.typography.bodySmall.copy(lineHeight = 19.sp)
     val headerRowCount = remember(rows) { rows.indexOfFirst { !it.isHeaderRow }.let { if (it < 0) rows.size else it } }
     val dataRowCount = (rows.size - headerRowCount).coerceAtLeast(0)
@@ -1351,6 +1425,31 @@ private fun UnifiedTableView(
     LaunchedEffect(copiedCsv) { if (copiedCsv) { delay(1300); copiedCsv = false } }
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
+
+    val headerRowsAnnotated = (0 until headerRowCount).map { rowIdx ->
+        rows[rowIdx].cells.mapIndexed { colIdx, cell ->
+            val cellMath = perCellMathContexts?.getOrNull(rowIdx)?.getOrNull(colIdx) ?: mathContext
+            inline(
+                node = cell.node,
+                overrideTextColor = overrideTextColor,
+                mathContext = cellMath,
+                baseFontSizeSp = headerStyle.fontSize.value,
+            )
+        }
+    }
+    val measuredHeaderWidthsDp = rememberMeasuredTableHeaderWidthsDp(headerRowsAnnotated, headerMeasureStyle)
+    val sortExtraDp = tableSortIndicatorExtraWidthDp(fontScale)
+    val adjustedColWidthsDp = remember(rawColWidthsDp, measuredHeaderWidthsDp, padH, interactive, sortCol, sortExtraDp, fontScale) {
+        resolveTableColumnWidthsDp(
+            baseWidthsDp = rawColWidthsDp,
+            measuredHeaderWidthsDp = measuredHeaderWidthsDp,
+            horizontalPaddingDp = padH.value * 2f,
+            extraHeaderWidthsDp = List(rawColWidthsDp.size) { colIdx ->
+                if (interactive && colIdx == sortCol) sortExtraDp else 0f
+            },
+            maxHeaderColDp = 260f * fontScale,
+        )
+    }
 
     val displayedIndices = remember(rows, interactive, sortCol, sortAsc, filterQuery, headerRowCount) {
         if (!interactive) rows.indices.toList()
@@ -1391,9 +1490,11 @@ private fun UnifiedTableView(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
-                        "表格 · ${(displayedIndices.size - headerRowCount).coerceAtLeast(0)} 行 × ${rawColWidthsDp.size} 列",
+                        "表格 · ${(displayedIndices.size - headerRowCount).coerceAtLeast(0)} 行 × ${adjustedColWidthsDp.size} 列",
                         style = SolTheme.typography.labelSmall,
                         color = G.inkMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
                     if (dataRowCount > 4) {
@@ -1429,8 +1530,8 @@ private fun UnifiedTableView(
             }
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val containerWidthDp = maxWidth.value
-            val effectiveColWidths = remember(rawColWidthsDp, containerWidthDp) {
-                expandTableColumnWidthsToFill(rawColWidthsDp, containerWidthDp).map { it.dp }
+            val effectiveColWidths = remember(adjustedColWidthsDp, containerWidthDp) {
+                expandTableColumnWidthsToFill(adjustedColWidthsDp, containerWidthDp).map { it.dp }
             }
             val totalTableWidth = remember(effectiveColWidths, maxWidth) {
                 val sum = effectiveColWidths.fold(0.dp) { acc, w -> acc + w }
@@ -1445,7 +1546,10 @@ private fun UnifiedTableView(
                     displayPos % 2 == 0 -> zebraBg
                     else -> Color.Transparent
                 }
-                Row(Modifier.width(totalTableWidth).background(rowBg)) {
+                Row(
+                    modifier = Modifier.width(totalTableWidth).background(rowBg),
+                    verticalAlignment = if (row.isHeaderRow) Alignment.CenterVertically else Alignment.Top,
+                ) {
                     row.cells.forEachIndexed { colIdx, cell ->
                         val cellWidth = effectiveColWidths.getOrElse(colIdx) { (128f * fontScale).dp }
                         val cellStyle = if (cell.isHeader) headerStyle else bodyCellStyle
@@ -1455,29 +1559,34 @@ private fun UnifiedTableView(
                                 if (sortCol == colIdx) sortAsc = !sortAsc else { sortCol = colIdx; sortAsc = true }
                             }
                         } else Modifier
-                        val sortMark = if (interactive && row.isHeaderRow && sortCol == colIdx) {
-                            if (sortAsc) " ▲" else " ▼"
-                        } else ""
+                        val isSortedHeader = interactive && row.isHeaderRow && sortCol == colIdx
+                        val cellHorizontalAlignment = when (cell.alignment) {
+                            TextAlign.Center -> Alignment.CenterHorizontally
+                            TextAlign.End -> Alignment.End
+                            else -> Alignment.Start
+                        }
+                        val cellText = headerRowsAnnotated.getOrNull(index)?.getOrNull(colIdx) ?: inline(
+                            node = cell.node,
+                            overrideTextColor = overrideTextColor,
+                            mathContext = cellMath,
+                            baseFontSizeSp = cellStyle.fontSize.value,
+                        )
                         Row(
                             modifier = Modifier.width(cellWidth).then(headerMod).padding(horizontal = padH, vertical = padV),
                             verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(TABLE_SORT_ICON_GAP_DP.dp, cellHorizontalAlignment),
                         ) {
                             MarkdownRichText(
-                                text = inline(
-                                    node = cell.node,
-                                    overrideTextColor = overrideTextColor,
-                                    mathContext = cellMath,
-                                    baseFontSizeSp = cellStyle.fontSize.value,
-                                ),
-                                modifier = Modifier.weight(1f, fill = sortMark.isEmpty()),
+                                text = cellText,
+                                modifier = Modifier.weight(1f, fill = !isSortedHeader),
                                 style = cellStyle,
                                 fontWeight = if (cell.isHeader) FontWeight.SemiBold else null,
                                 textAlign = cell.alignment,
-                                color = if (interactive && row.isHeaderRow && sortCol == colIdx) G.accent else cellInk,
+                                color = if (isSortedHeader) G.accent else cellInk,
                                 overrideTextColor = overrideTextColor,
                             )
-                            if (sortMark.isNotEmpty()) {
-                                Text(sortMark, style = SolTextRole.Metadata.style(), color = G.accent)
+                            if (isSortedHeader) {
+                                TableSortIndicator(ascending = sortAsc, fontScale = fontScale)
                             }
                         }
                     }

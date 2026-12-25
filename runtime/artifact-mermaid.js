@@ -244,14 +244,82 @@
     return "";
   }
 
-  // CJK-aware text pixel width estimator (prevents Chinese text overflow in SVG boxes)
+  // CJK / fullwidth / emoji-aware text pixel width estimator (prevents label overflow in SVG boxes)
+  function charUnits(ch) {
+    const code = ch.codePointAt(0) || 0;
+    if (code > 0xFFFF) return 1.18;
+    if (
+      (code >= 0x1100 && code <= 0x115F) ||
+      (code >= 0x2E80 && code <= 0xA4CF) ||
+      (code >= 0xAC00 && code <= 0xD7AF) ||
+      (code >= 0xF900 && code <= 0xFAFF) ||
+      (code >= 0xFE10 && code <= 0xFE6F) ||
+      (code >= 0xFF00 && code <= 0xFF60) ||
+      (code >= 0xFFE0 && code <= 0xFFE6)
+    ) return 1.08;
+    if (code >= 0x2000 && code <= 0x206F) return 0.72;
+    if (ch >= "A" && ch <= "Z") return 0.72;
+    if (ch === "W" || ch === "M" || ch === "m" || ch === "w") return 0.85;
+    if ("ilI1.,:;|!'` ".includes(ch)) return 0.36;
+    return 0.62;
+  }
+
   function textPx(s, fontSize = 13) {
     let units = 0;
-    for (const ch of String(s || "")) {
-      const code = ch.codePointAt(0) || 0;
-      units += (code >= 0x2E80 && code <= 0x9FFF) || (code >= 0xFF00 && code <= 0xFFEF) ? 1.05 : 0.62;
-    }
+    for (const ch of String(s || "")) units += charUnits(ch);
     return Math.ceil(units * fontSize);
+  }
+
+  function wrapLabelLines(label, maxLinePx = 224, fontSize = 13) {
+    const explicit = String(label || "")
+      .replace(/<br\s*\/?>/gi, "\n")
+      .replace(/\\n/g, "\n")
+      .split("\n")
+      .map(s => s.trim())
+      .filter(Boolean);
+    if (!explicit.length) return [""];
+    const limit = Math.max(72, maxLinePx);
+    const out = [];
+    for (const para of explicit) {
+      if (textPx(para, fontSize) <= limit) {
+        out.push(para);
+        continue;
+      }
+      const chars = Array.from(para);
+      let line = "";
+      let lastBreakIdx = -1;
+      for (let i = 0; i < chars.length; i++) {
+        const ch = chars[i];
+        const next = line + ch;
+        if (textPx(next, fontSize) <= limit || !line) {
+          line = next;
+          if (/[\s\/\\,;，。、；）)\]}]/.test(ch)) lastBreakIdx = line.length;
+          continue;
+        }
+        if (lastBreakIdx > 0 && lastBreakIdx >= Math.floor(line.length * 0.45)) {
+          out.push(line.slice(0, lastBreakIdx).trimEnd());
+          line = (line.slice(lastBreakIdx) + ch).trimStart();
+        } else {
+          out.push(line.trimEnd());
+          line = ch.trimStart();
+        }
+        lastBreakIdx = -1;
+      }
+      if (line.trim()) out.push(line.trim());
+    }
+    return out.length ? out : [""];
+  }
+
+  function truncateToPx(text, maxPx, fontSize = 11.5) {
+    const s = String(text || "");
+    if (textPx(s, fontSize) <= maxPx) return s;
+    const ellPx = textPx("…", fontSize);
+    let out = "";
+    for (const ch of Array.from(s)) {
+      if (textPx(out + ch, fontSize) + ellPx > maxPx) break;
+      out += ch;
+    }
+    return (out || s.slice(0, 1)) + "…";
   }
 
   function themePalette(dark) {
@@ -268,42 +336,169 @@
     };
   }
 
-  function renderMultiLineText(cx, cy, label, fontSize, fill, weight = "500") {
+  function renderWrappedTextLines(cx, cy, lines, fontSize, fill, weight = "500") {
     const safeFill = sanitizeCssColor(fill, "#14171f", false);
     const safeWeight = /^(?:normal|bold|[1-9]00)$/.test(String(weight || "")) ? String(weight) : "500";
     const safeCx = Number.isFinite(cx) ? cx : 0;
     const safeCy = Number.isFinite(cy) ? cy : 0;
     const safeSize = Number.isFinite(fontSize) && fontSize > 0 ? fontSize : 13;
-    const parts = String(label || "").split(/<br\s*\/?>|\\n/i).map(s => s.trim()).filter(Boolean);
+    const parts = (Array.isArray(lines) ? lines : [String(lines || "")]).filter(Boolean);
     if (parts.length <= 1) {
-      return `<text x="${safeCx}" y="${safeCy + safeSize * 0.35}" text-anchor="middle" font-size="${safeSize}" font-weight="${safeWeight}" fill="${safeFill}">${esc(parts[0] || "")}</text>`;
+      return `<text x="${safeCx.toFixed(1)}" y="${(safeCy + safeSize * 0.35).toFixed(1)}" text-anchor="middle" font-size="${safeSize}" font-weight="${safeWeight}" fill="${safeFill}">${esc(parts[0] || "")}</text>`;
     }
-    const lineH = safeSize + 4;
+    const lineH = safeSize + 5;
     const startY = safeCy - ((parts.length - 1) * lineH) / 2 + safeSize * 0.35;
-    return parts.map((p, i) => `<text x="${safeCx}" y="${(startY + i * lineH).toFixed(1)}" text-anchor="middle" font-size="${safeSize}" font-weight="${safeWeight}" fill="${safeFill}">${esc(p)}</text>`).join("");
+    return parts.map((p, i) => `<text x="${safeCx.toFixed(1)}" y="${(startY + i * lineH).toFixed(1)}" text-anchor="middle" font-size="${safeSize}" font-weight="${safeWeight}" fill="${safeFill}">${esc(p)}</text>`).join("");
+  }
+
+  function renderMultiLineText(cx, cy, label, fontSize, fill, weight = "500") {
+    const parts = String(label || "").split(/<br\s*\/?>|\\n/i).map(s => s.trim()).filter(Boolean);
+    return renderWrappedTextLines(cx, cy, parts, fontSize, fill, weight);
+  }
+
+  function stripOuterQuotes(s) {
+    const t = String(s || "").trim();
+    if (t.length >= 2 && ((t[0] === '"' && t[t.length - 1] === '"') || (t[0] === "'" && t[t.length - 1] === "'"))) {
+      return t.slice(1, -1);
+    }
+    return t;
   }
 
   function parseNodeToken(raw) {
     const classMatch = /:::([A-Za-z0-9_-]+)\s*$/.exec(String(raw || "").trim());
     const className = classMatch ? classMatch[1] : "";
     const s = String(raw || "").trim().replace(/:::[A-Za-z0-9_-]+$/, "").trim();
-    const patterns = [
-      [/^([A-Za-z0-9_.-]+)\s*\(\[([^\]]+)\]\)$/, "stadium"],
-      [/^([A-Za-z0-9_.-]+)\s*\(\(([^)]+)\)\)$/, "circle"],
-      [/^([A-Za-z0-9_.-]+)\s*\[\(([^)]+)\)\]$/, "cylinder"],
-      [/^([A-Za-z0-9_.-]+)\s*\(([^)]+)\)$/, "round"],
-      [/^([A-Za-z0-9_.-]+)\s*\{\{([^}]+)\}\}$/, "hex"],
-      [/^([A-Za-z0-9_.-]+)\s*\{([^}]+)\}$/, "diamond"],
-      [/^([A-Za-z0-9_.-]+)\s*\[\[([^\]]+)\]\]$/, "sub"],
-      [/^([A-Za-z0-9_.-]+)\s*\[\/([^/\]]+)\/\]$/, "para"],
-      [/^([A-Za-z0-9_.-]+)\s*\[([^\]]+)\]$/, "rect"],
-    ];
-    for (const [re, shape] of patterns) {
-      const m = re.exec(s);
-      if (m) return {id: m[1], label: m[2].replace(/^["']|["']$/g, ""), shape, className};
+    const idMatch = /^([A-Za-z0-9_.-]+)\s*([\s\S]*)$/.exec(s);
+    if (idMatch && idMatch[2]) {
+      const id = idMatch[1];
+      const rest = idMatch[2].trim();
+      const wrappers = [
+        ["([", "])", "stadium"],
+        ["((", "))", "circle"],
+        ["[(", ")]", "cylinder"],
+        ["{{", "}}", "hex"],
+        ["[[", "]]", "sub"],
+        ["[/", "/]", "para"],
+        ["[\\", "\\]", "para"],
+        ["(", ")", "round"],
+        ["{", "}", "diamond"],
+        ["[", "]", "rect"],
+      ];
+      for (const [open, close, shape] of wrappers) {
+        if (rest.startsWith(open) && rest.endsWith(close) && rest.length >= open.length + close.length) {
+          const inner = rest.slice(open.length, rest.length - close.length);
+          return {id, label: stripOuterQuotes(inner) || id, shape, className};
+        }
+      }
     }
     const id = s.replace(/[^A-Za-z0-9_.-]/g, "") || ("n" + Math.random().toString(36).slice(2, 6));
-    return {id, label: s.replace(/^["']|["']$/g, "") || id, shape: "rect", className};
+    return {id, label: stripOuterQuotes(s) || id, shape: "rect", className};
+  }
+
+  function splitByAmpersand(side) {
+    const parts = [];
+    let cur = "", depthSq = 0, depthPar = 0, depthCur = 0, quote = "";
+    for (let i = 0; i < side.length; i++) {
+      const ch = side[i];
+      if (quote) {
+        cur += ch;
+        if (ch === quote && side[i - 1] !== "\\") quote = "";
+        continue;
+      }
+      if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue; }
+      if (ch === "[") depthSq++;
+      else if (ch === "]" && depthSq > 0) depthSq--;
+      else if (ch === "(") depthPar++;
+      else if (ch === ")" && depthPar > 0) depthPar--;
+      else if (ch === "{") depthCur++;
+      else if (ch === "}" && depthCur > 0) depthCur--;
+      if (ch === "&" && depthSq === 0 && depthPar === 0 && depthCur === 0) {
+        if (cur.trim()) parts.push(cur.trim());
+        cur = "";
+        if (parts.length > MAX_EDGES) break;
+      } else {
+        cur += ch;
+      }
+    }
+    if (cur.trim()) parts.push(cur.trim());
+    return parts;
+  }
+
+  // Splits chained edges like `A[foo] -->|x| B[bar] -.-> C[baz]` respecting brackets & quotes
+  function parseFlowEdgeChain(line) {
+    const segments = [];
+    const ops = [];
+    let i = 0, n = line.length, segStart = 0;
+    let depthSq = 0, depthPar = 0, depthCur = 0, quote = "";
+    const matchOpAt = pos => {
+      const slice = line.slice(pos);
+      const midM = /^(?:--\s+([^-\n]+?)\s+(-->|---)|-\.\s+([^.\n]+?)\s+(\.->|\.-)|==\s+([^=\n]+?)\s+(==>|===))/.exec(slice);
+      if (midM) {
+        const label = (midM[1] || midM[3] || midM[5] || "").trim();
+        const tail = midM[2] || midM[4] || midM[6] || "-->";
+        return {
+          len: midM[0].length,
+          label,
+          dashed: Boolean(midM[3]),
+          thick: Boolean(midM[5]),
+          bi: false,
+          noArrow: tail === "---" || tail === ".-" || tail === "===",
+        };
+      }
+      const stdM = /^(<-->|<==>|<-.->|o--o|x--x|-->|-.->|==>|---|-\.-|===|--)\s*(?:\|([^|\n]+)\|)?/.exec(slice);
+      if (stdM) {
+        const op = stdM[1];
+        // Avoid treating `--` inside identifiers like `eval-lane` as an operator
+        if (op === "--" && pos > 0 && /[A-Za-z0-9_]/.test(line[pos - 1])) return null;
+        return {
+          len: stdM[0].length,
+          label: (stdM[2] || "").trim(),
+          dashed: op.includes("-."),
+          thick: op.includes("=="),
+          bi: op === "<-->" || op === "<==>" || op === "<-.->",
+          noArrow: op === "---" || op === "-.-" || op === "===" || op === "--" || op === "o--o" || op === "x--x",
+        };
+      }
+      return null;
+    };
+    while (i < n) {
+      const ch = line[i];
+      if (quote) {
+        if (ch === quote && line[i - 1] !== "\\") quote = "";
+        i++;
+        continue;
+      }
+      if (ch === '"' || ch === "'") { quote = ch; i++; continue; }
+      if (ch === "[") { depthSq++; i++; continue; }
+      if (ch === "]" && depthSq > 0) { depthSq--; i++; continue; }
+      if (ch === "(") { depthPar++; i++; continue; }
+      if (ch === ")" && depthPar > 0) { depthPar--; i++; continue; }
+      if (ch === "{") { depthCur++; i++; continue; }
+      if (ch === "}" && depthCur > 0) { depthCur--; i++; continue; }
+      if (depthSq === 0 && depthPar === 0 && depthCur === 0 && (ch === "-" || ch === "=" || ch === "<" || ch === "o" || ch === "x")) {
+        const prevCh = i > 0 ? line[i - 1] : " ";
+        if (i > segStart && (prevCh === " " || prevCh === "\t" || prevCh === "]" || prevCh === ")" || prevCh === "}")) {
+          const hit = matchOpAt(i);
+          if (hit) {
+            const left = line.slice(segStart, i).trim();
+            if (left) {
+              segments.push(left);
+              ops.push(hit);
+              i += hit.len;
+              while (i < n && (line[i] === " " || line[i] === "\t")) i++;
+              segStart = i;
+              continue;
+            }
+          }
+        }
+      }
+      i++;
+    }
+    if (!ops.length) return null;
+    const tail = line.slice(segStart).trim();
+    if (!tail) return null;
+    segments.push(tail);
+    return {segments, ops};
   }
 
   const MAX_NODES = 200;
@@ -341,14 +536,12 @@
     }
 
     function endpoints(left, right) {
-      const sources = left.split("&", MAX_EDGES + 1);
-      const targets = right.split("&", MAX_EDGES + 1);
+      const sources = splitByAmpersand(left);
+      const targets = splitByAmpersand(right);
       checkEdges(edges.length + sources.length * targets.length);
       return [sources, targets].map(side => side.map(s => upsert(parseNodeToken(s))));
     }
 
-    const edgeMidRe = /^(.+?)\s*(?:--\s+([^-]+?)\s+-->|-\.\s+([^.]+?)\s+\.->|==\s+([^=]+?)\s+==>)\s*(.+)$/;
-    const edgeRe = /^(.+?)\s*(<-->|-->|-.->|==>|---|--)\s*(?:\|([^|]+)\|\s*)?(.+)$/;
     for (let i = 1; i < lines.length; i++) {
       const line = lines[i].trim().replace(/;$/, "");
       if (!line || line.startsWith("%%") || /^(click|direction)\b/i.test(line)) continue;
@@ -373,7 +566,7 @@
       const sgM = /^subgraph\s+(?:([A-Za-z0-9_.-]+)\s*\[([^\]]+)\]|"?([^"]+)"?)$/i.exec(line);
       if (sgM) {
         checkNodes(nodes.size + subgraphs.length + 1);
-        const sg = {title: (sgM[2] || sgM[3] || sgM[1] || "").replace(/^["']|["']$/g, ""), nodeIds: new Set()};
+        const sg = {title: stripOuterQuotes(sgM[2] || sgM[3] || sgM[1] || ""), nodeIds: new Set()};
         subgraphs.push(sg);
         subStack.push(sg);
         continue;
@@ -384,22 +577,14 @@
         styles.set(stM[1], parseStyleProps(stM[2]));
         continue;
       }
-      let m = edgeMidRe.exec(line);
-      if (m) {
-        const label = (m[2] || m[3] || m[4] || "").trim();
-        const dashed = Boolean(m[3]), thick = Boolean(m[4]);
-        const [lefts, rights] = endpoints(m[1], m[5]);
-        for (const a of lefts) for (const b of rights) edges.push({from: a, to: b, label, dashed, thick, bi: false});
-        continue;
-      }
-      m = edgeRe.exec(line);
-      if (m) {
-        const op = m[2];
-        const label = (m[3] || "").trim();
-        const [lefts, rights] = endpoints(m[1], m[4]);
-        const noArrow = op === "---" || op === "-.-" || op === "===";
-        for (const a of lefts) for (const b of rights) {
-          edges.push({from: a, to: b, label, dashed: op.includes("-."), thick: op.includes("=="), bi: op === "<-->", noArrow});
+      const chain = parseFlowEdgeChain(line);
+      if (chain) {
+        for (let k = 0; k < chain.ops.length; k++) {
+          const op = chain.ops[k];
+          const [lefts, rights] = endpoints(chain.segments[k], chain.segments[k + 1]);
+          for (const a of lefts) for (const b of rights) {
+            edges.push({from: a, to: b, label: op.label, dashed: op.dashed, thick: op.thick, bi: op.bi, noArrow: op.noArrow});
+          }
         }
         continue;
       }
@@ -437,103 +622,242 @@
       layers.get(lv).push(nodes.get(id));
     }
     const sortedLevels = [...layers.keys()].sort((a, b) => (dir === "BT" || dir === "RL") ? b - a : a - b);
+    const levelOrderIdx = new Map();
+    sortedLevels.forEach((lv, idx) => levelOrderIdx.set(lv, idx));
+
     const dims = new Map();
     for (const n of nodes.values()) {
-      const segs = n.label.split(/<br\s*\/?>|\\n/i);
-      const maxLinePx = Math.max(...segs.map(s => textPx(s, 13)), 44);
-      const w = Math.min(260, Math.max(94, maxLinePx + 30 + (n.shape === "diamond" ? 28 : 0)));
-      const h = Math.max(n.shape === "diamond" ? 58 : 44, segs.length * 18 + 24);
-      dims.set(n.id, {w, h});
+      const maxTextW = n.shape === "diamond" ? 168 : 224;
+      const wrapped = wrapLabelLines(n.label, maxTextW, 13);
+      const maxLinePx = Math.max(...wrapped.map(s => textPx(s, 13)), 44);
+      const shapeExtraW = n.shape === "diamond" ? 44 : (n.shape === "hex" || n.shape === "para" || n.shape === "sub") ? 28 : 0;
+      const w = Math.max(96, maxLinePx + 34 + shapeExtraW);
+      const textH = wrapped.length * 18 + 24;
+      const h = n.shape === "circle" ? Math.max(54, Math.min(w, Math.max(54, textH + 10))) : Math.max(n.shape === "diamond" ? 60 : 44, textH + (n.shape === "cylinder" ? 12 : 0));
+      dims.set(n.id, {w, h, lines: wrapped});
+    }
+
+    // Dynamic gap between adjacent layers so edge labels never collide with boxes
+    const gapBetween = new Array(Math.max(0, sortedLevels.length - 1)).fill(horiz ? 72 : 58);
+    for (const e of edges) {
+      if (!e.label) continue;
+      const ia = levelOrderIdx.get(level.get(e.from));
+      const ib = levelOrderIdx.get(level.get(e.to));
+      if (ia == null || ib == null || Math.abs(ib - ia) !== 1) continue;
+      const gapIdx = Math.min(ia, ib);
+      const needed = horiz ? Math.min(180, textPx(e.label, 11.5) + 40) : 64;
+      gapBetween[gapIdx] = Math.max(gapBetween[gapIdx], needed);
     }
 
     const pos = new Map();
-    const pad = 38, gapMain = 58, gapCross = 32;
+    const pad = 42, gapCross = 34;
+    const layerCrossSpans = sortedLevels.map(lv => {
+      const items = layers.get(lv);
+      return items.reduce((acc, n, idx) => acc + (horiz ? dims.get(n.id).h : dims.get(n.id).w) + (idx > 0 ? gapCross : 0), 0);
+    });
+    const maxCrossSpan = Math.max(0, ...layerCrossSpans);
     let cursorMain = pad;
-    let maxW = 0, maxH = 0;
-    sortedLevels.forEach(lv => {
+    sortedLevels.forEach((lv, lvIdx) => {
       const items = layers.get(lv);
       const layerMain = Math.max(...items.map(n => horiz ? dims.get(n.id).w : dims.get(n.id).h));
-      let cursorCross = pad;
+      let cursorCross = pad + Math.round((maxCrossSpan - layerCrossSpans[lvIdx]) / 2);
       items.forEach(n => {
-        const {w, h} = dims.get(n.id);
+        const {w, h, lines: wrapped} = dims.get(n.id);
         const x = horiz ? cursorMain + (layerMain - w) / 2 : cursorCross;
         const y = horiz ? cursorCross : cursorMain + (layerMain - h) / 2;
-        pos.set(n.id, {x, y, w, h, cx: x + w / 2, cy: y + h / 2, node: n});
+        pos.set(n.id, {x, y, w, h, cx: x + w / 2, cy: y + h / 2, node: n, lines: wrapped, lvIdx});
         cursorCross += (horiz ? h : w) + gapCross;
-        maxW = Math.max(maxW, x + w + pad);
-        maxH = Math.max(maxH, y + h + pad);
       });
-      cursorMain += layerMain + gapMain;
+      cursorMain += layerMain + (gapBetween[lvIdx] || 0);
     });
 
-    const parts = [
-      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${maxW} ${maxH}" width="${maxW}" height="${maxH}" style="background:${pal.bg};border-radius:10px">`,
-      `<defs><marker id="m-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="${pal.edge}"/></marker></defs>`,
-    ];
-    // Render subgraphs behind edges & nodes
+    // Compute overall bounds including nodes, subgraphs, routed edges and edge labels
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    const expandBounds = (x1, y1, x2, y2) => {
+      if (x1 < minX) minX = x1;
+      if (y1 < minY) minY = y1;
+      if (x2 > maxX) maxX = x2;
+      if (y2 > maxY) maxY = y2;
+    };
+    for (const p of pos.values()) expandBounds(p.x, p.y, p.x + p.w, p.y + p.h);
+
+    const sgParts = [];
     subgraphs.forEach((sg, idx) => {
       const boxes = [...sg.nodeIds].map(id => pos.get(id)).filter(Boolean);
       if (!boxes.length) return;
       const x1 = Math.min(...boxes.map(b => b.x)) - 16;
-      const y1 = Math.min(...boxes.map(b => b.y)) - 28;
-      const x2 = Math.max(...boxes.map(b => b.x + b.w)) + 16;
-      const y2 = Math.max(...boxes.map(b => b.y + b.h)) + 14;
+      const y1 = Math.min(...boxes.map(b => b.y)) - 30;
+      const titleMinW = sg.title ? textPx(sg.title, 11.5) + 28 : 0;
+      const x2 = Math.max(Math.max(...boxes.map(b => b.x + b.w)) + 16, x1 + titleMinW);
+      const y2 = Math.max(...boxes.map(b => b.y + b.h)) + 16;
+      expandBounds(x1, y1, x2, y2);
       const clr = pal.colors[idx % pal.colors.length];
-      parts.push(`<rect x="${x1}" y="${y1}" width="${x2 - x1}" height="${y2 - y1}" rx="10" fill="${pal.subFill}" stroke="${clr}" stroke-opacity="0.45" stroke-dasharray="4,3" stroke-width="1.3"/>`);
-      if (sg.title) parts.push(`<text x="${x1 + 10}" y="${y1 + 17}" font-size="11.5" font-weight="600" fill="${clr}">${esc(sg.title)}</text>`);
+      sgParts.push(`<rect x="${x1.toFixed(1)}" y="${y1.toFixed(1)}" width="${(x2 - x1).toFixed(1)}" height="${(y2 - y1).toFixed(1)}" rx="10" fill="${pal.subFill}" stroke="${clr}" stroke-opacity="0.45" stroke-dasharray="4,3" stroke-width="1.3"/>`);
+      if (sg.title) sgParts.push(`<text x="${(x1 + 10).toFixed(1)}" y="${(y1 + 18).toFixed(1)}" font-size="11.5" font-weight="600" fill="${clr}">${esc(sg.title)}</text>`);
     });
-    for (const e of edges) {
+
+    const nodeExtentTop = minY;
+    const nodeExtentBottom = maxY;
+    const nodeExtentLeft = minX;
+    const nodeExtentRight = maxX;
+
+    // Count parallel edges sharing same unordered pair so curves separate cleanly
+    const pairCounts = new Map();
+    const pairSeen = new Map();
+    edges.forEach(e => {
+      const k = e.from < e.to ? `${e.from}|${e.to}` : `${e.to}|${e.from}`;
+      pairCounts.set(k, (pairCounts.get(k) || 0) + 1);
+    });
+
+    const edgeParts = [];
+    const placedLabels = [];
+    const defaultLinkStyle = linkStyles.get("default") || {};
+    let skipLane = 0;
+
+    edges.forEach((e, eIdx) => {
       const a = pos.get(e.from), b = pos.get(e.to);
-      if (!a || !b) continue;
-      const x1 = horiz ? (b.cx >= a.cx ? a.x + a.w : a.x) : a.cx;
-      const y1 = horiz ? a.cy : (b.cy >= a.cy ? a.y + a.h : a.y);
-      const x2 = horiz ? (b.cx >= a.cx ? b.x : b.x + b.w) : b.cx;
-      const y2 = horiz ? b.cy : (b.cy >= a.cy ? b.y : b.y + b.h);
-      const mx = (x1 + x2) / 2, my = (y1 + y2) / 2;
-      const d = horiz ? `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}` : `M ${x1} ${y1} C ${x1} ${my}, ${x2} ${my}, ${x2} ${y2}`;
-      const dash = e.dashed ? ` stroke-dasharray="5,4"` : "";
-      const sw = e.thick ? "2.6" : "1.8";
+      if (!a || !b) return;
+      const ls = {...defaultLinkStyle, ...(linkStyles.get(String(eIdx)) || {})};
+      const stroke = ls.stroke || pal.edge;
+      const sw = ls.strokeWidth || (e.thick ? "2.6" : "1.8");
+      const dashVal = ls.strokeDasharray || (e.dashed ? "5,4" : "");
+      const dash = dashVal ? ` stroke-dasharray="${dashVal}"` : "";
       const startMark = e.bi ? ` marker-start="url(#m-arr)"` : "";
       const endMark = e.noArrow ? "" : ` marker-end="url(#m-arr)"`;
-      parts.push(`<path d="${d}" fill="none" stroke="${pal.edge}" stroke-width="${sw}"${dash}${startMark}${endMark}/>`);
-      if (e.label) {
-        const lw = Math.max(32, textPx(e.label, 11.5) + 16);
-        parts.push(`<rect x="${mx - lw / 2}" y="${my - 11}" width="${lw}" height="21" rx="5" fill="${pal.edgeLabelBg}" stroke="${pal.edge}" stroke-opacity="0.35"/>`);
-        parts.push(`<text x="${mx}" y="${my + 3.5}" text-anchor="middle" font-size="11.5" fill="${pal.nodeText}">${esc(e.label)}</text>`);
+
+      const pairKey = e.from < e.to ? `${e.from}|${e.to}` : `${e.to}|${e.from}`;
+      const pTotal = pairCounts.get(pairKey) || 1;
+      const pIdx = pairSeen.get(pairKey) || 0;
+      pairSeen.set(pairKey, pIdx + 1);
+      const parallelShift = pTotal > 1 ? (pIdx - (pTotal - 1) / 2) * 20 : 0;
+
+      const lvDiff = b.lvIdx - a.lvIdx;
+      let d, lx, ly;
+      if (e.from === e.to) {
+        const rx = a.x + a.w, ry = a.cy;
+        const loop = 34;
+        d = `M ${rx.toFixed(1)} ${(ry - 8).toFixed(1)} C ${(rx + loop).toFixed(1)} ${(ry - 26).toFixed(1)}, ${(rx + loop).toFixed(1)} ${(ry + 26).toFixed(1)}, ${rx.toFixed(1)} ${(ry + 8).toFixed(1)}`;
+        lx = rx + loop + 8; ly = ry;
+        expandBounds(rx, ry - 26, rx + loop + 8, ry + 26);
+      } else if (lvDiff === 0) {
+        // Same-layer link: arc smoothly outside the shared side
+        const bow = 34 + Math.abs(parallelShift);
+        if (horiz) {
+          const sx = a.x + a.w, sy = a.cy, ex = b.x + b.w, ey = b.cy;
+          const cx = Math.max(sx, ex) + bow;
+          d = `M ${sx.toFixed(1)} ${sy.toFixed(1)} C ${cx.toFixed(1)} ${sy.toFixed(1)}, ${cx.toFixed(1)} ${ey.toFixed(1)}, ${ex.toFixed(1)} ${ey.toFixed(1)}`;
+          lx = cx - 4; ly = (sy + ey) / 2;
+          expandBounds(Math.min(sx, ex), Math.min(sy, ey), cx + 6, Math.max(sy, ey));
+        } else {
+          const sx = a.cx, sy = a.y + a.h, ex = b.cx, ey = b.y + b.h;
+          const cy = Math.max(sy, ey) + bow;
+          d = `M ${sx.toFixed(1)} ${sy.toFixed(1)} C ${sx.toFixed(1)} ${cy.toFixed(1)}, ${ex.toFixed(1)} ${cy.toFixed(1)}, ${ex.toFixed(1)} ${ey.toFixed(1)}`;
+          lx = (sx + ex) / 2; ly = cy - 4;
+          expandBounds(Math.min(sx, ex), Math.min(sy, ey), Math.max(sx, ex), cy + 6);
+        }
+      } else if (Math.abs(lvDiff) > 1 || lvDiff < 0) {
+        // Skip-layer or back-edge: bow cleanly around intermediate layers
+        const laneOffset = 28 + (skipLane++ % 4) * 20;
+        const goNegative = lvDiff < 0;
+        if (horiz) {
+          const x1 = lvDiff > 0 ? a.x + a.w : a.x;
+          const x2 = lvDiff > 0 ? b.x : b.x + b.w;
+          const y1 = a.cy, y2 = b.cy;
+          const arcY = goNegative ? (nodeExtentTop - laneOffset) : (nodeExtentBottom + laneOffset);
+          d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${x1.toFixed(1)} ${arcY.toFixed(1)}, ${x2.toFixed(1)} ${arcY.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+          lx = (x1 + x2) / 2;
+          ly = 0.125 * y1 + 0.75 * arcY + 0.125 * y2;
+          expandBounds(Math.min(x1, x2), Math.min(y1, y2, arcY), Math.max(x1, x2), Math.max(y1, y2, arcY));
+        } else {
+          const x1 = a.cx, x2 = b.cx;
+          const y1 = lvDiff > 0 ? a.y + a.h : a.y;
+          const y2 = lvDiff > 0 ? b.y : b.y + b.h;
+          const arcX = goNegative ? (nodeExtentLeft - laneOffset) : (nodeExtentRight + laneOffset);
+          d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${arcX.toFixed(1)} ${y1.toFixed(1)}, ${arcX.toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+          lx = 0.125 * x1 + 0.75 * arcX + 0.125 * x2;
+          ly = (y1 + y2) / 2;
+          expandBounds(Math.min(x1, x2, arcX), Math.min(y1, y2), Math.max(x1, x2, arcX), Math.max(y1, y2));
+        }
+      } else {
+        // Adjacent forward layer edge
+        const x1 = horiz ? a.x + a.w : a.cx + parallelShift * 0.45;
+        const y1 = horiz ? a.cy + parallelShift * 0.45 : a.y + a.h;
+        const x2 = horiz ? b.x : b.cx + parallelShift * 0.45;
+        const y2 = horiz ? b.cy + parallelShift * 0.45 : b.y;
+        const mx = (x1 + x2) / 2, my = (y1 + y2) / 2;
+        d = horiz
+          ? `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${mx.toFixed(1)} ${(y1 + parallelShift).toFixed(1)}, ${mx.toFixed(1)} ${(y2 + parallelShift).toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`
+          : `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${(x1 + parallelShift).toFixed(1)} ${my.toFixed(1)}, ${(x2 + parallelShift).toFixed(1)} ${my.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+        lx = horiz ? mx : mx + parallelShift * 0.75;
+        ly = horiz ? my + parallelShift * 0.75 : my;
       }
-    }
+
+      edgeParts.push(`<path d="${d}" fill="none" stroke="${stroke}" stroke-width="${sw}"${dash}${startMark}${endMark}/>`);
+      if (e.label) {
+        const lblText = truncateToPx(e.label, 148, 11.5);
+        const lw = Math.max(32, textPx(lblText, 11.5) + 16);
+        const lh = 21;
+        // Nudge label vertically if it overlaps a previously placed edge label
+        for (let tries = 0; tries < 6; tries++) {
+          const hit = placedLabels.some(pl => Math.abs(lx - pl.x) < (lw + pl.w) / 2 + 4 && Math.abs(ly - pl.y) < (lh + pl.h) / 2 + 3);
+          if (!hit) break;
+          ly += (tries % 2 === 0 ? 1 : -1) * (Math.floor(tries / 2) + 1) * (lh + 4);
+        }
+        placedLabels.push({x: lx, y: ly, w: lw, h: lh});
+        expandBounds(lx - lw / 2, ly - lh / 2, lx + lw / 2, ly + lh / 2);
+        edgeParts.push(`<rect x="${(lx - lw / 2).toFixed(1)}" y="${(ly - lh / 2).toFixed(1)}" width="${lw.toFixed(1)}" height="${lh}" rx="5" fill="${pal.edgeLabelBg}" stroke="${stroke}" stroke-opacity="0.38"/>`);
+        edgeParts.push(`<text x="${lx.toFixed(1)}" y="${(ly + 3.8).toFixed(1)}" text-anchor="middle" font-size="11.5" fill="${pal.nodeText}">${esc(lblText)}</text>`);
+      }
+    });
+
+    const nodeParts = [];
     for (const p of pos.values()) {
-      const {x, y, w, h, cx, cy, node} = p;
-      const st = styles.get(node.id) || {};
+      const {x, y, w, h, cx, cy, node, lines: wrapped} = p;
+      const clsStyle = nodeClasses.has(node.id) ? (classDefs.get(nodeClasses.get(node.id)) || {}) : {};
+      const st = {...clsStyle, ...(styles.get(node.id) || {})};
       const fill = st.fill || pal.nodeFill;
       const stroke = st.stroke || pal.nodeStroke;
       const txt = st.color || pal.nodeText;
+      const nsw = st.strokeWidth || "1.8";
+      const ndash = st.strokeDasharray ? ` stroke-dasharray="${st.strokeDasharray}"` : "";
       if (node.shape === "diamond") {
-        parts.push(`<polygon points="${cx},${y} ${x + w},${cy} ${cx},${y + h} ${x},${cy}" fill="${fill}" stroke="${stroke}" stroke-width="1.8"/>`);
+        nodeParts.push(`<polygon points="${cx.toFixed(1)},${y.toFixed(1)} ${(x + w).toFixed(1)},${cy.toFixed(1)} ${cx.toFixed(1)},${(y + h).toFixed(1)} ${x.toFixed(1)},${cy.toFixed(1)}" fill="${fill}" stroke="${stroke}" stroke-width="${nsw}"${ndash}/>`);
       } else if (node.shape === "circle") {
         const r = Math.max(24, Math.min(w, h) / 2);
-        parts.push(`<circle cx="${cx}" cy="${cy}" r="${r}" fill="${fill}" stroke="${stroke}" stroke-width="1.8"/>`);
+        nodeParts.push(`<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${r.toFixed(1)}" fill="${fill}" stroke="${stroke}" stroke-width="${nsw}"${ndash}/>`);
       } else if (node.shape === "cylinder") {
-        parts.push(`<path d="M ${x} ${y + 8} A ${w / 2} 8 0 0 1 ${x + w} ${y + 8} L ${x + w} ${y + h - 8} A ${w / 2} 8 0 0 1 ${x} ${y + h - 8} Z" fill="${fill}" stroke="${stroke}" stroke-width="1.8"/>`);
-        parts.push(`<ellipse cx="${cx}" cy="${y + 8}" rx="${w / 2}" ry="8" fill="${fill}" stroke="${stroke}" stroke-width="1.4"/>`);
+        nodeParts.push(`<path d="M ${x.toFixed(1)} ${(y + 8).toFixed(1)} A ${(w / 2).toFixed(1)} 8 0 0 1 ${(x + w).toFixed(1)} ${(y + 8).toFixed(1)} L ${(x + w).toFixed(1)} ${(y + h - 8).toFixed(1)} A ${(w / 2).toFixed(1)} 8 0 0 1 ${x.toFixed(1)} ${(y + h - 8).toFixed(1)} Z" fill="${fill}" stroke="${stroke}" stroke-width="${nsw}"${ndash}/>`);
+        nodeParts.push(`<ellipse cx="${cx.toFixed(1)}" cy="${(y + 8).toFixed(1)}" rx="${(w / 2).toFixed(1)}" ry="8" fill="${fill}" stroke="${stroke}" stroke-width="1.4"/>`);
       } else if (node.shape === "hex") {
         const dx = 14;
-        parts.push(`<polygon points="${x + dx},${y} ${x + w - dx},${y} ${x + w},${cy} ${x + w - dx},${y + h} ${x + dx},${y + h} ${x},${cy}" fill="${fill}" stroke="${stroke}" stroke-width="1.8"/>`);
+        nodeParts.push(`<polygon points="${(x + dx).toFixed(1)},${y.toFixed(1)} ${(x + w - dx).toFixed(1)},${y.toFixed(1)} ${(x + w).toFixed(1)},${cy.toFixed(1)} ${(x + w - dx).toFixed(1)},${(y + h).toFixed(1)} ${(x + dx).toFixed(1)},${(y + h).toFixed(1)} ${x.toFixed(1)},${cy.toFixed(1)}" fill="${fill}" stroke="${stroke}" stroke-width="${nsw}"${ndash}/>`);
       } else if (node.shape === "sub") {
-        parts.push(`<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="4" fill="${fill}" stroke="${stroke}" stroke-width="1.8"/>`);
-        parts.push(`<line x1="${x + 10}" y1="${y}" x2="${x + 10}" y2="${y + h}" stroke="${stroke}" stroke-width="1.4"/>`);
-        parts.push(`<line x1="${x + w - 10}" y1="${y}" x2="${x + w - 10}" y2="${y + h}" stroke="${stroke}" stroke-width="1.4"/>`);
+        nodeParts.push(`<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${w.toFixed(1)}" height="${h.toFixed(1)}" rx="4" fill="${fill}" stroke="${stroke}" stroke-width="${nsw}"${ndash}/>`);
+        nodeParts.push(`<line x1="${(x + 10).toFixed(1)}" y1="${y.toFixed(1)}" x2="${(x + 10).toFixed(1)}" y2="${(y + h).toFixed(1)}" stroke="${stroke}" stroke-width="1.4"/>`);
+        nodeParts.push(`<line x1="${(x + w - 10).toFixed(1)}" y1="${y.toFixed(1)}" x2="${(x + w - 10).toFixed(1)}" y2="${(y + h).toFixed(1)}" stroke="${stroke}" stroke-width="1.4"/>`);
       } else if (node.shape === "para") {
         const skew = 12;
-        parts.push(`<polygon points="${x + skew},${y} ${x + w},${y} ${x + w - skew},${y + h} ${x},${y + h}" fill="${fill}" stroke="${stroke}" stroke-width="1.8"/>`);
+        nodeParts.push(`<polygon points="${(x + skew).toFixed(1)},${y.toFixed(1)} ${(x + w).toFixed(1)},${y.toFixed(1)} ${(x + w - skew).toFixed(1)},${(y + h).toFixed(1)} ${x.toFixed(1)},${(y + h).toFixed(1)}" fill="${fill}" stroke="${stroke}" stroke-width="${nsw}"${ndash}/>`);
       } else {
         const rx = node.shape === "stadium" ? h / 2 : node.shape === "round" ? 12 : 7;
-        parts.push(`<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="${rx}" fill="${fill}" stroke="${stroke}" stroke-width="1.8"/>`);
+        nodeParts.push(`<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${w.toFixed(1)}" height="${h.toFixed(1)}" rx="${rx.toFixed(1)}" fill="${fill}" stroke="${stroke}" stroke-width="${nsw}"${ndash}/>`);
       }
-      parts.push(renderMultiLineText(cx, cy, node.label, 13, txt, "500"));
+      nodeParts.push(renderWrappedTextLines(cx, cy, wrapped, 13, txt, "500"));
     }
-    parts.push("</svg>");
-    return parts.join("");
+
+    const margin = 24;
+    const vbX = Math.floor(minX - margin);
+    const vbY = Math.floor(minY - margin);
+    const vbW = Math.max(160, Math.ceil(maxX - minX + margin * 2));
+    const vbH = Math.max(100, Math.ceil(maxY - minY + margin * 2));
+    return [
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${vbX} ${vbY} ${vbW} ${vbH}" width="${vbW}" height="${vbH}" style="background:${pal.bg};border-radius:10px">`,
+      `<defs><marker id="m-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="${pal.edge}"/></marker></defs>`,
+      ...sgParts,
+      ...edgeParts,
+      ...nodeParts,
+      "</svg>",
+    ].join("");
   }
 
 
@@ -592,14 +916,29 @@
     if (!actors.length) return null;
 
     const actorW = actors.map(a => Math.max(96, textPx(actorLabels.get(a) || a, 13) + 28));
-    const colGap = 56;
+    const colGaps = new Array(Math.max(0, actors.length - 1)).fill(56);
+    const actorIdxMap = new Map(actors.map((a, i) => [a, i]));
+    events.forEach(ev => {
+      if (ev.type !== "msg" || !ev.label || ev.from === ev.to) return;
+      const ia = actorIdxMap.get(ev.from), ib = actorIdxMap.get(ev.to);
+      if (ia == null || ib == null || Math.abs(ib - ia) !== 1) return;
+      const gIdx = Math.min(ia, ib);
+      const needed = textPx(ev.label, 11.5) + 34 - (actorW[gIdx] + actorW[gIdx + 1]) / 2;
+      if (needed > colGaps[gIdx]) colGaps[gIdx] = Math.min(220, Math.ceil(needed));
+    });
     const xPos = new Map();
     let curX = 34;
     actors.forEach((a, i) => {
       xPos.set(a, curX + actorW[i] / 2);
-      curX += actorW[i] + colGap;
+      curX += actorW[i] + (colGaps[i] || 0);
     });
-    const width = Math.max(360, curX - colGap + 34);
+    const maxSelfExtra = events.reduce((acc, ev) => {
+      if (ev.type === "msg" && ev.from === ev.to) {
+        return Math.max(acc, (xPos.get(ev.from) || 0) + 56 + textPx(ev.label, 11.5) + 24);
+      }
+      return acc;
+    }, 0);
+    const width = Math.max(360, curX + 34, maxSelfExtra);
     const topY = 24, boxH = 38, rowH = 44;
     const bodyStart = topY + boxH + 34;
     const totalRows = Math.max(1, events.length);
@@ -666,6 +1005,16 @@
     });
     parts.push("</svg>");
     return parts.join("");
+  }
+
+  function clipRectEndpoint(fromBox, toBox) {
+    const dx = toBox.cx - fromBox.cx, dy = toBox.cy - fromBox.cy;
+    if (Math.abs(dx) < 0.001 && Math.abs(dy) < 0.001) return {x: toBox.cx, y: toBox.cy};
+    const hw = toBox.w / 2 + 2, hh = toBox.h / 2 + 2;
+    const tx = Math.abs(dx) > 0.001 ? hw / Math.abs(dx) : Infinity;
+    const ty = Math.abs(dy) > 0.001 ? hh / Math.abs(dy) : Infinity;
+    const t = Math.min(tx, ty, 1);
+    return {x: toBox.cx - dx * t, y: toBox.cy - dy * t};
   }
 
   function renderClassDiagram(src, dark) {
@@ -736,11 +1085,15 @@
     rels.forEach(r => {
       const a = boxes.get(r.from), b = boxes.get(r.to);
       if (!a || !b) return;
+      const p1 = clipRectEndpoint(b, a);
+      const p2 = clipRectEndpoint(a, b);
       const dash = r.op.includes("..") ? ` stroke-dasharray="5,4"` : "";
-      parts.push(`<line x1="${a.cx}" y1="${a.cy}" x2="${b.cx}" y2="${b.cy}" stroke="${pal.edge}" stroke-width="1.6"${dash} marker-end="url(#c-arr)"/>`);
+      parts.push(`<line x1="${p1.x.toFixed(1)}" y1="${p1.y.toFixed(1)}" x2="${p2.x.toFixed(1)}" y2="${p2.y.toFixed(1)}" stroke="${pal.edge}" stroke-width="1.6"${dash} marker-end="url(#c-arr)"/>`);
       if (r.label) {
-        const mx = (a.cx + b.cx) / 2, my = (a.cy + b.cy) / 2;
-        parts.push(`<text x="${mx}" y="${my - 5}" text-anchor="middle" font-size="11" fill="${pal.muted}">${esc(r.label)}</text>`);
+        const mx = (p1.x + p2.x) / 2, my = (p1.y + p2.y) / 2;
+        const lw = textPx(r.label, 11) + 12;
+        parts.push(`<rect x="${(mx - lw / 2).toFixed(1)}" y="${(my - 10).toFixed(1)}" width="${lw}" height="18" rx="4" fill="${pal.edgeLabelBg}" opacity="0.92"/>`);
+        parts.push(`<text x="${mx.toFixed(1)}" y="${(my + 3).toFixed(1)}" text-anchor="middle" font-size="11" fill="${pal.muted}">${esc(r.label)}</text>`);
       }
     });
     boxes.forEach(({x, y, w, h, c}) => {
@@ -809,12 +1162,14 @@
     rels.forEach(r => {
       const a = boxes.get(r.from), b = boxes.get(r.to);
       if (!a || !b) return;
-      parts.push(`<line x1="${a.cx}" y1="${a.cy}" x2="${b.cx}" y2="${b.cy}" stroke="${pal.edge}" stroke-width="1.6"/>`);
-      const mx = (a.cx + b.cx) / 2, my = (a.cy + b.cy) / 2;
+      const p1 = clipRectEndpoint(b, a);
+      const p2 = clipRectEndpoint(a, b);
+      parts.push(`<line x1="${p1.x.toFixed(1)}" y1="${p1.y.toFixed(1)}" x2="${p2.x.toFixed(1)}" y2="${p2.y.toFixed(1)}" stroke="${pal.edge}" stroke-width="1.6"/>`);
+      const mx = (p1.x + p2.x) / 2, my = (p1.y + p2.y) / 2;
       const lbl = r.label || r.card;
       const lw = textPx(lbl, 11) + 14;
-      parts.push(`<rect x="${mx - lw / 2}" y="${my - 10}" width="${lw}" height="19" rx="5" fill="${pal.edgeLabelBg}" stroke="${pal.edge}" stroke-opacity="0.35"/>`);
-      parts.push(`<text x="${mx}" y="${my + 3}" text-anchor="middle" font-size="11" fill="${pal.nodeText}">${esc(lbl)}</text>`);
+      parts.push(`<rect x="${(mx - lw / 2).toFixed(1)}" y="${(my - 10).toFixed(1)}" width="${lw}" height="19" rx="5" fill="${pal.edgeLabelBg}" stroke="${pal.edge}" stroke-opacity="0.35"/>`);
+      parts.push(`<text x="${mx.toFixed(1)}" y="${(my + 3).toFixed(1)}" text-anchor="middle" font-size="11" fill="${pal.nodeText}">${esc(lbl)}</text>`);
     });
     boxes.forEach(({x, y, w, h, e}) => {
       parts.push(`<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="7" fill="${pal.nodeFill}" stroke="${pal.nodeStroke}" stroke-width="1.6"/>`);
@@ -881,7 +1236,7 @@
       const y = topY + idx * rowH;
       const clr = t.status === "crit" ? "#ef4444" : pal.colors[sections.indexOf(t.section) % pal.colors.length];
       if (idx % 2 === 1) parts.push(`<rect x="10" y="${y}" width="${W - 20}" height="${rowH}" rx="4" fill="${pal.subFill}" opacity="0.55"/>`);
-      parts.push(`<text x="16" y="${y + 19}" font-size="11.5" fill="${pal.nodeText}">${esc(t.name.slice(0, 22))}</text>`);
+      parts.push(`<text x="16" y="${y + 19}" font-size="11.5" fill="${pal.nodeText}">${esc(truncateToPx(t.name, labelW - 24, 11.5))}</text>`);
       const bx = labelW + (t.start / totalUnits) * barArea;
       const bw = Math.max(12, (t.dur / totalUnits) * barArea);
       if (t.status === "milestone") {
@@ -977,21 +1332,29 @@
     const total = items.reduce((s, x) => s + x.value, 0);
     if (!items.length || total <= 0) return null;
     const cx = 135, cy = title ? 155 : 132, r = 92;
-    const width = 460, height = Math.max(268, (title ? 72 : 42) + items.length * 24 + 24);
+    const maxLegendPx = Math.max(140, ...items.map(it => textPx(`${it.label} (100.0%)`, 12)));
+    const width = Math.max(440, 276 + Math.min(280, maxLegendPx) + 22);
+    const height = Math.max(268, (title ? 72 : 42) + items.length * 24 + 24);
     const parts = [`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" style="background:${pal.bg};border-radius:10px">`];
     if (title) parts.push(`<text x="${width / 2}" y="28" text-anchor="middle" font-size="14" font-weight="600" fill="${pal.nodeText}">${esc(title)}</text>`);
     let angle = -Math.PI / 2;
     items.forEach((it, idx) => {
-      const slice = (it.value / total) * Math.PI * 2;
-      const x1 = cx + r * Math.cos(angle), y1 = cy + r * Math.sin(angle);
-      const x2 = cx + r * Math.cos(angle + slice), y2 = cy + r * Math.sin(angle + slice);
-      const large = slice > Math.PI ? 1 : 0;
+      const frac = it.value / total;
+      const slice = frac * Math.PI * 2;
       const color = pal.colors[idx % pal.colors.length];
-      parts.push(`<path d="M ${cx} ${cy} L ${x1.toFixed(1)} ${y1.toFixed(1)} A ${r} ${r} 0 ${large} 1 ${x2.toFixed(1)} ${y2.toFixed(1)} Z" fill="${color}" stroke="${pal.bg}" stroke-width="1.6"/>`);
+      if (frac >= 0.9999) {
+        parts.push(`<circle cx="${cx}" cy="${cy}" r="${r}" fill="${color}"/>`);
+      } else {
+        const x1 = cx + r * Math.cos(angle), y1 = cy + r * Math.sin(angle);
+        const x2 = cx + r * Math.cos(angle + slice), y2 = cy + r * Math.sin(angle + slice);
+        const large = slice > Math.PI ? 1 : 0;
+        parts.push(`<path d="M ${cx} ${cy} L ${x1.toFixed(1)} ${y1.toFixed(1)} A ${r} ${r} 0 ${large} 1 ${x2.toFixed(1)} ${y2.toFixed(1)} Z" fill="${color}" stroke="${pal.bg}" stroke-width="1.6"/>`);
+      }
       const ly = (title ? 68 : 44) + idx * 24;
-      const pct = ((it.value / total) * 100).toFixed(1);
+      const pct = (frac * 100).toFixed(1);
+      const maxLblW = width - 276 - 18;
       parts.push(`<rect x="258" y="${ly - 10}" width="12" height="12" rx="3" fill="${color}"/>`);
-      parts.push(`<text x="276" y="${ly}" font-size="12" fill="${pal.nodeText}">${esc(it.label)} (${pct}%)</text>`);
+      parts.push(`<text x="276" y="${ly}" font-size="12" fill="${pal.nodeText}">${esc(truncateToPx(`${it.label} (${pct}%)`, maxLblW, 12))}</text>`);
       angle += slice;
     });
     parts.push("</svg>");
@@ -1016,32 +1379,47 @@
     }
     if (!series.length) return null;
     const allV = series.flatMap(s => s.values);
-    const maxV = Math.max(1, ...allV);
-    const W = 480, H = 250, padL = 44, padR = 18, padT = title ? 40 : 20, padB = 36;
+    const minV = Math.min(0, ...(allV.length ? allV : [0]));
+    const maxV = Math.max(minV + 1, ...(allV.length ? allV : [1]));
+    const range = (maxV - minV) || 1;
+    const W = 480, H = 250, padL = 48, padR = 18, padT = title ? 40 : 20, padB = 36;
     const plotW = W - padL - padR, plotH = H - padT - padB;
+    const yOf = v => padT + plotH - ((v - minV) / range) * plotH;
     const count = Math.max(xLabels.length, ...series.map(s => s.values.length), 1);
     const parts = [`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" style="background:${pal.bg};border-radius:10px">`];
     if (title) parts.push(`<text x="${W / 2}" y="24" text-anchor="middle" font-size="14" font-weight="600" fill="${pal.nodeText}">${esc(title)}</text>`);
     for (let t = 0; t <= 4; t++) {
-      const y = padT + plotH - (plotH * t) / 4;
-      parts.push(`<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="${pal.subStroke}" stroke-dasharray="${t === 0 ? "" : "3,3"}"/>`);
-      parts.push(`<text x="${padL - 6}" y="${y + 4}" text-anchor="end" font-size="10.5" fill="${pal.muted}">${Math.round((maxV * t) / 4)}</text>`);
+      const val = minV + (range * t) / 4;
+      const y = yOf(val);
+      parts.push(`<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="${pal.subStroke}" stroke-dasharray="${t === 0 ? "" : "3,3"}"/>`);
+      parts.push(`<text x="${padL - 6}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="10.5" fill="${pal.muted}">${Math.round(val)}</text>`);
     }
-    for (let i = 0; i < count; i++) {
+    const maxXLabelPx = Math.max(24, ...Array.from({length: count}, (_, i) => textPx(xLabels[i] || `#${i + 1}`, 11)));
+    const xStep = Math.max(1, Math.ceil((maxXLabelPx + 10) / (plotW / count)));
+    for (let i = 0; i < count; i += xStep) {
       const x = padL + (i + 0.5) * (plotW / count);
-      parts.push(`<text x="${x}" y="${H - 12}" text-anchor="middle" font-size="11" fill="${pal.muted}">${esc(xLabels[i] || `#${i + 1}`)}</text>`);
+      parts.push(`<text x="${x.toFixed(1)}" y="${H - 12}" text-anchor="middle" font-size="11" fill="${pal.muted}">${esc(truncateToPx(xLabels[i] || `#${i + 1}`, (plotW / count) * xStep - 6, 11))}</text>`);
     }
+    const barSeriesCount = series.filter(s => s.type === "bar").length;
+    let barSeriesIdx = 0;
+    const baseY = yOf(0);
     series.forEach((s, si) => {
       const clr = pal.colors[si % pal.colors.length];
       if (s.type === "bar") {
-        const bw = Math.max(12, (plotW / count) * 0.56);
+        const slotW = plotW / count;
+        const groupW = Math.min(slotW * 0.72, slotW - 4);
+        const gap = barSeriesCount > 1 ? 2 : 0;
+        const bw = Math.max(4, (groupW - gap * (barSeriesCount - 1)) / Math.max(1, barSeriesCount));
+        const bi = barSeriesIdx++;
         s.values.forEach((v, i) => {
-          const x = padL + (i + 0.5) * (plotW / count) - bw / 2;
-          const bh = (v / maxV) * plotH;
-          parts.push(`<rect x="${x.toFixed(1)}" y="${(padT + plotH - bh).toFixed(1)}" width="${bw.toFixed(1)}" height="${bh.toFixed(1)}" rx="4" fill="${clr}" fill-opacity="0.85"/>`);
+          const x = padL + i * slotW + (slotW - groupW) / 2 + bi * (bw + gap);
+          const y = yOf(v);
+          const top = Math.min(y, baseY);
+          const bh = Math.max(1, Math.abs(baseY - y));
+          parts.push(`<rect x="${x.toFixed(1)}" y="${top.toFixed(1)}" width="${bw.toFixed(1)}" height="${bh.toFixed(1)}" rx="4" fill="${clr}" fill-opacity="0.85"/>`);
         });
       } else {
-        const pts = s.values.map((v, i) => `${(padL + (i + 0.5) * (plotW / count)).toFixed(1)},${(padT + plotH - (v / maxV) * plotH).toFixed(1)}`);
+        const pts = s.values.map((v, i) => `${(padL + (i + 0.5) * (plotW / count)).toFixed(1)},${yOf(v).toFixed(1)}`);
         parts.push(`<polyline points="${pts.join(" ")}" fill="none" stroke="${clr}" stroke-width="2.2"/>`);
       }
     });

@@ -26,9 +26,12 @@ import com.galiais.agent.ui.parseInlineMarkdownFragment
 import com.galiais.agent.ui.parseMarkdownDoc
 import com.galiais.agent.ui.protectMathInMarkdown
 import com.galiais.agent.ui.repairStreamingMarkdownTail
+import com.galiais.agent.ui.resolveTableColumnWidthsDp
 import com.galiais.agent.ui.splitMarkdownVirtualChunksIndexed
 import com.galiais.agent.ui.splitParagraphDisplayMath
 import com.galiais.agent.ui.splitStreamingMarkdownBlocks
+import com.galiais.agent.ui.tableSortIndicatorExtraWidthDp
+import java.io.File
 import org.commonmark.ext.gfm.tables.TableBlock
 import org.commonmark.ext.gfm.tables.TableCell
 import org.commonmark.ext.gfm.tables.TableRow
@@ -464,5 +467,164 @@ class MarkdownRichRenderingTest {
         assertTrue(csvWidths[0] > csvWidths[1])
         val filledCsv = expandTableColumnWidthsToFill(csvWidths, 390f)
         assertEquals(390f, filledCsv.sum(), 0.01f)
+    }
+
+    @Test
+    fun tableColumnsAutoWidenForSortIconWithoutInflatingAlreadyWideColumns() {
+        val md = """
+            | ID | Raw NLL | Raw RPS | Raw ECE (校准) |
+            | :---: | :---: | :---: | :---: |
+            | 1 | `0.3077` | `0.0733` | `0.0287` |
+            | 2 | `0.3091` | `0.0739` | `0.0221` (全轮最佳) |
+        """.trimIndent()
+        val parsed = parseMarkdownDoc(md, renderMath = true)
+        val table = parsed.document.childList().filterIsInstance<TableBlock>().first()
+        val rows = table.childList()
+            .flatMap { it.childList() }
+            .filterIsInstance<TableRow>()
+            .mapIndexed { idx, row ->
+                val cells = row.childList().filterIsInstance<TableCell>().map { cell ->
+                    RenderedTableCell(node = cell, isHeader = cell.isHeader, alignment = TextAlign.Center)
+                }
+                RenderedTableRow(cells = cells, isHeaderRow = idx == 0 || cells.any { it.isHeader })
+            }
+
+        val base = computeTableColumnWidthsDp(rows, mathContext = parsed.protectedMath, fontScale = 1f)
+        val sortedRps = computeTableColumnWidthsDp(rows, mathContext = parsed.protectedMath, fontScale = 1f, sortedCol = 2)
+        val sortedEce = computeTableColumnWidthsDp(rows, mathContext = parsed.protectedMath, fontScale = 1f, sortedCol = 3)
+        val sortedId = computeTableColumnWidthsDp(rows, mathContext = parsed.protectedMath, fontScale = 1f, sortedCol = 0)
+
+        // Tight column ("Raw RPS" with 0.0733 body) automatically widens when sort icon appears
+        assertTrue("Sorted Raw RPS column should expand (${sortedRps[2]} vs ${base[2]})", sortedRps[2] > base[2] + 5f)
+        assertEquals(base[1], sortedRps[1], 0.01f)
+        assertEquals(base[3], sortedRps[3], 0.01f)
+        // Column whose body ("0.0221 (全轮最佳)") already gives spare width does not bloat needlessly
+        assertEquals(base[3], sortedEce[3], 0.01f)
+        // Tiny column ("ID") within minColDp floor already has room for the sort icon
+        assertEquals(base[0], sortedId[0], 0.01f)
+
+        // Pure string table auto-widening (CSV / SDUI)
+        val csvBase = computeStringTableColumnWidthsDp(
+            headers = listOf("ID", "Raw RPS", "Notes"),
+            rows = listOf(listOf("1", "0.0733", "Long explanation column")),
+            minColDp = 84f,
+            maxColDp = 240f,
+            fontScale = 1f,
+        )
+        val csvSortedRps = computeStringTableColumnWidthsDp(
+            headers = listOf("ID", "Raw RPS", "Notes"),
+            rows = listOf(listOf("1", "0.0733", "Long explanation column")),
+            minColDp = 84f,
+            maxColDp = 240f,
+            fontScale = 1f,
+            sortedCol = 1,
+        )
+        assertTrue("CSV sorted column should expand (${csvSortedRps[1]} vs ${csvBase[1]})", csvSortedRps[1] > csvBase[1] + 5f)
+        assertEquals(csvBase[2], csvSortedRps[2], 0.01f)
+
+        // Exact measured header + dynamic icon resolution (Compose TextMeasurer path)
+        val sortExtra = tableSortIndicatorExtraWidthDp(1f) // 4dp gap + 12dp icon = 16dp
+        assertEquals(16f, sortExtra, 0.01f)
+        val measuredHeaders = listOf(14f, 54f, 112f, 320f)
+        val baseWidths = listOf(72f, 87.2f, 183f, 260f)
+        val resolvedUnsorted = resolveTableColumnWidthsDp(
+            baseWidthsDp = baseWidths,
+            measuredHeaderWidthsDp = measuredHeaders,
+            horizontalPaddingDp = 24f,
+            maxHeaderColDp = 260f,
+        )
+        assertEquals(72f, resolvedUnsorted[0], 0.01f)
+        assertEquals(87.2f, resolvedUnsorted[1], 0.01f)
+        assertEquals(183f, resolvedUnsorted[2], 0.01f)
+        assertEquals(260f, resolvedUnsorted[3], 0.01f)
+
+        val resolvedSortedRps = resolveTableColumnWidthsDp(
+            baseWidthsDp = baseWidths,
+            measuredHeaderWidthsDp = measuredHeaders,
+            horizontalPaddingDp = 24f,
+            extraHeaderWidthsDp = listOf(0f, sortExtra, 0f, 0f),
+            maxHeaderColDp = 260f,
+        )
+        // 54 (text) + 24 (pad) + 2 (safety) + 16 (icon) = 96dp > 87.2dp
+        assertEquals(96f, resolvedSortedRps[1], 0.01f)
+        assertEquals(183f, resolvedSortedRps[2], 0.01f)
+
+        // Even a capped multi-line header still reserves dedicated width for the trailing icon
+        val resolvedSortedLong = resolveTableColumnWidthsDp(
+            baseWidthsDp = baseWidths,
+            measuredHeaderWidthsDp = measuredHeaders,
+            horizontalPaddingDp = 24f,
+            extraHeaderWidthsDp = listOf(0f, 0f, 0f, sortExtra),
+            maxHeaderColDp = 260f,
+        )
+        assertEquals(276f, resolvedSortedLong[3], 0.01f)
+
+        // Narrow table expansion preserves the widened sorted column while still filling container width
+        val narrowFilled = expandTableColumnWidthsToFill(listOf(72f, resolvedSortedRps[1]), 320f)
+        assertEquals(320f, narrowFilled.sum(), 0.01f)
+        assertTrue(narrowFilled[1] >= resolvedSortedRps[1])
+    }
+
+    @Test
+    fun sortableTablesUseMeasuredHeaderWidthsAndDedicatedSortIndicators() {
+        fun readUi(path: String): String {
+            val candidates = listOf(
+                File("src/main/java/com/galiais/agent/ui/$path"),
+                File("app/src/main/java/com/galiais/agent/ui/$path"),
+            )
+            return candidates.first { it.isFile }.readText()
+        }
+        val markdown = readUi("Markdown.kt")
+        val unified = markdown.substringAfter("private fun UnifiedTableView(").substringBefore("fun CodeBlock(")
+        assertTrue(unified.contains("rememberMeasuredTableHeaderWidthsDp("))
+        assertTrue(unified.contains("resolveTableColumnWidthsDp("))
+        assertTrue(unified.contains("TableSortIndicator("))
+        assertTrue(unified.contains("Alignment.CenterHorizontally"))
+
+        val rich = readUi("RichInlineRenderer.kt")
+        val csvCard = rich.substringAfter("fun InlineCsvTableCard(").substringBefore("fun InlineImageCard(")
+        assertTrue(csvCard.contains("rememberMeasuredPlainTableHeaderWidthsDp("))
+        assertTrue(csvCard.contains("resolveTableColumnWidthsDp("))
+        assertTrue(csvCard.contains("TableSortIndicator("))
+        assertFalse(csvCard.contains("\"\$h\$marker\""))
+
+        val sdui = readUi("SduiExtendedNodes.kt")
+        val sduiTable = sdui.substringAfter("private fun SduiTableNode(").substringBefore("private fun SduiTabsNode(")
+        assertTrue(sduiTable.contains("rememberMeasuredPlainTableHeaderWidthsDp("))
+        assertTrue(sduiTable.contains("resolveTableColumnWidthsDp("))
+        assertTrue(sduiTable.contains("TableSortIndicator("))
+        assertFalse(sduiTable.contains("\"\$col\$arrow\""))
+    }
+
+    @Test
+    fun chartsAndZoomContainersGuardNonFiniteInputsAndPreserveVerticalScroll() {
+        fun readUi(path: String): String {
+            val candidates = listOf(
+                File("src/main/java/com/galiais/agent/ui/$path"),
+                File("app/src/main/java/com/galiais/agent/ui/$path"),
+            )
+            return candidates.first { it.isFile }.readText()
+        }
+        val charts = readUi("NativeChartsAndViz.kt")
+        val zoomBox = charts.substringAfter("fun InteractiveZoomPanBox(")
+        assertTrue("InteractiveZoomPanBox must gate single-finger pan so vertical scroll stays free at 1x", zoomBox.contains("pressedCount >= 2 || scale > 1.02f"))
+        assertTrue("InteractiveZoomPanBox reset pill should anchor at BottomEnd", zoomBox.contains("Alignment.BottomEnd"))
+        assertFalse("InteractiveZoomPanBox must not use unconditional detectTransformGestures", zoomBox.contains("detectTransformGestures"))
+
+        val gauge = charts.substringAfter("fun NativeGaugeChart(").substringBefore("data class NativeDagNode")
+        assertTrue("NativeGaugeChart must guard NaN before coerceIn", gauge.contains("if (value.isFinite())"))
+        val donut = charts.substringAfter("fun NativeDonutChart(").substringBefore("fun NativeSparkline(")
+        assertTrue("NativeDonutChart must filter finite values", donut.contains("it.value.isFinite()"))
+        assertTrue("NativeDonutChart must constrain center label inside inner ring", donut.contains("widthIn(max = centerMaxW)"))
+
+        val svgView = readUi("NativeSvgView.kt")
+        assertTrue("NativeSvgView must guard picture dimensions against zero", svgView.contains("picture.width.coerceAtLeast(1)"))
+
+        val inline = readUi("RichInlineRenderer.kt")
+        assertTrue("Inline artifact bridge must expose dynamic gesture lock", inline.contains("fun onGestureLock(locked: Boolean)"))
+
+        val gitGraph = readUi("GitGraphAndConflictUi.kt")
+        assertFalse("GitCommitGraphList must not hardcode Color.White halo in dark mode", gitGraph.contains("drawCircle(Color.White"))
+        assertTrue("GitCommitGraphList row must stretch rail via IntrinsicSize.Min", gitGraph.contains("IntrinsicSize.Min"))
     }
 }

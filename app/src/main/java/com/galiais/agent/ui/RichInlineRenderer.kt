@@ -311,16 +311,20 @@ fun InlineVisualArtifactCard(
     val minH = when (artifact.kind) {
         ArtifactKind.MATH -> 54
         ArtifactKind.LATEX -> 64
-        ArtifactKind.CHART, ArtifactKind.MERMAID, ArtifactKind.SVG -> 150
+        ArtifactKind.MERMAID, ArtifactKind.SVG -> 196
+        ArtifactKind.CHART -> 170
         else -> 180
     }
     val maxH = when (artifact.kind) {
         ArtifactKind.MATH -> 220
         ArtifactKind.LATEX -> 280
         ArtifactKind.HTML, ArtifactKind.REACT -> 420
+        ArtifactKind.MERMAID, ArtifactKind.SVG -> 340
         else -> 320
     }
-    var contentHeightDp by remember(artifact.id) { mutableIntStateOf(minH) }
+    var contentHeightDp by remember(artifact.id) {
+        mutableIntStateOf(if (artifact.kind == ArtifactKind.MERMAID || artifact.kind == ArtifactKind.SVG) 220 else minH)
+    }
     var pageLoaded by remember(artifact.id) { mutableStateOf(false) }
 
     val (accent, badgeTint) = when (artifact.kind) {
@@ -444,11 +448,20 @@ fun InlineVisualArtifactCard(
                     delay(120L)
                     mountWebView = true
                 }
-                val contentAlpha by animateFloatAsState(
+                val fadeInAlpha by animateFloatAsState(
                     targetValue = if (pageLoaded) 1f else 0f,
                     animationSpec = tween(SolMotionTokens.resolveDuration(160, LocalReducedMotion.current), easing = GaliaisMotion.SnappyEaseOut),
                     label = "inlineArtifactAlpha",
                 )
+                val contentAlpha = if (pageLoaded) fadeInAlpha else 0f
+                val inlineCoverGate = remember(artifact.id, showSource) { ZeroFlashCoverGate() }
+                LaunchedEffect(artifact.id, dark, payloadJson, mountWebView) {
+                    if (mountWebView && !pageLoaded) {
+                        delay(1400L)
+                        inlineCoverGate.forceRevealFallback(0)
+                        pageLoaded = inlineCoverGate.isRevealed
+                    }
+                }
                 val webViewHolder = remember(artifact.id, showSource) { object { var view: ArtifactWebViewPool.PooledArtifactWebView? = null } }
                 val interactiveKind = artifact.kind in setOf(ArtifactKind.HTML, ArtifactKind.REACT, ArtifactKind.CHART)
                 val lifecycleOwner = LocalLifecycleOwner.current
@@ -487,6 +500,26 @@ fun InlineVisualArtifactCard(
                                                         if (webViewHolder.view !== this@apply) return@post
                                                         val target = px.coerceIn(minH, maxH)
                                                         if (kotlin.math.abs(target - contentHeightDp) > 8) contentHeightDp = target
+                                                    }
+                                                }
+
+                                                @JavascriptInterface
+                                                fun onGestureLock(locked: Boolean) {
+                                                    post {
+                                                        if (webViewHolder.view !== this@apply) return@post
+                                                        interactiveScrollLock = interactiveKind || locked
+                                                    }
+                                                }
+
+                                                @JavascriptInterface
+                                                fun onHostBridgeMessage(rawJson: String?) {
+                                                    val text = rawJson ?: return
+                                                    post {
+                                                        if (webViewHolder.view !== this@apply) return@post
+                                                        val parsed = inlineCoverGate.onGuestMessage(text)
+                                                        if (parsed is HostBridgeV1.ParseResult.Ok && parsed.message.type == "ready") {
+                                                            pageLoaded = inlineCoverGate.isRevealed
+                                                        }
                                                     }
                                                 }
 
@@ -540,9 +573,16 @@ fun InlineVisualArtifactCard(
                                                 if (view == null || view !== webViewHolder.view || url?.substringBefore('?') != "https://$INLINE_ARTIFACT_HOST/artifact-viewer.html") return
                                                 val currentPayload = latestPayloadJson
                                                 view.tag = currentPayload
-                                                view.evaluateJavascript("window.GaliaisStudio && window.GaliaisStudio.render($currentPayload);") {
-                                                    if (webViewHolder.view === view) pageLoaded = true
-                                                }
+                                                inlineCoverGate.markHelloSent(latestToken, 0)
+                                                val helloJson = HostBridgeV1.buildHelloJson(
+                                                    token = latestToken,
+                                                    darkTheme = dark,
+                                                    surface = "inline:${artifact.id}",
+                                                )
+                                                view.evaluateJavascript(
+                                                    "window.GaliaisStudio && window.GaliaisStudio.render($currentPayload); ${HostBridgeV1.buildHelloDispatchJs(helloJson)}",
+                                                    null,
+                                                )
                                             }
                                         }
                                         webViewHolder.view = this
@@ -559,10 +599,20 @@ fun InlineVisualArtifactCard(
                                 },
                                 update = { wv ->
                                     if (webViewHolder.view !== wv) return@AndroidView
-                                    // 去重：仅当内容/主题变化时重渲染 WebView，彻底杜绝父重组触发的重复渲染与高度抖动风暴
+                                    // 去重：仅当内容/主题变化时重渲染 WebView，先瞬时遮罩再执行 2 帧 host-bridge 握手避免白闪
                                     if (pageLoaded && wv.tag != payloadJson) {
                                         wv.tag = payloadJson
-                                        wv.evaluateJavascript("window.GaliaisStudio && window.GaliaisStudio.render($payloadJson);", null)
+                                        pageLoaded = false
+                                        inlineCoverGate.markHelloSent(latestToken, 0)
+                                        val helloJson = HostBridgeV1.buildHelloJson(
+                                            token = latestToken,
+                                            darkTheme = dark,
+                                            surface = "inline:${artifact.id}",
+                                        )
+                                        wv.evaluateJavascript(
+                                            "window.GaliaisStudio && window.GaliaisStudio.render($payloadJson); ${HostBridgeV1.buildHelloDispatchJs(helloJson)}",
+                                            null,
+                                        )
                                     }
                                 },
                             )
@@ -662,8 +712,22 @@ fun InlineCsvTableCard(
     }
 
     val fontScale = LocalDensity.current.fontScale.coerceIn(0.85f, 1.5f)
+    val headerStyle = SolTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold)
     val rawColWidthsDp = remember(headers, rawRows, fontScale) {
         computeStringTableColumnWidthsDp(headers, rawRows, minColDp = 84f, maxColDp = 240f, fontScale = fontScale)
+    }
+    val measuredHeaderWidthsDp = rememberMeasuredPlainTableHeaderWidthsDp(headers, headerStyle)
+    val sortExtraDp = tableSortIndicatorExtraWidthDp(fontScale)
+    val adjustedColWidthsDp = remember(rawColWidthsDp, measuredHeaderWidthsDp, sortCol, sortExtraDp, fontScale) {
+        resolveTableColumnWidthsDp(
+            baseWidthsDp = rawColWidthsDp,
+            measuredHeaderWidthsDp = measuredHeaderWidthsDp,
+            horizontalPaddingDp = 20f,
+            extraHeaderWidthsDp = List(rawColWidthsDp.size) { colIdx ->
+                if (colIdx == sortCol) sortExtraDp else 0f
+            },
+            maxHeaderColDp = 240f * fontScale,
+        )
     }
 
     Surface(
@@ -691,8 +755,8 @@ fun InlineCsvTableCard(
             } else {
                 BoxWithConstraints(Modifier.fillMaxWidth()) {
                     val containerWidthDp = maxWidth.value
-                    val colWidths = remember(rawColWidthsDp, containerWidthDp) {
-                        expandTableColumnWidthsToFill(rawColWidthsDp, containerWidthDp).map { it.dp }
+                    val colWidths = remember(adjustedColWidthsDp, containerWidthDp) {
+                        expandTableColumnWidthsToFill(adjustedColWidthsDp, containerWidthDp).map { it.dp }
                     }
                     val totalWidth = remember(colWidths, maxWidth) {
                         val sum = colWidths.fold(0.dp) { acc, w -> acc + w }
@@ -700,24 +764,35 @@ fun InlineCsvTableCard(
                     }
                     Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
                         Column(Modifier.width(totalWidth)) {
-                            Row(Modifier.width(totalWidth).background(if (G.dark) G.surfaceElevated else G.surfaceSubtle)) {
+                            Row(
+                                Modifier.width(totalWidth).background(if (G.dark) G.surfaceElevated else G.surfaceSubtle),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
                                 headers.forEachIndexed { idx, h ->
                                     val cellWidth = colWidths.getOrElse(idx) { 124.dp }
-                                    val marker = if (sortCol == idx) (if (sortAsc) " ↑" else " ↓") else ""
-                                    Text(
-                                        "$h$marker",
-                                        style = SolTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = if (sortCol == idx) G.accent else G.ink,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
+                                    val isSorted = sortCol == idx
+                                    Row(
                                         modifier = Modifier
                                             .width(cellWidth)
                                             .clickable {
                                                 if (sortCol == idx) sortAsc = !sortAsc else { sortCol = idx; sortAsc = true }
                                             }
                                             .padding(horizontal = 10.dp, vertical = 8.dp),
-                                    )
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(TABLE_SORT_ICON_GAP_DP.dp),
+                                    ) {
+                                        Text(
+                                            h,
+                                            style = headerStyle,
+                                            color = if (isSorted) G.accent else G.ink,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false),
+                                        )
+                                        if (isSorted) {
+                                            TableSortIndicator(ascending = sortAsc, fontScale = fontScale)
+                                        }
+                                    }
                                 }
                             }
                             HorizontalDivider(Modifier.width(totalWidth), thickness = D.hairline, color = G.border)

@@ -1260,14 +1260,26 @@ internal fun extractTableCellVisibleText(
     cfg = TABLE_MEASURE_CONFIG.copy(renderMath = renderMath, mathContext = mathContext),
 ).text
 
+internal const val TABLE_SORT_ICON_SIZE_DP = 12f
+internal const val TABLE_SORT_ICON_GAP_DP = 4f
+
+internal fun tableSortIndicatorIconSizeDp(fontScale: Float = 1f): Float =
+    TABLE_SORT_ICON_SIZE_DP * fontScale.coerceIn(0.85f, 1.35f)
+
+internal fun tableSortIndicatorExtraWidthDp(fontScale: Float = 1f): Float =
+    TABLE_SORT_ICON_GAP_DP + tableSortIndicatorIconSizeDp(fontScale)
+
 internal fun computeTableColumnWidthsDp(
     rows: List<RenderedTableRow>,
     mathContext: ProtectedMarkdown? = null,
     renderMath: Boolean = true,
     fontScale: Float = 1f,
     perCellMathContexts: List<List<ProtectedMarkdown>>? = null,
+    sortedCol: Int = -1,
+    sortIndicatorExtraDp: Float = tableSortIndicatorExtraWidthDp(fontScale),
 ): List<Float> {
-    val maxLens = mutableListOf<Int>()
+    val headerMaxLens = mutableListOf<Int>()
+    val bodyMaxLens = mutableListOf<Int>()
     rows.take(120).forEachIndexed { rowIdx, row ->
         row.cells.forEachIndexed { colIdx, cell ->
             val cellMath = perCellMathContexts?.getOrNull(rowIdx)?.getOrNull(colIdx) ?: mathContext
@@ -1275,18 +1287,29 @@ internal fun computeTableColumnWidthsDp(
             val maxLineVisual = rendered.lineSequence().maxOfOrNull { line ->
                 line.trim().take(160).sumOf(::visualCharWidth)
             } ?: 0
-            while (maxLens.size <= colIdx) maxLens += 0
-            if (maxLineVisual > maxLens[colIdx]) maxLens[colIdx] = maxLineVisual
+            while (headerMaxLens.size <= colIdx) headerMaxLens += 0
+            while (bodyMaxLens.size <= colIdx) bodyMaxLens += 0
+            val target = if (row.isHeaderRow || cell.isHeader) headerMaxLens else bodyMaxLens
+            if (maxLineVisual > target[colIdx]) target[colIdx] = maxLineVisual
         }
     }
     // 超过 120 行的超大表格仍确保列数完整覆盖，避免右侧溢出
     if (rows.size > 120) {
         val totalCols = rows.maxOfOrNull { it.cells.size } ?: 0
-        while (maxLens.size < totalCols) maxLens += 12
+        while (headerMaxLens.size < totalCols) headerMaxLens += 0
+        while (bodyMaxLens.size < totalCols) bodyMaxLens += 12
     }
     val clampedScale = fontScale.coerceIn(0.85f, 1.5f)
-    return maxLens.map { len ->
-        ((len * 7.4f * clampedScale) + 28f).coerceIn(72f * clampedScale, 260f * clampedScale)
+    val lo = 72f * clampedScale
+    val hi = 260f * clampedScale
+    val safeSortExtra = sortIndicatorExtraDp.takeIf { it.isFinite() && it > 0f } ?: 0f
+    return List(headerMaxLens.size) { colIdx ->
+        val bodyW = ((bodyMaxLens[colIdx] * 7.4f * clampedScale) + 28f).coerceIn(lo, hi)
+        val headerLen = headerMaxLens[colIdx]
+        val headerBaseW = ((headerLen * 7.4f * clampedScale) + 28f).coerceAtMost(hi)
+        val extra = if (colIdx == sortedCol && headerLen > 0) safeSortExtra else 0f
+        val headerW = (headerBaseW + extra).coerceAtLeast(lo)
+        maxOf(bodyW, headerW)
     }
 }
 
@@ -1300,26 +1323,64 @@ internal fun computeStringTableColumnWidthsDp(
     maxColDp: Float = 260f,
     fontScale: Float = 1f,
     sampleRows: Int = 120,
+    sortedCol: Int = -1,
+    sortIndicatorExtraDp: Float = tableSortIndicatorExtraWidthDp(fontScale),
 ): List<Float> {
     val colCount = maxOf(headers.size, rows.take(sampleRows).maxOfOrNull { it.size } ?: 0)
     if (colCount == 0) return emptyList()
-    val maxLens = IntArray(colCount)
-    fun observe(colIdx: Int, text: String) {
+    val headerLens = IntArray(colCount)
+    val bodyLens = IntArray(colCount)
+    fun observe(target: IntArray, colIdx: Int, text: String) {
         if (colIdx !in 0 until colCount) return
         val w = text.lineSequence().maxOfOrNull { line ->
             line.trim().take(160).sumOf(::visualCharWidth)
         } ?: 0
-        if (w > maxLens[colIdx]) maxLens[colIdx] = w
+        if (w > target[colIdx]) target[colIdx] = w
     }
-    headers.forEachIndexed { idx, h -> observe(idx, h) }
+    headers.forEachIndexed { idx, h -> observe(headerLens, idx, h) }
     rows.take(sampleRows).forEach { row ->
-        row.forEachIndexed { idx, cell -> observe(idx, cell) }
+        row.forEachIndexed { idx, cell -> observe(bodyLens, idx, cell) }
     }
     val clampedScale = fontScale.coerceIn(0.85f, 1.5f)
     val lo = minColDp * clampedScale
     val hi = maxColDp * clampedScale
-    return maxLens.map { len ->
-        ((len * 7.4f * clampedScale) + 28f).coerceIn(lo, hi)
+    val safeSortExtra = sortIndicatorExtraDp.takeIf { it.isFinite() && it > 0f } ?: 0f
+    return List(colCount) { colIdx ->
+        val bodyW = ((bodyLens[colIdx] * 7.4f * clampedScale) + 28f).coerceIn(lo, hi)
+        val headerLen = headerLens[colIdx]
+        val headerBaseW = ((headerLen * 7.4f * clampedScale) + 28f).coerceAtMost(hi)
+        val extra = if (colIdx == sortedCol && headerLen > 0) safeSortExtra else 0f
+        val headerW = (headerBaseW + extra).coerceAtLeast(lo)
+        maxOf(bodyW, headerW)
+    }
+}
+
+/**
+ * 结合实测表头单行宽度与动态附加图标宽度（如排序指示箭头），仅在表头 + 图标超出当前列宽时自动增宽该列，
+ * 杜绝多出图标后表头被迫折行或被省略号截断，同时避免已足够宽的列产生无效抖动。
+ */
+internal fun resolveTableColumnWidthsDp(
+    baseWidthsDp: List<Float>,
+    measuredHeaderWidthsDp: List<Float>,
+    horizontalPaddingDp: Float,
+    extraHeaderWidthsDp: List<Float> = emptyList(),
+    maxHeaderColDp: Float = 260f,
+    safetyDp: Float = 2f,
+): List<Float> {
+    if (baseWidthsDp.isEmpty()) return emptyList()
+    val safePad = horizontalPaddingDp.takeIf { it.isFinite() && it >= 0f } ?: 0f
+    val safeCap = maxHeaderColDp.takeIf { it.isFinite() && it > 0f } ?: 260f
+    val safeMargin = safetyDp.takeIf { it.isFinite() && it >= 0f } ?: 0f
+    return List(baseWidthsDp.size) { colIdx ->
+        val base = baseWidthsDp[colIdx].takeIf { it.isFinite() && it > 0f } ?: 72f
+        val extra = extraHeaderWidthsDp.getOrElse(colIdx) { 0f }.takeIf { it.isFinite() && it > 0f } ?: 0f
+        val measured = measuredHeaderWidthsDp.getOrNull(colIdx)?.takeIf { it.isFinite() && it > 0f }
+        if (measured != null) {
+            val singleLineHeader = (measured + safePad + safeMargin).coerceAtMost(safeCap)
+            maxOf(base, singleLineHeader + extra)
+        } else {
+            base
+        }
     }
 }
 

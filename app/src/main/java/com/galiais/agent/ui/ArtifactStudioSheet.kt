@@ -314,6 +314,7 @@ fun ArtifactStudioSheet(
     val latestPluginId by rememberUpdatedState(currentPluginId)
     val rpcScope = rememberCoroutineScope()
     val document = remember { ArtifactDocument() }
+    val coverGate = remember { ZeroFlashCoverGate() }
     fun revokeDocument() {
         document.revoke()
         rpcScope.coroutineContext.cancelChildren()
@@ -367,8 +368,15 @@ fun ArtifactStudioSheet(
         val nextSeq = ++webViewHolder.seq
         webViewHolder.lastViewport = vp
         basePayload.put("renderSeq", nextSeq)
+        coverGate.markHelloSent(token, nextSeq)
+        contentRendered = false
+        val helloJson = HostBridgeV1.buildHelloJson(
+            token = token,
+            darkTheme = isDark,
+            surface = latestPluginId?.let { "plugin:$it" } ?: "artifact:${art.id}",
+        )
         val safePayload = escapeJsPayloadLiteral(basePayload.toString())
-        // Bind the viewer's two-argument console API to this document generation.
+        // Bind the viewer's two-argument console API and send host-bridge v1 2-frame handshake.
         wv.evaluateJavascript(
             """
             window.GaliaisStudioBridge = {
@@ -377,6 +385,7 @@ fun ArtifactStudioSheet(
                 onWidgetAction: (token, type, payload) => GaliaisStudioNative.onWidgetAction(token, type, payload)
             };
             window.GaliaisStudio && window.GaliaisStudio.render($safePayload);
+            ${HostBridgeV1.buildHelloDispatchJs(helloJson)}
             """.trimIndent(), null,
         )
     }
@@ -385,11 +394,12 @@ fun ArtifactStudioSheet(
         if (pageLoaded && !externalLoading) pushToWebView(webViewHolder.view, current, editableContent, dark, viewport, force = false)
     }
 
-    // 兜底：若极少数设备未触发 JS onRendered，确保 1.4s 后可见而非永久隐藏
-    LaunchedEffect(pageLoaded, externalLoading) {
+    // 兜底：若极少数设备未触发 host-bridge 2 帧 ready，1.4s 后同步门禁并安全揭幕（随产物/主题切换自动重置）
+    LaunchedEffect(pageLoaded, externalLoading, current.id, dark, renderNonce, editableContent) {
         if (pageLoaded && !externalLoading && !contentRendered) {
             delay(1400)
-            contentRendered = true
+            coverGate.forceRevealFallback(webViewHolder.seq)
+            contentRendered = coverGate.isRevealed
         }
     }
 
@@ -423,15 +433,17 @@ fun ArtifactStudioSheet(
 
     val dialogOrder = remember { nextModalLayerOrder() }
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = {},
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
+            dismissOnBackPress = false,
             dismissOnClickOutside = false,
             decorFitsSystemWindows = false,
         ),
     ) {
         InWindowModalHost(layerOrder = dialogOrder) {
-        SyncFullscreenDialogWindow(cCanvas)
+        SyncTransparentModalDialogWindow()
+        SolFullscreenPageHost(onDismiss = onDismiss) { animatedClose ->
         var moreActionsMenu by remember { mutableStateOf(false) }
         Surface(
             modifier = Modifier.fillMaxSize(),
@@ -444,7 +456,7 @@ fun ArtifactStudioSheet(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    IconButton(onClick = onDismiss) {
+                    IconButton(onClick = animatedClose) {
                         SolIcon(GaliaisIcons.Close, contentDescription = "关闭工作台", tint = G.ink, modifier = Modifier.size(20.dp))
                     }
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
@@ -526,11 +538,14 @@ fun ArtifactStudioSheet(
                             }
                             Hairline()
                         }
-                        val webAlpha by animateFloatAsState(
-                            targetValue = if (contentRendered && !externalLoading && externalError == null) 1f else 0f,
+                        val showWeb = contentRendered && !externalLoading && externalError == null
+                        val fadeInAlpha by animateFloatAsState(
+                            targetValue = if (showWeb) 1f else 0f,
                             animationSpec = tween(SolMotionTokens.resolveDuration(90, LocalReducedMotion.current)),
                             label = "studioWebAlpha",
                         )
+                        // 遮罩切换时瞬时归零（Snap-Cover），仅揭幕时平滑淡入，彻底消除明暗切换白闪
+                        val webAlpha = if (showWeb) fadeInAlpha else 0f
                         Box(Modifier.weight(1f).fillMaxWidth().background(cCanvas)) {
                             if (current.kind == ArtifactKind.SDUI) {
                                 Column(
@@ -566,9 +581,47 @@ fun ArtifactStudioSheet(
                                             object {
                                                 @JavascriptInterface
                                                 fun onRendered(seq: Int) {
+                                                    // 保留旧接口用于兼容诊断；正式揭幕由 2 帧 host-bridge `ready`（或 1.4s 超时兜底）驱动
                                                     post {
-                                                        if (webViewHolder.view === this@apply && seq == webViewHolder.seq) {
-                                                            contentRendered = true
+                                                        if (webViewHolder.view === this@apply && seq == webViewHolder.seq && coverGate.stage == ZeroFlashStage.COVERED) {
+                                                            coverGate.forceRevealFallback(seq)
+                                                            contentRendered = coverGate.isRevealed
+                                                        }
+                                                    }
+                                                }
+
+                                                @JavascriptInterface
+                                                fun onHostBridgeMessage(rawJson: String?) {
+                                                    val text = rawJson ?: return
+                                                    post {
+                                                        if (webViewHolder.view !== this@apply) return@post
+                                                        val parsed = coverGate.onGuestMessage(text)
+                                                        if (parsed !is HostBridgeV1.ParseResult.Ok) return@post
+                                                        val msg = parsed.message
+                                                        when (msg.type) {
+                                                            "ready" -> contentRendered = coverGate.isRevealed
+                                                            "error" -> {
+                                                                val codePrefix = msg.errorCode?.let { "[$it] " }.orEmpty()
+                                                                appendConsole("error", "$codePrefix${msg.errorMessage.orEmpty()}")
+                                                            }
+                                                            "action" -> {
+                                                                val act = msg.action.orEmpty()
+                                                                val payloadText = msg.payload.orEmpty().trim()
+                                                                if (validArtifactAction(act, payloadText)) {
+                                                                    when (act) {
+                                                                        "prompt" -> if (payloadText.isNotEmpty()) suggestDraft(payloadText)
+                                                                        "copy" -> if (payloadText.isNotEmpty()) {
+                                                                            scope.launch {
+                                                                                clipboard.setClipEntry(ClipData.newPlainText("widget", payloadText).toClipEntry())
+                                                                                app.conversations.notify("已复制到剪贴板")
+                                                                            }
+                                                                        }
+                                                                        "notify" -> if (payloadText.isNotEmpty()) {
+                                                                            latestNotifier?.invoke(payloadText) ?: app.conversations.notify(payloadText)
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -685,6 +738,7 @@ fun ArtifactStudioSheet(
                                             if (webViewHolder.view === dead) {
                                                 webViewHolder.view = null
                                                 revokeDocument()
+                                                coverGate.cover("", webViewHolder.seq)
                                                 pageLoaded = false
                                                 contentRendered = false
                                                 latestRecovery.crashed()
@@ -1073,6 +1127,7 @@ fun ArtifactStudioSheet(
                     }
                 }
             })
+        }
         }
         }
     }

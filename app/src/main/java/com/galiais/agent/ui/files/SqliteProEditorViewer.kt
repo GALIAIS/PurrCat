@@ -59,6 +59,8 @@ import com.galiais.agent.ui.SelectableChip
 import com.galiais.agent.ui.computeStringTableColumnWidthsDp
 import com.galiais.agent.ui.expandTableColumnWidthsToFill
 import com.galiais.agent.ui.galiaisTextFieldColors
+import com.galiais.agent.ui.rememberMeasuredPlainTableHeaderWidthsDp
+import com.galiais.agent.ui.resolveTableColumnWidthsDp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -217,8 +219,20 @@ internal fun SqliteProEditorViewer(app: GaliaisApplication, file: File, writable
                     if (qr != null && qr.columns.isNotEmpty()) {
                         val strRows = remember(qr.rows) { qr.rows.map { r -> r.map { it ?: "NULL" } } }
                         val fontScale = LocalDensity.current.fontScale.coerceIn(0.85f, 1.5f)
+                        val headerStyle = SolTextRole.CodeCaption.style().copy(fontWeight = FontWeight.Bold)
                         val rawColWidthsDp = remember(qr.columns, strRows, fontScale) {
                             computeStringTableColumnWidthsDp(qr.columns, strRows, minColDp = 84f, maxColDp = 240f, fontScale = fontScale)
+                        }
+                        val measuredHeaderWidthsDp = rememberMeasuredPlainTableHeaderWidthsDp(qr.columns, headerStyle)
+                        val measuredActionWidthDp = rememberMeasuredPlainTableHeaderWidthsDp(listOf("操作"), headerStyle).firstOrNull() ?: 0f
+                        val actionColWidthDp = maxOf(52f * fontScale, measuredActionWidthDp + 14f)
+                        val adjustedColWidthsDp = remember(rawColWidthsDp, measuredHeaderWidthsDp, fontScale) {
+                            resolveTableColumnWidthsDp(
+                                baseWidthsDp = rawColWidthsDp,
+                                measuredHeaderWidthsDp = measuredHeaderWidthsDp,
+                                horizontalPaddingDp = 16f,
+                                maxHeaderColDp = 240f * fontScale,
+                            )
                         }
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text("第 ${offset + 1} 至 ${offset + qr.rows.size} 行 · 点按单元格编辑", style = SolTheme.typography.labelSmall, color = G.inkMuted, modifier = Modifier.weight(1f))
@@ -227,20 +241,22 @@ internal fun SqliteProEditorViewer(app: GaliaisApplication, file: File, writable
                         }
                         Surface(Modifier.weight(1f).fillMaxWidth(), shape = D.shape(10.dp), color = G.surface, border = BorderStroke(D.borderWidth, G.border)) {
                             BoxWithConstraints(Modifier.fillMaxSize()) {
-                                val colWidths = remember(rawColWidthsDp, maxWidth.value) {
-                                    expandTableColumnWidthsToFill(rawColWidthsDp, maxWidth.value).map { it.dp }
+                                val dataBudgetDp = (maxWidth.value - actionColWidthDp).coerceAtLeast(0f)
+                                val colWidths = remember(adjustedColWidthsDp, dataBudgetDp) {
+                                    expandTableColumnWidthsToFill(adjustedColWidthsDp, dataBudgetDp).map { it.dp }
                                 }
-                                val totalWidth = remember(colWidths, maxWidth) {
-                                    val sum = colWidths.fold(0.dp) { acc, w -> acc + w } + 52.dp
+                                val actionColWidth = actionColWidthDp.dp
+                                val totalWidth = remember(colWidths, actionColWidth, maxWidth) {
+                                    val sum = colWidths.fold(0.dp) { acc, w -> acc + w } + actionColWidth
                                     if (sum >= maxWidth) sum else maxWidth
                                 }
                                 Column(Modifier.fillMaxSize()) {
                                     Box(Modifier.fillMaxWidth().horizontalScroll(hScroll)) {
                                         Row(Modifier.width(totalWidth).background(G.surfaceSubtle).padding(vertical = 7.dp)) {
                                             qr.columns.forEachIndexed { idx, col ->
-                                                Text(col, style = SolTextRole.CodeCaption.style(), fontWeight = FontWeight.Bold, color = G.ink, modifier = Modifier.width(colWidths.getOrElse(idx) { 110.dp }).padding(horizontal = 8.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                Text(col, style = headerStyle, color = G.ink, modifier = Modifier.width(colWidths.getOrElse(idx) { 110.dp }).padding(horizontal = 8.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
                                             }
-                                            Text("操作", style = SolTextRole.CodeCaption.style(), fontWeight = FontWeight.Bold, color = G.inkMuted, modifier = Modifier.width(52.dp).padding(horizontal = 6.dp))
+                                            Text("操作", style = headerStyle, color = G.inkMuted, modifier = Modifier.width(actionColWidth).padding(horizontal = 6.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         }
                                     }
                                     HorizontalDivider(thickness = D.hairline, color = G.border)
@@ -268,7 +284,7 @@ internal fun SqliteProEditorViewer(app: GaliaisApplication, file: File, writable
                                                             )
                                                         }
                                                         if (rowId != null && editableTable != null) {
-                                                            Text("删", style = SolTextRole.Caption.style(), color = G.danger, modifier = Modifier.width(52.dp).clickable {
+                                                            Text("删", style = SolTextRole.Caption.style(), color = G.danger, modifier = Modifier.width(actionColWidth).clickable {
                                                                 val tbl = editableTable
                                                                 scope.launch {
                                                                     runCatching { withContext(Dispatchers.IO) { SqliteEditorEngine.deleteRows(file, tbl, listOf(rowId)) } }

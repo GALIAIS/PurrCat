@@ -276,6 +276,8 @@
     "provider-custom-protocols.mjs",
     "secret-vault.mjs",
     "kept-pty-ring.mjs",
+    "host-bridge-v1.mjs",
+    "host-bridge-conformance.json",
     "mcp-bm25-discovery.mjs",
     "outbox-backup.mjs",
     "vendor-smol-toml.cjs",

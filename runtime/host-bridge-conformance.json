@@ -1,0 +1,127 @@
+{
+  "protocol": "purrcat.host-bridge.v1",
+  "version": 1,
+  "requiredFramesBeforeReveal": 2,
+  "maxPayloadBytes": 65536,
+  "maxJsonDepth": 32,
+  "allowedMessageTypes": ["hello", "ready", "theme", "insets", "action", "error"],
+  "forbiddenKeys": ["__proto__", "constructor", "prototype"],
+  "validVectors": [
+    {
+      "name": "host_hello_dark",
+      "raw": "{\"v\":1,\"type\":\"hello\",\"token\":\"tok-abc-123\",\"theme\":\"dark\",\"surface\":\"plugin:demo\",\"insetTop\":24,\"insetBottom\":16}",
+      "expectType": "hello",
+      "expectTheme": "dark"
+    },
+    {
+      "name": "guest_ready_two_frames",
+      "raw": "{\"v\":1,\"type\":\"ready\",\"token\":\"tok-abc-123\",\"frames\":2,\"seq\":7}",
+      "expectType": "ready",
+      "expectFrames": 2,
+      "expectSeq": 7
+    },
+    {
+      "name": "host_theme_switch",
+      "raw": "{\"v\":1,\"type\":\"theme\",\"token\":\"tok-abc-123\",\"theme\":\"light\",\"bgHex\":\"#f7f8fa\"}",
+      "expectType": "theme",
+      "expectTheme": "light"
+    },
+    {
+      "name": "host_insets_update",
+      "raw": "{\"v\":1,\"type\":\"insets\",\"token\":\"tok-abc-123\",\"insetTop\":32,\"insetBottom\":20,\"titlebarInsetRight\":44}",
+      "expectType": "insets"
+    },
+    {
+      "name": "guest_action_copy",
+      "raw": "{\"v\":1,\"type\":\"action\",\"token\":\"tok-abc-123\",\"action\":\"copy\",\"payload\":\"hello world\"}",
+      "expectType": "action"
+    },
+    {
+      "name": "guest_error_report",
+      "raw": "{\"v\":1,\"type\":\"error\",\"token\":\"tok-abc-123\",\"code\":\"RENDER_FAIL\",\"message\":\"canvas crashed\"}",
+      "expectType": "error"
+    }
+  ],
+  "invalidVectors": [
+    {
+      "name": "wrong_version",
+      "raw": "{\"v\":2,\"type\":\"hello\",\"token\":\"tok-1\"}",
+      "expectError": "UNSUPPORTED_VERSION"
+    },
+    {
+      "name": "float_version",
+      "raw": "{\"v\":1.5,\"type\":\"hello\",\"token\":\"tok-1\"}",
+      "expectError": "UNSUPPORTED_VERSION"
+    },
+    {
+      "name": "unknown_type",
+      "raw": "{\"v\":1,\"type\":\"eval_js\",\"token\":\"tok-1\"}",
+      "expectError": "UNKNOWN_TYPE"
+    },
+    {
+      "name": "whitespace_padded_type",
+      "raw": "{\"v\":1,\"type\":\" ready \",\"token\":\"tok-1\",\"frames\":2}",
+      "expectError": "UNKNOWN_TYPE"
+    },
+    {
+      "name": "unknown_field_closed_schema",
+      "raw": "{\"v\":1,\"type\":\"ready\",\"token\":\"tok-1\",\"frames\":2,\"unexpected\":true}",
+      "expectError": "UNKNOWN_FIELD"
+    },
+    {
+      "name": "missing_token",
+      "raw": "{\"v\":1,\"type\":\"ready\",\"frames\":2}",
+      "expectError": "MISSING_TOKEN"
+    },
+    {
+      "name": "null_token_aosp_trap",
+      "raw": "{\"v\":1,\"type\":\"ready\",\"token\":null,\"frames\":2}",
+      "expectError": "MISSING_TOKEN"
+    },
+    {
+      "name": "numeric_token",
+      "raw": "{\"v\":1,\"type\":\"ready\",\"token\":12345,\"frames\":2}",
+      "expectError": "MISSING_TOKEN"
+    },
+    {
+      "name": "ready_insufficient_frames",
+      "raw": "{\"v\":1,\"type\":\"ready\",\"token\":\"tok-1\",\"frames\":1,\"seq\":1}",
+      "expectError": "INSUFFICIENT_FRAMES"
+    },
+    {
+      "name": "ready_float_frames",
+      "raw": "{\"v\":1,\"type\":\"ready\",\"token\":\"tok-1\",\"frames\":2.5,\"seq\":1}",
+      "expectError": "INSUFFICIENT_FRAMES"
+    },
+    {
+      "name": "prototype_pollution_key",
+      "raw": "{\"v\":1,\"type\":\"action\",\"token\":\"tok-1\",\"action\":\"copy\",\"__proto__\":{\"admin\":true}}",
+      "expectError": "UNSAFE_KEY"
+    },
+    {
+      "name": "constructor_key",
+      "raw": "{\"v\":1,\"type\":\"action\",\"token\":\"tok-1\",\"action\":\"copy\",\"constructor\":1}",
+      "expectError": "UNSAFE_KEY"
+    },
+    {
+      "name": "invalid_theme_value",
+      "raw": "{\"v\":1,\"type\":\"theme\",\"token\":\"tok-1\",\"theme\":\"neon-purple\"}",
+      "expectError": "INVALID_FIELD"
+    },
+    {
+      "name": "missing_theme_on_theme_msg",
+      "raw": "{\"v\":1,\"type\":\"theme\",\"token\":\"tok-1\"}",
+      "expectError": "INVALID_FIELD"
+    },
+    {
+      "name": "negative_inset",
+      "raw": "{\"v\":1,\"type\":\"insets\",\"token\":\"tok-1\",\"insetTop\":-4}",
+      "expectError": "INVALID_FIELD"
+    },
+    {
+      "name": "invalid_json_syntax",
+      "raw": "{not valid json",
+      "expectError": "INVALID_JSON"
+    }
+  ]
+}

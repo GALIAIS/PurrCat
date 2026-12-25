@@ -6,9 +6,13 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -53,9 +57,11 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -226,13 +232,15 @@ fun NativeLineAreaChart(
                 }
                 active.forEach { (idx, s) ->
                     val c = s.color ?: palette[idx % palette.size]
-                    val pts = s.values.mapIndexed { i, v -> Offset(xOf(i), yOf(v)) }
+                    val pts = s.values.mapIndexedNotNull { i, v ->
+                        if (v.isFinite()) i to Offset(xOf(i), yOf(v)) else null
+                    }
                     if (pts.isEmpty()) return@forEach
                     val linePath = Path().apply {
-                        moveTo(pts[0].x, pts[0].y)
+                        moveTo(pts[0].second.x, pts[0].second.y)
                         for (i in 1 until pts.size) {
-                            val prev = pts[i - 1]
-                            val cur = pts[i]
+                            val prev = pts[i - 1].second
+                            val cur = pts[i].second
                             val midX = (prev.x + cur.x) / 2f
                             cubicTo(midX, prev.y, midX, cur.y, cur.x, cur.y)
                         }
@@ -240,8 +248,8 @@ fun NativeLineAreaChart(
                     if (filled && pts.size >= 2) {
                         val areaPath = Path().apply {
                             addPath(linePath)
-                            lineTo(pts.last().x, padTop + plotH)
-                            lineTo(pts.first().x, padTop + plotH)
+                            lineTo(pts.last().second.x, padTop + plotH)
+                            lineTo(pts.first().second.x, padTop + plotH)
                             close()
                         }
                         drawPath(
@@ -250,7 +258,7 @@ fun NativeLineAreaChart(
                         )
                     }
                     drawPath(linePath, color = c, style = Stroke(width = 2.2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
-                    pts.getOrNull(selectedIdx)?.let { p ->
+                    pts.firstOrNull { it.first == selectedIdx }?.second?.let { p ->
                         drawCircle(surfaceColor, radius = 5.dp.toPx(), center = p)
                         drawCircle(c, radius = 3.5.dp.toPx(), center = p)
                     }
@@ -258,12 +266,12 @@ fun NativeLineAreaChart(
             }
         }
         if (labels.size >= 2) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(labels.first(), style = SolTextRole.CodeCaption.style(), color = G.inkSubtle, maxLines = 1)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(labels.first(), style = SolTextRole.CodeCaption.style(), color = G.inkSubtle, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                 if (labels.size >= 3) {
-                    Text(labels[labels.size / 2], style = SolTextRole.CodeCaption.style(), color = G.inkSubtle, maxLines = 1)
+                    Text(labels[labels.size / 2], style = SolTextRole.CodeCaption.style(), color = G.inkSubtle, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center, modifier = Modifier.weight(1f))
                 }
-                Text(labels.last(), style = SolTextRole.CodeCaption.style(), color = G.inkSubtle, maxLines = 1)
+                Text(labels.last(), style = SolTextRole.CodeCaption.style(), color = G.inkSubtle, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.End, modifier = Modifier.weight(1f))
             }
         }
         if (series.size > 1) {
@@ -271,11 +279,30 @@ fun NativeLineAreaChart(
                 series.forEachIndexed { idx, s ->
                     val activeSeries = idx !in hidden
                     val c = s.color ?: palette[idx % palette.size]
-                    SelectableChip(
-                        text = s.name,
-                        selected = activeSeries,
-                        onClick = { hidden = if (activeSeries) hidden + idx else hidden - idx },
-                    )
+                    Surface(
+                        shape = D.chipShape,
+                        color = if (activeSeries) c.copy(alpha = if (G.dark) 0.22f else 0.13f) else G.surfaceSubtle,
+                        border = BorderStroke(D.hairline, if (activeSeries) c.copy(alpha = 0.45f) else G.border),
+                        modifier = Modifier
+                            .clip(D.chipShape)
+                            .clickable { hidden = if (activeSeries) hidden + idx else hidden - idx },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Box(Modifier.size(7.dp).clip(CircleShape).background(if (activeSeries) c else G.inkSubtle.copy(alpha = 0.45f)))
+                            Text(
+                                s.name,
+                                style = SolTextRole.Caption.style(),
+                                color = if (activeSeries) G.ink else G.inkMuted,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -298,9 +325,11 @@ fun NativeBarChart(
     if (count == 0 || series.isEmpty()) return
     var selectedIdx by remember(count) { mutableIntStateOf(count - 1) }
     val maxVal = if (stacked) {
-        (0 until count).maxOfOrNull { i -> series.sumOf { (it.values.getOrNull(i) ?: 0.0).coerceAtLeast(0.0) } }?.coerceAtLeast(1e-6) ?: 1.0
+        (0 until count).maxOfOrNull { i ->
+            series.sumOf { s -> s.values.getOrNull(i)?.takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: 0.0 }
+        }?.coerceAtLeast(1e-6) ?: 1.0
     } else {
-        series.flatMap { it.values }.maxOfOrNull { it.coerceAtLeast(0.0) }?.coerceAtLeast(1e-6) ?: 1.0
+        series.flatMap { it.values }.filter { it.isFinite() }.maxOfOrNull { it.coerceAtLeast(0.0) }?.coerceAtLeast(1e-6) ?: 1.0
     }
     val gridColor = G.border
 
@@ -351,7 +380,7 @@ fun NativeBarChart(
                     if (stacked) {
                         var bottomY = padV + plotH
                         series.forEachIndexed { si, s ->
-                            val v = (s.values.getOrNull(i) ?: 0.0).coerceAtLeast(0.0)
+                            val v = s.values.getOrNull(i)?.takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: 0.0
                             val bh = (v / maxVal).toFloat() * plotH
                             if (bh > 0.5f) {
                                 val c = (s.color ?: palette[si % palette.size]).copy(alpha = alpha)
@@ -360,13 +389,15 @@ fun NativeBarChart(
                             }
                         }
                     } else {
-                        val gap = 2.dp.toPx()
-                        val barW = ((groupW - gap * (series.size - 1)) / series.size).coerceAtLeast(3f)
+                        val gap = if (series.size > 1) minOf(2.dp.toPx(), (groupW * 0.25f) / (series.size - 1)) else 0f
+                        val barW = ((groupW - gap * (series.size - 1)) / series.size).coerceAtLeast(2f)
                         series.forEachIndexed { si, s ->
-                            val v = (s.values.getOrNull(i) ?: 0.0).coerceAtLeast(0.0)
-                            val bh = ((v / maxVal).toFloat() * plotH).coerceAtLeast(2f)
-                            val c = (s.color ?: palette[si % palette.size]).copy(alpha = alpha)
-                            drawRoundRect(c, Offset(left + si * (barW + gap), padV + plotH - bh), Size(barW, bh), CornerRadius(3.dp.toPx(), 3.dp.toPx()))
+                            val v = s.values.getOrNull(i)?.takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: 0.0
+                            val bh = if (v > 0.0) ((v / maxVal).toFloat() * plotH).coerceAtLeast(2f) else 0f
+                            if (bh > 0f) {
+                                val c = (s.color ?: palette[si % palette.size]).copy(alpha = alpha)
+                                drawRoundRect(c, Offset(left + si * (barW + gap), padV + plotH - bh), Size(barW, bh), CornerRadius(3.dp.toPx(), 3.dp.toPx()))
+                            }
                         }
                     }
                 }
@@ -374,9 +405,23 @@ fun NativeBarChart(
         }
         if (labels.isNotEmpty()) {
             val step = (labels.size / 6).coerceAtLeast(1)
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                labels.filterIndexed { i, _ -> i % step == 0 || i == labels.lastIndex }.take(7).forEach { lbl ->
-                    Text(lbl.take(8), style = SolTextRole.CodeCaption.style(), color = G.inkSubtle, maxLines = 1)
+            val shown = labels.filterIndexed { i, _ -> i % step == 0 || i == labels.lastIndex }.take(7)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                shown.forEachIndexed { idx, lbl ->
+                    Text(
+                        lbl,
+                        style = SolTextRole.CodeCaption.style(),
+                        color = G.inkSubtle,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = when {
+                            shown.size == 1 -> TextAlign.Center
+                            idx == 0 -> TextAlign.Start
+                            idx == shown.lastIndex -> TextAlign.End
+                            else -> TextAlign.Center
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
                 }
             }
         }
@@ -395,7 +440,7 @@ fun NativeDonutChart(
     onSelectSlice: ((NativePieSlice) -> Unit)? = null,
 ) {
     val palette = nativeChartPalette()
-    val valid = slices.filter { it.value > 0.0 }
+    val valid = slices.filter { it.value.isFinite() && it.value > 0.0 }
     if (valid.isEmpty()) return
     val total = valid.sumOf { it.value }.coerceAtLeast(1e-9)
     var selectedId by remember(valid) { mutableStateOf<String?>(null) }
@@ -454,16 +499,21 @@ fun NativeDonutChart(
                     startAngle += sweep
                 }
             }
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            val centerMaxW = (size - 48.dp).coerceAtLeast(48.dp)
+            Column(
+                modifier = Modifier.widthIn(max = centerMaxW).padding(horizontal = 4.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
                 Text(
                     if (selected != null) "${((selected.value / total) * 100).roundToInt()}%" else totalText ?: formatChartCompactValue(total, unit),
                     style = SolTextRole.CodeHeading.style(),
                     fontWeight = FontWeight.Bold,
                     color = G.ink,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    selected?.label?.take(8) ?: centerLabel,
+                    selected?.label ?: centerLabel,
                     style = SolTheme.typography.labelSmall,
                     color = G.inkMuted,
                     maxLines = 1,
@@ -494,6 +544,16 @@ fun NativeDonutChart(
                     Text("${String.format("%.0f", pct)}%", style = SolTextRole.CodeCaption.style(), color = G.inkMuted)
                 }
             }
+            if (valid.size > 6) {
+                Text(
+                    "+${valid.size - 6} 项（点按扇区查看）",
+                    style = SolTheme.typography.labelSmall,
+                    color = G.inkSubtle,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                )
+            }
         }
     }
 }
@@ -506,17 +566,18 @@ fun NativeSparkline(
     color: Color = G.accent,
     height: Dp = 32.dp,
 ) {
-    if (values.size < 2) return
-    val minV = values.minOrNull() ?: 0.0
-    val maxV = (values.maxOrNull() ?: 1.0).coerceAtLeast(minV + 1e-6)
+    val finiteValues = remember(values) { values.filter { it.isFinite() } }
+    if (finiteValues.size < 2) return
+    val minV = finiteValues.minOrNull() ?: 0.0
+    val maxV = (finiteValues.maxOrNull() ?: 1.0).coerceAtLeast(minV + 1e-6)
     Canvas(modifier.fillMaxWidth().height(height)) {
         val pad = 2.dp.toPx()
         val plotW = (size.width - pad * 2).coerceAtLeast(1f)
         val plotH = (size.height - pad * 2).coerceAtLeast(1f)
         val range = (maxV - minV).coerceAtLeast(1e-6)
-        val pts = values.mapIndexed { i, v ->
+        val pts = finiteValues.mapIndexed { i, v ->
             Offset(
-                pad + plotW * (i.toFloat() / (values.size - 1)),
+                pad + plotW * (i.toFloat() / (finiteValues.size - 1)),
                 pad + plotH * (1f - ((v - minV) / range).toFloat().coerceIn(0f, 1f)),
             )
         }
@@ -546,7 +607,7 @@ fun NativeGaugeChart(
     color: Color = G.accent,
     size: Dp = 96.dp,
 ) {
-    val frac = value.coerceIn(0f, 1f)
+    val frac = if (value.isFinite()) value.coerceIn(0f, 1f) else 0f
     val track = G.surfaceSubtle
     Box(modifier.size(width = size, height = size * 0.68f), contentAlignment = Alignment.BottomCenter) {
         Canvas(Modifier.fillMaxSize()) {
@@ -557,8 +618,11 @@ fun NativeGaugeChart(
             drawArc(track, 180f, 180f, false, topLeft, arcSize, style = Stroke(stroke, cap = StrokeCap.Round))
             drawArc(color, 180f, 180f * frac, false, topLeft, arcSize, style = Stroke(stroke, cap = StrokeCap.Round))
         }
-        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(bottom = 2.dp)) {
-            Text(valueText, style = SolTextRole.CodeBody.style(), fontWeight = FontWeight.Bold, color = G.ink, maxLines = 1)
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 2.dp),
+        ) {
+            Text(valueText, style = SolTextRole.CodeBody.style(), fontWeight = FontWeight.Bold, color = G.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(label, style = SolTheme.typography.labelSmall, color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
@@ -642,16 +706,17 @@ fun NativeDagGraphView(
     val columns = remember(nodes, layerMap) {
         nodes.groupBy { layerMap[it.id] ?: 0 }.toSortedMap().values.toList()
     }
-    val nodeW = 132.dp
-    val nodeH = 58.dp
-    val colGap = 40.dp
-    val rowGap = 14.dp
-    val pad = 12.dp
+    val fontScale = LocalDensity.current.fontScale.coerceIn(0.85f, 1.4f)
+    val nodeW = (132f * fontScale).dp
+    val nodeH = (58f * fontScale).dp
+    val colGap = if (edges.any { it.label.isNotBlank() }) (64f * fontScale).dp else 44.dp
+    val rowGap = 16.dp
+    val pad = 16.dp
     val maxRows = columns.maxOfOrNull { it.size } ?: 1
     val totalW = pad * 2 + nodeW * columns.size + colGap * (columns.size - 1).coerceAtLeast(0)
-    val totalH = pad * 2 + nodeH * maxRows + rowGap * (maxRows - 1).coerceAtLeast(0)
+    val totalH = pad * 2 + nodeH * maxRows + rowGap * (maxRows - 1).coerceAtLeast(0) + 16.dp
     val density = LocalDensity.current
-    val positions = remember(columns, density) {
+    val positions = remember(columns, density, nodeW, nodeH, colGap, totalH) {
         val map = mutableMapOf<String, Offset>()
         val nw = with(density) { nodeW.toPx() }
         val nh = with(density) { nodeH.toPx() }
@@ -681,23 +746,71 @@ fun NativeDagGraphView(
                 edges.forEach { edge ->
                     val from = positions[edge.fromId] ?: return@forEach
                     val to = positions[edge.toId] ?: return@forEach
-                    val p0 = Offset(from.x + nw, from.y + nh / 2f)
-                    val p3 = Offset(to.x, to.y + nh / 2f)
-                    val dx = ((p3.x - p0.x) * 0.5f).coerceAtLeast(18.dp.toPx())
                     val isHi = selectedNodeId != null && (edge.fromId == selectedNodeId || edge.toId == selectedNodeId)
                     val c = if (isHi) activeEdgeColor else edgeColor
-                    val path = Path().apply {
-                        moveTo(p0.x, p0.y)
-                        cubicTo(p0.x + dx, p0.y, p3.x - dx, p3.y, p3.x - 4.dp.toPx(), p3.y)
+                    val isForward = to.x > from.x + nw * 0.5f
+                    if (isForward) {
+                        val p0 = Offset(from.x + nw, from.y + nh / 2f)
+                        val p3 = Offset(to.x, to.y + nh / 2f)
+                        val dx = ((p3.x - p0.x) * 0.5f).coerceAtLeast(18.dp.toPx())
+                        val path = Path().apply {
+                            moveTo(p0.x, p0.y)
+                            cubicTo(p0.x + dx, p0.y, p3.x - dx, p3.y, p3.x - 4.dp.toPx(), p3.y)
+                        }
+                        drawPath(path, color = c, style = Stroke(width = if (isHi) 2.2.dp.toPx() else 1.4.dp.toPx(), cap = StrokeCap.Round))
+                        val arrow = Path().apply {
+                            moveTo(p3.x, p3.y)
+                            lineTo(p3.x - 6.dp.toPx(), p3.y - 3.5.dp.toPx())
+                            lineTo(p3.x - 6.dp.toPx(), p3.y + 3.5.dp.toPx())
+                            close()
+                        }
+                        drawPath(arrow, color = c)
+                    } else {
+                        // Same-layer or backward edge: route cleanly over top edge
+                        val p0 = Offset(from.x + nw / 2f, from.y)
+                        val p3 = Offset(to.x + nw / 2f, to.y)
+                        val liftY = (minOf(p0.y, p3.y) - 22.dp.toPx()).coerceAtLeast(4.dp.toPx())
+                        val path = Path().apply {
+                            moveTo(p0.x, p0.y)
+                            cubicTo(p0.x, liftY, p3.x, liftY, p3.x, p3.y - 4.dp.toPx())
+                        }
+                        drawPath(path, color = c, style = Stroke(width = if (isHi) 2.2.dp.toPx() else 1.4.dp.toPx(), cap = StrokeCap.Round))
+                        val arrow = Path().apply {
+                            moveTo(p3.x, p3.y)
+                            lineTo(p3.x - 3.5.dp.toPx(), p3.y - 6.dp.toPx())
+                            lineTo(p3.x + 3.5.dp.toPx(), p3.y - 6.dp.toPx())
+                            close()
+                        }
+                        drawPath(arrow, color = c)
                     }
-                    drawPath(path, color = c, style = Stroke(width = if (isHi) 2.2.dp.toPx() else 1.4.dp.toPx(), cap = StrokeCap.Round))
-                    val arrow = Path().apply {
-                        moveTo(p3.x, p3.y)
-                        lineTo(p3.x - 6.dp.toPx(), p3.y - 3.5.dp.toPx())
-                        lineTo(p3.x - 6.dp.toPx(), p3.y + 3.5.dp.toPx())
-                        close()
-                    }
-                    drawPath(arrow, color = c)
+                }
+            }
+            edges.forEach { edge ->
+                if (edge.label.isBlank()) return@forEach
+                val from = positions[edge.fromId] ?: return@forEach
+                val to = positions[edge.toId] ?: return@forEach
+                val nw = with(density) { nodeW.toPx() }
+                val nh = with(density) { nodeH.toPx() }
+                val isForward = to.x > from.x + nw * 0.5f
+                val midX = if (isForward) (from.x + nw + to.x) / 2f else (from.x + to.x + nw) / 2f
+                val midY = if (isForward) (from.y + to.y + nh) / 2f else (minOf(from.y, to.y) - 18f).coerceAtLeast(2f)
+                val labelW = with(density) { (colGap - 6.dp).coerceAtLeast(36.dp).toPx() }
+                Surface(
+                    shape = D.shape(5.dp),
+                    color = G.surface.copy(alpha = 0.94f),
+                    border = BorderStroke(D.hairline, G.border),
+                    modifier = Modifier
+                        .offset { IntOffset((midX - labelW / 2f).roundToInt().coerceAtLeast(0), (midY - 10f).roundToInt().coerceAtLeast(0)) }
+                        .widthIn(max = (colGap - 4.dp).coerceAtLeast(44.dp)),
+                ) {
+                    Text(
+                        edge.label,
+                        style = SolTextRole.Metadata.style(),
+                        color = G.inkMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                    )
                 }
             }
             nodes.forEach { node ->
@@ -778,8 +891,7 @@ fun NativeSwimlaneTimeline(
     if (items.isEmpty()) return
     val palette = nativeChartPalette()
     val minStart = items.minOf { it.startMs }
-    val maxEnd = items.maxOf { maxOf(it.endMs, it.startMs + 1L) }
-    val span = (maxEnd - minStart).coerceAtLeast(1L).toFloat()
+    val span = items.maxOf { (maxOf(it.endMs, it.startMs + 1L).toULong() - minStart.toULong()).toDouble() }.coerceAtLeast(1.0)
     val lanes = remember(items) { items.groupBy { it.lane.ifBlank { "默认泳道" } } }
 
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -788,8 +900,10 @@ fun NativeSwimlaneTimeline(
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(laneName, style = SolTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = G.inkMuted)
                 laneItems.forEach { item ->
-                    val startFrac = ((item.startMs - minStart) / span).coerceIn(0f, 0.96f)
-                    val endFrac = ((maxOf(item.endMs, item.startMs + 1L) - minStart) / span).coerceIn(startFrac + 0.04f, 1f)
+                    val startOffset = (item.startMs.toULong() - minStart.toULong()).toDouble()
+                    val endOffset = (maxOf(item.endMs, item.startMs + 1L).toULong() - minStart.toULong()).toDouble()
+                    val startFrac = (startOffset / span).toFloat().coerceIn(0f, 0.96f)
+                    val endFrac = (endOffset / span).toFloat().coerceIn(startFrac + 0.04f, 1f)
                     val durMs = (item.endMs - item.startMs).coerceAtLeast(0L)
                     val durLabel = when {
                         durMs >= 60_000L -> "${durMs / 60_000L}m${(durMs % 60_000L) / 1000L}s"
@@ -802,6 +916,7 @@ fun NativeSwimlaneTimeline(
                         "running", "active" -> G.accent
                         else -> laneColor
                     }
+                    val barAlpha = if (G.dark) 0.34f else 0.22f
                     Row(
                         Modifier
                             .fillMaxWidth()
@@ -814,18 +929,24 @@ fun NativeSwimlaneTimeline(
                         Box(
                             Modifier
                                 .weight(1f)
-                                .height(22.dp)
+                                .height(24.dp)
                                 .clip(D.shape(6.dp))
                                 .background(G.surfaceSubtle),
                         ) {
                             Canvas(Modifier.fillMaxSize()) {
                                 val x = size.width * startFrac
-                                val w = (size.width * (endFrac - startFrac)).coerceAtLeast(10.dp.toPx())
+                                val w = (size.width * (endFrac - startFrac)).coerceAtLeast(10.dp.toPx()).coerceAtMost(size.width - x)
                                 drawRoundRect(
-                                    color = barColor.copy(alpha = 0.85f),
+                                    color = barColor.copy(alpha = barAlpha),
                                     topLeft = Offset(x, 2.dp.toPx()),
-                                    size = Size(w.coerceAtMost(size.width - x), size.height - 4.dp.toPx()),
+                                    size = Size(w, size.height - 4.dp.toPx()),
                                     cornerRadius = CornerRadius(5.dp.toPx(), 5.dp.toPx()),
+                                )
+                                drawRoundRect(
+                                    color = barColor,
+                                    topLeft = Offset(x, 2.dp.toPx()),
+                                    size = Size(minOf(3.dp.toPx(), w), size.height - 4.dp.toPx()),
+                                    cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx()),
                                 )
                             }
                             Text(
@@ -938,20 +1059,46 @@ fun InteractiveZoomPanBox(
                 )
             }
             .pointerInput(minScale, maxScale) {
-                detectTransformGestures { _, pan, zoom, _ ->
-                    val nextScale = (scale * zoom).coerceIn(minScale, maxScale)
-                    if (nextScale <= 1.01f) {
-                        scale = 1f
-                        offset = Offset.Zero
-                    } else {
-                        val maxX = (boxSize.width * (nextScale - 1f)) / 2f
-                        val maxY = (boxSize.height * (nextScale - 1f)) / 2f
-                        scale = nextScale
-                        offset = Offset(
-                            (offset.x + pan.x).coerceIn(-maxX, maxX),
-                            (offset.y + pan.y).coerceIn(-maxY, maxY),
-                        )
-                    }
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    do {
+                        val event = awaitPointerEvent()
+                        val pressedCount = event.changes.count { it.pressed }
+                        val zoomChange = event.calculateZoom()
+                        val panChange = event.calculatePan()
+                        val shouldHandle = pressedCount >= 2 || scale > 1.02f || kotlin.math.abs(zoomChange - 1f) > 0.005f
+                        if (shouldHandle) {
+                            val nextScale = (scale * zoomChange).coerceIn(minScale, maxScale)
+                            if (nextScale <= 1.01f) {
+                                scale = 1f
+                                offset = Offset.Zero
+                            } else {
+                                val centroid = event.calculateCentroid(useCurrent = false)
+                                val hasCentroid = pressedCount >= 2 && centroid.x.isFinite() && centroid.y.isFinite()
+                                val ratio = nextScale / scale.coerceAtLeast(0.01f)
+                                val rawX = if (hasCentroid) {
+                                    val cx = centroid.x - boxSize.width / 2f
+                                    cx + (offset.x - cx) * ratio + panChange.x
+                                } else {
+                                    offset.x + panChange.x
+                                }
+                                val rawY = if (hasCentroid) {
+                                    val cy = centroid.y - boxSize.height / 2f
+                                    cy + (offset.y - cy) * ratio + panChange.y
+                                } else {
+                                    offset.y + panChange.y
+                                }
+                                val maxX = (boxSize.width * (nextScale - 1f)) / 2f
+                                val maxY = (boxSize.height * (nextScale - 1f)) / 2f
+                                scale = nextScale
+                                offset = Offset(
+                                    rawX.coerceIn(-maxX, maxX),
+                                    rawY.coerceIn(-maxY, maxY),
+                                )
+                            }
+                            event.changes.forEach { if (it.positionChanged()) it.consume() }
+                        }
+                    } while (event.changes.any { it.pressed })
                 }
             },
     ) {
@@ -972,8 +1119,8 @@ fun InteractiveZoomPanBox(
                 color = G.surface.copy(alpha = 0.92f),
                 border = BorderStroke(1.dp, G.border),
                 modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(6.dp)
+                    .align(Alignment.BottomEnd)
+                    .padding(8.dp)
                     .clip(CircleShape)
                     .clickable {
                         scale = 1f

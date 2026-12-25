@@ -14,6 +14,7 @@
   const frameDocuments = new WeakMap();
   let lastPayload = null;
   let heightTimer = null;
+  let lockedInlineHeightPx = 0;
 
   const {sanitizeCssColor, sanitizeGeneratedSvg} = global.GaliaisMermaid;
   const PALETTE = ["#3b82f6", "#10b981", "#f59e0b", "#ef4444", "#8b5cf6", "#06b6d4", "#ec4899", "#84cc16"];
@@ -59,11 +60,12 @@
 
   function reportHeight(explicitPx) {
     if (!global.GaliaisInlineBridge || typeof global.GaliaisInlineBridge.onHeight !== "function") return;
+    const requested = explicitPx ? Math.ceil(Number(explicitPx)) : lockedInlineHeightPx;
     clearTimeout(heightTimer);
     heightTimer = setTimeout(() => {
       try {
-        const h = explicitPx
-          ? Math.ceil(Number(explicitPx))
+        const h = requested > 0
+          ? requested
           : Math.ceil(Math.max(stage.scrollHeight, stage.getBoundingClientRect().height, document.body.scrollHeight));
         if (h > 0) global.GaliaisInlineBridge.onHeight(h);
       } catch {}
@@ -314,47 +316,108 @@
     return "";
   }
 
+  function setInlineGestureLock(locked) {
+    try {
+      if (global.GaliaisInlineBridge && typeof global.GaliaisInlineBridge.onGestureLock === "function") {
+        global.GaliaisInlineBridge.onGestureLock(Boolean(locked));
+      }
+    } catch {}
+  }
+
+  function parseSvgIntrinsicSize(svgMarkup) {
+    const vbM = /viewBox\s*=\s*["']\s*([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s*["']/i.exec(svgMarkup);
+    if (vbM) {
+      const w = parseFloat(vbM[3]), h = parseFloat(vbM[4]);
+      if (Number.isFinite(w) && Number.isFinite(h) && w > 1 && h > 1) return {w, h};
+    }
+    const wM = /\bwidth\s*=\s*["']\s*([0-9.]+)/i.exec(svgMarkup);
+    const hM = /\bheight\s*=\s*["']\s*([0-9.]+)/i.exec(svgMarkup);
+    const w = wM ? parseFloat(wM[1]) : 0, h = hM ? parseFloat(hM[1]) : 0;
+    return (Number.isFinite(w) && Number.isFinite(h) && w > 1 && h > 1) ? {w, h} : {w: 480, h: 260};
+  }
+
   function mountZoomableSvg(svgMarkup) {
+    stage.className = "svg-stage";
     stage.innerHTML = "";
     const wrap = document.createElement("div");
     wrap.className = "svg-wrap";
-    wrap.style.cssText = "position:relative;overflow:hidden;touch-action:none;user-select:none;";
+    wrap.style.touchAction = "pan-y";
     const viewport = document.createElement("div");
-    viewport.style.cssText = "transform-origin:center center;transition:transform 60ms linear;display:flex;justify-content:center;align-items:center;";
+    viewport.className = "svg-viewport";
     viewport.innerHTML = svgMarkup;
     const bar = document.createElement("div");
-    bar.style.cssText = "position:absolute;top:6px;right:6px;display:flex;gap:4px;z-index:4;background:rgba(15,23,42,0.72);padding:3px 6px;border-radius:999px;font-size:11px;color:#fff;";
-    let scale = 1, tx = 0, ty = 0, dragging = false, sx = 0, sy = 0, pinchD = 0, pinchS = 1;
+    bar.className = "svg-zoom-bar";
+
+    let scale = 1, tx = 0, ty = 0, dragging = false, sx = 0, sy = 0, pinchD = 0, pinchS = 1, lastTapAt = 0;
     const lbl = document.createElement("span");
-    lbl.style.cssText = "min-width:34px;text-align:center;line-height:20px;font-family:monospace;";
-    const apply = () => {
+    const clampPan = () => {
+      if (scale <= 1.01) { tx = 0; ty = 0; return; }
+      const wrapRect = typeof wrap.getBoundingClientRect === "function" ? wrap.getBoundingClientRect() : {width: 340, height: 240};
+      const svgEl = viewport.querySelector ? viewport.querySelector("svg") : null;
+      const baseW = svgEl && typeof svgEl.getBoundingClientRect === "function"
+        ? (svgEl.getBoundingClientRect().width / Math.max(0.01, scale))
+        : (wrapRect.width || 340);
+      const baseH = svgEl && typeof svgEl.getBoundingClientRect === "function"
+        ? (svgEl.getBoundingClientRect().height / Math.max(0.01, scale))
+        : (wrapRect.height || 240);
+      const maxX = Math.max(24, (baseW * scale - (wrapRect.width || 340) + 48) / 2);
+      const maxY = Math.max(24, (baseH * scale - (wrapRect.height || 240) + 64) / 2);
+      tx = Math.max(-maxX, Math.min(maxX, tx));
+      ty = Math.max(-maxY, Math.min(maxY, ty));
+    };
+    const apply = (animate) => {
+      clampPan();
+      viewport.style.transition = animate ? "transform 110ms ease-out" : "none";
       viewport.style.transform = `translate(${tx.toFixed(1)}px,${ty.toFixed(1)}px) scale(${scale.toFixed(2)})`;
       lbl.textContent = Math.round(scale * 100) + "%";
+      const zoomed = scale > 1.02;
+      wrap.style.touchAction = zoomed ? "none" : "pan-y";
+      setInlineGestureLock(zoomed);
     };
     const mkBtn = (txt, fn) => {
       const b = document.createElement("button");
       b.textContent = txt;
-      b.style.cssText = "border:0;background:transparent;color:#fff;cursor:pointer;padding:0 5px;font-size:12px;line-height:20px;";
-      b.onclick = e => { e.stopPropagation(); fn(); };
+      b.onclick = e => { if (e && e.stopPropagation) e.stopPropagation(); fn(); };
       return b;
     };
-    bar.appendChild(mkBtn("−", () => { scale = Math.max(0.6, scale - 0.25); if (scale <= 1) { tx = 0; ty = 0; } apply(); }));
+    bar.appendChild(mkBtn("−", () => { scale = Math.max(0.75, scale - 0.25); if (scale <= 1.01) { scale = 1; tx = 0; ty = 0; } apply(true); }));
     bar.appendChild(lbl);
-    bar.appendChild(mkBtn("+", () => { scale = Math.min(4, scale + 0.25); apply(); }));
-    bar.appendChild(mkBtn("复位", () => { scale = 1; tx = 0; ty = 0; apply(); }));
+    bar.appendChild(mkBtn("+", () => { scale = Math.min(5, scale + 0.35); apply(true); }));
+    bar.appendChild(mkBtn("复位", () => { scale = 1; tx = 0; ty = 0; apply(true); }));
+
     wrap.addEventListener("pointerdown", e => {
       if (e.target && e.target.tagName === "BUTTON") return;
-      if (scale > 1.02) { dragging = true; sx = e.clientX - tx; sy = e.clientY - ty; }
+      const now = Date.now();
+      if (now - lastTapAt < 280 && !dragging) {
+        lastTapAt = 0;
+        if (scale > 1.05) { scale = 1; tx = 0; ty = 0; }
+        else { scale = 2.25; tx = 0; ty = 0; }
+        apply(true);
+        return;
+      }
+      lastTapAt = now;
+      if (scale > 1.02) {
+        dragging = true;
+        sx = e.clientX - tx;
+        sy = e.clientY - ty;
+        if (typeof wrap.setPointerCapture === "function" && e.pointerId != null) {
+          try { wrap.setPointerCapture(e.pointerId); } catch {}
+        }
+      }
     });
     wrap.addEventListener("pointermove", e => {
       if (!dragging) return;
-      tx = e.clientX - sx; ty = e.clientY - sy; apply();
+      tx = e.clientX - sx;
+      ty = e.clientY - sy;
+      apply(false);
     });
     const endDrag = () => { dragging = false; };
     wrap.addEventListener("pointerup", endDrag);
     wrap.addEventListener("pointercancel", endDrag);
     wrap.addEventListener("touchstart", e => {
-      if (e.touches.length === 2) {
+      if (e.touches && e.touches.length === 2) {
+        dragging = false;
+        setInlineGestureLock(true);
         const dx = e.touches[0].clientX - e.touches[1].clientX;
         const dy = e.touches[0].clientY - e.touches[1].clientY;
         pinchD = Math.hypot(dx, dy) || 1;
@@ -362,27 +425,41 @@
       }
     }, {passive: true});
     wrap.addEventListener("touchmove", e => {
-      if (e.touches.length === 2 && pinchD > 0) {
+      if (e.touches && e.touches.length === 2 && pinchD > 0) {
+        if (typeof e.preventDefault === "function") e.preventDefault();
         const dx = e.touches[0].clientX - e.touches[1].clientX;
         const dy = e.touches[0].clientY - e.touches[1].clientY;
-        scale = Math.min(4, Math.max(0.6, pinchS * (Math.hypot(dx, dy) / pinchD)));
-        apply();
+        scale = Math.min(5, Math.max(0.75, pinchS * (Math.hypot(dx, dy) / pinchD)));
+        apply(false);
+      }
+    }, {passive: false});
+    wrap.addEventListener("touchend", e => {
+      if (!e.touches || e.touches.length < 2) {
+        pinchD = 0;
+        if (scale <= 1.02) setInlineGestureLock(false);
       }
     }, {passive: true});
     wrap.appendChild(viewport);
     wrap.appendChild(bar);
     stage.appendChild(wrap);
-    apply();
+    apply(false);
+
+    if (document.body.classList && document.body.classList.contains("inline")) {
+      const {w, h} = parseSvgIntrinsicSize(svgMarkup);
+      const availW = Math.max(260, (global.innerWidth || 340) - 20);
+      const fittedH = (availW * h) / Math.max(1, w);
+      const targetH = Math.max(200, Math.min(340, Math.ceil(fittedH + 54)));
+      lockedInlineHeightPx = targetH;
+      reportHeight(targetH);
+    }
   }
 
   function renderSvg(content) {
-    stage.classList.add("pad");
     const clean = sanitizeSvgMarkup(content);
     mountZoomableSvg(clean);
   }
 
   function renderMermaid(content, dark) {
-    stage.classList.add("pad");
     const svg = global.GaliaisMermaid.render(content, dark);
     const clean = sanitizeGeneratedSvg(svg);
     if (clean) mountZoomableSvg(clean);
@@ -777,6 +854,27 @@ ${safeCompiled}
     return Number.isInteger(v) ? String(v) : v.toFixed(1);
   }
 
+  function chartTextPx(s, fontSize = 11) {
+    let u = 0;
+    for (const ch of String(s || "")) {
+      const code = ch.codePointAt(0) || 0;
+      u += (code >= 0x2E80 && code <= 0xA4CF) || (code >= 0xFF00 && code <= 0xFFEF) ? 1.08 : 0.62;
+    }
+    return Math.ceil(u * fontSize);
+  }
+
+  function chartTruncate(s, maxPx, fontSize = 11) {
+    const str = String(s || "");
+    if (chartTextPx(str, fontSize) <= maxPx) return str;
+    const ell = chartTextPx("…", fontSize);
+    let out = "";
+    for (const ch of Array.from(str)) {
+      if (chartTextPx(out + ch, fontSize) + ell > maxPx) break;
+      out += ch;
+    }
+    return (out || str.slice(0, 1)) + "…";
+  }
+
   function buildChartSvg(spec, hiddenSet, dark) {
     const fg = dark ? "#e2e8f0" : "#1e293b";
     const muted = dark ? "#94a3b8" : "#64748b";
@@ -818,25 +916,31 @@ ${safeCompiled}
     }
 
     if (type === "hbar" || type === "horizontal_bar") {
-      const vals = activeSeries[0].values.map(v => Math.max(0, Number(v) || 0));
+      const vals = activeSeries[0].values.map(v => Number.isFinite(Number(v)) ? Math.max(0, Number(v)) : 0);
       const maxHVal = Math.max(1, ...vals);
-      const rowH = 28, padL = 96, padR = 54, barMaxW = 460 - padL - padR;
+      const rowH = 28;
+      const maxLblPx = Math.max(48, ...vals.map((_, i) => chartTextPx(spec.labels[i] || `#${i + 1}`, 11)));
+      const padL = Math.min(168, Math.max(76, maxLblPx + 18));
+      const padR = 62, W = 480, barMaxW = Math.max(80, W - padL - padR);
       const totalH = 20 + vals.length * rowH;
       const parts = vals.map((v, i) => {
         const y = 12 + i * rowH;
-        const bw = Math.max(3, (v / maxHVal) * barMaxW);
+        const bw = v > 0 ? Math.max(3, (v / maxHVal) * barMaxW) : 0;
         const lbl = spec.labels[i] || `#${i + 1}`;
         const col = PALETTE[i % PALETTE.length];
         const tip = `${lbl}: ${formatCompactNum(v)}${spec.unit}`;
-        return `<text x="${padL - 8}" y="${y + 14}" text-anchor="end" font-size="11" fill="${fg}">${esc(lbl.slice(0, 12))}</text><rect class="chart-hit" data-tip="${esc(tip)}" x="${padL}" y="${y + 2}" width="${bw.toFixed(1)}" height="16" rx="4" fill="${col}" fill-opacity="0.88"/><text x="${(padL + bw + 6).toFixed(1)}" y="${y + 14}" font-size="10.5" fill="${muted}">${formatCompactNum(v)}${esc(spec.unit)}</text>`;
+        return `<text x="${padL - 8}" y="${y + 14}" text-anchor="end" font-size="11" fill="${fg}">${esc(chartTruncate(lbl, padL - 14, 11))}</text><rect class="chart-hit" data-tip="${esc(tip)}" x="${padL}" y="${y + 2}" width="${Math.max(2, bw).toFixed(1)}" height="16" rx="4" fill="${col}" fill-opacity="${v > 0 ? "0.88" : "0.22"}"/><text x="${(padL + bw + 6).toFixed(1)}" y="${y + 14}" font-size="10.5" fill="${muted}">${formatCompactNum(v)}${esc(spec.unit)}</text>`;
       });
-      return `<svg viewBox="0 0 460 ${Math.max(100, totalH)}" width="100%" style="max-height:280px">${parts.join("")}</svg>`;
+      return `<svg viewBox="0 0 ${W} ${Math.max(100, totalH)}" width="100%" style="max-height:300px">${parts.join("")}</svg>`;
     }
 
     if (type === "pie" || type === "donut" || type === "doughnut") {
-      const vals = activeSeries[0].values.map(v => Math.max(0, Number(v) || 0));
+      const vals = activeSeries[0].values.map(v => Number.isFinite(Number(v)) ? Math.max(0, Number(v)) : 0);
       const total = vals.reduce((a, b) => a + b, 0) || 1;
-      const cx = 135, cy = 118, r = 84, ir = type === "pie" ? 0 : 48;
+      const cx = 128, cy = 118, r = 82, ir = type === "pie" ? 0 : 46;
+      const shownLegends = Math.min(vals.length, 10);
+      const hasOverflow = vals.length > shownLegends;
+      const H = Math.max(238, 36 + (shownLegends + (hasOverflow ? 1 : 0)) * 21 + 14);
       let start = -Math.PI / 2;
       const slices = [];
       const legends = [];
@@ -848,7 +952,6 @@ ${safeCompiled}
         const lbl = spec.labels[i] || `项 ${i + 1}`;
         const tipAttr = esc(lbl + ": " + formatCompactNum(v) + spec.unit + " (" + (frac * 100).toFixed(1) + "%)");
         if (frac >= 0.9999) {
-          // 单项 100% 时 SVG 首尾重合弧会退化为空，改用整圆/圆环绘制
           if (ir > 0) {
             const ringR = (r + ir) / 2;
             slices.push(`<circle class="chart-hit" data-tip="${tipAttr}" cx="${cx}" cy="${cy}" r="${ringR.toFixed(1)}" fill="none" stroke="${color}" stroke-width="${(r - ir).toFixed(1)}"/>`);
@@ -869,20 +972,24 @@ ${safeCompiled}
           }
           slices.push(`<path class="chart-hit" data-tip="${tipAttr}" d="${d}" fill="${color}" stroke="${dark ? "#161a24" : "#ffffff"}" stroke-width="1.5"/>`);
         }
-        if (i < 10) {
+        if (i < shownLegends) {
           const ly = 36 + i * 21;
-          legends.push(`<rect x="248" y="${ly - 9}" width="10" height="10" rx="2" fill="${color}"/><text x="264" y="${ly}" font-size="11.5" fill="${fg}">${esc(lbl.slice(0, 14))}</text><text x="448" y="${ly}" text-anchor="end" font-size="11.5" fill="${muted}">${(frac * 100).toFixed(1)}%</text>`);
+          legends.push(`<rect x="236" y="${ly - 9}" width="10" height="10" rx="2" fill="${color}"/><text x="252" y="${ly}" font-size="11.5" fill="${fg}">${esc(chartTruncate(lbl, 140, 11.5))}</text><text x="452" y="${ly}" text-anchor="end" font-size="11.5" fill="${muted}">${(frac * 100).toFixed(1)}%</text>`);
         }
         start = end;
       });
-      const centerText = ir > 0 ? `<text x="${cx}" y="${cy - 2}" text-anchor="middle" font-size="16" font-weight="700" fill="${fg}">${formatCompactNum(total)}</text><text x="${cx}" y="${cy + 14}" text-anchor="middle" font-size="10.5" fill="${muted}">合计</text>` : "";
-      return `<svg viewBox="0 0 460 238" width="100%" style="max-height:260px">${slices.join("")}${centerText}${legends.join("")}</svg>`;
+      if (hasOverflow) {
+        const ly = 36 + shownLegends * 21;
+        legends.push(`<text x="252" y="${ly}" font-size="11" fill="${muted}">+${vals.length - shownLegends} 项（点击扇区查看明细）</text>`);
+      }
+      const centerText = ir > 0 ? `<text x="${cx}" y="${cy - 2}" text-anchor="middle" font-size="15.5" font-weight="700" fill="${fg}">${formatCompactNum(total)}</text><text x="${cx}" y="${cy + 14}" text-anchor="middle" font-size="10.5" fill="${muted}">合计</text>` : "";
+      return `<svg viewBox="0 0 464 ${H}" width="100%" style="max-height:280px">${slices.join("")}${centerText}${legends.join("")}</svg>`;
     }
 
     if (type === "radar") {
-      const axes = spec.labels.length || activeSeries[0].values.length || 3;
-      const maxVal = Math.max(1, ...activeSeries.flatMap(s => s.values.map(v => Number(v) || 0)));
-      const cx = 210, cy = 128, r = 84;
+      const axes = Math.max(3, spec.labels.length || activeSeries[0].values.length || 3);
+      const maxVal = Math.max(1, ...activeSeries.flatMap(s => s.values.map(v => Number.isFinite(Number(v)) ? Number(v) : 0)));
+      const cx = 230, cy = 132, r = 82;
       const parts = [];
       for (let ring = 1; ring <= 4; ring++) {
         const rr = (r * ring) / 4;
@@ -895,20 +1002,25 @@ ${safeCompiled}
       }
       for (let k = 0; k < axes; k++) {
         const a = -Math.PI / 2 + (k * Math.PI * 2) / axes;
-        parts.push(`<line x1="${cx}" y1="${cy}" x2="${(cx + r * Math.cos(a)).toFixed(1)}" y2="${(cy + r * Math.sin(a)).toFixed(1)}" stroke="${grid}" stroke-width="1"/>`);
-        parts.push(`<text x="${(cx + (r + 18) * Math.cos(a)).toFixed(1)}" y="${(cy + (r + 18) * Math.sin(a) + 4).toFixed(1)}" text-anchor="middle" font-size="11" fill="${fg}">${esc((spec.labels[k] || `#${k + 1}`).slice(0, 10))}</text>`);
+        const ca = Math.cos(a), sa = Math.sin(a);
+        const anchor = ca > 0.25 ? "start" : ca < -0.25 ? "end" : "middle";
+        const lx = cx + (r + 14) * ca;
+        const ly = cy + (r + 16) * sa + 4;
+        parts.push(`<line x1="${cx}" y1="${cy}" x2="${(cx + r * ca).toFixed(1)}" y2="${(cy + r * sa).toFixed(1)}" stroke="${grid}" stroke-width="1"/>`);
+        parts.push(`<text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="${anchor}" font-size="11" fill="${fg}">${esc(chartTruncate(spec.labels[k] || `#${k + 1}`, 92, 11))}</text>`);
       }
       activeSeries.forEach(s => {
         const pts = [];
         for (let k = 0; k < axes; k++) {
-          const v = Math.max(0, Number(s.values[k]) || 0);
+          const rawV = Number(s.values[k]);
+          const v = Number.isFinite(rawV) ? Math.max(0, rawV) : 0;
           const rr = (v / maxVal) * r;
           const a = -Math.PI / 2 + (k * Math.PI * 2) / axes;
           pts.push(`${(cx + rr * Math.cos(a)).toFixed(1)},${(cy + rr * Math.sin(a)).toFixed(1)}`);
         }
         parts.push(`<polygon points="${pts.join(" ")}" fill="${s.color}" fill-opacity="0.22" stroke="${s.color}" stroke-width="2"/>`);
       });
-      return `<svg viewBox="0 0 420 256" width="100%" style="max-height:270px">${parts.join("")}</svg>`;
+      return `<svg viewBox="0 0 460 264" width="100%" style="max-height:280px">${parts.join("")}</svg>`;
     }
 
     const W = 480, H = 236, padL = 46, padR = 16, padT = 18, padB = 34;
@@ -934,10 +1046,11 @@ ${safeCompiled}
     }
     const barLike = type === "bar" || type === "stacked_bar";
     const stepX = plotW / Math.max(1, barLike ? count : Math.max(1, count - 1));
-    const labelStep = count > 8 ? Math.ceil(count / 7) : 1;
+    const maxXLblPx = Math.max(24, ...Array.from({length: count}, (_, i) => chartTextPx(spec.labels[i] || `#${i + 1}`, 10.5)));
+    const labelStep = Math.max(1, Math.ceil((maxXLblPx + 10) / Math.max(1, plotW / count)));
     for (let i = 0; i < count; i += labelStep) {
       const x = barLike ? padL + (i + 0.5) * (plotW / count) : padL + (count === 1 ? plotW / 2 : i * stepX);
-      const lbl = (spec.labels[i] || `#${i + 1}`).slice(0, 10);
+      const lbl = chartTruncate(spec.labels[i] || `#${i + 1}`, (plotW / count) * labelStep - 6, 10.5);
       parts.push(`<text x="${x.toFixed(1)}" y="${H - 12}" text-anchor="middle" font-size="10.5" fill="${muted}">${esc(lbl)}</text>`);
     }
 
@@ -973,15 +1086,21 @@ ${safeCompiled}
     } else if (type === "scatter") {
       activeSeries.forEach(s => {
         s.values.forEach((v, i) => {
+          if (!Number.isFinite(v)) return;
           const x = padL + (count === 1 ? plotW / 2 : i * stepX);
           const y = yOf(v);
           const tip = `${spec.labels[i] || `#${i + 1}`} · ${s.name}: ${formatCompactNum(v)}${spec.unit}`;
-          parts.push(`<circle class="chart-hit" data-tip="${esc(tip)}" cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="5" fill="${s.color}" fill-opacity="0.85" stroke="${dark ? "#11141c" : "#ffffff"}" stroke-width="1.5"/>`);
+          parts.push(`<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="5" fill="${s.color}" fill-opacity="0.85" stroke="${dark ? "#11141c" : "#ffffff"}" stroke-width="1.5"/>`);
+          parts.push(`<circle class="chart-hit" data-tip="${esc(tip)}" cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="12" fill="transparent"/>`);
         });
       });
     } else {
       activeSeries.forEach(s => {
-        const pts = s.values.map((v, i) => [padL + (count === 1 ? plotW / 2 : i * stepX), yOf(v), v, i]);
+        const pts = [];
+        s.values.forEach((v, i) => {
+          if (!Number.isFinite(v)) return;
+          pts.push([padL + (count === 1 ? plotW / 2 : i * stepX), yOf(v), v, i]);
+        });
         if (!pts.length) return;
         const d = pts.map((p, idx) => `${idx === 0 ? "M" : "L"} ${p[0].toFixed(1)} ${p[1].toFixed(1)}`).join(" ");
         if (type === "area") {
@@ -992,7 +1111,8 @@ ${safeCompiled}
         parts.push(`<path d="${d}" fill="none" stroke="${s.color}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>`);
         pts.forEach(p => {
           const tip = `${spec.labels[p[3]] || `#${p[3] + 1}`} · ${s.name}: ${formatCompactNum(p[2])}${spec.unit}`;
-          parts.push(`<circle class="chart-hit" data-tip="${esc(tip)}" cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="3.6" fill="${s.color}" stroke="${dark ? "#141821" : "#ffffff"}" stroke-width="1.5"/>`);
+          parts.push(`<circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="3.6" fill="${s.color}" stroke="${dark ? "#141821" : "#ffffff"}" stroke-width="1.5"/>`);
+          parts.push(`<circle class="chart-hit" data-tip="${esc(tip)}" cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="12" fill="transparent"/>`);
         });
       });
     }
@@ -1451,6 +1571,9 @@ ${safeCompiled}
     const inlineMode = Boolean(payload.inline);
     const viewportMode = String(payload.viewport || "auto");
     try {
+      lockedInlineHeightPx = 0;
+      setInlineGestureLock(false);
+      stage.classList.remove("svg-stage");
       setTheme(dark, inlineMode, viewportMode, payload.palette);
       if (kind === "html") renderHtml(content, dark, inlineMode, payload.pluginId || "");
       else if (kind === "svg") renderSvg(content);
@@ -1477,6 +1600,66 @@ ${safeCompiled}
   if (typeof ResizeObserver !== "undefined" && stage) {
     new ResizeObserver(() => reportHeight()).observe(stage);
   }
+
+  // `host-bridge` v1 双帧防白屏握手：
+  // 1) 若当前产物包含异步 sandbox iframe，先等待 iframe onload 再跑 2 次 RAF，彻底避免揭幕早于 iframe 首绘；
+  // 2) 同时兼容 Studio (`GaliaisStudioNative`) 与聊天内联卡片 (`GaliaisInlineBridge`)。
+  global.__purrcatHostBridgeHello = function(rawJson) {
+    try {
+      const msg = typeof rawJson === "string" ? JSON.parse(rawJson) : rawJson;
+      if (!msg || msg.v !== 1 || msg.type !== "hello" || !msg.token) return;
+      if (msg.theme === "dark" || msg.theme === "light") {
+        setTheme(msg.theme === "dark", Boolean(lastPayload && lastPayload.inline), String((lastPayload && lastPayload.viewport) || "auto"), lastPayload && lastPayload.palette);
+      }
+      if (document && document.documentElement) {
+        if (typeof msg.insetTop === "number") document.documentElement.style.setProperty("--hb-inset-top", `${Math.max(0, msg.insetTop)}px`);
+        if (typeof msg.insetBottom === "number") document.documentElement.style.setProperty("--hb-inset-bottom", `${Math.max(0, msg.insetBottom)}px`);
+        if (typeof msg.titlebarInsetRight === "number") document.documentElement.style.setProperty("--hb-titlebar-inset-right", `${Math.max(0, msg.titlebarInsetRight)}px`);
+      }
+      const seq = Number((lastPayload && lastPayload.renderSeq) || 0);
+      const token = String(msg.token);
+      let dispatched = false;
+      const sendReady = () => {
+        if (dispatched) return;
+        dispatched = true;
+        const reply = JSON.stringify({v: 1, type: "ready", token, frames: 2, seq});
+        const bridge = global.GaliaisStudioNative || global.GaliaisInlineBridge;
+        if (bridge && typeof bridge.onHostBridgeMessage === "function") {
+          bridge.onHostBridgeMessage(reply);
+        }
+      };
+      const scheduleTwoFrames = () => {
+        if (typeof global.requestAnimationFrame === "function") {
+          global.requestAnimationFrame(() => global.requestAnimationFrame(sendReady));
+        } else {
+          setTimeout(sendReady, 32);
+        }
+      };
+      const iframe = stage && stage.querySelector("iframe.sandbox-frame");
+      if (iframe && iframe.contentDocument && iframe.contentDocument.readyState !== "complete") {
+        const prevOnload = iframe.onload;
+        iframe.onload = () => {
+          if (typeof prevOnload === "function") prevOnload();
+          scheduleTwoFrames();
+        };
+        setTimeout(scheduleTwoFrames, 650);
+      } else if (iframe && !iframe.contentDocument) {
+        // Cross-origin or sandboxed iframe without contentDocument access: hook load + safety cap
+        iframe.addEventListener("load", () => scheduleTwoFrames(), {once: true});
+        setTimeout(scheduleTwoFrames, 650);
+      } else {
+        scheduleTwoFrames();
+      }
+    } catch {}
+  };
+
+  global.__purrcatHostBridgeTheme = function(rawJson) {
+    try {
+      const msg = typeof rawJson === "string" ? JSON.parse(rawJson) : rawJson;
+      if (!msg || msg.v !== 1 || msg.type !== "theme" || (msg.theme !== "dark" && msg.theme !== "light")) return;
+      setTheme(msg.theme === "dark", Boolean(lastPayload && lastPayload.inline), String((lastPayload && lastPayload.viewport) || "auto"), lastPayload && lastPayload.palette);
+    } catch {}
+  };
 
   global.GaliaisStudio = {
     render,
