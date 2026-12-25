@@ -103,7 +103,7 @@ internal fun bottomTabs(selected: HomeTab, hasToolbox: Boolean): List<HomeTab> =
     if (hasToolbox || selected == HomeTab.TOOLBOX) HomeTab.entries else compactHomeTabs
 
 /** 从文件页或欢迎卡片跳转到新建会话时携带的工作目录、可选引用文件与默认引擎。 */
-data class PendingCreate(val cwd: String, val referenceFile: String? = null, val engine: EngineKind? = null)
+data class PendingCreate(val cwd: String, val referenceFile: String? = null, val engine: EngineKind? = null, val compare: Boolean = false)
 
 /** 单窗口终端路由启动参数（避免 Android Dialog 独立窗口导致进终端闪白）。 */
 private data class TerminalLaunchRequest(

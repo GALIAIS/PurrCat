@@ -182,10 +182,16 @@ fun ConversationListScreen(
     configureDelegation?.let { request -> DelegationApprovalSheet(app, request, onDismiss = { configureDelegation = null }) }
     val settings by app.settings.state.collectAsStateWithLifecycle()
     val hostPlugins by app.extensions.hostPlugins.collectAsStateWithLifecycle()
+    val installedAgents = remember(settings.customAgents, settings.agentProfiles, hubStatuses, hostPlugins, codexOnDesktop) {
+        val builtins = AgentCatalog.all().filter { hubStatuses[AgentCatalog.baseEngineOf(it.id)]?.let { s -> s.installed && s.error == null } == true }.map { it.engineKind }
+        val pluginDrivers = if (hostPlugins.safeMode) emptyList() else hostPlugins.drivers
+            .filter { it.executable && builtins.none { b -> b.id == it.id } }
+            .map { EngineKind(it.id, it.name) }
+        builtins.filterNot { codexOnDesktop && it == EngineKind.CODEX } + pluginDrivers
+    }
     var creating by remember { mutableStateOf<PendingCreate?>(null) }
     var addingProject by remember { mutableStateOf(false) }
     var showArchived by remember { mutableStateOf(false) }
-    var showSuperAgentBoard by remember { mutableStateOf(false) }
     var superAgentBoardCwd by remember { mutableStateOf<String?>(null) }
     var openingPluginSurface by remember { mutableStateOf<Pair<String, String>?>(null) }
     var openingPluginPanel by remember { mutableStateOf<Pair<String, com.galiais.agent.engine.ChatArtifact>?>(null) }
@@ -211,7 +217,6 @@ fun ConversationListScreen(
     var locallyDeletedRoutes by remember { mutableStateOf<Set<String>>(emptySet()) }
     var searchingHistory by remember { mutableStateOf(false) }
     var searchGeneration by remember { mutableStateOf(0) }
-    var syncingAgy by remember { mutableStateOf(false) }
     val searchTargetEngines = remember(selectedFilter) {
         if (!selectedFilter.startsWith("engine:")) {
             listOf("antigravity", "claude", "codex", "pi", "opencode2", "omp")
@@ -408,7 +413,6 @@ fun ConversationListScreen(
         }
     }
 
-    var showHomeMenu by remember { mutableStateOf(false) }
 
     Box(modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize()) {
@@ -453,7 +457,7 @@ fun ConversationListScreen(
                     if (activeTickets > 0 || needsAct) {
                         CompactActionButton(
                             text = "编排 $activeTickets",
-                            onClick = { superAgentBoardCwd = settings.defaultCwd; showSuperAgentBoard = true },
+                            onClick = { superAgentBoardCwd = settings.defaultCwd },
                             danger = needsAct,
                         )
                     }
@@ -475,37 +479,12 @@ fun ConversationListScreen(
                         )
                     }
                 }
-                ConversationOverflowMenu("更多", showHomeMenu, { showHomeMenu = it }) {
-                    onOpenDesktops?.let { openDesktops ->
-                        GaliaisMenuRow("连接桌面 Agent", icon = GaliaisIcons.Monitor, onClick = { showHomeMenu = false; openDesktops() })
-                    }
-                    onOpenBots?.let { openBots ->
-                        GaliaisMenuRow("Bot 中心", icon = GaliaisIcons.Bot, onClick = { showHomeMenu = false; openBots() })
-                    }
-                    if (runtime.ready) {
-                        GaliaisMenuRow("Super-Agent 编排看板", icon = GaliaisIcons.GitBranch, onClick = { showHomeMenu = false; superAgentBoardCwd = settings.defaultCwd; showSuperAgentBoard = true })
-                        GaliaisMenuRow("已归档会话", icon = GaliaisIcons.Archive, onClick = { showHomeMenu = false; showArchived = true })
-                        GaliaisMenuRow(
-                            title = if (syncingAgy) "同步 Antigravity 中…" else "同步原生 Antigravity 会话",
-                            icon = GaliaisIcons.Refresh,
-                            enabled = !syncingAgy,
-                            onClick = {
-                                showHomeMenu = false
-                                syncingAgy = true
-                                scope.launch {
-                                    runCatching { app.conversations.hub.syncAgyNativeSessions(settings.defaultCwd) }
-                                        .onSuccess { imported ->
-                                            app.conversations.refresh()
-                                            app.conversations.notify(if (imported > 0) "已从原生 agy 同步 $imported 条新会话" else "Antigravity 会话已是最新")
-                                        }
-                                        .onFailure { app.conversations.notify("同步 Antigravity 失败：${it.message}") }
-                                    syncingAgy = false
-                                }
-                            },
-                        )
-                    }
-                    GaliaisMenuRow("刷新会话列表", icon = GaliaisIcons.Refresh, enabled = runtime.ready && !loading, onClick = { showHomeMenu = false; app.conversations.refresh() })
-                }
+                ConversationHomeMenu(
+                    app, runtime.ready, loading, settings.defaultCwd, installedAgents.size,
+                    onOpenDesktops, onOpenBots, onBoard = { superAgentBoardCwd = settings.defaultCwd },
+                    onCompare = { creating = PendingCreate(settings.defaultCwd, compare = true) },
+                    onArchive = { showArchived = true },
+                )
             }
             if (searching) {
                 SearchBar(
@@ -630,7 +609,7 @@ fun ConversationListScreen(
                             requests = requests,
                             tickets = tickets,
                             onOpenConversation = open,
-                            onOpenBoard = { superAgentBoardCwd = settings.defaultCwd; showSuperAgentBoard = true },
+                            onOpenBoard = { superAgentBoardCwd = settings.defaultCwd },
                         )
                     }
                 }
@@ -843,7 +822,7 @@ fun ConversationListScreen(
                                 runtimeReady = runtime.ready,
                                 onToggle = { app.settings.toggleProjectCollapsed(dir) },
                                 onNewChat = { creating = PendingCreate(dir) },
-                                onOrchestrate = if (dir != UNASSIGNED_PROJECT) ({ superAgentBoardCwd = dir; showSuperAgentBoard = true }) else null,
+                                onOrchestrate = if (dir != UNASSIGNED_PROJECT) ({ superAgentBoardCwd = dir }) else null,
                                 onBrowseFiles = if (dir != UNASSIGNED_PROJECT) ({ onOpenDirectory(dir) }) else null,
                                 onExportZip = if (dir != UNASSIGNED_PROJECT) ({
                                     exportingDir = dir
@@ -1020,6 +999,7 @@ fun ConversationListScreen(
         NewConversationSheet(
             app = app,
             initial = request,
+            installedAgents = installedAgents,
             desktops = desktops,
             onOpenDesktops = onOpenDesktops,
             onDesktop = { creating = null; desktop = it },
@@ -1032,12 +1012,12 @@ fun ConversationListScreen(
             },
         )
     }
-    if (showSuperAgentBoard) {
+    superAgentBoardCwd?.let { boardCwd ->
         SuperAgentBoardSheet(
             app = app,
-            defaultCwd = superAgentBoardCwd ?: settings.defaultCwd,
+            defaultCwd = boardCwd,
             onOpenConversation = open,
-            onDismiss = { showSuperAgentBoard = false },
+            onDismiss = { superAgentBoardCwd = null },
             onOpenSettings = onOpenSuperAgentSettings,
         )
     }
@@ -1579,6 +1559,7 @@ internal fun DesktopSessionSheet(
 private fun NewConversationSheet(
     app: GaliaisApplication,
     initial: PendingCreate,
+    installedAgents: List<EngineKind>,
     desktops: List<RemoteEndpointConfig>,
     onOpenDesktops: (() -> Unit)?,
     onDesktop: (RemoteEndpointConfig) -> Unit,
@@ -1587,16 +1568,6 @@ private fun NewConversationSheet(
     onCreated: (ConversationKey) -> Unit,
 ) {
     val settings by app.settings.state.collectAsState()
-    val hubStatuses by app.conversations.hub.statuses.collectAsState()
-    val hostPlugins by app.extensions.hostPlugins.collectAsState()
-    val codexOnDesktop = desktops.any { it.engine == "codex" }
-    val installedAgents = remember(settings.customAgents, settings.agentProfiles, hubStatuses, hostPlugins, initial.engine, codexOnDesktop) {
-        val builtins = AgentCatalog.all().filter { hubStatuses[AgentCatalog.baseEngineOf(it.id)]?.let { s -> s.installed && s.error == null } == true }.map { it.engineKind }
-        val pluginDrivers = if (hostPlugins.safeMode) emptyList() else hostPlugins.drivers
-            .filter { it.executable && builtins.none { b -> b.id == it.id } }
-            .map { EngineKind(it.id, it.name) }
-        builtins.filterNot { codexOnDesktop && it == EngineKind.CODEX } + pluginDrivers
-    }
     if (installedAgents.isEmpty() && (desktops.isNotEmpty() || onOpenDesktops != null)) {
         GaliaisSheet(onDismissRequest = onDismiss) {
             Column(Modifier.fillMaxWidth().navigationBarsPadding().verticalScroll(rememberScrollState()).padding(20.dp),
@@ -1647,7 +1618,7 @@ private fun NewConversationSheet(
     var cwd by remember { mutableStateOf(initial.cwd) }
     var trust by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
-    var arenaMode by remember { mutableStateOf(false) }
+    var arenaMode by remember(installedAgents.size >= 2) { mutableStateOf(initial.compare && installedAgents.size >= 2) }
     var arenaAgents by remember(installedAgents) { mutableStateOf(installedAgents.take(2).toSet()) }
     var arenaPrompt by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()

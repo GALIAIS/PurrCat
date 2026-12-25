@@ -9,6 +9,7 @@ import com.galiais.agent.engine.preserveUserImages
 import com.galiais.agent.engine.codexParentThreadId
 import com.galiais.agent.engine.EngineKind
 import com.galiais.agent.ui.ConversationFilterChip
+import com.galiais.agent.ui.collaborationActions
 import com.galiais.agent.ui.FILTER_ACTIVE
 import com.galiais.agent.ui.FILTER_ALL
 import com.galiais.agent.ui.buildConversationFilterChips
@@ -24,6 +25,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ConversationListFilterTest {
+    @Test fun collaborationMenuOnlyOffersRunnableActions() {
+        fun actions(ready: Boolean, bots: Boolean, agents: Int) = collaborationActions(ready, bots, agents).map { it.title }
+        assertEquals(listOf("Bot 中心"), actions(false, true, 2))
+        assertTrue(actions(false, false, 0).isEmpty())
+        assertEquals(listOf("Super-Agent 编排看板"), actions(true, false, 1))
+        assertEquals(listOf("Bot 中心", "Super-Agent 编排看板"), actions(true, true, 1))
+        assertEquals(listOf("多个 Agent 对比", "Bot 中心", "Super-Agent 编排看板"), actions(true, true, 2))
+    }
+
     @Test
     fun nativeCodexChildrenStayOutOfInboxCountsAndProjectsButRemainSearchable() {
         val root = summary("parent")
