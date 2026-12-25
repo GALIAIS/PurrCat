@@ -25,7 +25,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -45,6 +44,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.galiais.agent.GaliaisApplication
+import com.galiais.agent.engine.debug.DebugCapability
 import com.galiais.agent.engine.debug.DebugCheckStatus
 import com.galiais.agent.engine.debug.DebugHealthCheckItem
 import com.galiais.agent.engine.debug.DebugLogEntry
@@ -52,6 +52,7 @@ import com.galiais.agent.engine.debug.DebugMetricSnapshot
 import com.galiais.agent.engine.debug.DebugProcessInfo
 import com.galiais.agent.engine.debug.DebugTarget
 import com.galiais.agent.engine.debug.DebugTargetKind
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -415,39 +416,47 @@ internal fun DebugProcPortPanel(
     onCopyForwardCmd: (Int) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    var subTab by remember { mutableStateOf("procs") } // procs | ports | services
+    val tabs = remember(target.capabilities) {
+        buildList {
+            if (target.supports(DebugCapability.PROCESSES)) add("procs" to "进程")
+            if (target.supports(DebugCapability.PORTS)) add("ports" to "监听端口")
+            if (target.supports(DebugCapability.SERVICES)) add("services" to "系统服务")
+        }
+    }
+    if (tabs.isEmpty()) return
+    var selected by remember { mutableStateOf("procs") }
+    val subTab = selected.takeIf { id -> tabs.any { it.first == id } } ?: tabs.first().first
     var query by remember(target.id) { mutableStateOf("") }
-    var loading by remember { mutableStateOf(false) }
+    var loading by remember(target.id, subTab) { mutableStateOf(false) }
     var errorMsg by remember(target.id, subTab) { mutableStateOf<String?>(null) }
-    var killTarget by remember { mutableStateOf<DebugProcessInfo?>(null) }
+    var killTarget by remember(target.id) { mutableStateOf<DebugProcessInfo?>(null) }
 
     val processes = cache.procsByTarget[target.id].orEmpty()
     val ports = cache.portsByTarget[target.id].orEmpty()
     val services = cache.servicesByTarget[target.id].orEmpty()
 
-    fun reload(forceTarget: DebugTarget = target, tab: String = subTab) {
-        val reqId = forceTarget.id
-        scope.launch {
-            loading = true
-            errorMsg = null
-            runCatching {
-                when (tab) {
-                    "ports" -> cache.portsByTarget[reqId] = app.debugToolbox.listPorts(forceTarget)
-                    "services" -> cache.servicesByTarget[reqId] = app.debugToolbox.listServices(forceTarget)
-                    else -> cache.procsByTarget[reqId] = app.debugToolbox.listProcesses(forceTarget, "")
-                }
-            }.onFailure { err -> errorMsg = err.message ?: "读取失败" }
+    val reload = rememberDebugRefresh(target, subTab) { force ->
+        val reqId = target.id
+        val cached = when (subTab) {
+            "ports" -> reqId in cache.portsByTarget
+            "services" -> reqId in cache.servicesByTarget
+            else -> reqId in cache.procsByTarget
+        }
+        if (!force && (cached || !target.online)) return@rememberDebugRefresh
+        loading = true
+        errorMsg = null
+        try {
+            when (subTab) {
+                "ports" -> cache.portsByTarget[reqId] = app.debugToolbox.listPorts(target)
+                "services" -> cache.servicesByTarget[reqId] = app.debugToolbox.listServices(target)
+                else -> cache.procsByTarget[reqId] = app.debugToolbox.listProcesses(target)
+            }
+        } catch (err: Exception) {
+            ensureActive()
+            errorMsg = err.message ?: "读取失败"
+        } finally {
             loading = false
         }
-    }
-
-    LaunchedEffect(target.id, subTab) {
-        val missing = when (subTab) {
-            "ports" -> cache.portsByTarget[target.id] == null
-            "services" -> cache.servicesByTarget[target.id] == null
-            else -> cache.procsByTarget[target.id] == null
-        }
-        if (missing) reload(target, subTab)
     }
 
     val shownProcs = remember(processes, query) {
@@ -468,9 +477,9 @@ internal fun DebugProcPortPanel(
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         SegmentedPillBar(
-                            options = listOf("procs" to "进程", "ports" to "监听端口", "services" to "系统服务"),
+                            options = tabs,
                             selected = subTab,
-                            onSelect = { subTab = it },
+                            onSelect = { selected = it },
                             compact = true,
                             modifier = Modifier.weight(1f),
                         )
@@ -494,7 +503,7 @@ internal fun DebugProcPortPanel(
 
         KeepAliveTabHost(
             activeTab = subTab,
-            tabOrder = listOf("procs", "ports", "services"),
+            tabOrder = tabs.map { it.first },
             modifier = Modifier.weight(1f).fillMaxWidth(),
         ) { activeSub ->
             val subListState = if (activeSub == "procs") listState else rememberLazyListState()

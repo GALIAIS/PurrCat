@@ -23,6 +23,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -41,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.withResumed
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.SshHostConfig
 import com.galiais.agent.engine.debug.DebugAppPackageInfo
@@ -59,7 +61,10 @@ import com.galiais.agent.engine.debug.DebugServiceInfo
 import com.galiais.agent.engine.debug.DebugTarget
 import com.galiais.agent.engine.debug.DebugTargetKind
 import com.galiais.agent.engine.debug.DebugUiNodeItem
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -67,13 +72,9 @@ import kotlinx.coroutines.launch
  * - 按目标 ID / 模块保留已采集结果与各模块滚动位置；
  * - 切换目标或切换功能页签时零空白闪帧、零高度塌陷、零旧异步结果回写错位。
  */
-internal class DebugToolboxUiStateCache(initialAndroidMetrics: DebugMetricSnapshot? = null) {
-    val metricsByTarget = mutableStateMapOf<String, DebugMetricSnapshot>().apply {
-        if (initialAndroidMetrics != null) put(initialAndroidMetrics.targetId, initialAndroidMetrics)
-    }
-    var androidCurrentHistory by mutableStateOf<List<Float>>(
-        listOfNotNull(initialAndroidMetrics?.batteryCurrentMa),
-    )
+internal class DebugToolboxUiStateCache {
+    val metricsByTarget = mutableStateMapOf<String, DebugMetricSnapshot>()
+    var androidCurrentHistory by mutableStateOf(emptyList<Float>())
     val healthByTarget = mutableStateMapOf<String, List<DebugHealthCheckItem>>()
     val logsByKey = mutableStateMapOf<String, List<DebugLogEntry>>() // "$targetId:$source"
     val procsByTarget = mutableStateMapOf<String, List<DebugProcessInfo>>()
@@ -93,12 +94,28 @@ internal class DebugToolboxUiStateCache(initialAndroidMetrics: DebugMetricSnapsh
         listStates.getOrPut(moduleId) { LazyListState() }
 }
 
-/**
- * 统一跨平台调试工具箱（设置 → 调试工具箱）：
- * - 顶部固定目标切换条与 7 大功能页签，切换目标/模块零跳动、零闪烁；
- * - 所有面板采用 LazyColumn 虚拟化渲染 + 状态提升缓存，切换保持 120Hz 瞬时响应；
- * - 仅在前台 RESUMED 时按需轻采样，退出即停采，零后台耗电。
- */
+/** Retained tabs have their own lifecycle. Keep automatic reads and refreshes in that same scope. */
+@Composable
+internal fun rememberDebugRefresh(
+    target: DebugTarget,
+    page: String?,
+    read: suspend CoroutineScope.(force: Boolean) -> Unit,
+): () -> Unit {
+    if (page == null) return {}
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val latestRead by rememberUpdatedState(read)
+    var refresh by remember(target.id, target.online, page) { mutableIntStateOf(0) }
+    LaunchedEffect(lifecycle, target.id, target.online, page, refresh) {
+        var force = refresh > 0
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            latestRead(force)
+            force = false
+        }
+    }
+    return { refresh++ }
+}
+
+/** 各目标独立缓存。运行检查和性能页共用前台采样，进入其他模块停采。 */
 @Composable
 fun DebugToolboxScreen(
     app: GaliaisApplication,
@@ -109,7 +126,6 @@ fun DebugToolboxScreen(
 ) {
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboard.current
-    val lifecycleOwner = LocalLifecycleOwner.current
 
     val runtimeSnap by app.runtime.snapshot.collectAsState()
     val mobileStatus by app.mobileUse.status.collectAsState()
@@ -118,15 +134,13 @@ fun DebugToolboxScreen(
     val sshHosts by app.envSsh.sshHosts.collectAsState()
     val settings by app.settings.state.collectAsState()
 
-    val cache = remember {
-        DebugToolboxUiStateCache(
-            initialAndroidMetrics = runCatching { app.debugToolbox.collectAndroidMetricsSync() }.getOrNull(),
-        )
-    }
+    val cache = remember { DebugToolboxUiStateCache() }
 
-    LaunchedEffect(runtimeSnap.ready) {
-        app.mobileUse.refreshStatus()
-        if (runtimeSnap.ready) app.computerUse.refreshHostsAsync()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val hubReady = runtimeSnap.ready && app.runtime.hubAvailable
+    LaunchedEffect(lifecycle, hubReady) {
+        lifecycle.withResumed { app.mobileUse.refreshStatus() }
+        if (hubReady) runCatching { app.computerUse.refreshHosts() }
     }
 
     val targets = remember(runtimeSnap, mobileStatus, pcHosts, pcPings, sshHosts, settings.effectiveRuntimeMode) {
@@ -139,49 +153,59 @@ fun DebugToolboxScreen(
     val latestTarget by rememberUpdatedState(activeTarget)
 
     var activeModule by rememberSaveable { mutableStateOf("doctor") }
-    val latestModule by rememberUpdatedState(activeModule)
-
-    var healthBusy by remember { mutableStateOf(false) }
-    var logsBusy by remember { mutableStateOf(false) }
     val logSourceByTarget = remember { mutableStateMapOf<String, String>() }
     val selectedLogSource = logSourceByTarget[activeTarget.id]
         ?: app.debugToolbox.logSourcesFor(activeTarget).firstOrNull()?.first
         ?: "app_logcat"
     var networkPrefill by remember { mutableStateOf("https://api.openai.com") }
 
-    fun refreshMetricsFor(target: DebugTarget) {
-        val reqId = target.id
-        scope.launch {
+    // Switching between doctor and performance keeps the same sampler and current history.
+    val showMetrics = activeModule == "doctor" || activeModule == "perf"
+    val sample = rememberDebugRefresh(activeTarget, "metrics".takeIf { showMetrics }) { force ->
+        val target = activeTarget
+        if (!force && !target.online && target.kind == DebugTargetKind.PC_AGENT) return@rememberDebugRefresh
+        while (isActive) {
             runCatching { app.debugToolbox.collectMetrics(target) }.onSuccess { snap ->
-                cache.metricsByTarget[reqId] = snap
+                ensureActive()
+                cache.metricsByTarget[target.id] = snap
                 if (target.kind == DebugTargetKind.ANDROID_HOST) {
                     snap.batteryCurrentMa?.let { ma ->
                         cache.androidCurrentHistory = (cache.androidCurrentHistory + ma).takeLast(40)
                     }
                 }
             }
+            if (!target.online || (target.kind != DebugTargetKind.ANDROID_HOST && target.kind != DebugTargetKind.LINUX_VM)) break
+            delay(2_000L)
         }
     }
 
-    fun runHealth(target: DebugTarget = latestTarget) {
-        val reqId = target.id
-        scope.launch {
-            healthBusy = true
-            runCatching { app.debugToolbox.runHealthCheck(target) }
-                .onSuccess { cache.healthByTarget[reqId] = it }
-                .onFailure { app.conversations.notify("检查失败 · ${it.message}") }
-            healthBusy = false
-        }
+    val readPage = when (activeModule) {
+        "doctor" -> "doctor"
+        "logs" -> "logs:$selectedLogSource"
+        else -> null
     }
-
-    fun refreshLogs(target: DebugTarget = latestTarget, source: String = selectedLogSource) {
-        val logKey = "${target.id}:$source"
-        scope.launch {
-            logsBusy = true
-            runCatching { app.debugToolbox.readLogs(target, source, lines = 220) }
-                .onSuccess { cache.logsByKey[logKey] = it }
-                .onFailure { app.conversations.notify("读取日志失败：${it.message}") }
-            logsBusy = false
+    var reading by remember(activeTarget.id, readPage) { mutableStateOf(false) }
+    val refreshPage = rememberDebugRefresh(activeTarget, readPage) { force ->
+        val target = activeTarget
+        val logKey = "${target.id}:$selectedLogSource"
+        val doctor = readPage == "doctor"
+        if (!force) {
+            if (doctor && target.id in cache.healthByTarget) return@rememberDebugRefresh
+            if (!doctor && (!target.online || logKey in cache.logsByKey)) return@rememberDebugRefresh
+        }
+        reading = true
+        try {
+            if (doctor) {
+                cache.healthByTarget[target.id] = app.debugToolbox.runHealthCheck(target)
+            } else {
+                cache.logsByKey[logKey] = app.debugToolbox.readLogs(target, selectedLogSource, lines = 220)
+            }
+        } catch (err: Exception) {
+            ensureActive()
+            val action = if (doctor) "检查" else "读取日志"
+            app.conversations.notify("${action}失败 · ${err.message}")
+        } finally {
+            reading = false
         }
     }
 
@@ -197,39 +221,6 @@ fun DebugToolboxScreen(
         scope.launch {
             clipboard.setClipEntry(ClipData.newPlainText("$APP_NAME-diagnostic-report", report).toClipEntry())
             app.conversations.notify("已复制脱敏诊断报告")
-        }
-    }
-
-    // 仅绑定 (lifecycleOwner, activeTarget.id)：切换下方模块页签时不取消、不重启指标轮询，彻底消除切换抖动。
-    LaunchedEffect(lifecycleOwner, activeTarget.id) {
-        val target = activeTarget
-        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            refreshMetricsFor(target)
-            if (target.kind == DebugTargetKind.ANDROID_HOST || target.kind == DebugTargetKind.LINUX_VM) {
-                while (true) {
-                    delay(2000L)
-                    if (target.kind == DebugTargetKind.ANDROID_HOST || latestModule == "perf" || latestModule == "doctor") {
-                        runCatching { app.debugToolbox.collectMetrics(target) }.onSuccess { snap ->
-                            cache.metricsByTarget[target.id] = snap
-                            if (target.kind == DebugTargetKind.ANDROID_HOST) {
-                                snap.batteryCurrentMa?.let { ma ->
-                                    cache.androidCurrentHistory = (cache.androidCurrentHistory + ma).takeLast(40)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 仅在目标/模块首次无缓存数据时自动拉取一次，切回已加载页签零重新加载闪烁。
-    LaunchedEffect(activeTarget.id, activeModule, selectedLogSource) {
-        val t = activeTarget
-        if (activeModule == "doctor" && cache.healthByTarget[t.id] == null) {
-            runHealth(t)
-        } else if (activeModule == "logs" && cache.logsByKey["${t.id}:$selectedLogSource"] == null) {
-            refreshLogs(t, selectedLogSource)
         }
     }
 
@@ -335,9 +326,9 @@ fun DebugToolboxScreen(
                             target = activeTarget,
                             metrics = activeMetrics,
                             checks = activeChecks,
-                            running = healthBusy,
+                            running = reading,
                             listState = cache.listStateFor("doctor"),
-                            onRunCheck = { runHealth(activeTarget) },
+                            onRunCheck = refreshPage,
                             onCopyReport = { copyRedactedReport() },
                         )
                         "perf" -> DebugPerfPanel(
@@ -346,22 +337,17 @@ fun DebugToolboxScreen(
                             metrics = activeMetrics,
                             currentHistory = cache.androidCurrentHistory,
                             listState = cache.listStateFor("perf"),
-                            onRefresh = { refreshMetricsFor(activeTarget) },
+                            onRefresh = sample,
                         )
                         "logs" -> DebugLogsPanel(
                             app = app,
                             target = activeTarget,
                             logs = activeLogs,
-                            loading = logsBusy,
+                            loading = reading,
                             selectedSource = selectedLogSource,
                             listState = cache.listStateFor("logs"),
-                            onSelectSource = { src ->
-                                logSourceByTarget[activeTarget.id] = src
-                                if (cache.logsByKey["${activeTarget.id}:$src"] == null) {
-                                    refreshLogs(activeTarget, src)
-                                }
-                            },
-                            onRefresh = { refreshLogs(activeTarget, selectedLogSource) },
+                            onSelectSource = { src -> logSourceByTarget[activeTarget.id] = src },
+                            onRefresh = refreshPage,
                             onCopyLogs = { list ->
                                 val text = list.joinToString("\n") { "${it.timestamp} [${it.level}/${it.tag}] ${it.message}".trim() }
                                 scope.launch {

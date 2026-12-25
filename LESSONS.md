@@ -780,3 +780,9 @@ Codex 0.177.3 默认关闭 `step_model_switching`，会拒绝当前轮更新。�
 看板曾在空闲和退到后台后每 2.5 秒查询，摘要读取失败时还会清空状态。前台首次打开、恢复连接和手动刷新仍读取一次。运行中会话和有活动或等待成员的集群继续更新，退到后台暂停摘要、详情和回放。临时失败保留上次快照。
 
 - 设备 `IdleToolsTest.idleBoardStopsUntilRefreshAndActiveBoardPausesInBackground` `IdleToolsTest.runningSessionFindsANewSwarmAndReconnectsWithoutPollingOffline` `IdleToolsTest.swarmHeaderWaitsForResumeAndRetainsSnapshotOnReadFailure`
+
+## 调试工具箱的空入口和隐藏读取
+
+机内 Linux 没有服务列表，悬浮工具也没有可刷新的内容。进程页按目标能力生成选项和切换顺序。选日志源时回调和页面曾各发一次请求，慢响应下可稳定复现。将刷新和自动读取绑定到同一目标、页面和前台生命周期，只有运行检查与性能页持续采样。
+
+- 设备 `IdleToolsTest.vmDropsServiceTabWhenSwitchingFromAndroid` `IdleToolsTest.floatingToolsHaveNoEmptyRefreshAction` `IdleToolsTest.hiddenPanelsDoNotReadVmUntilShown` `IdleToolsTest.logSourceSwitchReadsOnceAndOnlyVisibleMetricsPoll`

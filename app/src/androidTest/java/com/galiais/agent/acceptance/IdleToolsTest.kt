@@ -1,6 +1,7 @@
 package com.galiais.agent.acceptance
 
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.*
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
@@ -133,6 +134,105 @@ class IdleToolsTest {
             complete(sent("agy/swarm")[1], error = "temporary")
             compose.waitForIdle()
             assertEquals(1, session.swarmSnapshot?.summary?.waiting)
+        }
+    }
+
+    @Test fun logSourceSwitchReadsOnceAndOnlyVisibleMetricsPoll() {
+        screen({
+            DebugToolboxScreen(app, remember { SnackbarHostState() }, {}, { _, _ -> }, {})
+        }) {
+            compose.onNodeWithText("机内 Linux ·", substring = true).performClick()
+            respond("debug/metrics")
+            compose.onNodeWithText("实时日志").performClick()
+            respond("debug/logs")
+            compose.onNodeWithText("协议网关").performClick()
+            // Keep the request in flight through recomposition. A fast response can mask duplicate reads.
+            compose.waitUntil(4_000) { sent("debug/logs").size >= 2 }
+            compose.waitForIdle()
+            Thread.sleep(400)
+            respond("debug/logs", 1)
+            compose.mainClock.advanceTimeBy(2_500)
+            Thread.sleep(2_500)
+            assertEquals(listOf("agent-hub", "gateway"), sent("debug/logs").map {
+                it.getJSONObject("params").getString("source")
+            })
+            assertEquals(1, sent("debug/metrics").size)
+            compose.onNodeWithText("性能能耗").performClick()
+            respond("debug/metrics", 1)
+            inst.runOnMainSync { owner.lifecycle.currentState = Lifecycle.State.STARTED }
+            compose.mainClock.advanceTimeBy(2_500)
+            Thread.sleep(2_500)
+            assertEquals(2, sent("debug/metrics").size)
+            inst.runOnMainSync { owner.lifecycle.currentState = Lifecycle.State.RESUMED }
+            respond("debug/metrics", 2)
+        }
+    }
+
+    @Test fun floatingToolsHaveNoEmptyRefreshAction() {
+        screen({
+            val target = remember { app.debugToolbox.buildTargets().first() }
+            DebugDeviceOsPanel(app, target, remember { DebugToolboxUiStateCache() }, rememberLazyListState(), {})
+        }) {
+            compose.onNodeWithText("悬浮工具").assertIsDisplayed()
+            compose.onNodeWithText("刷新").assertDoesNotExist()
+        }
+    }
+
+    @Test fun hiddenPanelsDoNotReadVmUntilShown() {
+        val vm = mutableStateOf(false)
+        val processes = mutableStateOf(false)
+        screen({
+            val targets = remember { app.debugToolbox.buildTargets() }
+            val target = targets.first { it.id == if (vm.value) "linux-vm" else "android-host" }
+            val cache = remember { DebugToolboxUiStateCache() }
+            if (processes.value) {
+                DebugProcPortPanel(app, target, cache, rememberLazyListState(), {}, {})
+            } else {
+                DebugDeviceOsPanel(app, target, cache, rememberLazyListState(), {})
+            }
+        }) {
+            compose.runOnIdle {
+                owner.lifecycle.currentState = Lifecycle.State.CREATED
+                vm.value = true
+            }
+            compose.waitForIdle()
+            Thread.sleep(400)
+            assertEquals(0, sent("debug/system").size)
+            inst.runOnMainSync { owner.lifecycle.currentState = Lifecycle.State.RESUMED }
+            respond("debug/system")
+            compose.runOnIdle {
+                owner.lifecycle.currentState = Lifecycle.State.CREATED
+                processes.value = true
+            }
+            compose.waitForIdle()
+            Thread.sleep(400)
+            assertEquals(0, sent("debug/processes").size)
+            inst.runOnMainSync { owner.lifecycle.currentState = Lifecycle.State.RESUMED }
+            respond("debug/processes")
+        }
+    }
+
+    @Test fun vmDropsServiceTabWhenSwitchingFromAndroid() {
+        val vm = mutableStateOf(false)
+        screen({
+            val targets = remember { app.debugToolbox.buildTargets() }
+            val cache = remember {
+                DebugToolboxUiStateCache().apply {
+                    targets.forEach {
+                        procsByTarget[it.id] = emptyList()
+                        servicesByTarget[it.id] = emptyList()
+                    }
+                }
+            }
+            val target = targets.first { it.id == if (vm.value) "linux-vm" else "android-host" }
+            DebugProcPortPanel(app, target, cache, rememberLazyListState(), {}, {})
+        }) {
+            compose.onNodeWithText("系统服务").performClick()
+            compose.waitForIdle()
+            compose.runOnIdle { vm.value = true }
+            compose.onNodeWithText("系统服务").assertDoesNotExist()
+            compose.onNodeWithText("监听端口").assertIsDisplayed()
+            compose.onNodeWithText("进程列表 · 0").assertIsDisplayed()
         }
     }
 

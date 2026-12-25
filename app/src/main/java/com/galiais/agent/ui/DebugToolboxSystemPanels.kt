@@ -36,6 +36,7 @@ import com.galiais.agent.engine.debug.DebugNetworkResult
 import com.galiais.agent.engine.debug.DebugTarget
 import com.galiais.agent.engine.debug.DebugTargetKind
 import com.galiais.agent.engine.debug.DebugWiretap
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -163,7 +164,7 @@ internal fun DebugDeviceOsPanel(
         }
     }
     var sub by remember(target.kind) { mutableStateOf(subTabs.first().first) }
-    var busy by remember { mutableStateOf(false) }
+    var busy by remember(target.id, sub) { mutableStateOf(false) }
     var propQuery by remember { mutableStateOf("") }
     var appQuery by remember { mutableStateOf("") }
     var includeSystemApps by remember { mutableStateOf(false) }
@@ -178,38 +179,35 @@ internal fun DebugDeviceOsPanel(
     val containers = cache.containersByTarget[target.id].orEmpty()
     val cdpOutput = cache.cdpByTarget[target.id].orEmpty()
 
-    fun loadSub(curTarget: DebugTarget = target, curSub: String = sub) {
-        val reqId = curTarget.id
-        scope.launch {
-            busy = true
-            runCatching {
-                when (curSub) {
-                    "display", "os_info" -> cache.deepInfoByTarget[reqId] = app.debugToolbox.inspectDeepInfo(curTarget)
-                    "ui" -> cache.uiTreeByTarget[reqId] = app.debugToolbox.inspectUiTree(curTarget)
-                    "props" -> cache.androidProps = app.debugToolbox.listAndroidProps("")
-                    "apps" -> cache.androidApps = app.debugToolbox.listAndroidApps(includeSystemApps, "")
-                    "containers" -> cache.containersByTarget[reqId] = app.debugToolbox.listContainers(curTarget)
-                    "cdp" -> cache.cdpByTarget[reqId] = app.debugToolbox.runPcBrowserCdp(curTarget, "tabs")
-                }
-            }.onFailure { err ->
-                val msg = "加载失败：${err.message}"
-                if (curSub == "cdp") cache.cdpByTarget[reqId] = msg else cache.deepInfoByTarget[reqId] = msg
-            }
-            busy = false
-        }
-    }
-
-    LaunchedEffect(target.id, sub) {
+    val loadSub = rememberDebugRefresh(target, sub.takeUnless { it == "floating" }) { force ->
+        val reqId = target.id
         val missing = when (sub) {
-            "display", "os_info" -> cache.deepInfoByTarget[target.id] == null
-            "ui" -> cache.uiTreeByTarget[target.id] == null
+            "display", "os_info" -> cache.deepInfoByTarget[reqId] == null
+            "ui" -> cache.uiTreeByTarget[reqId] == null
             "props" -> cache.androidProps.isEmpty()
             "apps" -> cache.androidApps.isEmpty()
-            "containers" -> cache.containersByTarget[target.id] == null
-            "cdp" -> cache.cdpByTarget[target.id] == null
-            else -> false
+            "containers" -> cache.containersByTarget[reqId] == null
+            "cdp" -> cache.cdpByTarget[reqId] == null
+            else -> return@rememberDebugRefresh
         }
-        if (missing) loadSub(target, sub)
+        if (!force && (!missing || !target.online)) return@rememberDebugRefresh
+        busy = true
+        try {
+            when (sub) {
+                "display", "os_info" -> cache.deepInfoByTarget[reqId] = app.debugToolbox.inspectDeepInfo(target)
+                "ui" -> cache.uiTreeByTarget[reqId] = app.debugToolbox.inspectUiTree(target)
+                "props" -> cache.androidProps = app.debugToolbox.listAndroidProps("")
+                "apps" -> cache.androidApps = app.debugToolbox.listAndroidApps(includeSystemApps, "")
+                "containers" -> cache.containersByTarget[reqId] = app.debugToolbox.listContainers(target)
+                "cdp" -> cache.cdpByTarget[reqId] = app.debugToolbox.runPcBrowserCdp(target, "tabs")
+            }
+        } catch (err: Exception) {
+            ensureActive()
+            val msg = "加载失败：${err.message}"
+            if (sub == "cdp") cache.cdpByTarget[reqId] = msg else cache.deepInfoByTarget[reqId] = msg
+        } finally {
+            busy = false
+        }
     }
 
     val shownProps = remember(cache.androidProps, propQuery) {
@@ -246,7 +244,7 @@ internal fun DebugDeviceOsPanel(
                             compact = true,
                         )
                     }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (sub != "floating") Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         CompactActionButton(text = if (busy) "读取中…" else "刷新", icon = GaliaisIcons.Refresh, enabled = !busy, onClick = { loadSub() })
                         if (target.kind == DebugTargetKind.LINUX_VM || target.kind == DebugTargetKind.SSH_HOST) {
                             CompactActionButton(text = "打开目标终端", icon = GaliaisIcons.Terminal, tonal = true, onClick = onOpenTerminal)
@@ -350,7 +348,7 @@ internal fun DebugDeviceOsPanel(
                                         checked = includeSystemApps,
                                         onCheckedChange = {
                                             includeSystemApps = it
-                                            loadSub(target, "apps")
+                                            loadSub()
                                         },
                                     )
                                 }
