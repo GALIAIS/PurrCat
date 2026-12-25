@@ -2345,12 +2345,37 @@ export class PluginKernel {
     }
   }
 
-  /** 渲染插件声明式原生 Compose SDUI 页面，并进行严格 AST 安全校验。 */
+  #normalizeSduiCachePolicy(raw) {
+    const v = String(raw || "").trim().toLowerCase();
+    return ["persist", "memory-only", "no-store"].includes(v) ? v : "memory-only";
+  }
+
+  #computeSduiRevision(doc) {
+    let serialized;
+    try {
+      serialized = JSON.stringify({
+        title: doc.title || "",
+        subtitle: doc.subtitle || "",
+        hidden: Boolean(doc.hidden),
+        refreshIntervalMs: doc.refreshIntervalMs || 0,
+        cachePolicy: doc.cachePolicy || "memory-only",
+        nodes: doc.nodes || [],
+      });
+    } catch (err) {
+      throw new Error(`SDUI 节点包含无法 JSON 序列化的数据（如循环引用或 BigInt）：${err?.message || err}`);
+    }
+    return createHash("sha256")
+      .update(serialized)
+      .digest("hex")
+      .slice(0, 16);
+  }
+
+  /** 渲染插件声明式原生 Compose SDUI 页面，并进行严格 AST 安全校验（支持 revision ETag 零传输短路径）。 */
   renderSurface(input) {
     return this.#withLivePlugin(input, "renderSurface", () => this.#renderSurface(input));
   }
 
-  async #renderSurface({pluginId, surfaceId, cwd = null, params = {}}) {
+  async #renderSurface({pluginId, surfaceId, cwd = null, params = {}, ifRevision = ""}) {
     const cleanId = String(pluginId || "").trim();
     const key = `${cleanId}:${String(surfaceId || "").trim()}`;
     const entry = this.surfaces.get(key);
@@ -2360,29 +2385,69 @@ export class PluginKernel {
     if (!check.ok) throw new Error(`SDUI 结构无效：${check.errors.join("；")}`);
     const rawRefreshMs = Number(tree.refreshIntervalMs ?? 0);
     const refreshIntervalMs = Number.isFinite(rawRefreshMs) && rawRefreshMs > 0 ? Math.min(60_000, Math.max(1_000, Math.round(rawRefreshMs))) : 0;
-    return {pluginId: cleanId, surfaceId: entry.id, title: String(tree.title || entry.title), subtitle: String(tree.subtitle || ""), nodes: Array.isArray(tree.nodes) ? tree.nodes : (Array.isArray(tree.children) ? tree.children : []), nodeCount: check.nodeCount, refreshIntervalMs};
+    const cachePolicy = this.#normalizeSduiCachePolicy(tree.cachePolicy);
+    const nodes = Array.isArray(tree.nodes) ? tree.nodes : (Array.isArray(tree.children) ? tree.children : []);
+    const title = String(tree.title || entry.title);
+    const subtitle = String(tree.subtitle || "");
+    const revision = this.#computeSduiRevision({title, subtitle, hidden: false, refreshIntervalMs, cachePolicy, nodes});
+    const wantRevision = String(ifRevision || "").trim();
+    if (wantRevision && wantRevision === revision) {
+      return {unchanged: true, revision, pluginId: cleanId, surfaceId: entry.id, nodeCount: check.nodeCount, refreshIntervalMs, cachePolicy};
+    }
+    return {unchanged: false, revision, pluginId: cleanId, surfaceId: entry.id, title, subtitle, nodes, nodeCount: check.nodeCount, refreshIntervalMs, cachePolicy};
   }
 
-  /** 渲染动态原生槽位（例如 home.banner 卡片，返回 null 或空 nodes 时宿主自动隐藏）。 */
+  /** 渲染动态原生槽位（例如 home.banner / toolbox.banner 卡片，返回 null 或 hidden=true 时宿主自动隐藏）。 */
   renderSlot(input) {
     return this.#withLivePlugin(input, "renderSlot", () => this.#renderSlot(input));
   }
 
-  async #renderSlot({pluginId, slotId, cwd = null, context = {}}) {
+  async #renderSlot({pluginId, slotId, cwd = null, context = {}, ifRevision = ""}) {
     const cleanId = String(pluginId || "").trim();
     const key = `${cleanId}:${String(slotId || "").trim()}`;
     const entry = this.uiSlots.get(key);
     if (!entry) throw new Error(`未找到原生槽位：${key}`);
     if (typeof entry.render !== "function") {
-      return {pluginId: cleanId, slotId: entry.id, slot: entry.slot, label: entry.label, badge: entry.badge, nodes: []};
+      return {
+        unchanged: false,
+        revision: "",
+        pluginId: cleanId,
+        slotId: entry.id,
+        slot: entry.slot,
+        title: entry.label || "",
+        subtitle: "",
+        label: entry.label,
+        badge: entry.badge,
+        hidden: false,
+        refreshIntervalMs: 0,
+        cachePolicy: "memory-only",
+        nodes: [],
+      };
     }
     const tree = await withTimeout(Promise.resolve(entry.render({cwd: cwd || path.join(this.home, "workspace"), context: context || {}})), 8_000, `渲染槽位 ${entry.slot}:${entry.id}`);
-    if (!tree) return {pluginId: cleanId, slotId: entry.id, slot: entry.slot, hidden: true, nodes: []};
+    if (!tree) {
+      const revision = this.#computeSduiRevision({title: "", subtitle: "", hidden: true, refreshIntervalMs: 0, cachePolicy: "memory-only", nodes: []});
+      const wantRevision = String(ifRevision || "").trim();
+      if (wantRevision && wantRevision === revision) {
+        return {unchanged: true, revision, pluginId: cleanId, slotId: entry.id, slot: entry.slot, hidden: true, refreshIntervalMs: 0, cachePolicy: "memory-only"};
+      }
+      return {unchanged: false, revision, pluginId: cleanId, slotId: entry.id, slot: entry.slot, title: "", subtitle: "", hidden: true, refreshIntervalMs: 0, cachePolicy: "memory-only", nodes: []};
+    }
     const check = validateSduiTree(tree);
     if (!check.ok) throw new Error(`槽位 SDUI 结构无效：${check.errors.join("；")}`);
     const rawRefreshMs = Number(tree.refreshIntervalMs ?? 0);
     const refreshIntervalMs = Number.isFinite(rawRefreshMs) && rawRefreshMs > 0 ? Math.min(60_000, Math.max(1_000, Math.round(rawRefreshMs))) : 0;
-    return {pluginId: cleanId, slotId: entry.id, slot: entry.slot, title: String(tree.title || entry.label || ""), subtitle: String(tree.subtitle || ""), nodes: Array.isArray(tree.nodes) ? tree.nodes : (Array.isArray(tree.children) ? tree.children : []), hidden: false, refreshIntervalMs};
+    const cachePolicy = this.#normalizeSduiCachePolicy(tree.cachePolicy);
+    const hidden = Boolean(tree.hidden);
+    const nodes = hidden ? [] : (Array.isArray(tree.nodes) ? tree.nodes : (Array.isArray(tree.children) ? tree.children : []));
+    const title = String(tree.title || entry.label || "");
+    const subtitle = String(tree.subtitle || "");
+    const revision = this.#computeSduiRevision({title, subtitle, hidden, refreshIntervalMs, cachePolicy, nodes});
+    const wantRevision = String(ifRevision || "").trim();
+    if (wantRevision && wantRevision === revision) {
+      return {unchanged: true, revision, pluginId: cleanId, slotId: entry.id, slot: entry.slot, hidden, refreshIntervalMs, cachePolicy};
+    }
+    return {unchanged: false, revision, pluginId: cleanId, slotId: entry.id, slot: entry.slot, title, subtitle, nodes, hidden, refreshIntervalMs, cachePolicy};
   }
 
   /** 烟测插件原生 SDUI 页面，校验全部节点与动作契约。 */

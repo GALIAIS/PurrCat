@@ -634,4 +634,75 @@ class UiTransitionAndTabStabilityTest {
         assertTrue(solTabMotion.contains("trackBg.alpha * 0.72f"))
         assertTrue(solTabMotion.contains("val half = strokeW / 2f"))
     }
+
+    @Test
+    fun bottomBarUsesFixedFiveTabsWithToolboxAndSduiUsesVirtualizedLazyAndKeepAliveTabs() {
+        val galiaisApp = uiFile("GaliaisApp.kt")
+        val tabsStart = galiaisApp.indexOf("private val tabs: List<Tab>")
+        val tabsEnd = galiaisApp.indexOf("data class PendingCreate", tabsStart)
+        assertTrue("tabs block not found", tabsStart >= 0 && tabsEnd > tabsStart)
+        val tabsBlock = galiaisApp.substring(tabsStart, tabsEnd)
+        val expectedLabels = listOf("\"会话\"", "\"SSH\"", "\"文件\"", "\"工具箱\"", "\"设置\"")
+        assertEquals(5, Regex("""Tab\(""").findAll(tabsBlock).count())
+        var prevIdx = -1
+        for (label in expectedLabels) {
+            val idx = tabsBlock.indexOf(label)
+            assertTrue("Expected bottom tab $label in order", idx > prevIdx)
+            prevIdx = idx
+        }
+        val (slot4Left, slot4Width) = computeSlidingIndicatorBoundsPx(500f, 5, 0f, 4f)
+        assertEquals(400f, slot4Left, 1e-3f)
+        assertEquals(100f, slot4Width, 1e-3f)
+        assertFalse(
+            "Bottom bar must no longer inject dynamic plugin nav.tab entries",
+            galiaisApp.contains("activePluginUiSlots(\"nav.tab\")") || galiaisApp.contains("extraTabLabels"),
+        )
+        assertFalse(
+            "App shell must not mount floating plugin global.overlay windows over pages",
+            galiaisApp.contains("PluginGlobalOverlayLayer") || galiaisApp.contains("global.overlay"),
+        )
+        assertTrue(
+            "Toolbox tab must be wired to ToolboxScreen at index 3 and SettingsScreen at else",
+            galiaisApp.contains("3 -> PluginPageTakeoverHost(") &&
+                galiaisApp.contains("replaceSlotName = \"toolbox.replace\"") &&
+                galiaisApp.contains("ToolboxScreen(") &&
+                galiaisApp.contains("else -> PluginPageTakeoverHost(") &&
+                galiaisApp.contains("replaceSlotName = \"settings.replace\""),
+        )
+        val toolbox = uiFile("ToolboxScreen.kt")
+        assertFalse(
+            "ToolboxScreen must not duplicate settings entries as a redundant grid",
+            toolbox.contains("settings/computeruse") || toolbox.contains("settings/mobileuse") || toolbox.contains("settings/selfbuild"),
+        )
+        val lazyIdx = toolbox.indexOf("LazyColumn(")
+        val bannerCardsIdx = toolbox.indexOf("rememberPluginCards(")
+        assertTrue(
+            "ToolboxScreen must hoist rememberPluginCards outside LazyColumn to avoid empty spacing items",
+            bannerCardsIdx in 0 until lazyIdx,
+        )
+
+        val renderer = uiFile("PluginSduiRenderer.kt")
+        assertTrue(
+            "PluginSurfaceViewport must virtualize nodes in LazyColumn",
+            renderer.contains("LazyColumn(") && renderer.contains("PluginCompiledSduiNode("),
+        )
+
+        val extended = uiFile("SduiExtendedNodes.kt")
+        val sduiTabsBlock = extended.substringAfter("private fun SduiTabsNode(").substringBefore("private fun SduiAccordionNode(")
+        assertTrue(
+            "SduiTabsNode must preserve tab content via KeepAliveTabHost",
+            sduiTabsBlock.contains("KeepAliveTabHost("),
+        )
+
+        val chat = uiFile("ChatScreen.kt")
+        assertFalse(
+            "ChatScreen top bar title must not be clickable; only the right three-dots button opens session info",
+            chat.contains("onClickLabel = \"查看会话详情\""),
+        )
+        val pluginOverlay = uiFile("PluginOverlayAndTakeover.kt")
+        assertFalse(
+            "PluginFullPageRouteScreen top bar title must not open a dropdown switcher; only the right three-dots button opens the menu",
+            pluginOverlay.contains("switcherOpen"),
+        )
+    }
 }

@@ -82,15 +82,16 @@ internal fun PluginTaskSheet(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val dialogOrder = remember { nextModalLayerOrder() }
-    Dialog(onDismissRequest = back, properties = DialogProperties(
-        usePlatformDefaultWidth = false, dismissOnClickOutside = false, decorFitsSystemWindows = false,
+    Dialog(onDismissRequest = {}, properties = DialogProperties(
+        usePlatformDefaultWidth = false, dismissOnBackPress = false, dismissOnClickOutside = false, decorFitsSystemWindows = false,
     )) {
         InWindowModalHost(layerOrder = dialogOrder) {
-            SyncFullscreenDialogWindow()
-            Column(Modifier.fillMaxSize().galiaisCanvasBackground().statusBarsPadding()
-                .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars)),
-                horizontalAlignment = Alignment.CenterHorizontally) {
-                GaliaisTopBar(title, subtitle = subtitle, loading = busy, onBack = back)
+            SyncTransparentModalDialogWindow()
+            SolFullscreenPageHost(onDismiss = back) { requestClose ->
+                Column(Modifier.fillMaxSize().galiaisCanvasBackground().statusBarsPadding()
+                    .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars)),
+                    horizontalAlignment = Alignment.CenterHorizontally) {
+                    GaliaisTopBar(title, subtitle = subtitle, loading = busy, onBack = requestClose)
                 val width = Modifier.widthIn(max = 720.dp).fillMaxWidth()
                 key(title) {
                     val scroll = rememberScrollState()
@@ -112,6 +113,7 @@ internal fun PluginTaskSheet(
                 Row(width.padding(horizontal = 16.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp), content = footer)
+                }
             }
         }
     }
@@ -345,10 +347,10 @@ internal fun PluginReviewDetails(
         SectionLabel("声明的网络域名白名单")
         PluginNote(plugin.allowedDomains.joinToString("、"), warning = true)
     }
-    val takeoverSlots = plugin.uiSlots.filter { it.slot.endsWith(".replace") || it.slot == "global.overlay" }
+    val takeoverSlots = plugin.uiSlots.filter { it.slot.endsWith(".replace") }
     if (takeoverSlots.isNotEmpty()) {
-        SectionLabel("界面接管 / 悬浮窗声明")
-        PluginNote("此插件声明了 ${takeoverSlots.joinToString("、") { it.slot }} 槽位，可能覆盖主界面或显示全局浮窗。", warning = true)
+        SectionLabel("界面接管声明")
+        PluginNote("此插件声明了 ${takeoverSlots.joinToString("、") { it.slot }} 槽位，可能覆盖对应原生页面（随时可一键切回原版）。", warning = true)
     }
     if (checked.connections.isNotEmpty()) SectionLabel("服务与事件")
     checked.connections.forEach { PluginNote(it) }

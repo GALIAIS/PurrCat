@@ -3,7 +3,9 @@ package com.galiais.agent.engine
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -16,6 +18,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -86,7 +89,21 @@ class ExtensionRepository(
     val syncing: StateFlow<Boolean> = syncingFlow.asStateFlow()
 
     val hostPlugins: StateFlow<HostPluginSnapshot> = pluginSession.state
-    internal fun disconnectHostPlugins() = pluginSession.disconnected()
+    val surfaceCache = PluginSurfaceCache()
+    val surfaceViewMemory = PluginSurfaceViewMemory()
+    private val inflightSurfaceMutex = Mutex()
+    private val inflightSurfaces = HashMap<String, kotlinx.coroutines.Deferred<HostPluginSduiPayload>>()
+    private val prewarmSemaphore = kotlinx.coroutines.sync.Semaphore(2)
+
+    fun attachSurfaceCacheFile(file: java.io.File) {
+        surfaceCache.attachDiskFile(file)
+    }
+
+    internal fun disconnectHostPlugins() {
+        pluginSession.disconnected()
+        surfaceCache.clearAll()
+        surfaceViewMemory.clearAll()
+    }
 
     private val surfaceInvalidationsFlow = MutableSharedFlow<PluginSurfaceInvalidation>(extraBufferCapacity = 32)
     val surfaceInvalidations: SharedFlow<PluginSurfaceInvalidation> = surfaceInvalidationsFlow.asSharedFlow()
@@ -613,6 +630,10 @@ class ExtensionRepository(
 
     suspend fun toggleHostPlugin(pluginId: String, enabled: Boolean): HostPluginSnapshot =
         hostPluginRequest("toggle", jsonOf("pluginId" to pluginId, "enabled" to enabled)).also {
+            if (!enabled) {
+                surfaceCache.clearPlugin(pluginId)
+                surfaceViewMemory.clearPlugin(pluginId)
+            }
             if (enabled && it.plugins.none { p -> p.id == pluginId && p.status == "active" })
                 onNotify(it.pluginOutcome(pluginId, "已启用"))
         }
@@ -621,6 +642,7 @@ class ExtensionRepository(
         hostPluginRequest("updateSettings", jsonOf(
             "pluginId" to pluginId, "settings" to settingsJson, "expectedGenerationId" to generationId,
         ))
+        surfaceCache.clearPlugin(pluginId)
         onNotify("已保存插件配置")
     }
 
@@ -629,7 +651,10 @@ class ExtensionRepository(
     ): HostPluginSnapshot = hostPluginRequest("updateGrants", jsonOf(
         "pluginId" to pluginId, "grantedCapabilities" to JSONArray(grantedCapabilities),
         "expectedGenerationId" to generationId,
-    )).also { onNotify(it.pluginOutcome(pluginId, "已更新权限")) }
+    )).also {
+        surfaceCache.clearPlugin(pluginId)
+        onNotify(it.pluginOutcome(pluginId, "已更新权限"))
+    }
 
     suspend fun exportLocalHostPluginBundle(pluginId: String): JSONObject {
         check(runtime.hubAvailable) { "运行环境未就绪" }
@@ -696,19 +721,31 @@ class ExtensionRepository(
 
     suspend fun setHostPluginSafeMode(enabled: Boolean): HostPluginSnapshot =
         hostPluginRequest("setSafeMode", jsonOf("enabled" to enabled)).also {
+            if (it.safeMode) {
+                surfaceCache.clearAll()
+                surfaceViewMemory.clearAll()
+            }
             onNotify(if (it.safeMode) "已进入插件安全模式" else "已退出插件安全模式")
         }
 
     suspend fun rollbackHostPlugins(): HostPluginSnapshot =
-        hostPluginRequest("rollback").also { onNotify("已恢复上次正常的插件配置") }
+        hostPluginRequest("rollback").also {
+            surfaceCache.clearAll()
+            surfaceViewMemory.clearAll()
+            onNotify("已恢复上次正常的插件配置")
+        }
 
     suspend fun reloadHostPlugins(): HostPluginSnapshot = hostPluginRequest("reload").also { snap ->
+        surfaceCache.clearAll()
+        surfaceViewMemory.clearAll()
         val failed = snap.plugins.count { it.status in setOf("failed", "invalid", "incompatible") }
         onNotify(if (failed == 0) "已重新加载插件" else "有 $failed 个插件未能加载")
     }
 
     suspend fun reloadSingleHostPlugin(pluginId: String): HostPluginSnapshot =
         hostPluginRequest("reloadPlugin", jsonOf("pluginId" to pluginId)).also {
+            surfaceCache.clearPlugin(pluginId)
+            surfaceViewMemory.clearPlugin(pluginId)
             onNotify(it.pluginOutcome(pluginId, "已重载"))
         }
 
@@ -724,11 +761,17 @@ class ExtensionRepository(
         check(runtime.hubAvailable) { "运行环境未就绪" }
         val params = jsonOf("pluginId" to pluginId, "expectedGenerationId" to generation)
         if (!snapshotId.isNullOrBlank()) params.put("snapshotId", snapshotId)
-        return hostPluginRequest("rollbackSnapshot", params).also { onNotify(it.pluginOutcome(pluginId, "已恢复快照")) }
+        return hostPluginRequest("rollbackSnapshot", params).also {
+            surfaceCache.clearPlugin(pluginId)
+            surfaceViewMemory.clearPlugin(pluginId)
+            onNotify(it.pluginOutcome(pluginId, "已恢复快照"))
+        }
     }
 
     suspend fun restoreBuiltinHostPlugin(pluginId: String): HostPluginSnapshot =
         hostPluginRequest("restoreBuiltin", jsonOf("pluginId" to pluginId)).also {
+            surfaceCache.clearPlugin(pluginId)
+            surfaceViewMemory.clearPlugin(pluginId)
             onNotify(it.pluginOutcome(pluginId, "已恢复内置版本"))
         }
 
@@ -763,11 +806,17 @@ class ExtensionRepository(
             timeoutMs = 30_000,
         )
         refreshHostPlugins()
+        surfaceCache.clearPlugin(pluginId)
+        surfaceViewMemory.clearPlugin(pluginId)
         return res
     }
 
     suspend fun removeLocalHostPlugin(pluginId: String): HostPluginSnapshot =
-        hostPluginRequest("removeLocal", jsonOf("pluginId" to pluginId)).also { onNotify("已卸载本地插件") }
+        hostPluginRequest("removeLocal", jsonOf("pluginId" to pluginId)).also {
+            surfaceCache.clearPlugin(pluginId)
+            surfaceViewMemory.clearPlugin(pluginId)
+            onNotify("已卸载本地插件")
+        }
 
     private suspend fun requestLivePlugin(method: String, params: JSONObject, timeoutMs: Long): JSONObject {
         val generation = hostPlugins.value.generationId
@@ -799,23 +848,116 @@ class ExtensionRepository(
         )
     }
 
+    private fun canonicalJsonKey(value: Any?): String = when (value) {
+        null, JSONObject.NULL -> "null"
+        is JSONObject -> {
+            val sortedKeys = buildList {
+                val it = value.keys()
+                while (it.hasNext()) add(it.next())
+            }.sorted()
+            sortedKeys.joinToString(prefix = "{", postfix = "}") { k ->
+                "${JSONObject.quote(k)}:${canonicalJsonKey(value.opt(k))}"
+            }
+        }
+        is JSONArray -> (0 until value.length()).joinToString(prefix = "[", postfix = "]") { idx ->
+            canonicalJsonKey(value.opt(idx))
+        }
+        is String -> JSONObject.quote(value)
+        else -> value.toString()
+    }
+
     suspend fun renderHostPluginSurface(
         pluginId: String,
         surfaceId: String,
         cwd: String? = null,
         params: JSONObject = JSONObject(),
+        ifRevision: String = "",
+        previous: HostPluginSduiPayload? = null,
+        forceRefresh: Boolean = false,
+        bypassInflightDedup: Boolean = false,
     ): HostPluginSduiPayload {
-        val res = requestLivePlugin(
-            "plugins/renderSurface",
-            jsonOf(
+        val effectiveCwd = cwd ?: settings.state.value.defaultCwd
+        val mode = runtime.snapshot.value.mode
+        val generation = hostPlugins.value.generationId
+        val cachedEntry = surfaceCache.peekExact(mode, generation, effectiveCwd, pluginId, surfaceId)
+        val structuralPrev = previous ?: cachedEntry?.payload
+        val effectiveRevision = if (forceRefresh || structuralPrev == null) {
+            ""
+        } else {
+            ifRevision.ifBlank { structuralPrev.revision }
+        }
+        fun isStillLiveSession(): Boolean =
+            hostPlugins.value.generationId == generation &&
+                !hostPlugins.value.safeMode &&
+                runtime.snapshot.value.mode == mode
+
+        suspend fun fetchAndCompile(): HostPluginSduiPayload {
+            val req = jsonOf(
                 "pluginId" to pluginId,
                 "surfaceId" to surfaceId,
-                "cwd" to (cwd ?: settings.state.value.defaultCwd),
+                "cwd" to effectiveCwd,
                 "params" to params,
-            ),
-            timeoutMs = 15_000,
-        )
-        return HostPluginSduiPayload.fromJson(res)
+            )
+            if (effectiveRevision.isNotBlank()) req.put("ifRevision", effectiveRevision)
+            var res = requestLivePlugin("plugins/renderSurface", req, timeoutMs = 15_000)
+            if (res.optBoolean("unchanged", false)) {
+                if (structuralPrev != null) {
+                    val nextInterval = HostPluginSduiPayload.clampRefreshIntervalMs(
+                        res.optInt("refreshIntervalMs", structuralPrev.refreshIntervalMs),
+                    )
+                    val updated = if (nextInterval != structuralPrev.refreshIntervalMs) {
+                        structuralPrev.copy(refreshIntervalMs = nextInterval)
+                    } else {
+                        structuralPrev
+                    }
+                    if (isStillLiveSession()) {
+                        surfaceCache.touchOrPromote(mode, generation, effectiveCwd, pluginId, surfaceId, updated)
+                    }
+                    return updated
+                }
+                val retryReq = jsonOf(
+                    "pluginId" to pluginId,
+                    "surfaceId" to surfaceId,
+                    "cwd" to effectiveCwd,
+                    "params" to params,
+                )
+                res = requestLivePlugin("plugins/renderSurface", retryReq, timeoutMs = 15_000)
+            }
+            val compiled = HostPluginSduiPayload.fromJson(res, structuralPrev)
+            if (isStillLiveSession()) {
+                surfaceCache.put(mode, generation, effectiveCwd, pluginId, surfaceId, compiled)
+            }
+            return compiled
+        }
+
+        if (bypassInflightDedup) {
+            return withContext(Dispatchers.Default) { fetchAndCompile() }
+        }
+
+        val paramsKey = canonicalJsonKey(params)
+        val dedupKey = "$mode|$generation|$effectiveCwd|$pluginId|$surfaceId|$paramsKey|$effectiveRevision|$forceRefresh"
+        val deferred = inflightSurfaceMutex.withLock {
+            inflightSurfaces[dedupKey]?.takeIf { it.isActive } ?: run {
+                lateinit var created: kotlinx.coroutines.Deferred<HostPluginSduiPayload>
+                created = scope.async(Dispatchers.Default, start = CoroutineStart.LAZY) {
+                    try {
+                        fetchAndCompile()
+                    } finally {
+                        withContext(NonCancellable) {
+                            inflightSurfaceMutex.withLock {
+                                if (inflightSurfaces[dedupKey] === created) {
+                                    inflightSurfaces.remove(dedupKey)
+                                }
+                            }
+                        }
+                    }
+                }
+                inflightSurfaces[dedupKey] = created
+                created.start()
+                created
+            }
+        }
+        return deferred.await()
     }
 
     suspend fun renderHostPluginSlot(
@@ -823,19 +965,100 @@ class ExtensionRepository(
         slotId: String,
         cwd: String? = null,
         context: JSONObject = JSONObject(),
+        ifRevision: String = "",
+        previous: HostPluginSduiPayload? = null,
+        forceRefresh: Boolean = false,
     ): HostPluginSduiPayload {
-        val res = requestLivePlugin(
-            "plugins/renderSlot",
-            jsonOf(
-                "pluginId" to pluginId,
-                "slotId" to slotId,
-                "cwd" to (cwd ?: settings.state.value.defaultCwd),
-                "context" to context,
-            ),
-            timeoutMs = 12_000,
+        val effectiveCwd = cwd ?: settings.state.value.defaultCwd
+        val mode = runtime.snapshot.value.mode
+        val generation = hostPlugins.value.generationId
+        val cachedEntry = surfaceCache.peekExact(mode, generation, effectiveCwd, pluginId, "", slotId)
+        val structuralPrev = previous ?: cachedEntry?.payload
+        val effectiveRevision = if (forceRefresh || structuralPrev == null) {
+            ""
+        } else {
+            ifRevision.ifBlank { structuralPrev.revision }
+        }
+        fun isStillLiveSession(): Boolean =
+            hostPlugins.value.generationId == generation &&
+                !hostPlugins.value.safeMode &&
+                runtime.snapshot.value.mode == mode
+
+        val req = jsonOf(
+            "pluginId" to pluginId,
+            "slotId" to slotId,
+            "cwd" to effectiveCwd,
+            "context" to context,
         )
-        return HostPluginSduiPayload.fromJson(res)
+        if (effectiveRevision.isNotBlank()) req.put("ifRevision", effectiveRevision)
+        var res = requestLivePlugin("plugins/renderSlot", req, timeoutMs = 12_000)
+        return withContext(Dispatchers.Default) {
+            if (res.optBoolean("unchanged", false)) {
+                if (structuralPrev != null) {
+                    val nextInterval = HostPluginSduiPayload.clampRefreshIntervalMs(
+                        res.optInt("refreshIntervalMs", structuralPrev.refreshIntervalMs),
+                    )
+                    val updated = if (nextInterval != structuralPrev.refreshIntervalMs) {
+                        structuralPrev.copy(refreshIntervalMs = nextInterval)
+                    } else {
+                        structuralPrev
+                    }
+                    if (isStillLiveSession()) {
+                        surfaceCache.touchOrPromote(mode, generation, effectiveCwd, pluginId, "", updated, slotId = slotId)
+                    }
+                    return@withContext updated
+                }
+                val retryReq = jsonOf(
+                    "pluginId" to pluginId,
+                    "slotId" to slotId,
+                    "cwd" to effectiveCwd,
+                    "context" to context,
+                )
+                res = requestLivePlugin("plugins/renderSlot", retryReq, timeoutMs = 12_000)
+            }
+            val compiled = HostPluginSduiPayload.fromJson(res, structuralPrev)
+            if (isStillLiveSession()) {
+                surfaceCache.put(mode, generation, effectiveCwd, pluginId, "", compiled, slotId = slotId)
+            }
+            compiled
+        }
     }
+
+    /** 后台静默预热工具箱内活跃插件的主页面，命中新鲜缓存时直接跳过，让点开插件页与原生页一样 0ms 无感切换。 */
+    suspend fun prewarmPluginSurfaces(
+        apps: List<ToolboxPluginApp>,
+        cwd: String? = null,
+        freshTtlMs: Long = 15_000L,
+        limit: Int = 6,
+    ) {
+        if (!runtime.snapshot.value.ready || !runtime.hubAvailable || hostPlugins.value.safeMode) return
+        val effectiveCwd = cwd ?: settings.state.value.defaultCwd
+        val mode = runtime.snapshot.value.mode
+        val generation = hostPlugins.value.generationId
+        if (generation.isBlank()) return
+        apps.filter { !it.primarySurfaceId.isNullOrBlank() }.take(limit).forEach { appItem ->
+            val sid = appItem.primarySurfaceId ?: return@forEach
+            if (surfaceCache.isFresh(mode, generation, effectiveCwd, appItem.plugin.id, sid, freshTtlMs)) return@forEach
+            scope.launch(Dispatchers.Default) {
+                prewarmSemaphore.withPermit {
+                    if (hostPlugins.value.generationId != generation || hostPlugins.value.safeMode) return@withPermit
+                    runCatching {
+                        renderHostPluginSurface(
+                            pluginId = appItem.plugin.id,
+                            surfaceId = sid,
+                            cwd = effectiveCwd,
+                            params = JSONObject().put("silent", true).put("prewarm", true),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun activeToolboxPluginApps(
+        pinnedIds: List<String> = emptyList(),
+        recentIds: List<String> = emptyList(),
+    ): List<ToolboxPluginApp> = resolveToolboxPluginApps(hostPlugins.value, pinnedIds, recentIds)
 
     suspend fun resetStudioOverride(fileName: String) {
         check(runtime.hubAvailable) { "运行环境未就绪" }

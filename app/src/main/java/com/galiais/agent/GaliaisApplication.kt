@@ -105,7 +105,9 @@ class GaliaisApplication : Application() {
     }
     val computerUse: ComputerUseRepository by nonReentrantLazy("computerUse") { ComputerUseRepository(runtime) { conversations.notify(it) } }
     val toolchains: ToolchainRepository by nonReentrantLazy("toolchains") { ToolchainRepository(runtime, settings) { conversations.notify(it) } }
-    val extensions: ExtensionRepository by nonReentrantLazy("extensions") { conversations.extensions }
+    val extensions: ExtensionRepository by nonReentrantLazy("extensions") {
+        conversations.extensions.also { it.attachSurfaceCacheFile(File(cacheDir, "plugin_sdui_snapshots_v1.json")) }
+    }
     val memory: MemoryRepository by nonReentrantLazy("memory") { extensions.memory }
     val hostOps: HostOperationsRepository by nonReentrantLazy("hostOps") { HostOperationsRepository(this, runtime) }
     val envSsh: EnvSshRepository by nonReentrantLazy("envSsh") { conversations.envSsh }

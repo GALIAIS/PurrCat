@@ -2,8 +2,13 @@ package com.galiais.agent.engine
 
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 
 /**
  * 宿主控制面与配置/自构建/文件撤回/插件浮层偏好的统一仓库边界，
@@ -13,14 +18,46 @@ class HostOperationsRepository(
     context: Context,
     private val runtime: RuntimeClient,
 ) {
+    private val appContext = context.applicationContext
     private val overlayPrefs = context.getSharedPreferences("purrcat_plugin_overlay_prefs", Context.MODE_PRIVATE)
+    private val pinnedPluginsFlow = MutableStateFlow(parseStringListPref(overlayPrefs.getString("toolbox_pinned_plugins", "")))
+    private val recentPluginsFlow = MutableStateFlow(parseStringListPref(overlayPrefs.getString("toolbox_recent_plugins", "")))
 
-    fun readOverlayFloat(key: String, defaultValue: Float): Float = overlayPrefs.getFloat(key, defaultValue)
+    val pinnedToolboxPlugins: StateFlow<List<String>> = pinnedPluginsFlow.asStateFlow()
+    val recentToolboxPlugins: StateFlow<List<String>> = recentPluginsFlow.asStateFlow()
+
+    fun pluginSurfaceCacheFile(): File = File(appContext.cacheDir, "plugin_sdui_snapshots_v1.json")
+
+    fun togglePinnedToolboxPlugin(pluginId: String): Boolean {
+        val clean = pluginId.trim()
+        if (clean.isEmpty()) return false
+        val cur = pinnedPluginsFlow.value.toMutableList()
+        val pinnedNow = if (clean in cur) {
+            cur.remove(clean)
+            false
+        } else {
+            cur.add(0, clean)
+            true
+        }
+        val next = cur.distinct().take(24)
+        pinnedPluginsFlow.value = next
+        overlayPrefs.edit().putString("toolbox_pinned_plugins", next.joinToString("\n")).apply()
+        return pinnedNow
+    }
+
+    fun recordRecentToolboxPlugin(pluginId: String) {
+        val clean = pluginId.trim()
+        if (clean.isEmpty()) return
+        val next = (listOf(clean) + recentPluginsFlow.value.filterNot { it == clean }).take(24)
+        recentPluginsFlow.value = next
+        overlayPrefs.edit().putString("toolbox_recent_plugins", next.joinToString("\n")).apply()
+    }
+
+    private fun parseStringListPref(raw: String?): List<String> =
+        raw.orEmpty().lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.distinct().toList()
+
     fun readOverlayBoolean(key: String, defaultValue: Boolean): Boolean = overlayPrefs.getBoolean(key, defaultValue)
     fun readOverlayString(key: String, defaultValue: String = ""): String = overlayPrefs.getString(key, defaultValue).orEmpty()
-    fun writeOverlayState(slotKey: String, x: Float, y: Float, collapsed: Boolean) {
-        overlayPrefs.edit().putFloat("x:$slotKey", x).putFloat("y:$slotKey", y).putBoolean("c:$slotKey", collapsed).apply()
-    }
     fun writeOverlayBoolean(key: String, value: Boolean) {
         overlayPrefs.edit().putBoolean(key, value).apply()
     }

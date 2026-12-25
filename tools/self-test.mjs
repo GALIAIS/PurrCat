@@ -55,7 +55,7 @@ import {
 import {createStreamIdleHeartbeat} from "../runtime/provider-connection.mjs";
 import {CliBridgeDriver} from "../runtime/cli-bridge-driver.mjs";
 import {createDevToolsHub} from "../runtime/dev-tools-hub.mjs";
-import {PluginKernel, validatePluginManifest, negotiateCapabilities, validateSduiTree} from "../runtime/plugin-kernel.mjs";
+import {PluginKernel, ALLOWED_UI_SLOTS, validatePluginManifest, negotiateCapabilities, validateSduiTree} from "../runtime/plugin-kernel.mjs";
 import {startPluginControlServer} from "../runtime/host-control-server.mjs";
 import {createSelfBuildService} from "../runtime/self-build-service.mjs";
 import {createMobileAutomation, bindHostAutomation, registerBuiltinHostPlugins} from "../runtime/plugin-builtins.mjs";
@@ -1744,6 +1744,8 @@ async function testPhase4CeilingCapabilities() {
       `  ctx.ui.registerSlot({ id: "set-sec", slot: "settings.section", label: "设置卡", render: () => ({ title: "设置扩展", nodes: [{type: "text", text: "OK"}] }) });`,
       `  ctx.ui.registerSlot({ id: "float-orb", slot: "global.overlay", label: "悬浮球", badge: "ORB", surfaceId: "worker-home", routes: ["home", "chat"], alignment: "bottomStart", offsetX: 12, offsetY: -120, draggable: true, displayMode: "fab" });`,
       `  ctx.ui.registerSlot({ id: "home-takeover", slot: "home.replace", label: "自定义首页", surfaceId: "worker-home" });`,
+      `  ctx.ui.registerSlot({ id: "tb-hidden-null", slot: "toolbox.banner", label: "空隐藏", render: () => null });`,
+      `  ctx.ui.registerSlot({ id: "tb-hidden-flag", slot: "toolbox.banner", label: "显式隐藏", render: () => ({ hidden: true, cachePolicy: "persist", title: "隐藏", nodes: [{type: "text", text: "x"}] }) });`,
       `  ctx.drivers.register({`,
       `    id: "local-echo-agent", name: "本地回声引擎", protocol: "plugin-driver", description: "动态可执行驱动",`,
       `    listModels: () => [{id: "echo-v1", label: "Echo v1"}],`,
@@ -1772,7 +1774,7 @@ async function testPhase4CeilingCapabilities() {
     assert.equal(appliedWorker.data.plugin.executionTier, "worker-isolated");
     assert.equal(appliedWorker.data.plugin.status, "active");
     assert.equal(appliedWorker.data.plugin.surfaces.length, 1);
-    assert.equal(appliedWorker.data.plugin.uiSlots.length, 10);
+    assert.equal(appliedWorker.data.plugin.uiSlots.length, 12);
     const orbSlot = appliedWorker.data.plugin.uiSlots.find(s => s.id === "float-orb");
     assert.equal(orbSlot?.slot, "global.overlay");
     assert.deepEqual(orbSlot?.routes, ["home", "chat"]);
@@ -1790,9 +1792,39 @@ async function testPhase4CeilingCapabilities() {
     assert.equal(wRpc.data.result.sum, 42);
     const wSdui = await callTool("galiais_plugin_test_sdui", {pluginId: "local.worker.suite", surfaceId: "worker-home"});
     assert.equal(wSdui.data.ok, true);
+    assert.equal(typeof wSdui.data.revision, "string");
+    assert.ok(wSdui.data.revision.length >= 8);
+    const unchangedSdui = await kernel.renderSurface({
+      pluginId: "local.worker.suite",
+      surfaceId: "worker-home",
+      cwd: wsDir,
+      ifRevision: wSdui.data.revision,
+    });
+    assert.equal(unchangedSdui.unchanged, true);
+    assert.equal(unchangedSdui.revision, wSdui.data.revision);
+    assert.equal(unchangedSdui.nodes, undefined);
     const slotRes = await kernel.renderSlot({pluginId: "local.worker.suite", slotId: "home-card", cwd: wsDir});
     assert.equal(slotRes.hidden, false);
     assert.equal(slotRes.title, "来自 Worker 首页卡片");
+    assert.ok(typeof slotRes.revision === "string" && slotRes.revision.length >= 8);
+    const unchangedSlot = await kernel.renderSlot({
+      pluginId: "local.worker.suite",
+      slotId: "home-card",
+      cwd: wsDir,
+      ifRevision: slotRes.revision,
+    });
+    assert.equal(unchangedSlot.unchanged, true);
+    assert.equal(slotRes.cachePolicy, "memory-only");
+    const nullSlot = await kernel.renderSlot({pluginId: "local.worker.suite", slotId: "tb-hidden-null", cwd: wsDir});
+    assert.equal(nullSlot.hidden, true);
+    assert.ok(typeof nullSlot.revision === "string" && nullSlot.revision.length >= 8);
+    const nullSlotUnchanged = await kernel.renderSlot({pluginId: "local.worker.suite", slotId: "tb-hidden-null", cwd: wsDir, ifRevision: nullSlot.revision});
+    assert.equal(nullSlotUnchanged.unchanged, true);
+    assert.equal(nullSlotUnchanged.hidden, true);
+    const flagHiddenSlot = await kernel.renderSlot({pluginId: "local.worker.suite", slotId: "tb-hidden-flag", cwd: wsDir});
+    assert.equal(flagHiddenSlot.hidden, true);
+    assert.equal(flagHiddenSlot.cachePolicy, "persist");
+    assert.ok(ALLOWED_UI_SLOTS.includes("toolbox.app") && ALLOWED_UI_SLOTS.includes("toolbox.banner") && ALLOWED_UI_SLOTS.includes("toolbox.replace"));
 
     const tDrv = await callTool("galiais_plugin_test_driver", {kind: "driver", id: "local-echo-agent", prompt: "galiais"});
     assert.equal(tDrv.data.ok, true);

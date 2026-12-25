@@ -8,6 +8,9 @@ export const MANIFEST_FILENAME = "galiais-plugin.json";
 
 export const ALLOWED_UI_SLOTS = Object.freeze([
   "nav.tab",
+  "toolbox.app",
+  "toolbox.banner",
+  "toolbox.replace",
   "global.overlay",
   "home.topbar",
   "home.banner",
@@ -208,12 +211,22 @@ export function validatePluginManifest(raw, {allowCore = false} = {}) {
     errors.push("Bot 流程需声明 bot.observe");
   }
 
-  const uiSlots = Array.isArray(raw.contributes?.uiSlots)
-    ? raw.contributes.uiSlots.slice(0, 16).map(s => ({
-        slot: String(s?.slot || s?.slotId || "").trim(),
-        title: String(s?.title || "").trim().slice(0, 60),
-      })).filter(s => s.slot)
-    : [];
+  const rawUiSlots = Array.isArray(raw.contributes?.uiSlots)
+    ? raw.contributes.uiSlots
+    : (Array.isArray(raw.uiSlots) ? raw.uiSlots : []);
+  const uiSlots = [];
+  for (let i = 0; i < Math.min(rawUiSlots.length, 16); i++) {
+    const s = rawUiSlots[i];
+    const slot = String(s?.slot || s?.slotId || "").trim();
+    if (!slot) continue;
+    if (!ALLOWED_UI_SLOTS.includes(slot)) {
+      errors.push(`manifest uiSlots 包含不受支持的槽位：${slot}`);
+      continue;
+    }
+    const id = String(s?.id || "").trim().slice(0, 64) || `${slot}#${i}`;
+    const title = String(s?.title || s?.label || "").trim().slice(0, 60);
+    uiSlots.push({id, slot, label: title, title});
+  }
 
   return {
     ok: errors.length === 0,

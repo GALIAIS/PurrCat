@@ -79,6 +79,7 @@ private val tabs: List<Tab>
         Tab("会话", GaliaisIcons.Comments),
         Tab("SSH", GaliaisIcons.Terminal),
         Tab("文件", GaliaisIcons.Folders),
+        Tab("工具箱", GaliaisIcons.LayoutGrid),
         Tab("设置", GaliaisIcons.Gear),
     )
 
@@ -202,11 +203,8 @@ fun GaliaisApp(app: GaliaisApplication) {
             safeNavigate("settings/providers")
         }
     }
-    val hostPlugins by app.extensions.hostPlugins.collectAsState()
-    val navTabSlots = remember(hostPlugins) { app.extensions.activePluginUiSlots("nav.tab").take(2) }
-    val extraNavLabels = remember(navTabSlots) { navTabSlots.map { it.label.trim().ifBlank { it.id } } }
-    LaunchedEffect(navTabSlots.size) {
-        if (tab >= 4 + navTabSlots.size) tab = 0
+    LaunchedEffect(Unit) {
+        if (tab !in 0..tabs.lastIndex) tab = 0
     }
     var pendingCreate by remember { mutableStateOf<PendingCreate?>(null) }
     var pendingAddProject by remember { mutableStateOf(false) }
@@ -232,8 +230,8 @@ fun GaliaisApp(app: GaliaisApplication) {
                 0 -> "home"
                 1 -> "ssh"
                 2 -> "files"
-                3 -> "settings"
-                else -> "nav.tab"
+                3 -> "toolbox"
+                else -> "settings"
             }
             raw.startsWith("chat/") -> "chat"
             raw == "terminal" -> "terminal"
@@ -242,14 +240,39 @@ fun GaliaisApp(app: GaliaisApplication) {
             else -> raw
         }
     }
-    val openPluginFullPage: (String, String) -> Unit = { pid, sid ->
-        val ep = java.net.URLEncoder.encode(pid, "UTF-8").replace("+", "%20")
-        val es = java.net.URLEncoder.encode(sid, "UTF-8").replace("+", "%20")
-        safeNavigate("plugin/$ep/$es")
+    fun currentPluginRouteTarget(): Pair<String, String>? {
+        val entry = navigation.currentBackStackEntry ?: return null
+        if (entry.destination.route != "plugin/{pluginId}/{surfaceId}") return null
+        val rawPid = entry.arguments?.getString("pluginId") ?: return null
+        val rawSid = entry.arguments?.getString("surfaceId") ?: return null
+        return ConversationKey.decodeRouteId(rawPid) to ConversationKey.decodeRouteId(rawSid)
+    }
+    val openPluginFullPage: (String, String) -> Unit = openPlugin@{ pid, sid ->
+        val cleanPid = pid.trim()
+        val cleanSid = sid.trim()
+        if (cleanPid.isBlank() || cleanSid.isBlank()) return@openPlugin
+        if (currentPluginRouteTarget() == (cleanPid to cleanSid)) return@openPlugin
+        val ep = java.net.URLEncoder.encode(cleanPid, "UTF-8").replace("+", "%20")
+        val es = java.net.URLEncoder.encode(cleanSid, "UTF-8").replace("+", "%20")
+        navigation.navigate("plugin/$ep/$es")
+    }
+    val switchPluginFullPage: (String, String) -> Unit = switchPlugin@{ pid, sid ->
+        val cleanPid = pid.trim()
+        val cleanSid = sid.trim()
+        if (cleanPid.isBlank() || cleanSid.isBlank()) return@switchPlugin
+        if (currentPluginRouteTarget() == (cleanPid to cleanSid)) return@switchPlugin
+        val ep = java.net.URLEncoder.encode(cleanPid, "UTF-8").replace("+", "%20")
+        val es = java.net.URLEncoder.encode(cleanSid, "UTF-8").replace("+", "%20")
+        val currentEntry = navigation.currentBackStackEntry
+        navigation.navigate("plugin/$ep/$es") {
+            if (currentEntry?.destination?.route == "plugin/{pluginId}/{surfaceId}") {
+                popUpTo(currentEntry.destination.id) { inclusive = true }
+            }
+        }
     }
 
     val bottomChromeInset = when (currentLogicalRoute) {
-        "home", "ssh", "files", "settings", "nav.tab" -> 78.dp
+        "home", "ssh", "files", "toolbox", "settings" -> 78.dp
         "chat" -> 96.dp
         else -> 0.dp
     }
@@ -267,6 +290,7 @@ fun GaliaisApp(app: GaliaisApplication) {
         LocalExternalTrees provides externalTrees,
         LocalRenderPrefs provides settings,
         LocalPluginNavigator provides openPluginFullPage,
+        LocalAppNavigate provides ::safeNavigate,
         LocalBottomChromeInset provides bottomChromeInset,
         LocalChatBrowserBridge provides chatBrowserBridge,
     ) {
@@ -293,7 +317,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                         }
                         KeepAliveTabHost(
                             activeTab = tab,
-                            tabCount = 4 + navTabSlots.size,
+                            tabCount = tabs.size,
                             onBackToHome = { tab = 0 },
                             modifier = Modifier.fillMaxSize(),
                         ) { currentTab ->
@@ -346,31 +370,21 @@ fun GaliaisApp(app: GaliaisApplication) {
                                             },
                                         )
                                     }
-                                    3 -> PluginPageTakeoverHost(app = app, replaceSlotName = "settings.replace", cwd = settings.defaultCwd, modifier = modifier) {
+                                    3 -> PluginPageTakeoverHost(app = app, replaceSlotName = "toolbox.replace", cwd = settings.defaultCwd, modifier = modifier) {
+                                        ToolboxScreen(
+                                            app = app,
+                                            modifier = modifier,
+                                            onNavigate = ::safeNavigate,
+                                            onOpenPluginPage = openPluginFullPage,
+                                        )
+                                    }
+                                    else -> PluginPageTakeoverHost(app = app, replaceSlotName = "settings.replace", cwd = settings.defaultCwd, modifier = modifier) {
                                         SettingsScreen(
                                             app = app,
                                             modifier = modifier,
                                             onNavigate = ::safeNavigate,
                                             onOpenSsh = { tab = 1 },
                                         )
-                                    }
-                                    else -> {
-                                        val dynSlot = navTabSlots.getOrNull(currentTab - 4)
-                                        if (dynSlot != null) {
-                                            PluginFullTabScreen(
-                                                app = app,
-                                                slot = dynSlot,
-                                                cwd = settings.defaultCwd,
-                                                modifier = modifier,
-                                            )
-                                        } else {
-                                            SettingsScreen(
-                                                app = app,
-                                                modifier = modifier,
-                                                onNavigate = ::safeNavigate,
-                                                onOpenSsh = { tab = 1 },
-                                            )
-                                        }
                                     }
                                 }
                             }
@@ -399,7 +413,6 @@ fun GaliaisApp(app: GaliaisApplication) {
                                 pendingAddProject = true
                                 tab = 0
                             },
-                            extraTabLabels = extraNavLabels,
                         )
                     }
                 }
@@ -598,6 +611,7 @@ fun GaliaisApp(app: GaliaisApplication) {
                     surfaceId = sid,
                     cwd = settings.defaultCwd,
                     onBack = ::safePopBack,
+                    onSwitchPlugin = switchPluginFullPage,
                 )
             }
 
@@ -659,12 +673,6 @@ fun GaliaisApp(app: GaliaisApplication) {
                 }
             }
         }
-        // 方案 A：全局自由定位 / 可拖拽悬浮层（无插件注册时零节点、零触摸拦截）
-        PluginGlobalOverlayLayer(
-            app = app,
-            currentRoute = currentLogicalRoute,
-            cwd = settings.defaultCwd,
-        )
         val globalBrowserVisible by app.inAppBrowserVisible.collectAsState()
         if (globalBrowserVisible) {
             val chatCallbacks = if (currentLogicalRoute == "chat") chatBrowserBridge.active else null
@@ -843,23 +851,19 @@ fun GaliaisApp(app: GaliaisApplication) {
     }
 }
 
-/** 5 种模块化底部导航栏：全部采用零子组合 GPU 滑动指示器 + 图标/文字色彩同步渐变 + 无涟漪误闪，切换丝滑连贯。 */
+/** 5 种模块化底部导航栏：固定 5 个主标签（会话/SSH/文件/工具箱/设置），采用零子组合 GPU 滑动指示器 + 图标/文字色彩同步渐变。 */
 @Composable
 fun GaliaisBottomBar(
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
     onQuickCreate: (() -> Unit)? = null,
     previewOnly: Boolean = false,
-    extraTabLabels: List<String> = emptyList(),
 ) {
     val g = G
     val d = D
     val reducedMotion = LocalReducedMotion.current
     val haptics = rememberGaliaisHaptics()
-    val allTabs = remember(extraTabLabels) {
-        if (extraTabLabels.isEmpty()) tabs
-        else tabs + extraTabLabels.map { Tab(it, GaliaisIcons.Sparkles) }
-    }
+    val allTabs = tabs
     val navPadMod = if (previewOnly) Modifier else Modifier.navigationBarsPadding()
     val safeIndex = selectedIndex.coerceIn(0, allTabs.lastIndex)
     val animatedIndexState = rememberTabIndicator(safeIndex, allTabs.size, reducedMotion)
@@ -1009,9 +1013,9 @@ fun GaliaisBottomBar(
                     .fillMaxWidth()
                     .then(scrim)
                     .then(navPadMod)
-                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 FloatingDockTrack(
                     selectedIndex = safeIndex,
@@ -1019,18 +1023,19 @@ fun GaliaisBottomBar(
                     onSelect = onSelect,
                     tabItems = allTabs,
                     modifier = Modifier.weight(1f),
+                    compact = true,
                 )
                 val fabShape = if (d.buttonStyle == "chamfer_tactile" || d.cardStyle == "hardware_tactile") RoundedCornerShape(12.dp) else CircleShape
                 Surface(
                     onClick = { onQuickCreate?.invoke() ?: onSelect(0) },
-                    modifier = Modifier.size(50.dp).semantics { contentDescription = "创建项目" },
+                    modifier = Modifier.size(48.dp).semantics { contentDescription = "创建项目" },
                     shape = fabShape,
                     color = g.accent,
                     contentColor = g.onAccent,
                     shadowElevation = 0.dp,
                 ) {
                     Box(contentAlignment = Alignment.Center) {
-                        SolIcon(GaliaisIcons.Add, contentDescription = null, modifier = Modifier.size(22.dp))
+                        SolIcon(GaliaisIcons.Add, contentDescription = null, modifier = Modifier.size(21.dp))
                     }
                 }
             }
@@ -1045,7 +1050,7 @@ fun GaliaisBottomBar(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(IntrinsicSize.Min)
-                            .heightIn(min = if (allTabs.size >= 5) 56.dp else 52.dp)
+                            .heightIn(min = 56.dp)
                             .padding(horizontal = 10.dp, vertical = 6.dp)
                             .drawBehind {
                                 val (start, slotW) = computeSlidingIndicatorBoundsPx(size.width, allTabs.size, 0f, animatedIndexState.value)
@@ -1079,32 +1084,17 @@ fun GaliaisBottomBar(
                                     .padding(horizontal = 4.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
-                                if (allTabs.size >= 5) {
-                                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically)) {
-                                        SolIcon(item.icon, contentDescription = null, tint = fg, modifier = Modifier.size(17.dp))
-                                        Text(
-                                            item.label,
-                                            style = SolTheme.typography.labelSmall,
-                                            fontWeight = FontWeight.Medium,
-                                            color = fg,
-                                            maxLines = 1,
-                                            softWrap = false,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                } else {
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                        SolIcon(item.icon, contentDescription = null, tint = fg, modifier = Modifier.size(18.dp))
-                                        Text(
-                                            item.label,
-                                            style = SolTheme.typography.labelMedium,
-                                            fontWeight = FontWeight.Medium,
-                                            color = fg,
-                                            maxLines = 1,
-                                            softWrap = false,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
+                                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically)) {
+                                    SolIcon(item.icon, contentDescription = null, tint = fg, modifier = Modifier.size(17.dp))
+                                    Text(
+                                        item.label,
+                                        style = SolTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Medium,
+                                        color = fg,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
                                 }
                             }
                         }
@@ -1145,6 +1135,7 @@ private fun FloatingDockTrack(
     onSelect: (Int) -> Unit,
     tabItems: List<Tab>,
     modifier: Modifier = Modifier,
+    compact: Boolean = false,
 ) {
     val g = G
     val d = D
@@ -1152,8 +1143,8 @@ private fun FloatingDockTrack(
     val haptics = rememberGaliaisHaptics()
     val colorDur = SolMotionTokens.resolveDuration(SolMotionTokens.PRESS_MS, reducedMotion)
     val dockShape = d.floatingNavShape
-    val innerShape = d.floatingNavInnerShape
-    val innerRadius = d.floatingNavInnerRadius
+    val innerRadius = if (compact) d.floatingNavInnerRadius.coerceAtMost(14.dp) else d.floatingNavInnerRadius
+    val innerShape = if (compact) RoundedCornerShape(innerRadius) else d.floatingNavInnerShape
     val pillBorder = g.accent.copy(alpha = if (g.dark) 0.30f else 0.18f)
     Surface(
         modifier = modifier,
@@ -1165,7 +1156,7 @@ private fun FloatingDockTrack(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(4.dp)
+                .padding(if (compact) 3.dp else 4.dp)
                 .drawBehind {
                     val (start, slotW) = computeSlidingIndicatorBoundsPx(size.width, tabItems.size, 0f, animatedIndexState.value)
                     val slotX = tabSlotLeft(start, slotW, size.width, layoutDirection)
@@ -1194,7 +1185,7 @@ private fun FloatingDockTrack(
                             if (!active) haptics.segmentTick()
                             onSelect(index)
                         }
-                        .padding(horizontal = 3.dp, vertical = 4.dp),
+                        .padding(horizontal = if (compact) 1.dp else 2.dp, vertical = 4.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
                 ) {
@@ -1202,7 +1193,7 @@ private fun FloatingDockTrack(
                         item.icon,
                         contentDescription = null,
                         tint = fg,
-                        modifier = Modifier.size(if (d.yarnCat) 22.dp else 19.dp),
+                        modifier = Modifier.size(if (d.yarnCat) 21.dp else 18.dp),
                     )
                     Text(
                         item.label,

@@ -14,11 +14,19 @@ import kotlinx.coroutines.runBlocking
 import com.galiais.agent.engine.HostPluginSduiPayload
 import com.galiais.agent.engine.HostPluginSnapshot
 import com.galiais.agent.engine.HostPluginSourceSnapshot
+import com.galiais.agent.engine.HostPluginSurface
 import com.galiais.agent.engine.HostPluginUiSlot
+import com.galiais.agent.engine.PluginSurfaceCache
+import com.galiais.agent.engine.PluginSurfaceViewMemory
 import com.galiais.agent.engine.ProviderAuthMode
 import com.galiais.agent.engine.ProviderProtocol
+import com.galiais.agent.engine.RuntimeSnapshot
+import com.galiais.agent.engine.compileSduiNodes
+import com.galiais.agent.engine.resolveToolboxPluginApps
 import com.galiais.agent.ui.PluginReviewGate
 import com.galiais.agent.ui.PluginReviewHost
+import com.galiais.agent.ui.PluginSurfaceState
+import com.galiais.agent.ui.pluginSurfaceKey
 import com.galiais.agent.ui.sduiNodeKey
 import org.json.JSONArray
 import org.json.JSONObject
@@ -472,5 +480,268 @@ class SelfEvolvingPluginModelTest {
                 extended.contains("@Composable\n@UiComposable\n$sig"),
             )
         }
+        assertTrue(
+            "Expected @UiComposable on PluginCompiledSduiNode and PluginSurfaceViewport",
+            renderer.contains("@Composable\n@UiComposable\ninternal fun PluginCompiledSduiNode(") &&
+                renderer.contains("@Composable\n@UiComposable\ninternal fun PluginSurfaceViewport("),
+        )
+    }
+
+    @Test
+    fun `compiled SDUI nodes intern unchanged subtrees and cache supports instant SWR open`() {
+        val raw1 = JSONObject()
+            .put("pluginId", "local.monitor")
+            .put("surfaceId", "main")
+            .put("title", "Monitor")
+            .put("subtitle", "step 100")
+            .put("revision", "rev-001")
+            .put("refreshIntervalMs", 2500)
+            .put(
+                "nodes",
+                JSONArray()
+                    .put(JSONObject().put("id", "card-static").put("type", "card").put("title", "Static").put("children", JSONArray().put(JSONObject().put("id", "t1").put("type", "text").put("text", "same"))))
+                    .put(JSONObject().put("id", "kpi-live").put("type", "metric").put("label", "Loss").put("value", "0.42")),
+            )
+        val raw2 = JSONObject()
+            .put("pluginId", "local.monitor")
+            .put("surfaceId", "main")
+            .put("title", "Monitor")
+            .put("subtitle", "step 101")
+            .put("revision", "rev-002")
+            .put("refreshIntervalMs", 2500)
+            .put(
+                "nodes",
+                JSONArray()
+                    .put(JSONObject().put("id", "card-static").put("type", "card").put("title", "Static").put("children", JSONArray().put(JSONObject().put("id", "t1").put("type", "text").put("text", "same"))))
+                    .put(JSONObject().put("id", "kpi-live").put("type", "metric").put("label", "Loss").put("value", "0.41")),
+            )
+
+        val p1 = HostPluginSduiPayload.fromJson(raw1)
+        val p2 = HostPluginSduiPayload.fromJson(raw2, previous = p1)
+        assertEquals("rev-001", p1.revision)
+        assertEquals("rev-002", p2.revision)
+        assertFalse(p1.hasSameContentAs(p2))
+        assertTrue("Unchanged card subtree must reuse exact reference", p1.compiledNodes[0] === p2.compiledNodes[0])
+        assertFalse("Changed metric node must produce new instance", p1.compiledNodes[1] === p2.compiledNodes[1])
+
+        val cache = PluginSurfaceCache()
+        cache.put("chroot", "gen-1", "/home/agent/workspace", "local.monitor", "main", p1, nowMs = 1_000L)
+        val (exactHit, exactStale) = cache.peekForOpen("chroot", "gen-1", "/home/agent/workspace", "local.monitor", "main")
+        assertEquals("rev-001", exactHit?.payload?.revision)
+        assertFalse(exactStale)
+
+        // Generation switch still returns previous snapshot as SWR preview (zero blank screen)
+        val (swrHit, swrStale) = cache.peekForOpen("chroot", "gen-2", "/home/agent/workspace", "local.monitor", "main")
+        assertEquals("rev-001", swrHit?.payload?.revision)
+        assertTrue(swrStale)
+        assertTrue(cache.isFresh("chroot", "gen-1", "/home/agent/workspace", "local.monitor", "main", ttlMs = 5_000L, nowMs = 4_000L))
+        assertFalse(cache.isFresh("chroot", "gen-1", "/home/agent/workspace", "local.monitor", "main", ttlMs = 5_000L, nowMs = 9_000L))
+
+        cache.clearPlugin("local.monitor")
+        assertNull(cache.peekLatest("local.monitor", "main"))
+    }
+
+    @Test
+    fun `toolbox resolves toolbox_app, legacy nav_tab, and surface plugins with pin and recency order`() {
+        val pColab = HostPluginInfo(
+            id = "galiais.plugin.colab-manager",
+            name = "Colab Web",
+            version = "5.2.0",
+            description = "Colab",
+            status = "active",
+            enabled = true,
+            surfaces = listOf(HostPluginSurface("galiais.plugin.colab-manager", "dashboard", "Colab Web")),
+            uiSlots = listOf(HostPluginUiSlot("galiais.plugin.colab-manager", "colab-nav", "nav.tab", label = "Colab", surfaceId = "dashboard")),
+        )
+        val pMon = HostPluginInfo(
+            id = "galiais.plugin.system-one-monitor",
+            name = "Hexagon 监控",
+            version = "1.0.0",
+            description = "Monitor",
+            status = "active",
+            enabled = true,
+            surfaces = listOf(HostPluginSurface("galiais.plugin.system-one-monitor", "monitor", "Hexagon")),
+            uiSlots = listOf(HostPluginUiSlot("galiais.plugin.system-one-monitor", "mon-app", "toolbox.app", priority = 10, label = "训练", surfaceId = "monitor")),
+        )
+        val pProf = HostPluginInfo(
+            id = "galiais.plugin.verdict-profiler",
+            name = "Verdict 画像",
+            version = "1.0.0",
+            description = "Profiler",
+            status = "active",
+            enabled = true,
+            surfaces = listOf(HostPluginSurface("galiais.plugin.verdict-profiler", "profiler", "画像")),
+        )
+        val pDisabled = pProf.copy(id = "local.off", enabled = false, status = "disabled")
+        val snap = HostPluginSnapshot(generationId = "gen-1", plugins = listOf(pColab, pMon, pProf, pDisabled))
+
+        val resolved = resolveToolboxPluginApps(
+            snapshot = snap,
+            pinnedIds = listOf("galiais.plugin.verdict-profiler"),
+            recentIds = listOf("galiais.plugin.colab-manager"),
+        )
+        assertEquals(3, resolved.size)
+        assertEquals("galiais.plugin.verdict-profiler", resolved[0].plugin.id)
+        assertTrue(resolved[0].pinned)
+        assertEquals("galiais.plugin.colab-manager", resolved[1].plugin.id)
+        assertEquals("dashboard", resolved[1].primarySurfaceId)
+        assertEquals("galiais.plugin.system-one-monitor", resolved[2].plugin.id)
+        assertEquals("monitor", resolved[2].primarySurfaceId)
+
+        assertTrue(resolveToolboxPluginApps(snap.copy(safeMode = true)).isEmpty())
+    }
+
+    @Test
+    fun `compiled SDUI guarantees collision-free keys for duplicate node ids and tab ids`() {
+        val nodes = listOf(
+            JSONObject().put("id", "x").put("type", "text").put("text", "first"),
+            JSONObject().put("id", "x#1").put("type", "text").put("text", "preexisting"),
+            JSONObject().put("id", "x").put("type", "text").put("text", "duplicate"),
+            JSONObject().put("id", "t").put("type", "tabs").put(
+                "tabs",
+                JSONArray()
+                    .put(JSONObject().put("id", "tab").put("label", "A").put("children", JSONArray()))
+                    .put(JSONObject().put("id", "tab#1").put("label", "B").put("children", JSONArray()))
+                    .put(JSONObject().put("id", "tab").put("label", "C").put("children", JSONArray())),
+            ),
+        )
+        val compiled = compileSduiNodes(nodes)
+        assertEquals(listOf("x", "x#1", "x#2", "t"), compiled.map { it.key })
+        assertEquals(listOf("tab", "tab#1", "tab#2"), compiled[3].tabs.map { it.id })
+    }
+
+    @Test
+    fun `surface cache enforces privacy cachePolicy and touchOrPromote upgrades SWR hits`() {
+        val cache = PluginSurfaceCache()
+        val memOnly = HostPluginSduiPayload.fromJson(
+            JSONObject()
+                .put("pluginId", "local.secret")
+                .put("surfaceId", "main")
+                .put("revision", "rev-mem")
+                .put("nodes", JSONArray().put(JSONObject().put("type", "text").put("text", "sensitive"))),
+        )
+        assertEquals("memory-only", memOnly.cachePolicy)
+        val noStore = HostPluginSduiPayload.fromJson(
+            JSONObject()
+                .put("pluginId", "local.nostore")
+                .put("surfaceId", "main")
+                .put("revision", "rev-ns")
+                .put("cachePolicy", "no-store")
+                .put("nodes", JSONArray().put(JSONObject().put("type", "text").put("text", "ephemeral"))),
+        )
+        assertEquals("no-store", noStore.cachePolicy)
+        cache.put("chroot", "gen-1", "/ws", "local.nostore", "main", noStore, nowMs = 1_000L)
+        assertNull(cache.peekExact("chroot", "gen-1", "/ws", "local.nostore", "main"))
+        assertNull(cache.peekLatest("local.nostore", "main"))
+
+        cache.put("chroot", "gen-1", "/ws", "local.secret", "main", memOnly, nowMs = 1_000L)
+        val (swrHit, swrStale) = cache.peekForOpen("chroot", "gen-2", "/ws", "local.secret", "main")
+        assertTrue(swrStale)
+        assertEquals("rev-mem", swrHit?.payload?.revision)
+
+        // Validating unchanged:true promotes the SWR hit into exactLru for gen-2
+        cache.touchOrPromote("chroot", "gen-2", "/ws", "local.secret", "main", memOnly, nowMs = 2_000L)
+        val (exactAfterPromote, staleAfterPromote) = cache.peekForOpen("chroot", "gen-2", "/ws", "local.secret", "main")
+        assertFalse(staleAfterPromote)
+        assertEquals("rev-mem", exactAfterPromote?.payload?.revision)
+        assertEquals("gen-2", exactAfterPromote?.generationId)
+    }
+
+    @Test
+    fun `view memory isolates mode generation cwd and enforces LRU bound`() {
+        val mem = PluginSurfaceViewMemory(maxEntries = 3)
+        val e1 = mem.forSurface("chroot", "gen-1", "/ws1", "p.a", "s1")
+        e1.scrollIndex = 7
+        val e2 = mem.forSurface("chroot", "gen-2", "/ws1", "p.a", "s1")
+        assertEquals(0, e2.scrollIndex)
+        val e3 = mem.forSurface("proot", "gen-1", "/ws1", "p.a", "s1")
+        val e4 = mem.forSurface("chroot", "gen-1", "/ws2", "p.b", "s1")
+        assertTrue(e1 !== e2 && e2 !== e3 && e3 !== e4)
+        // e1 was evicted by LRU maxEntries=3
+        val e1Again = mem.forSurface("chroot", "gen-1", "/ws1", "p.a", "s1")
+        assertEquals(0, e1Again.scrollIndex)
+        mem.clearPlugin("p.b")
+        val e4Again = mem.forSurface("chroot", "gen-1", "/ws2", "p.b", "s1")
+        assertTrue(e4 !== e4Again)
+    }
+
+    @Test
+    fun `surface state reconciles rotated and server-reset form keys and discards stale fetch epochs`() {
+        val snap = HostPluginSnapshot(
+            generationId = "gen-1",
+            plugins = listOf(
+                HostPluginInfo(
+                    id = "local.demo",
+                    name = "Demo",
+                    version = "1.0.0",
+                    description = "",
+                    status = "active",
+                    enabled = true,
+                    surfaces = listOf(HostPluginSurface("local.demo", "main", "Main")),
+                ),
+            ),
+        )
+        val owner = snap.pluginSurfaceKey(RuntimeSnapshot("ready", ""), "local.demo", "main", "/ws")
+        val viewMem = PluginSurfaceViewMemory().forSurface("chroot", "gen-1", "/ws", "local.demo", "main")
+
+        fun makePayload(rev: String, segKey: String, segVal: String, qVal: String) = HostPluginSduiPayload.fromJson(
+            JSONObject()
+                .put("pluginId", "local.demo")
+                .put("surfaceId", "main")
+                .put("revision", rev)
+                .put(
+                    "nodes",
+                    JSONArray()
+                        .put(JSONObject().put("id", "seg").put("type", "segmented").put("key", segKey).put("value", segVal))
+                        .put(JSONObject().put("id", "q").put("type", "input").put("key", "q").put("value", qVal)),
+                ),
+        )
+
+        val p1 = makePayload("r1", "nav_tab_0", "overview", "alpha")
+        val state = PluginSurfaceState(owner, viewMem, initialPayload = p1)
+        state.form["nav_tab_0"] = "gpus"
+        state.form["q"] = "draft-edit"
+        state.form["custom_set_only"] = "keep-me"
+
+        // Same server value for q ("alpha") preserves user's local draft; rotated nav_tab_0 is pruned
+        val e1 = state.nextFetchEpoch()
+        val p2 = makePayload("r2", "nav_tab_1", "gpus", "alpha")
+        assertTrue(state.tryApplyPayload(e1, p2))
+        assertFalse("Rotated widget key nav_tab_0 must be pruned", state.form.containsKey("nav_tab_0"))
+        assertEquals("draft-edit", state.form["q"])
+        assertEquals("keep-me", state.form["custom_set_only"])
+
+        // Server resetting q from "alpha" to "" clears local form override immediately
+        val staleEpoch = state.nextFetchEpoch()
+        val newerEpoch = state.nextFetchEpoch()
+        val p3 = makePayload("r3", "nav_tab_1", "gpus", "")
+        assertTrue(state.tryApplyPayload(newerEpoch, p3))
+        assertFalse("Server-reset field q must drop stale local form value", state.form.containsKey("q"))
+
+        // Out-of-order older poll completing later must be ignored
+        assertFalse(state.tryApplyPayload(staleEpoch, p1))
+        assertEquals("r3", state.payload?.revision)
+    }
+
+    @Test
+    fun `host plugin parser keeps uiSlots with blank id when slot name is valid`() {
+        val raw = JSONObject()
+            .put("id", "local.manifest-only")
+            .put("name", "Manifest Only")
+            .put("version", "1.0.0")
+            .put("status", "active")
+            .put("enabled", true)
+            .put(
+                "uiSlots",
+                JSONArray().put(
+                    JSONObject()
+                        .put("slot", "toolbox.replace")
+                        .put("label", "接管工具箱"),
+                ),
+            )
+        val parsed = HostPluginInfo.fromJson(raw)
+        assertEquals(1, parsed.uiSlots.size)
+        assertEquals("toolbox.replace", parsed.uiSlots[0].slot)
+        assertEquals("toolbox.replace", parsed.uiSlots[0].id)
     }
 }

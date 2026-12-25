@@ -285,16 +285,19 @@ internal fun PluginWorkbenchSheet(app: GaliaisApplication, plugin: HostPluginInf
         state.snapshots = null
     }
     val dialogOrder = remember { nextModalLayerOrder() }
-    Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false,
-        dismissOnClickOutside = false, decorFitsSystemWindows = false)) {
+    Dialog(onDismissRequest = {}, properties = DialogProperties(usePlatformDefaultWidth = false,
+        dismissOnBackPress = false, dismissOnClickOutside = false, decorFitsSystemWindows = false)) {
         InWindowModalHost(layerOrder = dialogOrder) {
-            SyncFullscreenDialogWindow()
-            SolWorkspaceFrame(
-                Modifier.fillMaxSize().galiaisCanvasBackground().statusBarsPadding()
-                    .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars)),
-                header = {
-                    GaliaisTopBar("插件工作台", subtitle = state.busy.ifBlank { "${plugin.id} · ${live?.version ?: plugin.version}" },
-                        onBack = close, loading = !state.idle) {
+            SyncTransparentModalDialogWindow()
+            SolFullscreenPageHost(onDismiss = onDismiss, interceptBack = false) { requestClose ->
+                val animatedClose = { state.close(requestClose) }
+                androidx.activity.compose.BackHandler { animatedClose() }
+                SolWorkspaceFrame(
+                    Modifier.fillMaxSize().galiaisCanvasBackground().statusBarsPadding()
+                        .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars)),
+                    header = {
+                        GaliaisTopBar("插件工作台", subtitle = state.busy.ifBlank { "${plugin.id} · ${live?.version ?: plugin.version}" },
+                            onBack = animatedClose, loading = !state.idle) {
                         CompactActionButton("校验", { state.draft?.let(state::validate) }, enabled = current && state.idle,
                             primary = state.dirty, icon = GaliaisIcons.CheckCircle)
                     }
@@ -331,6 +334,7 @@ internal fun PluginWorkbenchSheet(app: GaliaisApplication, plugin: HostPluginInf
             state.confirmation?.let { prompt ->
                 GaliaisConfirmDialog(prompt.title, prompt.detail, prompt.action, danger = true, confirmEnabled = !state.writing,
                     onConfirm = { state.confirmation = null; prompt.proceed() }, onDismiss = { state.confirmation = null })
+            }
             }
         }
     }

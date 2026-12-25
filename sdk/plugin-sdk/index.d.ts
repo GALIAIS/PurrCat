@@ -39,6 +39,9 @@ export type PluginCapability =
 
 export type UiSlotName =
   | "nav.tab"
+  | "toolbox.app"
+  | "toolbox.banner"
+  | "toolbox.replace"
   | "global.overlay"
   | "home.topbar"
   | "home.banner"
@@ -126,6 +129,7 @@ export interface SduiTree {
   subtitle?: string;
   hidden?: boolean;
   refreshIntervalMs?: number;
+  cachePolicy?: "memory-only" | "persist" | "no-store";
   nodes: SduiNode[];
 }
 

@@ -81,6 +81,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.galiais.agent.engine.ChatArtifact
+import com.galiais.agent.engine.CompiledSduiNode
 import com.galiais.agent.engine.FileDiff
 import com.galiais.agent.engine.arr
 import com.galiais.agent.engine.objects
@@ -184,9 +185,11 @@ internal fun SduiExtendedNode(
     formState: MutableMap<String, Any>,
     onAction: (JSONObject) -> Unit,
     modifier: Modifier = Modifier,
+    compiled: CompiledSduiNode? = null,
 ): Boolean {
     val enabled = node.optBoolean("enabled", true) && !node.optBoolean("disabled")
-    when (val type = node.optString("type").trim().lowercase()) {
+    val preSig = compiled?.signature
+    when (val type = compiled?.type ?: node.optString("type").trim().lowercase()) {
         "checkbox" -> {
             val key = node.optString("key").ifBlank { node.optString("label", type) }
             SolCheckbox(
@@ -222,7 +225,7 @@ internal fun SduiExtendedNode(
             ) else SolToolChip(label, modifier, status, meta = node.optString("meta"), onClick = action)
         }
         "sources", "citations" -> {
-            val nodeSig = node.toString()
+            val nodeSig = preSig ?: node.toString()
             val raw = remember(nodeSig) { node.arr("items").objects().ifEmpty { node.arr("sources").objects() } }
             val citations = remember(raw) {
                 raw.mapIndexed { i, item -> SolCitationItem(
@@ -236,17 +239,17 @@ internal fun SduiExtendedNode(
                 if (enabled && action != null) onAction(JSONObject(action.toString()).put("sourceId", item.optString("id", selected.id)))
             }, modifier = modifier)
         }
-        "chart" -> SduiChartNode(node, modifier)
-        "table" -> SduiTableNode(node, onAction, modifier)
-        "tabs" -> SduiTabsNode(node, formState, onAction, modifier)
-        "accordion", "collapsible" -> SduiAccordionNode(node, formState, onAction, modifier)
-        "stepper" -> SduiStepperNode(node, onAction, modifier)
-        "timeline", "swimlane" -> SduiTimelineNode(node, onAction, modifier)
-        "graph", "dag" -> SduiDagNode(node, onAction, modifier)
+        "chart" -> SduiChartNode(node, modifier, preSig)
+        "table" -> SduiTableNode(node, onAction, modifier, preSig)
+        "tabs" -> SduiTabsNode(node, formState, onAction, modifier, compiled)
+        "accordion", "collapsible" -> SduiAccordionNode(node, formState, onAction, modifier, compiled)
+        "stepper" -> SduiStepperNode(node, onAction, modifier, preSig)
+        "timeline", "swimlane" -> SduiTimelineNode(node, onAction, modifier, preSig)
+        "graph", "dag" -> SduiDagNode(node, onAction, modifier, preSig)
         "slider" -> SduiSliderNode(node, formState, onAction, modifier)
-        "select", "segmented", "chips", "radio", "combobox", "multi_select" -> SduiSelectNode(node, formState, onAction, modifier)
-        "checklist" -> SduiChecklistNode(node, formState, onAction, modifier)
-        "tree" -> SduiTreeNode(node, onAction, modifier)
+        "select", "segmented", "chips", "radio", "combobox", "multi_select" -> SduiSelectNode(node, formState, onAction, modifier, preSig)
+        "checklist" -> SduiChecklistNode(node, formState, onAction, modifier, preSig)
+        "tree" -> SduiTreeNode(node, onAction, modifier, preSig)
         "diff" -> SduiDiffNode(node, modifier)
         "callout", "alert" -> SduiCalloutNode(node, onAction, modifier)
         "meter" -> SduiMeterNode(node, modifier)
@@ -261,12 +264,12 @@ internal fun SduiExtendedNode(
         "skeleton" -> SolSkeleton(
             modifier = modifier.fillMaxWidth().height(node.optInt("height", 36).coerceIn(12, 240).dp),
         )
-        "breadcrumb" -> SduiBreadcrumbNode(node, onAction, modifier)
-        "agent_branches", "checkpoints" -> SduiAgentBranchesNode(node, onAction, modifier)
-        "trace", "waterfall" -> SduiTraceWaterfallNode(node, onAction, modifier)
-        "flowchart" -> SduiFlowchartNode(node, onAction, modifier)
+        "breadcrumb" -> SduiBreadcrumbNode(node, onAction, modifier, preSig)
+        "agent_branches", "checkpoints" -> SduiAgentBranchesNode(node, onAction, modifier, preSig)
+        "trace", "waterfall" -> SduiTraceWaterfallNode(node, onAction, modifier, preSig)
+        "flowchart" -> SduiFlowchartNode(node, onAction, modifier, preSig)
         "markdown" -> Box(modifier.fillMaxWidth()) { Markdown(node.optString("text"), modifier = Modifier.fillMaxWidth()) }
-        "grid" -> SduiGridNode(node, formState, onAction, modifier)
+        "grid" -> SduiGridNode(node, formState, onAction, modifier, compiled)
         "image", "compare", "before_after" -> SduiImageOrCompareNode(node, modifier)
         else -> return false
     }
@@ -274,11 +277,11 @@ internal fun SduiExtendedNode(
 }
 
 @Composable
-private fun SduiChartNode(node: JSONObject, modifier: Modifier) {
+private fun SduiChartNode(node: JSONObject, modifier: Modifier, preSig: String? = null) {
     val chartType = node.optString("chartType").ifBlank { node.optString("kind", "line") }.lowercase()
     val unit = node.optString("unit")
     val title = node.optString("title")
-    val nodeSig = node.toString()
+    val nodeSig = preSig ?: node.toString()
     val labels = remember(nodeSig) {
         val arr = node.optJSONArray("labels") ?: JSONArray()
         (0 until arr.length()).map { arr.optString(it) }
@@ -360,8 +363,8 @@ private fun SduiChartNode(node: JSONObject, modifier: Modifier) {
 }
 
 @Composable
-private fun SduiTableNode(node: JSONObject, onAction: (JSONObject) -> Unit, modifier: Modifier) {
-    val nodeSig = node.toString()
+private fun SduiTableNode(node: JSONObject, onAction: (JSONObject) -> Unit, modifier: Modifier, preSig: String? = null) {
+    val nodeSig = preSig ?: node.toString()
     val columns = remember(nodeSig) {
         val arr = node.optJSONArray("columns") ?: node.optJSONArray("headers") ?: JSONArray()
         (0 until arr.length()).map { idx ->
@@ -431,6 +434,7 @@ private fun SduiTableNode(node: JSONObject, onAction: (JSONObject) -> Unit, modi
             )
         }
         val fontScale = LocalDensity.current.fontScale.coerceIn(0.85f, 1.5f)
+        val headerStyle = SolTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold)
         val displayedRows = remember(filtered) { filtered.take(50) }
         val rawColWidthsDp = remember(columns, displayedRows, fontScale) {
             computeStringTableColumnWidthsDp(
@@ -441,6 +445,19 @@ private fun SduiTableNode(node: JSONObject, onAction: (JSONObject) -> Unit, modi
                 fontScale = fontScale,
             )
         }
+        val measuredHeaderWidthsDp = rememberMeasuredPlainTableHeaderWidthsDp(columns, headerStyle)
+        val sortExtraDp = tableSortIndicatorExtraWidthDp(fontScale)
+        val adjustedColWidthsDp = remember(rawColWidthsDp, measuredHeaderWidthsDp, sortCol, sortExtraDp, fontScale) {
+            resolveTableColumnWidthsDp(
+                baseWidthsDp = rawColWidthsDp,
+                measuredHeaderWidthsDp = measuredHeaderWidthsDp,
+                horizontalPaddingDp = 20f,
+                extraHeaderWidthsDp = List(rawColWidthsDp.size) { colIdx ->
+                    if (colIdx == sortCol) sortExtraDp else 0f
+                },
+                maxHeaderColDp = 220f * fontScale,
+            )
+        }
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = D.shape(10.dp),
@@ -449,8 +466,8 @@ private fun SduiTableNode(node: JSONObject, onAction: (JSONObject) -> Unit, modi
         ) {
             BoxWithConstraints(Modifier.fillMaxWidth()) {
                 val containerWidthDp = maxWidth.value
-                val colWidths = remember(rawColWidthsDp, containerWidthDp) {
-                    expandTableColumnWidthsToFill(rawColWidthsDp, containerWidthDp).map { it.dp }
+                val colWidths = remember(adjustedColWidthsDp, containerWidthDp) {
+                    expandTableColumnWidthsToFill(adjustedColWidthsDp, containerWidthDp).map { it.dp }
                 }
                 val totalWidth = remember(colWidths, maxWidth) {
                     val sum = colWidths.fold(0.dp) { acc, w -> acc + w }
@@ -458,17 +475,14 @@ private fun SduiTableNode(node: JSONObject, onAction: (JSONObject) -> Unit, modi
                 }
                 Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
                     Column(Modifier.width(totalWidth)) {
-                        Row(Modifier.width(totalWidth).background(G.surfaceSubtle).padding(vertical = 7.dp)) {
+                        Row(
+                            Modifier.width(totalWidth).background(G.surfaceSubtle).padding(vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                             columns.forEachIndexed { idx, col ->
                                 val cellWidth = colWidths.getOrElse(idx) { 100.dp }
-                                val arrow = if (sortCol == idx) if (sortAsc) " ▲" else " ▼" else ""
-                                Text(
-                                    "$col$arrow",
-                                    style = SolTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = if (sortCol == idx) G.accent else G.inkMuted,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
+                                val isSorted = sortCol == idx
+                                Row(
                                     modifier = Modifier
                                         .width(cellWidth)
                                         .clip(D.shape(6.dp))
@@ -476,7 +490,21 @@ private fun SduiTableNode(node: JSONObject, onAction: (JSONObject) -> Unit, modi
                                             if (sortCol == idx) sortAsc = !sortAsc else { sortCol = idx; sortAsc = true }
                                         }
                                         .padding(horizontal = 10.dp, vertical = 2.dp),
-                                )
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(TABLE_SORT_ICON_GAP_DP.dp),
+                                ) {
+                                    Text(
+                                        col,
+                                        style = headerStyle,
+                                        color = if (isSorted) G.accent else G.inkMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    if (isSorted) {
+                                        TableSortIndicator(ascending = sortAsc, fontScale = fontScale)
+                                    }
+                                }
                             }
                         }
                         displayedRows.forEachIndexed { rIdx, (cells, act) ->
@@ -517,32 +545,106 @@ private fun SduiTabsNode(
     formState: MutableMap<String, Any>,
     onAction: (JSONObject) -> Unit,
     modifier: Modifier,
+    compiled: CompiledSduiNode? = null,
 ) {
-    val tabs = remember(node.toString()) { node.arr("tabs").objects() }
-    if (tabs.isEmpty()) return
-    val tabsIdentity = node.optString("id").ifBlank {
-        tabs.joinToString("|") { it.optString("label", it.optString("title")) }
+    val compiledTabs = compiled?.tabs?.takeIf { it.isNotEmpty() }
+    val rawTabs = if (compiledTabs == null) remember(compiled?.signature ?: node.toString()) { node.arr("tabs").objects() } else emptyList()
+    val tabCount = compiledTabs?.size ?: rawTabs.size
+    if (tabCount == 0) return
+    val tabsIdentity = node.optString("id").trim().ifBlank {
+        compiled?.key ?: node.optString("title").trim().ifBlank { "tabs:$tabCount" }
     }
-    var activeIdx by remember(tabsIdentity) {
-        mutableIntStateOf(node.optInt("initialIndex", 0).coerceIn(0, tabs.lastIndex))
+    val viewMemory = LocalPluginSurfaceViewMemory.current
+    val hasActiveIndex = node.has("activeIndex")
+    val serverControlledIdx = if (hasActiveIndex) node.optInt("activeIndex", 0).coerceIn(0, tabCount - 1) else -1
+    val serverInitialIdx = node.optInt("initialIndex", 0).coerceIn(0, tabCount - 1)
+    var localIdx by remember(tabsIdentity, viewMemory) {
+        val restored = viewMemory?.tabIndices?.get(tabsIdentity) ?: serverInitialIdx
+        mutableIntStateOf(restored.coerceIn(0, tabCount - 1))
     }
-    val safeActiveIdx = activeIdx.coerceIn(0, tabs.lastIndex)
-    if (safeActiveIdx != activeIdx) activeIdx = safeActiveIdx
+    val prevServerInitial = viewMemory?.lastServerTabIndices?.get(tabsIdentity)
+    val serverInitialChanged = !hasActiveIndex && prevServerInitial != null && prevServerInitial != serverInitialIdx
+    val safeActiveIdx = when {
+        hasActiveIndex -> serverControlledIdx
+        serverInitialChanged -> serverInitialIdx
+        else -> localIdx.coerceIn(0, tabCount - 1)
+    }
+    androidx.compose.runtime.LaunchedEffect(tabsIdentity, hasActiveIndex, serverControlledIdx, serverInitialIdx, tabCount, viewMemory) {
+        if (hasActiveIndex) {
+            localIdx = serverControlledIdx
+            viewMemory?.tabIndices?.put(tabsIdentity, serverControlledIdx)
+            viewMemory?.lastServerTabIndices?.put(tabsIdentity, serverControlledIdx)
+        } else {
+            val prev = viewMemory?.lastServerTabIndices?.get(tabsIdentity)
+            if (prev != null && prev != serverInitialIdx) {
+                localIdx = serverInitialIdx
+                viewMemory.tabIndices[tabsIdentity] = serverInitialIdx
+                viewMemory.lastServerTabIndices[tabsIdentity] = serverInitialIdx
+            } else {
+                viewMemory?.lastServerTabIndices?.putIfAbsent(tabsIdentity, serverInitialIdx)
+                val clamped = localIdx.coerceIn(0, tabCount - 1)
+                if (clamped != localIdx) localIdx = clamped
+            }
+        }
+    }
+    val tabIds = remember(compiled?.signature, rawTabs) {
+        if (compiledTabs != null) {
+            compiledTabs.map { it.id }
+        } else {
+            val used = HashSet<String>(rawTabs.size * 2)
+            rawTabs.mapIndexed { idx, tab ->
+                val base = tab.optString("id").trim().ifBlank { "t$idx:${tab.optString("label", tab.optString("title"))}" }
+                if (used.add(base)) base else {
+                    var n = 1
+                    while (!used.add("$base#$n")) n++
+                    "$base#$n"
+                }
+            }
+        }
+    }
+    val insideVerticalScroll = LocalInsideVerticalScroll.current
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        val entries = remember(tabs) {
-            tabs.mapIndexed { index, tab -> SolSegmentItem(index, tab.optString("label", tab.optString("title", "标签 ${index + 1}"))) }
+        val entries = remember(compiled?.signature, rawTabs) {
+            if (compiledTabs != null) {
+                compiledTabs.mapIndexed { index, tab -> SolSegmentItem(index, tab.label) }
+            } else {
+                rawTabs.mapIndexed { index, tab -> SolSegmentItem(index, tab.optString("label", tab.optString("title", "标签 ${index + 1}"))) }
+            }
         }
         SolTabs(entries, safeActiveIdx, onSelect = { index ->
-            activeIdx = index
-            tabs[index].optJSONObject("action")?.let(onAction)
+            localIdx = index
+            viewMemory?.tabIndices?.put(tabsIdentity, index)
+            val act = compiledTabs?.getOrNull(index)?.action ?: rawTabs.getOrNull(index)?.optJSONObject("action")
+            act?.let(onAction)
         })
-        AnimatedTabContent(safeActiveIdx, Modifier.fillMaxWidth(), animateSize = false, label = "pluginTabs") { index ->
+        @Composable
+        @UiComposable
+        fun renderTabBody(index: Int) {
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                tabs.getOrNull(index)?.arr("children")?.objects()?.forEachIndexed { cIdx, child ->
-                    androidx.compose.runtime.key(sduiNodeKey(child, cIdx)) {
-                        PluginSduiNode(child, formState, onAction)
+                if (compiledTabs != null) {
+                    compiledTabs.getOrNull(index)?.children?.forEach { child ->
+                        androidx.compose.runtime.key(child.key) {
+                            PluginCompiledSduiNode(child, formState, onAction)
+                        }
+                    }
+                } else {
+                    rawTabs.getOrNull(index)?.arr("children")?.objects()?.forEachIndexed { cIdx, child ->
+                        androidx.compose.runtime.key("raw:$cIdx:${sduiNodeKey(child, cIdx)}") {
+                            PluginSduiNode(child, formState, onAction)
+                        }
                     }
                 }
+            }
+        }
+        if (insideVerticalScroll) {
+            androidx.compose.runtime.key(tabIds[safeActiveIdx]) {
+                renderTabBody(safeActiveIdx)
+            }
+        } else {
+            val activeTabId = tabIds[safeActiveIdx]
+            KeepAliveTabHost(activeTab = activeTabId, tabOrder = tabIds, modifier = Modifier.fillMaxWidth()) { tabId ->
+                val idx = tabIds.indexOf(tabId).takeIf { it >= 0 } ?: safeActiveIdx
+                renderTabBody(idx)
             }
         }
     }
@@ -555,10 +657,16 @@ private fun SduiAccordionNode(
     formState: MutableMap<String, Any>,
     onAction: (JSONObject) -> Unit,
     modifier: Modifier,
+    compiled: CompiledSduiNode? = null,
 ) {
     val badge = node.optString("badge")
-    val accIdentity = node.optString("id").ifBlank { node.optString("title", "详情") }
-    val state = remember(accIdentity) { com.galiais.agent.ui.ds.SolDisclosureState(node.optBoolean("expanded")) }
+    val accIdentity = node.optString("id").trim().ifBlank { compiled?.key ?: node.optString("title", "详情") }
+    val viewMemory = LocalPluginSurfaceViewMemory.current
+    val initialExpanded = viewMemory?.expandedStates?.get("acc:$accIdentity") ?: node.optBoolean("expanded")
+    val state = remember(accIdentity, viewMemory) { com.galiais.agent.ui.ds.SolDisclosureState(initialExpanded) }
+    androidx.compose.runtime.LaunchedEffect(accIdentity, state.expanded, viewMemory) {
+        viewMemory?.expandedStates?.put("acc:$accIdentity", state.expanded)
+    }
     SolCard(modifier = modifier, contentPadding = PaddingValues(6.dp)) {
         SolDisclosure(
             title = node.optString("title", "详情"), state = state,
@@ -568,9 +676,18 @@ private fun SduiAccordionNode(
                 node.optString("text").takeIf { it.isNotBlank() }?.let {
                     Text(it, style = SolTheme.typography.bodySmall, color = G.inkMuted)
                 }
-                node.arr("children").objects().forEachIndexed { idx, child ->
-                    androidx.compose.runtime.key(sduiNodeKey(child, idx)) {
-                        PluginSduiNode(child, formState, onAction)
+                val compiledKids = compiled?.children
+                if (compiledKids != null) {
+                    compiledKids.forEach { child ->
+                        androidx.compose.runtime.key(child.key) {
+                            PluginCompiledSduiNode(child, formState, onAction)
+                        }
+                    }
+                } else {
+                    node.arr("children").objects().forEachIndexed { idx, child ->
+                        androidx.compose.runtime.key("raw:$idx:${sduiNodeKey(child, idx)}") {
+                            PluginSduiNode(child, formState, onAction)
+                        }
                     }
                 }
             }
@@ -579,8 +696,8 @@ private fun SduiAccordionNode(
 }
 
 @Composable
-private fun SduiStepperNode(node: JSONObject, onAction: (JSONObject) -> Unit, modifier: Modifier) {
-    val steps = remember(node.toString()) { node.arr("steps").objects().ifEmpty { node.arr("items").objects() } }
+private fun SduiStepperNode(node: JSONObject, onAction: (JSONObject) -> Unit, modifier: Modifier, preSig: String? = null) {
+    val steps = remember(preSig ?: node.toString()) { node.arr("steps").objects().ifEmpty { node.arr("items").objects() } }
     if (steps.isEmpty()) return
     if (node.has("activeIndex") && steps.none { it.has("status") || it.has("badge") || it.has("action") }) {
         SolStepper(
@@ -643,8 +760,8 @@ private fun SduiStepperNode(node: JSONObject, onAction: (JSONObject) -> Unit, mo
 }
 
 @Composable
-private fun SduiTimelineNode(node: JSONObject, onAction: (JSONObject) -> Unit, modifier: Modifier) {
-    val raw = remember(node.toString()) { node.arr("items").objects() }
+private fun SduiTimelineNode(node: JSONObject, onAction: (JSONObject) -> Unit, modifier: Modifier, preSig: String? = null) {
+    val raw = remember(preSig ?: node.toString()) { node.arr("items").objects() }
     if (raw.isEmpty()) return
     val isSwimlane = node.optString("type").equals("swimlane", true) ||
         raw.any { it.has("startMs") || it.has("endMs") || (it.has("start") && it.has("end")) }
@@ -706,8 +823,8 @@ private fun SduiTimelineNode(node: JSONObject, onAction: (JSONObject) -> Unit, m
 }
 
 @Composable
-private fun SduiDagNode(node: JSONObject, onAction: (JSONObject) -> Unit, modifier: Modifier) {
-    val nodeSig = node.toString()
+private fun SduiDagNode(node: JSONObject, onAction: (JSONObject) -> Unit, modifier: Modifier, preSig: String? = null) {
+    val nodeSig = preSig ?: node.toString()
     val rawNodes = remember(nodeSig) { node.arr("nodes").objects() }
     val rawEdges = remember(nodeSig) { node.arr("edges").objects() }
     val nodes = remember(rawNodes) {
@@ -801,12 +918,13 @@ private fun SduiSelectNode(
     formState: MutableMap<String, Any>,
     onAction: (JSONObject) -> Unit,
     modifier: Modifier,
+    preSig: String? = null,
 ) {
     val key = node.optString("key", node.optString("label", "select"))
     val type = node.optString("type").trim().lowercase()
     val enabled = node.optBoolean("enabled", true) && !node.optBoolean("disabled")
     val multi = type == "multi_select" || (type != "radio" && node.optBoolean("multi", false))
-    val options = remember(node.toString()) {
+    val options = remember(preSig ?: node.toString()) {
         val arr = node.optJSONArray("options") ?: JSONArray()
         (0 until arr.length()).mapNotNull { i ->
             val obj = arr.optJSONObject(i)
@@ -870,9 +988,10 @@ private fun SduiChecklistNode(
     formState: MutableMap<String, Any>,
     onAction: (JSONObject) -> Unit,
     modifier: Modifier,
+    preSig: String? = null,
 ) {
     val key = node.optString("key", "checklist")
-    val items = remember(node.toString()) { node.arr("items").objects() }
+    val items = remember(preSig ?: node.toString()) { node.arr("items").objects() }
     if (items.isEmpty()) return
     val defaultChecked = remember(items) {
         items.mapIndexedNotNull { idx, o ->
@@ -908,8 +1027,8 @@ private fun SduiChecklistNode(
 
 @Composable
 @UiComposable
-private fun SduiTreeNode(node: JSONObject, onAction: (JSONObject) -> Unit, modifier: Modifier) {
-    val items = remember(node.toString()) { node.arr("items").objects().ifEmpty { node.arr("children").objects() } }
+private fun SduiTreeNode(node: JSONObject, onAction: (JSONObject) -> Unit, modifier: Modifier, preSig: String? = null) {
+    val items = remember(preSig ?: node.toString()) { node.arr("items").objects().ifEmpty { node.arr("children").objects() } }
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         items.forEach { child -> SduiTreeBranch(child, depth = 0, onAction = onAction) }
     }
@@ -924,7 +1043,10 @@ private fun SduiTreeBranch(item: JSONObject, depth: Int, onAction: (JSONObject) 
     }
     val children = remember(item.toString()) { item.arr("children").objects() }
     val branchIdentity = item.optString("id").ifBlank { "$depth:${item.optString("label", item.optString("title", item.optString("name")))}" }
-    var expanded by remember(branchIdentity) { mutableStateOf(item.optBoolean("expanded", depth < 1)) }
+    val viewMemory = LocalPluginSurfaceViewMemory.current
+    var expanded by remember(branchIdentity, viewMemory) {
+        mutableStateOf(viewMemory?.expandedStates?.get("tree:$branchIdentity") ?: item.optBoolean("expanded", depth < 1))
+    }
     val act = item.optJSONObject("action")
     Row(
         Modifier
@@ -934,7 +1056,10 @@ private fun SduiTreeBranch(item: JSONObject, depth: Int, onAction: (JSONObject) 
                 if (children.isNotEmpty()) stateDescription = if (expanded) "已展开" else "已折叠"
             }
             .clickable(enabled = children.isNotEmpty() || act != null, role = Role.Button) {
-                if (children.isNotEmpty()) expanded = !expanded
+                if (children.isNotEmpty()) {
+                    expanded = !expanded
+                    viewMemory?.expandedStates?.put("tree:$branchIdentity", expanded)
+                }
                 if (act != null) onAction(act)
             }
             .padding(start = (depth.coerceAtMost(8) * 14).dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
@@ -1072,8 +1197,8 @@ private fun SduiBannerNode(node: JSONObject, onAction: (JSONObject) -> Unit, mod
 }
 
 @Composable
-private fun SduiBreadcrumbNode(node: JSONObject, onAction: (JSONObject) -> Unit, modifier: Modifier) {
-    val segments = remember(node.toString()) {
+private fun SduiBreadcrumbNode(node: JSONObject, onAction: (JSONObject) -> Unit, modifier: Modifier, preSig: String? = null) {
+    val segments = remember(preSig ?: node.toString()) {
         val arr = node.optJSONArray("segments") ?: JSONArray()
         (0 until arr.length()).map { arr.optString(it) }
     }
@@ -1090,8 +1215,8 @@ private fun SduiBreadcrumbNode(node: JSONObject, onAction: (JSONObject) -> Unit,
 }
 
 @Composable
-private fun SduiAgentBranchesNode(node: JSONObject, onAction: (JSONObject) -> Unit, modifier: Modifier) {
-    val branches = remember(node.toString()) {
+private fun SduiAgentBranchesNode(node: JSONObject, onAction: (JSONObject) -> Unit, modifier: Modifier, preSig: String? = null) {
+    val branches = remember(preSig ?: node.toString()) {
         node.arr("nodes").objects().mapIndexed { i, o ->
             SolBranchNode(
                 id = o.optString("id").ifBlank { "n$i" },
@@ -1116,8 +1241,8 @@ private fun SduiAgentBranchesNode(node: JSONObject, onAction: (JSONObject) -> Un
 }
 
 @Composable
-private fun SduiTraceWaterfallNode(node: JSONObject, onAction: (JSONObject) -> Unit, modifier: Modifier) {
-    val spans = remember(node.toString()) {
+private fun SduiTraceWaterfallNode(node: JSONObject, onAction: (JSONObject) -> Unit, modifier: Modifier, preSig: String? = null) {
+    val spans = remember(preSig ?: node.toString()) {
         node.arr("spans").objects().mapIndexed { i, o ->
             SolTraceSpan(
                 id = o.optString("id").ifBlank { "s$i" },
@@ -1139,8 +1264,8 @@ private fun SduiTraceWaterfallNode(node: JSONObject, onAction: (JSONObject) -> U
 }
 
 @Composable
-private fun SduiFlowchartNode(node: JSONObject, onAction: (JSONObject) -> Unit, modifier: Modifier) {
-    val nodeSig = node.toString()
+private fun SduiFlowchartNode(node: JSONObject, onAction: (JSONObject) -> Unit, modifier: Modifier, preSig: String? = null) {
+    val nodeSig = preSig ?: node.toString()
     val flowNodes = remember(nodeSig) {
         node.arr("nodes").objects().mapIndexed { i, o ->
             SolFlowNode(
@@ -1178,20 +1303,39 @@ private fun SduiGridNode(
     formState: MutableMap<String, Any>,
     onAction: (JSONObject) -> Unit,
     modifier: Modifier,
+    compiled: CompiledSduiNode? = null,
 ) {
     val cols = node.optInt("columns", 2).coerceIn(1, 3)
-    val children = remember(node.toString()) { node.arr("children").objects() }
-    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        children.chunked(cols).forEachIndexed { rowIdx, rowKids ->
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                rowKids.forEachIndexed { colIdx, child ->
-                    Box(Modifier.weight(1f)) {
-                        key(sduiNodeKey(child, rowIdx * cols + colIdx)) {
-                            PluginSduiNode(child, formState, onAction)
+    val compiledKids = compiled?.children
+    if (compiledKids != null) {
+        Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            compiledKids.chunked(cols).forEach { rowKids ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    rowKids.forEach { child ->
+                        Box(Modifier.weight(1f)) {
+                            key(child.key) {
+                                PluginCompiledSduiNode(child, formState, onAction)
+                            }
                         }
                     }
+                    repeat(cols - rowKids.size) { Spacer(Modifier.weight(1f)) }
                 }
-                repeat(cols - rowKids.size) { Spacer(Modifier.weight(1f)) }
+            }
+        }
+    } else {
+        val children = remember(node.toString()) { node.arr("children").objects() }
+        Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            children.chunked(cols).forEachIndexed { rowIdx, rowKids ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    rowKids.forEachIndexed { colIdx, child ->
+                        Box(Modifier.weight(1f)) {
+                            key(sduiNodeKey(child, rowIdx * cols + colIdx)) {
+                                PluginSduiNode(child, formState, onAction)
+                            }
+                        }
+                    }
+                    repeat(cols - rowKids.size) { Spacer(Modifier.weight(1f)) }
+                }
             }
         }
     }

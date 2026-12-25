@@ -131,6 +131,9 @@
       "type": "string",
       "enum": [
         "nav.tab",
+        "toolbox.app",
+        "toolbox.banner",
+        "toolbox.replace",
         "global.overlay",
         "home.topbar",
         "home.banner",

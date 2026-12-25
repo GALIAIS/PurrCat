@@ -463,7 +463,7 @@ data class HostPluginSurface(
 data class HostPluginUiSlot(
     val pluginId: String,
     val id: String,
-    val slot: String, // 21 slots: nav.tab, global.overlay, *.replace, home/chat/files/ssh/terminal/settings/studio.*
+    val slot: String, // 24 slots: toolbox.app/banner/replace, nav.tab (legacy -> toolbox), global.overlay (deprecated, ignored by host), *.replace, home/chat/files/ssh/terminal/settings/studio.*
     val priority: Int = 0,
     val label: String = "",
     val description: String = "",
@@ -542,11 +542,17 @@ data class HostPluginSduiPayload(
     val hidden: Boolean = false,
     val refreshIntervalMs: Int = 0,
     val contentSignature: String = "",
+    val revision: String = "",
+    val compiledNodes: List<CompiledSduiNode> = emptyList(),
+    val cachePolicy: String = "memory-only",
 ) {
-    /** 结构化内容相等判断：规避 org.json.JSONObject 引用相等导致的无变化重组。 */
+    /** 结构化内容相等判断：优先 O(1) 比对 revision/签名，规避 org.json.JSONObject 引用相等导致的无变化重组。 */
     fun hasSameContentAs(other: HostPluginSduiPayload?): Boolean {
         if (other == null) return false
         if (this === other) return true
+        if (revision.isNotEmpty() && other.revision.isNotEmpty()) {
+            return revision == other.revision && refreshIntervalMs == other.refreshIntervalMs && cachePolicy == other.cachePolicy
+        }
         if (contentSignature.isNotEmpty() && other.contentSignature.isNotEmpty()) {
             return contentSignature == other.contentSignature
         }
@@ -556,6 +562,7 @@ data class HostPluginSduiPayload(
             subtitle == other.subtitle &&
             hidden == other.hidden &&
             refreshIntervalMs == other.refreshIntervalMs &&
+            cachePolicy == other.cachePolicy &&
             nodes.size == other.nodes.size &&
             nodes.indices.all { nodes[it].toString() == other.nodes[it].toString() }
     }
@@ -564,7 +571,12 @@ data class HostPluginSduiPayload(
         internal fun clampRefreshIntervalMs(raw: Int): Int =
             if (raw > 0) raw.coerceIn(1_000, 60_000) else 0
 
-        fun fromJson(obj: JSONObject): HostPluginSduiPayload {
+        internal fun normalizeCachePolicy(raw: String): String = when (raw.trim().lowercase()) {
+            "persist", "memory-only", "no-store" -> raw.trim().lowercase()
+            else -> "memory-only"
+        }
+
+        fun fromJson(obj: JSONObject, previous: HostPluginSduiPayload? = null): HostPluginSduiPayload {
             val pluginId = obj.optString("pluginId")
             val surfaceId = obj.optString("surfaceId", obj.optString("slotId"))
             val title = obj.optString("title")
@@ -572,15 +584,23 @@ data class HostPluginSduiPayload(
             val nodes = obj.arr("nodes").objects()
             val hidden = obj.optBoolean("hidden", false)
             val refreshIntervalMs = clampRefreshIntervalMs(obj.optInt("refreshIntervalMs", 0))
-            val sig = buildString {
-                append(pluginId).append('\u001F')
-                append(surfaceId).append('\u001F')
-                append(title).append('\u001F')
-                append(subtitle).append('\u001F')
-                append(hidden).append('\u001F')
-                append(refreshIntervalMs)
-                for (n in nodes) {
-                    append('\u001E').append(n.toString())
+            val cachePolicy = normalizeCachePolicy(obj.optString("cachePolicy"))
+            val revision = obj.optString("revision").trim()
+            val compiled = compileSduiNodes(nodes, previous?.compiledNodes)
+            val sig = if (revision.isNotEmpty()) {
+                "$pluginId\u001F$surfaceId\u001F$revision\u001F$refreshIntervalMs\u001F$cachePolicy"
+            } else {
+                buildString {
+                    append(pluginId).append('\u001F')
+                    append(surfaceId).append('\u001F')
+                    append(title).append('\u001F')
+                    append(subtitle).append('\u001F')
+                    append(hidden).append('\u001F')
+                    append(refreshIntervalMs).append('\u001F')
+                    append(cachePolicy)
+                    for (c in compiled) {
+                        append('\u001E').append(c.key).append(':').append(c.signature)
+                    }
                 }
             }
             return HostPluginSduiPayload(
@@ -592,6 +612,9 @@ data class HostPluginSduiPayload(
                 hidden = hidden,
                 refreshIntervalMs = refreshIntervalMs,
                 contentSignature = sig,
+                revision = revision,
+                compiledNodes = compiled,
+                cachePolicy = cachePolicy,
             )
         }
     }
@@ -685,8 +708,9 @@ data class HostPluginInfo(
                     HostPluginSurface.fromJson(s, id)
                 }.filter { it.id.isNotBlank() },
                 uiSlots = obj.arr("uiSlots").objects().map { u ->
-                    HostPluginUiSlot.fromJson(u, id)
-                }.filter { it.id.isNotBlank() },
+                    val parsed = HostPluginUiSlot.fromJson(u, id)
+                    if (parsed.id.isBlank() && parsed.slot.isNotBlank()) parsed.copy(id = parsed.slot) else parsed
+                }.filter { it.id.isNotBlank() || it.slot.isNotBlank() },
                 composerActions = obj.arr("composerActions").objects().map { a ->
                     HostPluginComposerAction.fromJson(a, id)
                 }.filter { it.id.isNotBlank() },

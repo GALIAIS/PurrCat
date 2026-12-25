@@ -52,6 +52,7 @@ fun HostPluginsSection(
 ) {
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboard.current
+    val pluginNavigator = LocalPluginNavigator.current
     var showCorePlugins by remember { mutableStateOf(false) }
     var editingSettings by remember { mutableStateOf<Pair<HostPluginInfo, String>?>(null) }
     var editingGrants by remember { mutableStateOf<Pair<HostPluginInfo, String>?>(null) }
@@ -420,7 +421,10 @@ fun HostPluginsSection(
                                 plugin.surfaces.forEach { surface ->
                                     CompactActionButton(
                                         text = "打开 ${surface.title}",
-                                        onClick = { openingSurface = plugin.id to surface.id },
+                                        onClick = {
+                                            if (pluginNavigator != null) pluginNavigator(plugin.id, surface.id)
+                                            else openingSurface = plugin.id to surface.id
+                                        },
                                     )
                                 }
                                 plugin.panels.forEach { panel ->

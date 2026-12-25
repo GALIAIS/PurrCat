@@ -29,7 +29,6 @@ import androidx.core.content.FileProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.galiais.agent.GaliaisApplication
-import com.galiais.agent.engine.HostPluginUiSlot
 import com.galiais.agent.engine.ThemeConfig
 import com.galiais.agent.island.AgentBubbleWorkbench
 import com.galiais.agent.ui.*
@@ -108,8 +107,8 @@ class BackdropImportAcceptanceTest {
                                         0 -> ConversationListScreen(app, body, open = {})
                                         1 -> SshScreen(app, body, onOpenEnvironmentHub = {})
                                         2 -> FilesScreen(app, body, onUseDirectory = {}, onReferenceFile = { _, _ -> })
-                                        3 -> SettingsScreen(app, body, onNavigate = {}, onOpenSsh = { selected.intValue = 1 })
-                                        4 -> PluginFullTabScreen(app, HostPluginUiSlot("fixture", "tab", "nav.tab", label = "插件"), null, body)
+                                        3 -> ToolboxScreen(app, body, onNavigate = {}, onOpenPluginPage = { _, _ -> })
+                                        4 -> SettingsScreen(app, body, onNavigate = {}, onOpenSsh = { selected.intValue = 1 })
                                     }
                                 }
                             }

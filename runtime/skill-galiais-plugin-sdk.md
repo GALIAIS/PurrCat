@@ -42,9 +42,9 @@ description: PurrCat Host 插件开发与升级指南。适用于创建、修改
   - 节点类型：`column | row | flow | card | section | divider | spacer | text | badge | metric | progress | kv | code | list | button | toggle | input`
   - 动作类型：`{type: "rpc", method, params}`、`{type: "command", command, args}`、`{type: "panel", panelId}`、`{type: "surface", surfaceId, fullScreen?}`、`{type: "navigate", route: "plugin://<pluginId>/<surfaceId>"}`、`{type: "prompt", text}`、`{type: "copy", text}`、`{type: "refresh"}`
 - **原生界面槽位按需显示**：`ctx.ui.registerSlot({id, slot, label, badge?, surfaceId?, panelId?, command?, render?, routes?, alignment?, offsetX?, offsetY?, draggable?, displayMode?})`
-  - **全局浮层支持定位和拖动**：`"global.overlay"` 可配置 `routes`: `["*"]` 或 `["home","chat","files","ssh","terminal","settings"]`；`alignment`: 九宫格 `topStart..bottomEnd`；`offsetX/offsetY`；`draggable: true`；`displayMode: "pill"|"fab"|"card"`
-  - **底部导航动态 Tab**：`"nav.tab"` 最多支持 2 个独立 SDUI 页面或面板
-  - **整页替换支持切回原界面**：`"home.replace"`、`"chat.replace"`、`"files.replace"`、`"ssh.replace"`、`"settings.replace"`
+  - **工具箱插件入口与卡片**：`"toolbox.app"` 将插件作为一等应用汇集到底部「工具箱」Tab（支持不限量、置顶、最近使用、后台静默预热秒开与页内跨插件 1 键切换；历史 `"nav.tab"` 自动兼容升格至工具箱，不再塞入底部导航栏）；`"toolbox.banner"` 在工具箱嵌入轻量实时卡片
+  - **已废弃槽位**：`"global.overlay"` 已下线（宿主为兼容旧插件静默忽略，不再在页面上方渲染悬浮窗）；请统一改用 `"toolbox.app"` / `"toolbox.banner"`、`"home.banner"` 或 `"chat.topbar"` 等嵌入式槽位
+  - **整页替换支持切回原界面**：`"home.replace"`、`"chat.replace"`、`"files.replace"`、`"toolbox.replace"`、`"ssh.replace"`、`"settings.replace"`
   - **首页**：`"home.topbar"`、`"home.banner"`、`"home.footer"`
   - **聊天页**：`"chat.topbar"`、`"chat.banner"`、`"chat.composerBar"`、`"chat.messageFooter"`
   - **文件与终端**：`"files.toolbar"`、`"files.banner"`、`"ssh.toolbar"`、`"ssh.banner"`、`"terminal.toolbar"`
