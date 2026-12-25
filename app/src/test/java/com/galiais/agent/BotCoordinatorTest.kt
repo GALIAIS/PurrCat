@@ -35,7 +35,8 @@ class BotCoordinatorTest {
         val direct = BotRoom(title = "专属", members = listOf(bots.first().id), cwd = "/repo")
         val disk = mutableMapOf(environment to BotSpace(environment, bots, listOf(group, direct)))
         val registry = ExecutionRegistry()
-        val manager = BotCoordinator(this, this, scope, registry) { now }
+        var clockReads = 0
+        val manager = BotCoordinator(this, this, scope, registry) { clockReads++; now }
         val data get() = checkNotNull(manager.state.value.space)
         val calls = mutableListOf<String>()
         val active = mutableListOf<CompletableDeferred<String>>()
@@ -785,6 +786,22 @@ class BotCoordinatorTest {
         assertEquals("user", created.single().approvalsReviewer)
         assertEquals("untrusted", created.single().permissionMode)
         manager.stop(environment, data.rounds.single().id)
+    }
+
+    @Test fun unrelatedReleasesLeaveFutureRoutineAsleep() = runScenario {
+        manager.observe(MutableStateFlow(true))
+        manager.schedule(environment, group.id, "@甲 报告", BotMode.PARALLEL, emptyList(), 17, true)
+        repeat(10) { yield() }
+        val initialReads = clockReads
+        repeat(3) {
+            assertTrue(registry.acquire("review", 2))
+            registry.release("review")
+            yield()
+            yield()
+        }
+        assertEquals(initialReads, clockReads)
+        assertEquals(now + 17 * 60_000L, data.routines.single().due)
+        assertTrue(calls.isEmpty())
     }
 
     @Test fun sharedAdmissionWaitsForOtherWorkersAndReleasesOnStop() = runScenario {

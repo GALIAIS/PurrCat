@@ -35,9 +35,9 @@ internal class BotCoordinator(
     private var epoch = 0L
     private var online = false
     private var wake: Job? = null
+    private var admissionWait: Job? = null
 
     fun observe(sync: StateFlow<Boolean>) {
-        scope.launch { registry.released.collect { pump() } }
         scope.launch {
             combine(host.snapshot, host.settingsState, sync) { snapshot, settings, ready ->
                 Triple(host.environment, snapshot.ready && ready, settings.maxParallelWorkers)
@@ -74,6 +74,7 @@ internal class BotCoordinator(
                 epoch++
                 online = false
                 wake?.cancel()
+                admissionWait?.cancel()
                 val oldJobs = jobs.values.toList()
                 jobs.clear()
                 oldJobs.forEach { it.cancel() }
@@ -148,6 +149,7 @@ internal class BotCoordinator(
                     online = false
                     epoch++
                     wake?.cancel()
+                    admissionWait?.cancel()
                     val running = old.rounds.flatMap { it.steps }.filter { it.phase == BotPhase.RUNNING }.mapNotNull { it.key }
                     jobs.values.toList().forEach { it.cancel() }
                     jobs.clear()
@@ -653,6 +655,8 @@ internal class BotCoordinator(
     }
 
     private fun pump() {
+        admissionWait?.cancel()
+        admissionWait = null
         val data = state.value.space ?: return
         if (!online || !host.snapshot.value.ready || data.env != host.environment) return
         wake?.cancel()
@@ -685,7 +689,15 @@ internal class BotCoordinator(
                     else -> null
                 }
                 val owner = "bot:$generation:${task.id}:${step.stepKey}"
-                if (!registry.acquire(owner, limit, write)) continue
+                // Snapshot before admission so a release before the collector starts is not lost.
+                val released = registry.released.value
+                if (!registry.acquire(owner, limit, write)) {
+                    if (admissionWait == null) admissionWait = scope.launch {
+                        registry.released.first { it != released }
+                        if (generation == epoch) pump()
+                    }
+                    continue
+                }
                 val job = scope.launch(start = CoroutineStart.LAZY) {
                     try { runStep(data.env, generation, task.id, step) }
                     catch (e: CancellationException) { throw e }
