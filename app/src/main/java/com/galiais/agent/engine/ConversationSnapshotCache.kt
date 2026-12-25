@@ -67,65 +67,6 @@ internal class ConversationSnapshotCache(
         return h
     }
 
-    fun computeFingerprint(items: List<TimelineItem>, model: String? = null): Long {
-        var h = -0x340d631b7bdddcdbL // FNV-1a 64-bit offset basis
-        fun mix(v: Long) {
-            h = h xor v
-            h *= 0x100000001b3L
-        }
-        fun mixStr(s: String?) {
-            if (s == null) {
-                mix(-1L)
-                return
-            }
-            mix(s.length.toLong())
-            for (i in 0 until s.length) {
-                mix(s[i].code.toLong())
-            }
-        }
-        mixStr(model)
-        val slice = alignSnapshotSlice(items, maxItemsPerSnapshot)
-        mix(slice.size.toLong())
-        for (item in slice) {
-            mixStr(item.id)
-            when (item) {
-                is TimelineItem.UserMessage -> {
-                    mix(1L); mixStr(item.text); mix(item.imageCount.toLong()); mixStr(item.turnId); mix(item.timestampMs ?: 0L)
-                }
-                is TimelineItem.AgentMessage -> {
-                    mix(2L); mixStr(item.text); mix(if (item.streaming) 1L else 0L); mixStr(item.phase); mix(item.timestampMs ?: 0L)
-                }
-                is TimelineItem.Reasoning -> {
-                    mix(3L); mixStr(item.summaryText); mix(if (item.streaming) 1L else 0L)
-                }
-                is TimelineItem.Plan -> {
-                    mix(4L); mixStr(item.title); mixStr(item.text); mix(item.status.ordinal.toLong())
-                }
-                is TimelineItem.CommandRun -> {
-                    mix(5L); mixStr(item.command); mixStr(item.output); mix(item.status.ordinal.toLong()); mix((item.exitCode ?: -999).toLong())
-                }
-                is TimelineItem.FileEdit -> {
-                    mix(6L); mix(item.changes.size.toLong()); mix(item.status.ordinal.toLong())
-                    item.changes.forEach { d -> mixStr(d.path); mixStr(d.kind); mixStr(d.diff) }
-                }
-                is TimelineItem.ToolCall -> {
-                    mix(7L); mixStr(item.name); mixStr(item.input); mixStr(item.result); mix(item.status.ordinal.toLong())
-                }
-                is TimelineItem.Delegation -> {
-                    mix(8L); mixStr(item.task); mixStr(item.result); mix(item.status.ordinal.toLong())
-                }
-                is TimelineItem.InteractionReceipt -> {
-                    mix(9L); mixStr(item.kind); mixStr(item.title); mix(item.entries.size.toLong())
-                    item.entries.forEach { (k, v) -> mixStr(k); mixStr(v) }
-                }
-                is TimelineItem.Notice -> {
-                    mix(10L); mixStr(item.text); mix(if (item.error) 1L else 0L)
-                }
-            }
-        }
-        return h
-    }
-
     /** 保存指纹快照并切分定长分块；按用户提问轮次边界对齐切窗，确保末轮结构与权威加载完全一致，杜绝水合换页闪跳。 */
     fun save(key: ConversationKey, state: ConversationState): Boolean {
         if (state.items.isEmpty() || state.running) return false

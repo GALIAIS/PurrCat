@@ -161,31 +161,6 @@ suspend fun loadScaledImageAttachment(
     attachment
 }
 
-data class DocumentAttachment(
-    val name: String,
-    val mimeType: String,
-    val data: String,
-    val isPdf: Boolean,
-)
-
-/** 读取用户选取的 PDF（Base64，最大 5 MB）或纯文本/Markdown/源码（UTF-8，最大 512 KB）供 Claude Code 原生 document 块使用（先校验上限避免大文件 OOM）。 */
-suspend fun loadDocumentAttachment(context: Context, uri: Uri): DocumentAttachment? = withContext(Dispatchers.IO) {
-    val resolver = context.contentResolver
-    val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-        if (c.moveToFirst()) c.getString(0) else null
-    } ?: "document"
-    val mime = resolver.getType(uri) ?: if (name.endsWith(".pdf", ignoreCase = true)) "application/pdf" else "text/plain"
-    val isPdf = mime.equals("application/pdf", ignoreCase = true) || name.endsWith(".pdf", ignoreCase = true)
-    val maxBytes = if (isPdf) 5 * 1024 * 1024 else 512 * 1024
-    val raw = resolver.openInputStream(uri)?.use { readStreamBounded(it, maxBytes) } ?: return@withContext null
-    if (raw.isEmpty()) return@withContext null
-    if (isPdf) {
-        DocumentAttachment(name, "application/pdf", Base64.encodeToString(raw, Base64.NO_WRAP), true)
-    } else {
-        DocumentAttachment(name, "text/plain", String(raw, Charsets.UTF_8), false)
-    }
-}
-
 /** 会话详情、Token 用量与快捷操作抽屉。 */
 @Composable
 fun SessionInfoSheet(

@@ -162,8 +162,6 @@ import com.galiais.agent.engine.CustomProvider
 import com.galiais.agent.engine.EngineKind
 import com.galiais.agent.engine.DiffHistoryCache
 import com.galiais.agent.engine.DraftAttachmentStore
-import com.galiais.agent.engine.DraftAttachmentSnapshot
-import com.galiais.agent.engine.DraftAttachments
 import com.galiais.agent.engine.PendingClaudeDocument
 import com.galiais.agent.engine.restoreMessageDocumentsSafe
 import com.galiais.agent.engine.MessageImage
@@ -191,8 +189,6 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.util.Base64
 import java.util.UUID
@@ -315,96 +311,10 @@ fun ChatScreen(
     }
     val scope = rememberCoroutineScope()
     val files = remember { WorkspaceFiles(app.runtime, app.envSsh) }
-    val draftPersistenceMutex = remember(key.route) { Mutex() }
-    val draftRevision = draftUi.draftAttachmentSnapshot?.revision
-    androidx.compose.runtime.DisposableEffect(key.route) {
-        draftUi.attachmentScreenActive = true
-        onDispose { draftUi.attachmentScreenActive = false }
+    val drafts = remember(key.route, composer, draftUi) {
+        ChatDraftAttachments(app, key, composer, attachments, draftUi)
     }
-
-    fun editableAttachments() = if (composer.editingMessageId != null) {
-        DraftAttachments.of(composer.stashedImages, composer.stashedDocuments)
-    } else DraftAttachments.of(attachments.toList(), composer.documents.toList())
-
-    fun applyAttachmentSnapshot(saved: DraftAttachmentSnapshot, baseline: DraftAttachments = draftUi.draftAttachmentSnapshot?.attachments ?: DraftAttachments()) {
-        if (!draftUi.attachmentScreenActive || draftUi.attachmentRouteMigrated) return
-        // Preserve picker/removal changes made while IO was suspended, including during hydration.
-        val local = editableAttachments()
-        val images = mergeDraftAttachmentImages(
-            localImages = local.images,
-            savedImages = saved.attachments.images,
-            baselineImages = baseline.images,
-        )
-        val docs = mergeDraftAttachmentDocuments(local.documents, saved.attachments.documents, baseline.documents)
-        if (composer.editingMessageId != null) {
-            composer.stashedImages = images
-            composer.stashedDocuments = docs
-        } else {
-            attachments.clear()
-            attachments.addAll(images)
-            composer.documents.clear()
-            composer.documents.addAll(docs)
-        }
-        draftUi.draftAttachmentSnapshot = saved
-    }
-
-    suspend fun persistDraftAttachments() = withContext(NonCancellable) {
-        draftPersistenceMutex.withLock {
-            while (draftUi.draftAttachmentsLoaded && draftUi.attachmentScreenActive && !draftUi.attachmentRouteMigrated) {
-                val baseline = draftUi.draftAttachmentSnapshot ?: return@withLock
-                val local = editableAttachments()
-                if (local == baseline.attachments) return@withLock
-                val saved = withContext(Dispatchers.IO) {
-                    draftAttachmentStore.setPersistenceEnabled(key.route, app.settings.state.value.keepUnsentDrafts)
-                    draftAttachmentStore.saveFiles(key.route, local.images, local.documents, expectedRevision = baseline.revision)
-                }
-                applyAttachmentSnapshot(saved, if (saved.attachments == local) local else baseline.attachments)
-                if (saved.revision == baseline.revision && saved.attachments != local) return@withLock
-            }
-        }
-    }
-
-    LaunchedEffect(key.route, settings.keepUnsentDrafts) {
-        draftPersistenceMutex.withLock {
-            val cached = draftAttachmentStore.peekCached(key.route, app.settings.state.value.keepUnsentDrafts)
-            if (cached != null) {
-                if (draftUi.draftAttachmentSnapshot == null) applyAttachmentSnapshot(cached)
-                draftUi.draftAttachmentsLoaded = true
-            } else {
-                val saved = withContext(Dispatchers.IO) {
-                    draftAttachmentStore.setPersistenceEnabled(key.route, app.settings.state.value.keepUnsentDrafts)
-                }
-                applyAttachmentSnapshot(saved)
-                draftUi.draftAttachmentsLoaded = true
-            }
-        }
-        draftAttachmentStore.revisions(key.route).collect { revision ->
-            draftPersistenceMutex.withLock {
-                if (!draftUi.attachmentRouteMigrated && revision > (draftUi.draftAttachmentSnapshot?.revision ?: -1L)) {
-                    val saved = withContext(Dispatchers.IO) { draftAttachmentStore.snapshot(key.route) }
-                    applyAttachmentSnapshot(saved)
-                }
-            }
-        }
-    }
-    LaunchedEffect(key.route, draftUi.draftAttachmentsLoaded, attachments.toList(), composer.documents.toList(), composer.stashedImages, composer.stashedDocuments, draftRevision) {
-        if (!draftUi.draftAttachmentsLoaded) return@LaunchedEffect
-        try { persistDraftAttachments() }
-        catch (cancel: CancellationException) { throw cancel }
-        catch (error: Exception) { app.conversations.notify("保存附件草稿失败：${error.message ?: "请重试"}") }
-    }
-
-    suspend fun migrateDraftAttachments(replacementKey: ConversationKey) = withContext(NonCancellable) {
-        if (replacementKey == key) return@withContext
-        persistDraftAttachments()
-        draftPersistenceMutex.withLock {
-            withContext(NonCancellable + Dispatchers.IO) {
-                draftAttachmentStore.setPersistenceEnabled(replacementKey.route, app.settings.state.value.keepUnsentDrafts)
-                draftAttachmentStore.migrateRoute(key.route, replacementKey.route)
-            }
-            draftUi.attachmentRouteMigrated = true
-        }
-    }
+    drafts.Observe(settings.keepUnsentDrafts)
 
     fun replaceDraft(text: String) {
         composer.value = TextFieldValue(text, selection = TextRange(text.length))
@@ -709,7 +619,7 @@ fun ChatScreen(
             attachments.addAll(failed.attachments.filter { it.id !in existingIds }.take((DraftAttachmentStore.MAX_IMAGES - attachments.size).coerceAtLeast(0)))
         }
         try {
-            persistDraftAttachments()
+            drafts.persistDraftAttachments()
             app.conversations.clearUnsentMessage(key, failed.id)
         } catch (error: Exception) {
             app.conversations.notify("恢复附件草稿失败：${error.message ?: "请重试"}")
@@ -1721,7 +1631,7 @@ fun ChatScreen(
                 nextState?.items.orEmpty(), nextState?.turnDurations.orEmpty(), nextState?.running == true,
             )
         }
-        migrateDraftAttachments(nextKey)
+        drafts.migrateDraftAttachments(nextKey)
         if (!draftUi.attachmentScreenActive) return
         ChatTimelinePrepCache.publishMigration(
             oldKey = key, newKey = nextKey, prepared = prepared,
@@ -1740,7 +1650,7 @@ fun ChatScreen(
         revertFiles: List<com.galiais.agent.engine.RevertFileSpec> = emptyList(),
     ) {
         val retainedDraft = if (composer.editingMessageId != null) composer.stash ?: TextFieldValue() else composer.value
-        val retainedAttachments = editableAttachments()
+        val retainedAttachments = drafts.editableAttachments()
         val retainedPasted = if (composer.editingMessageId != null) composer.stashedPastedTexts else composer.pastedTexts.toList()
         composer.documents.clear()
         composer.documents.addAll(retainedAttachments.documents)
@@ -1876,9 +1786,9 @@ fun ChatScreen(
             sessionUi.followLatest = true
         }
         val sendAnchor = timelineUi.anchorRequests.pending
-        val baseline = editableAttachments()
+        val baseline = drafts.editableAttachments()
         val operation = app.conversations.sendComposer(key, operationId, text, pics, docs, steerTurnId) { saved ->
-            applyAttachmentSnapshot(saved, baseline)
+            drafts.applyAttachmentSnapshot(saved, baseline)
             if (draftUi.attachmentScreenActive && pastedSnapshot.isNotEmpty()) {
                 val sentIds = pastedSnapshot.mapTo(HashSet()) { it.id }
                 composer.pastedTexts.removeAll { it.id in sentIds }
@@ -4196,7 +4106,7 @@ fun ChatScreen(
                         scope.launch(start = CoroutineStart.UNDISPATCHED) {
                             withContext(NonCancellable) {
                                 try {
-                                    migrateDraftAttachments(nextKey)
+                                    drafts.migrateDraftAttachments(nextKey)
                                     app.conversations.keepComposerForSwitch(nextKey, text, emptyList())
                                     ui.showModelSheet = false
                                     onReplaceConversation(nextKey)

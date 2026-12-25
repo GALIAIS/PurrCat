@@ -2,7 +2,6 @@ package com.galiais.agent.engine
 
 import android.content.Context
 import android.net.Uri
-import android.provider.OpenableColumns
 import android.util.AtomicFile
 import com.galiais.agent.CliRpcConnection
 import com.galiais.agent.LinuxRuntime
@@ -11,123 +10,19 @@ import com.galiais.agent.deleteLocalTree
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
-import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.util.zip.ZipEntry
-import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
-/**
- * 宿主 Android 与虚拟机工作区之间的安全文件桥与防丢快照器：
- * 1. 支持通过系统文件选择器（SAF）向任意项目目录导入单文件或解压导入 `.zip`（严格防 Zip-Slip 穿越）；
- * 2. 支持将虚拟机内任意项目目录打包导出为 `.zip` 到手机本地存储；
- * 3. 在执行「重置虚拟机」前自动备份 `/home/agent` 下的全部项目代码到宿主持久化目录，重建后自动恢复。
- */
+/** 导出项目 ZIP，并在重置环境前备份工作区。 */
 object WorkspaceArchive {
     private val SKIP_DIRS = setOf("node_modules", ".gradle", "build", "target", "__pycache__", ".venv", ".next", "dist")
     private const val MAX_ZIP_FILES = 400
     private const val MAX_SINGLE_FILE_BYTES = 4 * 1024 * 1024
     private const val MAX_TOTAL_BYTES = 64L * 1024 * 1024
-
-    suspend fun importUriToDirectory(
-        context: Context,
-        uri: Uri,
-        targetDir: String,
-        files: WorkspaceFiles,
-    ): String = withContext(Dispatchers.IO) {
-        val resolver = context.contentResolver
-        val rawName = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-            if (c.moveToFirst()) c.getString(0) else null
-        }?.trim()?.takeIf { it.isNotEmpty() } ?: "imported-file"
-        val safeName = rawName.substringAfterLast('/').substringAfterLast('\\').replace("..", "_")
-        val cleanTarget = targetDir.trimEnd('/').ifEmpty { "/" }
-
-        if (safeName.lowercase().endsWith(".zip")) {
-            val stagedDir = File(context.cacheDir, "import-zip-${newId().take(8)}").apply { mkdirs() }
-            try {
-                val extracted = mutableListOf<Pair<String, File>>()
-                val names = mutableSetOf<String>()
-                var totalBytes = 0L
-                resolver.openInputStream(uri)?.use { rawIn ->
-                    ZipInputStream(BufferedInputStream(rawIn)).use { zis ->
-                        val buf = ByteArray(16384)
-                        while (true) {
-                            val entry = zis.nextEntry ?: break
-                            val rel = normalizeZipEntryPath(entry.name) ?: error("ZIP 包含无效路径：${entry.name.take(120)}")
-                            if (rel.startsWith("__MACOSX/") || rel.substringAfterLast('/') == ".DS_Store") continue
-                            if (entry.isDirectory) continue
-                            check(names.add(rel)) { "ZIP 包含重复文件：$rel" }
-                            check(extracted.size < MAX_ZIP_FILES) { "ZIP 内文件数超过 $MAX_ZIP_FILES 上限" }
-                            val stagedFile = File(stagedDir, "entry-${extracted.size}.bin")
-                            var entryBytes = 0
-                            BufferedOutputStream(stagedFile.outputStream()).use { out ->
-                                while (true) {
-                                    val n = zis.read(buf)
-                                    if (n < 0) break
-                                    entryBytes += n
-                                    check(entryBytes <= MAX_SINGLE_FILE_BYTES) { "ZIP 内单文件超过 4 MB 上限：$rel" }
-                                    totalBytes += n
-                                    check(totalBytes <= MAX_TOTAL_BYTES) { "ZIP 解压总大小超过 64 MB 上限" }
-                                    out.write(buf, 0, n)
-                                }
-                            }
-                            extracted += rel to stagedFile
-                        }
-                    }
-                } ?: error("无法读取所选 ZIP 文件")
-
-                check(extracted.isNotEmpty()) { "ZIP 中没有可导入文件" }
-                for (name in names) {
-                    val parts = name.split('/')
-                    check((1 until parts.size).none { parts.take(it).joinToString("/") in names }) { "ZIP 中的文件与目录同名：$name" }
-                }
-                val directories = mutableMapOf(cleanTarget to files.list(cleanTarget).associateBy { it.name })
-                for ((rel, _) in extracted) {
-                    var parent = cleanTarget
-                    for (segment in rel.split('/').dropLast(1)) {
-                        val next = parent.trimEnd('/') + "/" + segment
-                        val entry = directories.getValue(parent)[segment]
-                        if (entry != null) check(entry.directory && !files.isSymbolicLink(next)) { "导入路径与现有文件或符号链接冲突：$rel" }
-                        if (next !in directories) {
-                            if (entry == null) files.createDirectory(next)
-                            directories[next] = files.list(next).associateBy { it.name }
-                        }
-                        parent = next
-                    }
-                    check(rel.substringAfterLast('/') !in directories.getValue(parent)) { "目标已有同名文件，请先重命名或移走：$rel" }
-                }
-                var written = 0
-                try {
-                    for ((rel, stagedFile) in extracted) {
-                        files.writeBytes(cleanTarget.trimEnd('/') + "/" + rel, stagedFile.readBytes(), MAX_SINGLE_FILE_BYTES)
-                        written++
-                    }
-                } catch (error: Exception) { throw IllegalStateException("导入中断，已写入 $written 个文件：${error.message}", error) }
-                "已解压导入 ${extracted.size} 个文件到 ${cleanTarget.substringAfterLast('/').ifEmpty { "/" }}"
-            } finally {
-                deleteLocalTree(stagedDir)
-            }
-        } else {
-            check(files.list(cleanTarget).none { it.name == safeName }) { "目标已有同名文件，请先重命名或移走：$safeName" }
-            val bytes = resolver.openInputStream(uri)?.use { input ->
-                val out = ByteArrayOutputStream()
-                val buf = ByteArray(16384)
-                while (true) {
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    check(out.size() + n <= MAX_SINGLE_FILE_BYTES) { "文件超过 4 MB 上限" }
-                    out.write(buf, 0, n)
-                }
-                out.toByteArray()
-            } ?: error("无法读取所选文件")
-            files.writeBytes(cleanTarget.trimEnd('/') + "/" + safeName, bytes, MAX_SINGLE_FILE_BYTES)
-            "已导入文件：$safeName"
-        }
-    }
 
     suspend fun exportDirectoryToZipUri(
         context: Context,
@@ -176,14 +71,6 @@ object WorkspaceArchive {
             } ?: error("无法写入目标导出文件")
         } finally { staged.delete() }
         writtenCount
-    }
-
-    private fun normalizeZipEntryPath(raw: String): String? {
-        val unified = raw.replace('\\', '/')
-        if (unified.isBlank() || unified.length > 4096 || unified.startsWith('/') || unified.contains('\u0000') || Regex("^[A-Za-z]:").containsMatchIn(unified)) return null
-        val segments = unified.split('/').filter { it.isNotEmpty() && it != "." }
-        if (segments.isEmpty() || segments.size > 64 || segments.any { it == ".." }) return null
-        return segments.joinToString("/")
     }
 
     /** 备份成功落盘后才允许重置；原生文件通道避免 RPC 帧大小截断大型项目。 */

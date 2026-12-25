@@ -90,7 +90,6 @@ class CodexEngine(
     private val networkRetryCounts = java.util.concurrent.ConcurrentHashMap<String, Int>()
     private val networkRetryJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
     private val userInterruptedThreads = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-    private val lastTurnIds = java.util.concurrent.ConcurrentHashMap<String, String>()
     /** 追踪已收到 item/started 或流式增量、但尚未收到 item/completed 落盘确认的推理/回复/计划条目 ID（对齐 Codex 原生流缓冲语义）。 */
     private val inFlightStreamItemIds = mutableMapOf<String, MutableSet<String>>()
     /** 追踪已乐观插入时间线、等待 Codex 服务端 `item/started(userMessage)` 实际注入回显的引导消息 ID（按提交顺序）。 */
@@ -2013,18 +2012,6 @@ class CodexEngine(
         }
     }
 
-    /** 请求下一条提示词预测（`thread/prediction/request`；结果通过 `thread/prediction/updated` 异步推送）。 */
-    suspend fun requestPrediction(key: ConversationKey): String? = runCatching {
-        val sourceTurnId = lastTurnIds[key.id]
-            ?: repo.state(key)?.activeTurnId
-            ?: repo.state(key)?.items?.asReversed()?.firstNotNullOfOrNull { (it as? TimelineItem.UserMessage)?.turnId }
-            ?: return@runCatching null
-        val res = call("thread/prediction/request", jsonOf("threadId" to key.id, "sourceTurnId" to sourceTurnId))
-        val text = parseCodexPredictionText(res)
-        if (!text.isNullOrBlank()) repo.update(key) { it.copy(nextPromptPrediction = text) }
-        text
-    }.getOrNull()
-
     /** 多账号会话列表、新增与切换（`accountSession/...`）。 */
     suspend fun accountSessionsSnapshot(refreshWorkspaceMetadata: Boolean = false): CodexAccountSessionsSnapshot = runCatching {
         val params = if (refreshWorkspaceMetadata) jsonOf("refreshWorkspaceMetadata" to true) else jsonOf()
@@ -2138,15 +2125,6 @@ class CodexEngine(
         if (!refName.isNullOrBlank()) params.put("refName", refName.trim())
         val res = call("marketplace/add", params)
         return res.str("marketplaceName") ?: source.trim()
-    }
-
-    suspend fun upgradeMarketplace(marketplaceName: String): String {
-        val res = call("marketplace/upgrade", jsonOf("marketplaceName" to marketplaceName.trim()))
-        return res.str("marketplaceName") ?: marketplaceName.trim()
-    }
-
-    suspend fun removeMarketplace(marketplaceName: String) {
-        call("marketplace/remove", jsonOf("marketplaceName" to marketplaceName.trim()))
     }
 
     /** 原生快捷 Shell 执行（`thread/shellCommand`，对应输入框 `!cmd`）。 */
@@ -2853,7 +2831,6 @@ class CodexEngine(
                 stepFirstTokenAt.remove(key.id)
                 stepLastTokenAt.remove(key.id)
                 val startedTurnId = params.obj("turn")?.str("id")
-                if (!startedTurnId.isNullOrBlank()) lastTurnIds[key.id] = startedTurnId
                 repo.update(key) { it.copy(running = true, activeTurnId = startedTurnId, turnStartedAt = now,
                     turnDiff = null, guardianDenied = null, focusText = null, codexGoal = it.codexGoal.copy(detached = false)) }
             }
@@ -2987,7 +2964,6 @@ class CodexEngine(
                 pendingSteerUserIds.remove(key.id)
                 finishTextItems(key)
                 recentlyEndedTurns[key.id] = System.currentTimeMillis()
-                if (!turnId.isNullOrBlank()) lastTurnIds[key.id] = turnId
                 val error = turn.obj("error")
                 val errorMsg = error?.optString("message").orEmpty()
                 val curState = repo.state(key)
@@ -3713,7 +3689,6 @@ class CodexEngine(
         networkRetryJobs.clear()
         networkRetryCounts.clear()
         userInterruptedThreads.clear()
-        lastTurnIds.clear()
         inFlightStreamItemIds.clear()
         pendingSteerUserIds.clear()
         if (!restarting) {
