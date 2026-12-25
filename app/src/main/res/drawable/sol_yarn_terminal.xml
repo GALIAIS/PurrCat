@@ -6,9 +6,9 @@
     <path android:strokeColor="#333333"
         android:strokeWidth="2.15"
         android:strokeLineCap="round" android:strokeLineJoin="round"
-        android:pathData="M7,4 L17,4 Q22,4 22,10 L21.6,15 Q21,20 17,20 L7,20 Q2,20 2,15 L2,9 Q2,4 7,4 Z" />
+        android:pathData="M7.41,4.66 L16.59,4.66 Q21.18,4.66 21.18,10.16 L20.81,14.75 Q20.26,19.34 16.59,19.34 L7.41,19.34 Q2.82,19.34 2.82,14.75 L2.82,9.25 Q2.82,4.66 7.41,4.66 Z" />
     <path android:strokeColor="#333333"
         android:strokeWidth="2.15"
         android:strokeLineCap="round" android:strokeLineJoin="round"
-        android:pathData="M7,9 L10,12 L7,15 M13,15 L17,15" />
+        android:pathData="M7.41,9.25 L10.16,12 L7.41,14.75 M12.92,14.75 L16.59,14.75" />
 </vector>

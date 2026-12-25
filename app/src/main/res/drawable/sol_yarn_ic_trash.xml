@@ -4,7 +4,7 @@
     android:viewportWidth="24"
     android:viewportHeight="24">
     <path android:strokeColor="#333333"
-        android:strokeWidth="2.05"
+        android:strokeWidth="2.15"
         android:strokeLineCap="round" android:strokeLineJoin="round"
-        android:pathData="M3.1,6.2 Q12,5.5 20.8,6.1 M8.3,5.7 Q8.7,2.5 12,2.6 Q15.6,2.6 15.7,5.7 M5.1,6.2 L6,17.9 Q6.3,21.2 9.9,21.3 L14.5,21.3 Q18.1,21.3 18.4,17.7 L19.1,6 M9.5,10.1 L10,16.9 M14.6,10 L14.2,16.8" />
+        android:pathData="M3.32,6.36 Q12.05,5.67 20.68,6.26 M8.42,5.87 Q8.81,2.73 12.05,2.83 Q15.58,2.83 15.68,5.87 M5.28,6.36 L6.16,17.84 Q6.46,21.08 9.99,21.18 L14.5,21.18 Q18.03,21.18 18.33,17.64 L19.02,6.16 M9.6,10.19 L10.09,16.86 M14.6,10.09 L14.21,16.76" />
 </vector>
