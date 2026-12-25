@@ -59,7 +59,7 @@ import kotlin.math.roundToInt
 
 /**
  * Galiais 扩展包 B（Part 2）：多 Agent 拓扑与时间轴画布组件。
- * 吸收 affectUI `Agent Branches / Agent Checkpoints / Trace Waterfall` 与 Beautiful UI `16 Flowchart`。
+ * 多 Agent 分叉汇合、检查点轨迹图、耗时瀑布流与工作流节点画布。
  */
 
 @Immutable
@@ -183,7 +183,7 @@ fun clampSolCanvasViewport(
 }
 
 /**
- * 多 Agent 分叉汇合与检查点轨迹图（对标 affectUI `Agent Branches / Agent Checkpoints`）：
+ * 多 Agent 分叉汇合与检查点轨迹图：
  * 左侧 Canvas 绘制分泳道曲线与分叉/汇合线，右侧显示防挤压单行节点信息与检查点快捷回退按钮。
  */
 @Composable
@@ -314,7 +314,7 @@ fun SolAgentBranchGraph(
 }
 
 /**
- * 多 Agent / 工具调用耗时瀑布流（对标 affectUI `Trace Waterfall`）：
+ * 多 Agent / 工具调用耗时瀑布流：
  * 支持深度缩进、归一化时间轴定位条、状态着色与 `tnum` 耗时统计。
  */
 @Composable
@@ -421,7 +421,7 @@ internal fun transformSolViewport(
 }
 
 /**
- * 可缩放平移的工作流节点画布（对标 Beautiful UI `16 Flowchart`）：
+ * 可缩放平移的工作流节点画布：
  * 点阵背景 + 三次贝塞尔有向连线 + 双指缩放/单指平移 + 一键视角复位。
  */
 @Composable

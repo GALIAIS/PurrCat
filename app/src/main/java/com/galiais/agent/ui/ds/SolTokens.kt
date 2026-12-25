@@ -46,7 +46,7 @@ enum class SolSize(
     Lg(minHeight = Tokens.TOUCH_LG.dp, horizontalPadding = 16.dp, verticalPadding = 9.dp, iconSize = 17.dp, contentGap = 7.dp),
 }
 
-/** 按钮/交互芯片变体矩阵（对标 shadcn/ui CVA 变体体系）。 */
+/** 按钮/交互芯片变体矩阵。 */
 enum class SolButtonVariant {
     Solid,
     Tonal,
@@ -218,7 +218,7 @@ fun resolveSolPopoverSurfaceTokens(colors: GaliaisColors): SolPopoverSurfaceToke
     ).also { colors.popoverSurfaceCache = it }
 }
 
-/** 统一动效标尺与曲线（吸收 beUI 四问框架与 `<300ms` 默认交互时长约束）。 */
+/** 统一动效标尺与曲线（`<300ms` 默认交互时长约束）。 */
 object SolMotionTokens {
     const val PRESS_MS: Int = Tokens.MOTION_PRESS
     const val MICRO_MS: Int = Tokens.MOTION_MICRO
@@ -240,7 +240,7 @@ object SolMotionTokens {
         if (reducedMotion) 0 else baseMs.coerceAtLeast(0)
 }
 
-/** AI 等待态视觉特效分级（吸收 Libraries.dev 节制投放法则）。 */
+/** AI 等待态视觉特效分级。 */
 enum class SolAiEffectLevel {
     NONE,
     THINKING_INDICATOR,

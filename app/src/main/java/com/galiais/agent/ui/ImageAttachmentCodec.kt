@@ -17,7 +17,7 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
-/** 对齐 Codex Desktop 26.1212 的 4 MiB 单图压缩目标与迭代缩放策略。 */
+/** 单图 4 MiB 压缩目标与迭代缩放策略。 */
 internal const val CODEX_IMAGE_TARGET_BYTES = 4 * 1024 * 1024
 internal const val MAX_SOURCE_IMAGE_BYTES = 32 * 1024 * 1024
 internal const val INITIAL_DECODE_MAX_EDGE = 2048
@@ -212,7 +212,7 @@ internal object ImageDimensionMemory {
     }
 }
 
-/** 超长粘贴文本自动折叠生成的轻量附件（对齐 Codex 5,000 字符大粘贴折叠，全引擎通用）。 */
+/** 超长粘贴文本自动折叠生成的轻量附件（5,000 字符阈值，全引擎通用）。 */
 @Immutable
 internal data class PastedTextAttachment(
     val id: String = UUID.randomUUID().toString(),

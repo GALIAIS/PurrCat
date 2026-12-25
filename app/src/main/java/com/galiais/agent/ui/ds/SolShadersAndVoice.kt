@@ -52,7 +52,7 @@ import kotlin.math.sin
 
 /**
  * Galiais 扩展包 C（Part 1）：AGSL 高阶着色器特效、实时声纹环与生图/粘连视觉原语。
- * 吸收 Libraries.dev（`Liquid Metal / Gooey / Voice Ring / Image FX`）与 Rare UI（`Fluid Orb / Grid Reveal`）。
+ * 涵盖液态金属扫掠、有机粘连胶囊、实时声纹光环与网格渐进揭示等着色器修饰符。
  * 约束：全部连续动效经由全局共享 [AmbientAnimationClock] 驱动；API 33+ 启用 AGSL，API 28-32 无缝降级 Canvas。
  */
 
@@ -271,7 +271,7 @@ fun SolFluidOrb(
 }
 
 /**
- * 实时声纹光环（对标 Libraries.dev `Voice Ring` + Cilo `Voice Glow`）：
+ * 实时声纹光环：
  * 按声音包络实时调制多谐波光环厚度，减弱动效时切换为静谧同心双环。
  */
 @Composable
@@ -341,7 +341,7 @@ fun SolVoiceRing(
     }
 }
 
-/** AI 生图与资源网格渐进揭示容器（对标 Libraries.dev `Image FX` + Rare UI `Grid Reveal`）。 */
+/** AI 生图与资源网格渐进揭示容器。 */
 @Composable
 fun SolGridReveal(
     progress: Float,
@@ -389,7 +389,7 @@ fun SolGridReveal(
     }
 }
 
-/** 液态金属高光扫掠修饰符（对标 Libraries.dev `Liquid Metal` + beUI `Metallic Button`）。 */
+/** 液态金属高光扫掠修饰符。 */
 fun Modifier.solLiquidSheen(
     active: Boolean = true,
     color: Color = Color.Unspecified,
@@ -438,7 +438,7 @@ fun Modifier.solLiquidSheen(
     }
 }
 
-/** 有机粘连胶囊指示条（对标 Libraries.dev `Gooey` / Rare UI `Gooey Nav`）。 */
+/** 有机粘连胶囊指示条。 */
 @Composable
 fun SolGooeyIndicator(
     count: Int,

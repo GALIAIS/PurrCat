@@ -63,7 +63,7 @@ import com.galiais.agent.ui.galiaisCanvasBackground
 import com.galiais.agent.ui.rememberGaliaisHaptics
 
 /**
- * Android 系统悬浮气泡内嵌迷你工作窗（对标 ChatGPT `CodexRemoteBubbleActivity`）：
+ * Android 系统悬浮气泡内嵌迷你工作窗：
  * 切出 PurrCat 浏览文档或调试真机时，可随时展开气泡查看最新回复、一键通过/拒绝审批或追加指令。
  */
 class AgentBubbleActivity : ComponentActivity() {

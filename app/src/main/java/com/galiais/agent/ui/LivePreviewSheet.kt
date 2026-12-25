@@ -74,7 +74,7 @@ internal val LocalChatBrowserBridge = staticCompositionLocalOf<ChatBrowserBridge
 
 /**
  * 手机端全功能内置浏览器入口（兼容旧 `LivePreviewSheet` 调用点）：
- * 委托至对标 Codex App IAB 的 [InAppBrowserSheet]，保留本地 Linux VM 端口扫描与自动隧道能力，
+ * 委托至 [InAppBrowserSheet]，保留本地 Linux VM 端口扫描与自动隧道能力，
  * 并完整支持多标签、可视化批注、实时样式微调、WebMCP、DevTools 与 Agent 双向操控。
  */
 @Composable

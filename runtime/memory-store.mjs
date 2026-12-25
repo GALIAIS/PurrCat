@@ -47,7 +47,7 @@ const SP = `[\\s${WJ}]+`;
 const SP_OPT = `[\\s${WJ}]*`;
 const SEP = `[\\s\\-_:${WJ}]+`;
 
-/** 14 类 KiroCrew 提示词注入检测模式（全部允许字内/词间出现 \u2060）。 */
+/** 14 类提示词注入检测模式（全部允许字内/词间出现 \u2060）。 */
 const INJECTION_PATTERNS = [
   {
     id: "instruction_override",

@@ -28,7 +28,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** 工单阶段模型（借鉴 dsh-superagent 003-execution.md：严格区分「需人介入」与「静默后台执行」）。 */
+/** 工单阶段模型：严格区分「需人介入」与「静默后台执行」。 */
 enum class TicketStage(val id: String, val label: String, val needsAttention: Boolean, val priority: Int) {
     AWAITING_ANSWER("awaiting_answer", "待审批 / 待回答", true, 0),
     AWAITING_REVIEW("awaiting_review", "待验收", true, 1),

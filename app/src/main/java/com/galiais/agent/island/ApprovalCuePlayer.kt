@@ -8,7 +8,7 @@ import android.os.SystemClock
 import com.galiais.agent.R
 
 /**
- * 审批与异步提问轻提示音播放器（对标 ChatGPT `elicitation_approval` 与 Claude `tool_approval_needed`）：
+ * 审批与异步提问轻提示音播放器：
  * - 使用低延迟 `SoundPool` 预载短谐波提示音（<20 KB），极低音量且不抢占媒体播放焦点；
  * - 严格尊重系统响铃模式（静音/震动时绝不发声）与 1.2 秒防抖，避免并发请求连响。
  */

@@ -442,7 +442,7 @@ internal fun TerminalSplitPaneHeader(
     }
 }
 
-/** Windows Terminal / PowerShell / Warp 外观、自适应排版、语义配色与安全设置面板。 */
+/** 终端外观、自适应排版、语义配色与安全设置面板。 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun TerminalAppearanceSheet(
@@ -712,7 +712,7 @@ private fun TerminalThemePreviewCard(
     }
 }
 
-/** Warp 风格模糊历史检索面板（支持智能大小写、通配符 `*`/`?` 与命中字符高亮，一键填充或直接执行）。 */
+/** 模糊历史检索面板（支持智能大小写、通配符 `*`/`?` 与命中字符高亮，一键填充或直接执行）。 */
 @Composable
 internal fun TerminalHistorySearchSheet(
     scheme: TerminalColorScheme,

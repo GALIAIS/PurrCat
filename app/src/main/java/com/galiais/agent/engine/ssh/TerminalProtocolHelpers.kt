@@ -67,7 +67,7 @@ object PtyStreamCodec {
 /** 修饰键三态：关闭 -> 单次生效（发完一字自动复位）-> 锁定常开（再次点击关闭）。 */
 enum class ModifierKeyState { OFF, TRANSIENT, LOCKED }
 
-/** Termux / PowerShell 风格粘滞+锁定修饰键控制器（纯自研，零第三方库依赖）。 */
+/** 粘滞与锁定修饰键控制器（零第三方依赖）。 */
 class StickyModifierManager {
     var ctrlState by mutableStateOf(ModifierKeyState.OFF)
         private set

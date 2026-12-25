@@ -90,7 +90,7 @@ data class SolAvatarSpec(
     val online: Boolean = false,
 )
 
-/** 语义头像组件（对标 Base UI `Avatar` / shadcn `Avatar`）：支持图标、缩写与在线微点。 */
+/** 语义头像组件：支持图标、缩写与在线微点。 */
 @Composable
 fun SolAvatar(
     name: String,
@@ -141,7 +141,7 @@ fun SolAvatar(
     }
 }
 
-/** 重叠头像组（对标 beUI `Animated Avatar Group`）：适用于多 Agent 协作队列表达，自动折叠 `+N`。 */
+/** 重叠头像组：适用于多 Agent 协作队列表达，自动折叠 `+N`。 */
 @Composable
 fun SolAvatarGroup(
     avatars: List<SolAvatarSpec>,
@@ -192,7 +192,7 @@ fun SolAvatarGroup(
 }
 
 /**
- * 共享时钟微光骨架块（对标 shadcn `Skeleton` + affectUI `Shimmer Loader`）：
+ * 共享时钟微光骨架块：
  * 全程订阅 `AmbientAnimationClock`（≤30 FPS 锁相，离页或 `LocalReducedMotion` 自动 0 FPS 静态占位）。
  */
 @Composable
@@ -219,7 +219,7 @@ fun SolSkeleton(
 }
 
 /**
- * AI 上下文窗口 / Token 预算仪表（对标 beUI `Context Meter` + affectUI `Token Budget / Context Window`）：
+ * AI 上下文窗口 / Token 预算仪表：
  * 自动在 ≥75% 切告警色、≥90% 切危险色并浮现可选「压缩上下文」快捷动作。
  */
 @Composable
@@ -310,7 +310,7 @@ fun SolBanner(
     }
 }
 
-/** 统一抗挤压对话框框架（对标 Base UI `Dialog` / shadcn `AlertDialog`）：底栏默认使用 `SolActionStrip`。 */
+/** 统一抗挤压对话框框架：底栏默认使用 `SolActionStrip`。 */
 @Composable
 fun SolDialogFrame(
     title: String,
@@ -356,7 +356,7 @@ fun SolDialogFrame(
     }
 }
 
-/** 统一抗挤压底部抽屉脚手架（对标 Base UI `Drawer` / shadcn `Sheet`）：单层避让 `ime + navigationBars`。 */
+/** 统一抗挤压底部抽屉脚手架：单层避让 `ime + navigationBars`。 */
 @Composable
 fun SolSheetFrame(
     title: String,

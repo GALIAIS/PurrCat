@@ -5,8 +5,8 @@ import kotlin.math.min
 import kotlin.math.round
 
 /**
- * Warp 风格的像素对齐几何制表、块元素与 Powerline 矢量计算引擎（100% 纯 Kotlin，可直接 JVM 单测）：
- * - 核心线宽与无重叠矩形拆分算法直接取材自 Warp `grid_renderer/box_drawing.rs`；
+ * 像素对齐几何制表、块元素与 Powerline 矢量计算引擎（纯 Kotlin，支持 JVM 单测）：
+ * - 核心线宽采用无重叠矩形拆分算法，避免半透明与高分屏接缝；
  * - 覆盖 Unicode Light/Heavy/Mixed/Double 制表符（U+2500..U+257F）、圆角（╭╮╰╯）、
  *   块元素与阴影（U+2580..U+259F）以及 Powerline 尖角（U+E0B0 / U+E0B2），
  *   消除等宽字体行距导致的竖线断缝与 TUI 表格错位。
@@ -45,9 +45,9 @@ object TerminalBoxDrawing {
         data class PowerlineTriangle(val rightPointing: Boolean) : Primitive
         /** Powerline 细尖角（rightPointing=true 为 U+E0B1 ，false 为 U+E0B3 ）。 */
         data class PowerlineChevron(val rightPointing: Boolean, val strokeWidth: Float) : Primitive
-        /** Nerd Font 半圆胶囊（U+E0B4/E0B6 实心，U+E0B5/E0B7 空心细弧，源自 Warp `grid_renderer.rs`）。 */
+        /** Nerd Font 半圆胶囊（U+E0B4/E0B6 实心，U+E0B5/E0B7 空心细弧）。 */
         data class HalfCircle(val leftOpening: Boolean, val filled: Boolean, val strokeWidth: Float) : Primitive
-        /** Nerd Font 斜切三角（U+E0B8  / U+E0BA  / U+E0BC  / U+E0BE ，源自 Warp `grid_renderer.rs`）。 */
+        /** Nerd Font 斜切三角（U+E0B8  / U+E0BA  / U+E0BC  / U+E0BE ）。 */
         data class SlantTriangle(val corner: Int) : Primitive
     }
 
@@ -116,7 +116,7 @@ object TerminalBoxDrawing {
         if (x1 > x0 && y1 > y0) out += Primitive.FillRect(x0, y0, x1, y1, alpha)
     }
 
-    /** 直接复刻 Warp `box_drawing.rs` 的零重叠实心/轻重混合制表算法。 */
+    /** 零重叠实心与轻重混合制表绘制算法。 */
     private fun pushSolidLineRects(
         out: MutableList<Primitive>,
         up: Int,

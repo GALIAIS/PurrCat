@@ -73,8 +73,8 @@ class ThemeContrastAndDesignTest {
         val whiteExpected = listOf(
             Color.Black,
             Color(0xFF0B0C10),
-            Color(0xFF6E7BF2), // Linear indigo
-            Color(0xFFF43F5E), // Raycast crimson
+            Color(0xFF6E7BF2), // 靛蓝强调色
+            Color(0xFFF43F5E), // 绯红强调色
             Color(0xFF0F8A68), // Codex light emerald
             Color(0xFFC86442), // Claude light terracotta
             Color(0xFF15803D), // Light success

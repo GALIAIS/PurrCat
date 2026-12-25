@@ -1,4 +1,4 @@
-// 增量无障碍/UI 树 Diff 引擎（对齐 Antigravity computerActuator/axDiff.js AxBaselineStore）：
+// 增量无障碍/UI 树 Diff 引擎：
 // LRU 32 基线缓存 + 5 级降级阈值 + 密码字段自动脱敏，大幅降低 Computer Use / Mobile Use Token 消耗。
 import crypto from "node:crypto";
 

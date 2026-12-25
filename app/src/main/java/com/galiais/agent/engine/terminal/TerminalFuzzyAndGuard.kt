@@ -5,14 +5,14 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-/** 模糊匹配结果（评分与高亮字符下标，参照 Warp `crates/fuzzy_match/src/lib.rs`）。 */
+/** 模糊匹配结果（评分与高亮字符下标）。 */
 data class TerminalFuzzyHit(
     val score: Int,
     val matchedIndices: IntArray,
 )
 
 /**
- * Warp 风格智能大小写模糊匹配 + 通配符（`*`/`?`）引擎：
+ * 智能大小写模糊匹配与通配符（`*`/`?`）引擎：
  * - 若查询全小写则不区分大小写，含大写则自动切换精确大小写（Smart Case）；
  * - 奖励词边界命中、连续命中与前缀精确命中，用于 `Ctrl+R` 历史面板与 PSReadLine 预测排序。
  */
@@ -129,7 +129,7 @@ object TerminalSafeGuard {
 }
 
 /**
- * 源自 PowerShell 7 `StringDecorated.cs` 与 `ConsoleHostTranscript.cs` 的 ANSI 剥离与标准会话录制头尾工具。
+ * ANSI 剥离与标准会话录制头尾工具。
  */
 object TerminalAnsiUtils {
     private val ANSI_STRIP_REGEX = Regex(

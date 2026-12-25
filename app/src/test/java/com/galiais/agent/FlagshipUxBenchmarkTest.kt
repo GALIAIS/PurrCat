@@ -39,7 +39,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * 对标 ChatGPT / Claude 旗舰体验升级（P0 / P1 / P2）全套纯逻辑单元测试：
+ * 交互体验升级（P0 / P1 / P2）纯逻辑单元测试：
  * 覆盖提问置顶动态留白计算、Markdown 解析防爆熔断与流式块记忆器、原生 SVG 静态判定、
  * 原生 LaTeX AST 排版解析以及 AGSL 输入框阴影着色器源码契约。
  */

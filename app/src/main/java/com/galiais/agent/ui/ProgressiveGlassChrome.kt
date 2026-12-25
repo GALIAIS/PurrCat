@@ -20,7 +20,7 @@ import androidx.compose.ui.unit.dp
 import kotlin.math.ceil
 
 /**
- * 解析高斯 SDF 外阴影引擎（借鉴 ChatGPT `Lj370` AGSL 方案）：
+ * 解析高斯 SDF 外阴影引擎（AGSL 方案）：
  * 使用 `fastErf` + `sdRoundBox` 精确解析计算圆角矩形外部高斯扩散阴影，
  * 通过 `max(blurred - hardMask, 0)` 确保只渲染外晕而不染暗半透明/磨砂卡片内部，120Hz 单帧零离屏纹理分配。
  */

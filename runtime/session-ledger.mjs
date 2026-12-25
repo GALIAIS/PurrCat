@@ -1,4 +1,4 @@
-// PurrCat 持久化会话进度账本（从 KiroCrew Session Ledger 移植，零外部依赖）：
+// 持久化会话进度账本（零外部依赖）：
 // 采用只追加 JSONL (0600 + fsync) 与 SQLite BEGIN IMMEDIATE 跨进程锁，
 // 通过 causal unit-order 抵御 NTP 时钟回拨，支持 fail-closed 删除排除、LRU 产物裁剪、
 // 预算自适应有效 JSON 截断与子代理 fail-closed 令牌隔离。

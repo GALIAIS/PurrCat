@@ -79,7 +79,7 @@ export function webSearchConfigured(config) {
   return KEYLESS_APIS.has(config.api) || Boolean(config.key);
 }
 
-// Channels that also work without an API key (aligned with Magpie SearchVendors):
+// Channels that also work without an API key:
 // SearXNG (self-hosted), You.com (free endpoint), and Context.dev (keyless rate-limited tier).
 const KEYLESS_APIS = new Set(["searxng", "you", "contextdev"]);
 

@@ -4,7 +4,7 @@ import path from "node:path";
 import os from "node:os";
 
 // ============================================================================
-// 1. Minimal Protobuf Wire Decoder (ported from agy-nexus protobuf.mjs)
+// 1. Minimal Protobuf Wire Decoder
 //    Decodes Antigravity ~/.gemini/antigravity-cli/conversations/<id>.db
 // ============================================================================
 

@@ -40,7 +40,7 @@ data class TerminalInlineImage(
 }
 
 /**
- * 有界终端内联图片与实时视频帧存储（源自 Warp `iterm_image.rs` / `kitty.rs` 并扩展 DEC Sixel）：
+ * 有界终端内联图片与实时视频帧存储（支持 OSC 1337、Kitty 图形协议与 DEC Sixel）：
  * - 支持 iTerm2 `OSC 1337`（含动态 GIF/WebP）、Kitty `APC G`（PNG `f=100` / 原始 RGB `f=24` / RGBA `f=32` / zlib `o=z`）
  *   以及 DEC Sixel (`DCS ... q`)；
  * - 同 ID 或同 `(absRow, col)` 坐标的连续帧执行原地覆盖（递增 `revision`），支持 `mpv --vo=sixel` / `mpv --vo=kitty` / `chafa` 60fps 流畅播放视频！

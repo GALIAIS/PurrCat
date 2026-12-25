@@ -74,7 +74,7 @@ internal fun PreviewRecoveryCard(recovery: PreviewRecovery) {
 }
 
 /**
- * 聊天内联产物 WebView 轻复用池（对标 ChatGPT `CodeBlockPreviewScope`）：
+ * 聊天内联产物 WebView 轻复用池：
  * - 使用 `MutableContextWrapper(applicationContext)` 承载池化实例，绝不持有已销毁 Activity 引起内存泄漏；
  * - 最多缓存 2 个预热 WebView，滚出屏幕回收清空而非反复销毁重建 Chromium 进程；
  * - 应用内存紧张时可调用 [clear] 立即释放全部池化实例。

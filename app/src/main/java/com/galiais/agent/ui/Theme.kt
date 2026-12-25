@@ -351,7 +351,7 @@ private val MonoTechTypography = GaliaisTypography.copy(
     labelSmall = GaliaisTypography.labelSmall.copy(fontFamily = Mono, letterSpacing = 0.2.sp, fontFeatureSettings = "tnum"),
 )
 
-/** 出版衬线排印（对标 Claude 书刊质感）：标题与正文采用衬线体与宽松行高，代码仍保持 JetBrains Mono。 */
+/** 出版衬线排印：标题与正文采用衬线体与宽松行高，代码保持 JetBrains Mono。 */
 private val SerifEditorialTypography = GaliaisTypography.copy(
     headlineSmall = GaliaisTypography.headlineSmall.copy(fontFamily = FontFamily.Serif, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.25).sp),
     titleLarge = GaliaisTypography.titleLarge.copy(fontFamily = FontFamily.Serif, fontWeight = FontWeight.SemiBold, letterSpacing = (-0.15).sp),

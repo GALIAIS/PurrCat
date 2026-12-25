@@ -1,5 +1,5 @@
 // Galiais 零信任安全策略模块：
-// 对齐 Antigravity appTiers / appPolicyStore（HMAC-SHA256 防篡改）、Claude validateSocketSecurity 四重校验
+// 敏感应用分级、HMAC-SHA256 策略存储与 Unix Domain Socket 四重安全校验
 // 与 Antigravity remoteWindowSecurity localOnly 远端降权边界。
 import {legacyName} from "./agent-migration.mjs";
 import crypto from "node:crypto";
@@ -8,7 +8,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-/** 敏感应用分级硬禁单（对齐 Antigravity appTiers 与 Claude app-cu-helper 密码框/敏感窗口护栏）。 */
+/** 敏感应用分级硬禁单（密码框与敏感窗口护栏）。 */
 export const HARD_DENY_DESKTOP_APPS = Object.freeze([
   // 密码管理器与钥匙串
   "1password", "bitwarden", "keepass", "keepassxc", "lastpass", "dashlane", "enpass",
@@ -118,7 +118,7 @@ export function evaluateAppTier({appName = "", packageName = "", windowTitle = "
 }
 
 /**
- * 四重 Unix Domain Socket 安全校验（对齐 Claude Desktop validateSocketSecurity）：
+ * 四重 Unix Domain Socket 安全校验：
  * 1) 路径本身不得为符号链接；2) 父目录权限为 0700；3) Socket 权限为 0600；4) 归属当前 UID。
  */
 export function validateSocketSecurity(socketPath, {requireExists = true, requireDir0700 = true} = {}) {
@@ -155,7 +155,7 @@ export function validateSocketSecurity(socketPath, {requireExists = true, requir
   return {ok: true, path: resolved, exists: true, uid: stat.uid, mode: stat.mode & 0o777};
 }
 
-/** 校验命令行参数中不包含明文 Token / Password / Key（对齐 Antigravity 零 argv 秘密规范）。 */
+/** 校验命令行参数中不包含明文 Token / Password / Key。 */
 export function assertNoSecretInArgv(args = []) {
   const list = Array.isArray(args) ? args : [];
   const SECRET_FLAG_ONLY_RE = /^--(?:token|api-?key|password|secret|bearer|csrf)$/i;
@@ -171,7 +171,7 @@ export function assertNoSecretInArgv(args = []) {
   return true;
 }
 
-/** 远端 SSH/云端会话降权过滤：移除仅限本机的危险工具与 MCP 服务器（对齐 Antigravity localOnly 隔离）。 */
+/** 远端 SSH/云端会话降权过滤：移除仅限本机的危险工具与 MCP 服务器。 */
 export function currentToolName(value) {
   const name = String(value || "").trim().toLowerCase();
   return name.replaceAll(legacyName + "_", "galiais_").replaceAll(legacyName + "-", "galiais-");
@@ -200,7 +200,7 @@ const O_NOFOLLOW = fs.constants.O_NOFOLLOW || 0;
 const O_NONBLOCK = fs.constants.O_NONBLOCK || 0;
 
 /**
- * HMAC-SHA256 完整性防篡改策略存储（对齐 Antigravity appPolicyStore）：
+ * HMAC-SHA256 完整性防篡改策略存储：
  * 32 字节随机密钥单独存于 0600 密钥文件（支持独立 trustDir 信任根 keyDir，或外部注入环境变量密钥），
  * 读写均强制 O_NOFOLLOW 与 nlink === 1 防符号链接/硬链接替换，验签失败按 fail-closed 返回默认值并标记 tampered=true。
  */

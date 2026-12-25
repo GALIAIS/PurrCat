@@ -96,7 +96,7 @@ fun solStatusTone(status: SolStatusKind): SolTone = when (status) {
 }
 
 /**
- * 轻量化流光边框修饰符（吸收 Libraries.dev `Border Beam` + Cilo `Beam`）：
+ * 轻量化流光边框修饰符：
  * - 全程使用 Compose `SweepGradient` + 全局共享 [AmbientAnimationClock]（≤30 FPS 锁相），零 WebGL 与离屏耗电；
  * - 遵循节制法则：仅建议在等待 `> 3s` 且唯一活跃工作容器上开启；
  * - 开启 `LocalReducedMotion` 时自动降级为克制的静态高亮细框。
@@ -153,7 +153,7 @@ fun Modifier.solBorderBeam(
     }
 }
 
-/** AI 思考指示器外观形态（对标 Libraries.dev `Thinking Orbs` / Cilo `Working Arc` / Rare UI `Inline AI Status`）。 */
+/** AI 思考指示器外观形态。 */
 enum class SolThinkingStyle {
     Orbs,
     WorkingArc,
@@ -266,7 +266,7 @@ fun SolThinkingIndicator(
 }
 
 /**
- * 紧凑单行工具/代码操作胶囊（对标 Beautiful UI `05 Tool Chips` + shadcn `Tool`）：
+ * 紧凑单行工具/代码操作胶囊：
  * 状态图标 + 工具名 + 可选紧凑计数，严格单行防挤压。
  */
 @Composable
@@ -342,7 +342,7 @@ fun SolToolChip(
 }
 
 /**
- * 结构化 Agent / 子代理任务行（对标 Beautiful UI `06 Task Rows` + affectUI `Agent Activity`）：
+ * 结构化 Agent / 子代理任务行：
  * 状态微章 + 主副信息 + 右侧单行统计 + 可选进度条与独立第二行抗挤压操作条。
  */
 @Composable
@@ -412,7 +412,7 @@ fun SolTaskRow(
 }
 
 /**
- * 人机协作审批框架（对标 Beautiful UI `04 Approval Card` + affectUI `Approval Gates`）：
+ * 人机协作审批框架：
  * 复合槽位结构：顶部权限/步骤标识（如 `1 / 3`）+ 主体详情槽位 + 抗挤压底部确认动作栏。
  */
 @Composable
@@ -471,7 +471,7 @@ data class SolCitationItem(
     val badge: String? = null,
 )
 
-/** 紧凑横向滚动引用源条（对标 Beautiful UI `03/10` + Rare UI `Web Search` + shadcn `Sources`）。 */
+/** 紧凑横向滚动引用源条。 */
 @Composable
 fun SolCitationStrip(
     items: List<SolCitationItem>,

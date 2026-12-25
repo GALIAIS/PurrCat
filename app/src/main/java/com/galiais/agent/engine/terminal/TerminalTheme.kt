@@ -13,7 +13,7 @@ enum class TerminalCursorStyle(val id: String, val label: String) {
     }
 }
 
-/** 终端配色方案（内置 PowerShell 7 / Windows Terminal 与 Warp 深浅双系共 12 套权威配色）。 */
+/** 终端配色方案（内置 12 套深浅双系主题）。 */
 data class TerminalColorScheme(
     val id: String,
     val label: String,
@@ -107,7 +107,7 @@ object TerminalThemes {
         ),
     )
 
-    /** Warp 官方 Dark 主题（直取自 Warp `default_themes.rs`：纯黑高对比 + 天青强调色）。 */
+    /** 高对比曜石黑 Dark 主题（纯黑底 + 青色强调）。 */
     val WARP_DARK = TerminalColorScheme(
         id = "warp_dark",
         label = "Warp Dark",
@@ -128,7 +128,7 @@ object TerminalThemes {
         ),
     )
 
-    /** Dracula 官方色板（直取自 Warp `default_themes.rs`）。 */
+    /** Dracula 深色色板。 */
     val DRACULA = TerminalColorScheme(
         id = "dracula",
         label = "Dracula",
@@ -149,7 +149,7 @@ object TerminalThemes {
         ),
     )
 
-    /** Gruvbox Dark 官方色板（直取自 Warp `default_themes.rs`）。 */
+    /** Gruvbox Dark 深色色板。 */
     val GRUVBOX_DARK = TerminalColorScheme(
         id = "gruvbox_dark",
         label = "Gruvbox Dark",
@@ -231,7 +231,7 @@ object TerminalThemes {
         ),
     )
 
-    /** Warp 官方 Light 浅色主题（直取自 Warp `default_themes.rs`，户外强光高对比）。 */
+    /** 高对比浅色主题（户外强光高可读性）。 */
     val WARP_LIGHT = TerminalColorScheme(
         id = "warp_light",
         label = "Warp Light",
@@ -253,7 +253,7 @@ object TerminalThemes {
         isLight = true,
     )
 
-    /** Solarized Light 官方浅色主题（直取自 Warp `default_themes.rs`）。 */
+    /** Solarized Light 浅色主题。 */
     val SOLARIZED_LIGHT = TerminalColorScheme(
         id = "solarized_light",
         label = "Solarized Light",
@@ -275,7 +275,7 @@ object TerminalThemes {
         isLight = true,
     )
 
-    /** Gruvbox Light 官方浅色主题（直取自 Warp `default_themes.rs`）。 */
+    /** Gruvbox Light 浅色主题。 */
     val GRUVBOX_LIGHT = TerminalColorScheme(
         id = "gruvbox_light",
         label = "Gruvbox Light",

@@ -20,7 +20,7 @@ import com.galiais.agent.yarnBadge
 import com.galiais.agent.engine.ConversationKey
 
 /**
- * Android 11+ 原生系统悬浮气泡（Bubbles）管理器（对标 ChatGPT `CodexRemoteBubbleActivity`）：
+ * Android 11+ 原生系统悬浮气泡（Bubbles）管理器：
  * - 注册对话快捷方式与支持 Bubbles 的通知通道；
  * - 将正在运行的 Agent 任务或待确认审批以系统悬浮气泡展示在屏幕边缘，任意 App 切换时随时点开审批或追问。
  */

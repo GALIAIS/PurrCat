@@ -97,7 +97,7 @@ export function assertExecutableRemoteEndpoint(endpoint) {
   }
 }
 
-/** 构造硬化 OpenSSH 参数（对齐 Claude OpenSSHConnection 与 Antigravity dist/remote/sshArgs.js）。 */
+/** 构造硬化 OpenSSH 参数。 */
 export function buildHardenedSshArgs({
   host,
   user = "",
@@ -178,7 +178,7 @@ export function buildHardenedSshArgs({
   return args;
 }
 
-/** 计算 Antigravity DesktopHost 公钥的 8 字节 SHA-256 短指纹（对齐 desktopHost/pairing.js）。 */
+/** 计算 Antigravity DesktopHost 公钥的 8 字节 SHA-256 短指纹。 */
 export function computeDesktopHostShortFingerprint(publicKeyPemOrSpki) {
   const buf = Buffer.isBuffer(publicKeyPemOrSpki)
     ? publicKeyPemOrSpki
@@ -819,7 +819,7 @@ export class ClaudeRemoteTransport {
 }
 
 /**
- * Antigravity Desktop 原生远连引导与传输（对齐 dist/remote/bootstrapProtocol.js）：
+ * Antigravity Desktop 原生远连引导与传输：
  * 1) 生成 12 字节随机防伪造 Marker 探测远端 agy / antigravity 二进制与版本；
  * 2) 通过硬化 OpenSSH 启动远端 agy acp 或双向 stream-json，并强制剥离 localOnly 本机高危工具。
  */

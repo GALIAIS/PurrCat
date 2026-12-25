@@ -1,4 +1,4 @@
-// PurrCat 内置浏览器 MCP 工具定义（对标 Codex App IAB / @oai/browser-desktop 全能力）。
+// PurrCat 内置浏览器 MCP 工具定义。
 export const MCP_BROWSER_TOOLS = [
   {
     name: "galiais_browser_tabs",

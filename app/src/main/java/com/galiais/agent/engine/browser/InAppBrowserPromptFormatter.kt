@@ -213,7 +213,7 @@ object InAppBrowserPromptFormatter {
         return withoutTail.replace(Regex("""\n{3,}"""), "\n\n").trim()
     }
 
-    /** 显式引用标签页到对话输入框（对标 Codex Tab Mention）。 */
+    /** 显式引用标签页到对话输入框。 */
     fun formatTabMention(tab: BrowserTab): String {
         val url = tab.displayUrl.ifBlank { tab.url }
         return buildString {
@@ -235,7 +235,7 @@ object InAppBrowserPromptFormatter {
 
     /**
      * 将当前标签页上的可视化评论（元素/区域/选区文本）与 Design Editor CSS/文本修改
-     * 序列化为结构化 Agent 提示词（对标 Codex `add-annotations-to-composer`）。
+     * 序列化为结构化 Agent 提示词。
      */
     fun formatAnnotationsPrompt(
         tab: BrowserTab,

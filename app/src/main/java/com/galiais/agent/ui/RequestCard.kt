@@ -633,7 +633,7 @@ internal fun approvalScopeOptions(request: PendingRequest): List<ApprovalScopeOp
 
 internal const val HIGH_RISK_APPROVAL_DWELL_MS = 500L
 
-/** 对齐 Antigravity ParkedOpStore 500ms 防误点驻留：识别高风险命令/文件/提权审批，防止弹窗突现误触放行。 */
+/** 500ms 防误点驻留：识别高风险命令/文件/提权审批，防止弹窗突现误触放行。 */
 internal fun isHighRiskApprovalRequest(request: PendingRequest): Boolean = when (request) {
     is PendingRequest.CommandApproval -> true
     is PendingRequest.PermissionGrant -> true

@@ -1,6 +1,6 @@
 package com.galiais.agent.engine.terminal
 
-/** Warp 风格敏感信息视觉脱敏模式（源自 `safe_mode_settings.rs`）。 */
+/** 敏感信息视觉脱敏模式。 */
 enum class SecretRedactionMode(val id: String, val label: String) {
     OFF("off", "关闭"),
     ASTERISKS("asterisks", "星号遮罩"),
@@ -20,12 +20,12 @@ data class TerminalSecretSpan(
 )
 
 /**
- * 完整移植 Warp `crates/secret_redaction/src/lib.rs` 并对齐 runtime `credential-redactor.mjs`：
+ * 终端敏感信息正则脱敏器（口径与 runtime `credential-redactor.mjs` 一致）：
  * - 单次快速门控 `mightContainSecret`（在运行多条正则前 0 分配短路无凭据文本）；
  * - 覆盖 OpenAI / Anthropic / Generic sk- / AWS（含 300 字符配对 Secret 与 KV）/ GitHub / GitLab /
  *   Google / Stripe / Slack / Telegram / Discord / npm / PyPI / SendGrid / DigitalOcean / HuggingFace /
  *   Docker Hub / PEM 私钥（完整与截断含 RFC 1421 头）/ Bearer & Authorization / URI 凭据 / JWS & JWE /
- *   Fireworks / Warp / Firebase / IPv4 / IPv6 / MAC / Phone；
+ *   Fireworks / Firebase / IPv4 / IPv6 / MAC / Phone；
  * - 支持 `redactAndClip` 强制先全文脱敏再截断，与可选 `preserveSafeIdentifiers` 保留孤立 AKIA/ASIA/AROA/AIDA 与 Git SHA。
  */
 object TerminalSecretRedactor {

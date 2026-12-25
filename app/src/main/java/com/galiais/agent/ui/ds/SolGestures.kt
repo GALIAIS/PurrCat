@@ -76,7 +76,7 @@ import kotlin.math.roundToInt
 
 /**
  * Galiais 扩展包 B（Part 1）：手势物理交互原语（左滑显示操作托盘、拖拽排序列表、左右对比滑杆）。
- * 吸收 beUI `Swipeable List / Before After Slider / Sortable List` 与 Cilo `Sortable`。
+ * 涵盖滑动操作列表、前后对比滑杆与可排序列表交互原语。
  */
 
 enum class SolSwipeSnap {
@@ -284,7 +284,7 @@ fun SolSwipeRevealRow(
 }
 
 /**
- * 触摸拖拽 + 无障碍步进双通道可排序列表（对标 Cilo `Sortable` + beUI `Sortable List`）：
+ * 触摸拖拽 + 无障碍步进双通道可排序列表：
  * 支持按住拖拽句柄上下调整顺序，同时提供上移/下移轻量按钮与 TalkBack 快捷动作。
  */
 @Composable
@@ -430,7 +430,7 @@ fun <T> SolSortableList(
 }
 
 /**
- * 左右对比滑杆容器（对标 beUI `Before After Slider`）：
+ * 左右对比滑杆容器：
  * 支持任意 [before] / [after] Compose 内容对比（图表、排版、图像、渲染结果），
  * 支持拖动与点击定位，越过 50% 中线给触觉刻度反馈。
  */

@@ -371,7 +371,7 @@ export function hasEstablishedTcpSocket(procRoot, rootPid, pids) {
     const probe = scanProcNetTcpForInodes(procRoot, rootPid, inodes);
     return probe.readable ? false : null;
   }
-  // 仿 KiroCrew _NET_TCP_PASSES：读空时最多复查两次，防止页切换瞬间漏扫活跃连接
+  // 读空时最多复查两次，防止页切换瞬间漏扫活跃连接
   let allPassesReadable = true;
   for (let pass = 0; pass < 2; pass++) {
     const res = scanProcNetTcpForInodes(procRoot, rootPid, inodes);

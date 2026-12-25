@@ -142,7 +142,7 @@ internal object StreamRevealProgressRegistry {
 private val EXTENDED_GRAPHEME_PATTERN: Pattern = Pattern.compile("\\X")
 
 /**
- * 扩展字素聚类边界校正（借鉴 ChatGPT `CursorRevealText` 的 `\X` 算法）：
+ * 扩展字素聚类边界校正（`\X` 分簇算法）：
  * 绝不截断 UTF-16 代理对、ZWJ 复合 Emoji（如 `👨‍👩‍👧‍👦`）、肤色修饰符、国旗区域码、合成音标或 `\r\n` 换行对；
  * 对普通单字节 ASCII 与常见 CJK 走 O(1) 零分配快速路径。
  */
@@ -176,7 +176,7 @@ internal fun safeCharBoundary(text: String, targetIndex: Int): Int {
 }
 
 /**
- * Claude 式 16ms 自适应流式平滑节流配置（参数对齐反编译 `StreamSmoothingConfig`）：
+ * 16ms 自适应流式平滑节流配置：
  * 通过目标滞后缓冲 (`catchUpLagMs = 250ms`) + 速度指数缓动 (`rateEasingMs = 250ms`) + 小数位累积，
  * 彻底消除 120Hz 高刷下的双倍超速与网络 SSE 突发分包抖动。
  */

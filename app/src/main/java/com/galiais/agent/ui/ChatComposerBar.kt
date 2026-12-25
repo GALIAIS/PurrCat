@@ -89,7 +89,7 @@ import kotlinx.coroutines.launch
 
 private val ComposerTapSpring = GaliaisMotion.BouncyPressSpring
 
-/** 极简无框图标按钮（对标 ChatGPT App 底栏 `+` 与 `🛡`）：常态零底色零描边，仅按压/展开浮现轻柔柔光。 */
+/** 极简无框图标按钮：常态零底色零描边，仅按压或展开时呈现柔光。 */
 @Composable
 internal fun ComposerBorderlessIconButton(
     icon: ImageVector,
@@ -161,7 +161,7 @@ internal fun ComposerBorderlessIconButton(
     }
 }
 
-/** 极简无框模型与推理档位文本触发器（对标 ChatGPT App `6.2 Sol 低`）：零胶囊零描边零箭头，纯排印层次。 */
+/** 极简无框模型与推理档位文本触发器：纯排印层次，无胶囊与描边。 */
 @Composable
 internal fun ComposerModelTextTrigger(
     modelLabel: String,
@@ -310,7 +310,7 @@ internal fun resolveRunningButtonHoldOutcome(
     else -> RunningHoldOutcome.CANCELLED
 }
 
-/** 唯一视觉焦点主按钮（对标 ChatGPT App）：空态隐藏省出留白，输入/运行（轻按暂停·长按3秒停止）/暂停（继续）/编辑态平滑切换。 */
+/** 输入栏唯一主操作按钮：空态隐藏，在输入、运行（轻按暂停·长按 3 秒停止）、暂停（继续）与编辑态间平滑切换。 */
 @Composable
 internal fun ComposerPrimaryActionSlot(
     visible: Boolean,

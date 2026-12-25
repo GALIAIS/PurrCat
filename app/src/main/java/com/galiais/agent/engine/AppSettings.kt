@@ -93,13 +93,13 @@ data class SettingsState(
     val delegationDefaultServiceTier: String? = null,
     /** 对话交互体验与常规编辑器/渲染设置。 */
     val autoScroll: Boolean = true,
-    /** Claude 式「提问置顶 + 动态底部留白」流式阅读：发消息后提问平滑置顶，回复向下生长零追字。 */
+    /** 「提问置顶 + 动态底部留白」流式阅读：发消息后提问平滑置顶，回复向下生长。 */
     val anchorTopStreaming: Boolean = true,
     /** Android 13 及以上的输入框阴影，沿用旧版偏好键。 */
     val progressiveGlassChrome: Boolean = true,
     /** Agent 审批 / 异步提问到达时播放极轻提示音（自动遵循系统静音/勿扰模式）。 */
     val approvalSoundEnabled: Boolean = true,
-    /** 流式输出逐字揭示时叠加极轻线性马达刻度反馈（对标 ChatGPT 触觉开关，默认关闭）。 */
+    /** 流式输出逐字揭示时叠加极轻线性马达刻度反馈（默认关闭）。 */
     val streamingHaptics: Boolean = false,
     /** 应用内轻量开发性能/电量角标 HUD（默认关闭，仅在应用前台显示，不申请系统悬浮窗权限）。 */
     val debugHudEnabled: Boolean = false,

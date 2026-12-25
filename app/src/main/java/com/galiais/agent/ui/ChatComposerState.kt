@@ -268,7 +268,7 @@ fun computeComposerState(
     )
 }
 
-/** 输入框外置「排队 / 引导」浮层展示策略（对标 Codex Desktop 与 Claude Code Desktop）。 */
+/** 输入框外置「排队 / 引导」浮层展示策略。 */
 internal fun shouldShowExternalQueueSteerDock(
     queuedCount: Int,
     canSteer: Boolean,

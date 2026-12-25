@@ -60,7 +60,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * PurrCat 内置浏览器引擎（全功能加固版，对标 Codex Desktop IAB + BrowserSidebarManager）：
+ * 内置浏览器引擎：
  * - 单例多标签管理，支持离屏无头 Agent 操控与前台可见 Compose WebView 无缝复用；
  * - 异步加载持久化与页面脚本，绝不在 UI 主线程阻塞磁盘 I/O；
  * - 每次页面导航轮换密码学随机 Nonce 并通过匿名闭包参数注入，杜绝第三方脚本劫持与跨源窃取；

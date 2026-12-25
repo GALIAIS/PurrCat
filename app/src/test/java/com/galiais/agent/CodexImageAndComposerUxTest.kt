@@ -31,7 +31,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
-/** 对标 Codex 26.1212 的图片迭代压缩、Zero-CLS 尺寸缓存、5K 大粘贴折叠、Markdown 多图画廊与视觉门禁回归测试。 */
+/** 图片迭代压缩、Zero-CLS 尺寸缓存、5K 大粘贴折叠、Markdown 多图画廊与视觉门禁回归测试。 */
 class CodexImageAndComposerUxTest {
 
     @Before

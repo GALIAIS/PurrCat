@@ -682,7 +682,7 @@ internal fun PowerShellTerminalCanvas(
                                                         eng.sendMouse(btn, c1, r1, pressed = true)
                                                     }
                                                 } else if (eng.isAlternateScrollEnabled) {
-                                                    // Warp ALTERNATE_SCROLL (CSI ? 1007): 备用屏（less/man/git log/vim）滑动自动映射上下方向键
+                                                    // ALTERNATE_SCROLL (CSI ? 1007): 备用屏（less/man/git log/vim）滑动自动映射上下方向键
                                                     val key = if (lineDelta > 0) TerminalKey.UP else TerminalKey.DOWN
                                                     repeat(abs(lineDelta).coerceAtMost(5)) { eng.sendKey(key) }
                                                 }
@@ -831,7 +831,7 @@ internal fun PowerShellTerminalCanvas(
             native.clipRect(0f, 0f, size.width, size.height)
             if (panPx > 0.5f) native.translate(-panPx, 0f)
 
-            // 1. 内联图形与动态视频帧（iTerm2 OSC 1337 含动态 GIF/WebP、Kitty Graphics PNG/RGB/RGBA+zlib、DEC Sixel）
+            // 1. 内联图形与动态视频帧（OSC 1337 含动态 GIF/WebP、Kitty Graphics PNG/RGB/RGBA+zlib、DEC Sixel）
             if (snapshot.inlineImages.isNotEmpty()) {
                 for (img in snapshot.inlineImages) {
                     val cacheKey = (img.id.toLong() shl 32) xor (img.revision and 0xFFFFFFFFL)
@@ -1120,7 +1120,7 @@ internal fun PowerShellTerminalCanvas(
                 drawTerminalRow(snapshot.visibleRows[r], snapshot.firstAbsRow + r, padTopPx + r * lineHeight + fracPx)
             }
 
-            // 3. 绘制选区两端可拖拽圆形手柄（Warp 风格）
+            // 3. 绘制选区两端可拖拽圆形手柄
             selection?.let { sel ->
                 val norm = sel.normalized()
                 val sr = norm[0] - snapshot.firstAbsRow

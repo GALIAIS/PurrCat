@@ -52,7 +52,7 @@ import com.galiais.agent.engine.splitMultiFileDiff
 import kotlinx.coroutines.launch
 
 /**
- * 首页「需要你处理」注意力收件箱（遵循 dsh-superagent 000-philosophy.md）：
+ * 首页「需要你处理」注意力收件箱：
  * 无待办、无活跃工单时占 0 像素；有待审批 / 待验收 / 阻塞项时按优先级置顶展示。
  */
 @Composable

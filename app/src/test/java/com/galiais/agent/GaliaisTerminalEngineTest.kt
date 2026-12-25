@@ -313,7 +313,7 @@ class GaliaisTerminalEngineTest {
         assertEquals(0, snap1.visibleRows[0].flags[0] and TerminalStyle.FLAG_WIDE_LEAD)
         assertEquals(0, snap1.visibleRows[0].flags[1] and TerminalStyle.FLAG_WIDE_LEAD)
 
-        // 遇到 U+FE0F (VS16) 参照 Warp 动态升宽为双宽单元格
+        // 遇到 U+FE0F (VS16) 动态升宽为双宽单元格
         engine.writeText("\r\n⚙\uFE0F!")
         val snap2 = engine.captureViewport(0)
         val row1 = snap2.visibleRows[1]
@@ -332,7 +332,7 @@ class GaliaisTerminalEngineTest {
             val rects = TerminalBoxDrawing.computePrimitives(cp, 18f, 36f)
                 .filterIsInstance<TerminalBoxDrawing.Primitive.FillRect>()
             assertTrue("Expected non-empty rects for U+${cp.toString(16)}", rects.isNotEmpty())
-            // 严格验证 Warp 不重叠不变式（无正面积交集）
+            // 严格验证制表绘制不重叠不变式（无正面积交集）
             for (i in rects.indices) {
                 for (j in (i + 1) until rects.size) {
                     val a = rects[i]
@@ -349,7 +349,7 @@ class GaliaisTerminalEngineTest {
         assertTrue(TerminalBoxDrawing.computePrimitives(0x2588, 18f, 36f).isNotEmpty())
         assertTrue(TerminalBoxDrawing.computePrimitives(0xE0B0, 18f, 36f).single() is TerminalBoxDrawing.Primitive.PowerlineTriangle)
 
-        // 验证 Warp 配色方案与最小对比度护眼提亮（Campbell 暗蓝 #0037DA 在 #0C0C0C 上自动提亮）
+        // 验证配色方案与最小对比度护眼提亮（Campbell 暗蓝 #0037DA 在 #0C0C0C 上自动提亮）
         assertEquals(0xFF050505.toInt(), TerminalThemes.WARP_DARK.background)
         val darkBlue = 0xFF0037DA.toInt()
         val lifted = TerminalStyle.ensureReadableContrast(darkBlue, 0xFF0C0C0C.toInt())
@@ -444,7 +444,7 @@ class GaliaisTerminalEngineTest {
         )
         val b64 = Base64.getEncoder().encodeToString(pngHeader)
 
-        // iTerm2 OSC 1337 内联图片
+        // OSC 1337 内联图片
         engine.writeText("\u001b]1337;File=inline=1;width=12;height=4:$b64\u0007")
         val snap1 = engine.captureViewport(0)
         assertEquals(1, snap1.inlineImages.size)
@@ -499,7 +499,7 @@ class GaliaisTerminalEngineTest {
         assertFalse(redacted.contains("192.168.1.42"))
         assertTrue(redacted.contains("****"))
 
-        // Warp 智能大小写模糊匹配 + 通配符
+        // 智能大小写模糊匹配 + 通配符
         assertNotNull(TerminalFuzzyMatcher.match("docker compose logs -f api", "dclapi"))
         assertNotNull(TerminalFuzzyMatcher.match("docker compose logs -f api", "doc*log*api"))
         assertEquals(null, TerminalFuzzyMatcher.match("docker compose logs", "DCL")) // 含大写走精确大小写
@@ -522,7 +522,7 @@ class GaliaisTerminalEngineTest {
             assertTrue(TerminalBoxDrawing.computePrimitives(cp, 18f, 36f).isNotEmpty())
         }
 
-        // 12 套深浅主题（含 Warp Light / Solarized Light / Gruvbox Light）
+        // 12 套深浅主题（含 High-Contrast Light / Solarized Light / Gruvbox Light）
         assertEquals(12, TerminalThemes.ALL.size)
         assertTrue(TerminalThemes.WARP_LIGHT.isLight)
         assertTrue(TerminalThemes.SOLARIZED_LIGHT.isLight)

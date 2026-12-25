@@ -932,7 +932,7 @@ fun ChatScreen(
             true
         }
     }
-    // Claude 式「提问置顶 + 动态 BottomSpacer」流式阅读状态：
+    // 「提问置顶 + 动态 BottomSpacer」流式阅读状态：
     // 发消息时将新提问平滑锚定至视口顶部，回复增长时 1:1 收缩底部留白，消除流式前半屏追字疲劳。
     val latestAnchorTurnOffsets by timelineUi.anchorOffsets.collectAsState()
 
@@ -1348,7 +1348,7 @@ fun ChatScreen(
         }
     }
 
-    // Claude 式「提问置顶 + 动态 BottomSpacer 收缩」协程驱动器：
+    // 「提问置顶 + 动态 BottomSpacer 收缩」协程驱动器：
     // 1) 发送后检测到新尾部轮次挂载，先撑开足够留白并平滑将新提问置顶；
     // 2) 流式回复增长期间实时按本轮实际高度 1:1 扣减底部留白，撑满视口后自然归零。
     LaunchedEffect(key, settings.anchorTopStreaming, timelineUi.anchorRequests.pending?.id) {
@@ -1373,7 +1373,7 @@ fun ChatScreen(
                 latestAnchorTurnOffsets[lastBlock.id]?.takeIf { it < total }
             }.first { it != null }
             if (targetIdx == null || targetIdx < 0) return@position false
-            // 对标 Claude `ClaudeRespondingScrollAndSpacerEffect`：等待完整 2 帧完成 BottomSpacer 与 IME 测量落稳
+            // 等待完整 2 帧完成 BottomSpacer 与 IME 测量落稳
             repeat(2) { withFrameNanos { } }
             val preInfo = list.layoutInfo
             val vpH = (preInfo.viewportEndOffset - preInfo.afterContentPadding - preInfo.beforeContentPadding).coerceAtLeast(0)
@@ -2856,7 +2856,7 @@ fun ChatScreen(
                                     .fillMaxWidth()
                                     .testTag("chat-composer"),
                             ) {
-                                // Codex Guardian 自动审校拦截一键单次放行横幅
+                                // 审校拦截一键单次放行横幅
                                 state?.guardianDenied?.let { denied ->
                                     Surface(
                                         modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 3.dp),
@@ -3000,7 +3000,7 @@ fun ChatScreen(
                                         composerFocus.requestFocus()
                                     },
                                 )
-                                // 外置排队托盘 + 运行中投递条（严格位于输入框外部上方，对标 Codex Desktop / Claude Code Desktop）
+                                // 外置排队托盘 + 运行中投递条（位于输入框外部上方）
                                 ChatQueueAndSteerDock(
                                     queuedSubmissions = queuedSubmissions,
                                     isRunning = isRunning,

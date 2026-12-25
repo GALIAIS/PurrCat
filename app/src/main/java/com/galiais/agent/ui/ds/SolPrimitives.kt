@@ -103,7 +103,7 @@ enum class SolStatusKind {
     Skipped,
 }
 
-/** Headless 折叠展开状态控制器（对标 Base UI `Collapsible` / `Accordion`）。 */
+/** Headless 折叠展开状态控制器。 */
 @Stable
 class SolDisclosureState(initialExpanded: Boolean = false) {
     var expanded: Boolean by mutableStateOf(initialExpanded)
@@ -139,7 +139,7 @@ fun rememberSolDisclosureState(initialExpanded: Boolean = false): SolDisclosureS
     }
 }
 
-/** Headless 单选状态控制器（对标 Base UI `Tabs` / `ToggleGroup` / `RadioGroup`）。 */
+/** Headless 单选状态控制器。 */
 @Stable
 class SolSelectionState<T>(initialSelected: T) {
     var selected: T by mutableStateOf(initialSelected)

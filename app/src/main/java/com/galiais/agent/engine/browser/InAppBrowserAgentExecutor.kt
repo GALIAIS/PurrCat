@@ -5,7 +5,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * 面向全部 6 大 Agent 引擎的内置浏览器 RPC 执行器（对标 Codex Desktop IAB Backend）：
+ * 面向全部 Agent 引擎的内置浏览器 RPC 执行器：
  * - 统一承载 `tabs` / `navigate` / `observe` / `act` / `eval` 五大动作域；
  * - 每次写操作前校验人工接管代次（`userInterruptedGeneration`），用户接管后严格 Fail-Closed；
  * - 自动在无头后台与前台可见 UI 之间复用同一套 WebView 实例、Cookie、本地 VM 隧道与状态树。

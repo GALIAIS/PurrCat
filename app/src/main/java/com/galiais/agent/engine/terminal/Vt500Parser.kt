@@ -651,7 +651,7 @@ class Vt500Parser(
                         }
                     }
                     first.isNotEmpty() && !first.all { it.isDigit() } -> {
-                        // iTerm2 / Warp OSC 9;<message> 终端主动通知
+                        // OSC 9;<message> 终端主动通知
                         onNotification(null, payload.trim())
                     }
                 }
@@ -682,7 +682,7 @@ class Vt500Parser(
                 }
             }
             50 -> {
-                // iTerm2 / Warp OSC 50;CursorShape=0(Block)/1(Bar)/2(Underline)
+                // OSC 50;CursorShape=0(Block)/1(Bar)/2(Underline)
                 if (payload.startsWith("CursorShape=") && payload.length >= 13) {
                     buffer.cursorStyleOverride = when (payload[12]) {
                         '0' -> TerminalCursorStyle.BLOCK
@@ -721,7 +721,7 @@ class Vt500Parser(
                 buffer.onOsc133(kind, arg)
             }
             777 -> {
-                // urxvt / foot / Warp OSC 777;notify;<title>;<body>
+                // OSC 777;notify;<title>;<body>
                 val parts = payload.split(';')
                 if (parts.size >= 3 && parts[0] == "notify") {
                     val title = parts[1].trim().takeIf { it.isNotEmpty() }
@@ -730,7 +730,7 @@ class Vt500Parser(
                 }
             }
             1337 -> {
-                // iTerm2 / Warp 内联图片协议 OSC 1337;File=... / MultipartFile / FilePart / FileEnd
+                // 内联图片协议 OSC 1337;File=... / MultipartFile / FilePart / FileEnd
                 val absRow = buffer.absoluteRowOfScreen(buffer.cursorRow)
                 val advanceRows = buffer.imageStore.handleOsc1337(payload, absRow, buffer.cursorCol, buffer.cols, buffer.rows)
                 if (advanceRows > 0) {

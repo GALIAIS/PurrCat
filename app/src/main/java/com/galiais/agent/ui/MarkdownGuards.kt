@@ -3,7 +3,7 @@ package com.galiais.agent.ui
 import org.commonmark.node.Node
 
 /**
- * Markdown 解析与渲染防爆熔断护栏（借鉴 Claude 客户端防卡顿设计）+ 流式增量块切分记忆器。
+ * Markdown 解析与渲染防爆熔断护栏与流式增量块切分记忆器。
  *
  * 1. [sanitizeMarkdownNesting]：防止超深嵌套引用（`> > > ...` 超过 14 层）导致 CommonMark 或 Compose 递归栈与测量爆炸；
  * 2. [TableHealthVerdict] / [evaluateTableHealth]：检测超大/畸形表格（过多单元格或大量空单元格），避免主线程一次性构建上千个 Text 节点掉帧；

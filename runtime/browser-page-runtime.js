@@ -1,4 +1,4 @@
-// PurrCat In-App Browser Page Runtime (hardened & aligned with Codex App IAB runtime).
+// PurrCat In-App Browser Page Runtime.
 // Injected inside an anonymous wrapper IIFE that binds local `__GALIAIS_INJECTED_NONCE__`
 // without exposing any hijackable global initializer to untrusted page scripts.
 (function (root) {

@@ -600,7 +600,7 @@ function matchesCustomGuardRule(rule, cmdText, fallbackText) {
 }
 
 /**
- * 运行时 AI Guardian 高危工具实时审校器（对齐 Codex Guardian 与 Antigravity PolicyGuardian）：
+ * 运行时 AI Guardian 高危工具实时审校器：
  * 支持用户自定义开关、逐条调整内置规则动作（deny / confirm / allow）与自定义命令规则（白名单放行 / 弹窗确认 / 直接拦截），
  * 结合可选轻量 LLM 语义裁判，输出统一风险分级、理由与防误点驻留时长（requiresDwellMs）。
  */

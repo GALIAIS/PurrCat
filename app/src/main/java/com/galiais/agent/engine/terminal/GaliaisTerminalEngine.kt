@@ -307,7 +307,7 @@ class GaliaisTerminalEngine(
         val (appCursor, kittyFlags) = synchronized(lock) { buffer.appCursorKeys to buffer.kittyKeyboardFlags }
         val mod = 1 + (if (shift) 1 else 0) + (if (alt) 2 else 0) + (if (ctrl) 4 else 0)
 
-        // Warp `kitty_keyboard_protocol.rs`：启用 Kitty 键盘协议时，对歧义键（如 Shift+Enter / Escape / Ctrl+Enter）输出 CSI u
+        // 启用 Kitty 键盘增强协议时，对歧义键（如 Shift+Enter / Escape / Ctrl+Enter）输出 CSI u
         val disambiguate = (kittyFlags and 1) != 0
         val reportAll = (kittyFlags and 8) != 0
         if (disambiguate || reportAll) {
@@ -438,14 +438,14 @@ object PsReadLinePredictor {
         val lower = q.lowercase()
         history.firstOrNull { it.length > q.length && it.lowercase().startsWith(lower) }?.let { return it }
         BUILTIN_CORPUS.firstOrNull { it.length > q.length && it.lowercase().startsWith(lower) }?.let { return it }
-        // 前缀无命中时回退 Warp 模糊匹配，返回最高分的真实历史命令
+        // 前缀无命中时回退模糊匹配，返回最高分的真实历史命令
         return history
             .mapNotNull { cmd -> TerminalFuzzyMatcher.match(cmd, q)?.let { cmd to it.score } }
             .maxByOrNull { it.second }
             ?.first
     }
 
-    /** 供 `Ctrl+R` 悬浮历史面板使用：按 Warp 模糊评分 + 最近度排序并返回高亮下标。 */
+    /** 供 `Ctrl+R` 悬浮历史面板使用：按模糊评分与最近度排序并返回高亮下标。 */
     fun searchHistoryFuzzy(query: String, history: List<String>, limit: Int = 50): List<Pair<String, IntArray>> {
         val pool = (history + BUILTIN_CORPUS).distinct()
         val q = query.trim()

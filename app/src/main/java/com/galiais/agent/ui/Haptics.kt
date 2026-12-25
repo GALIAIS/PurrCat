@@ -12,7 +12,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalView
 
 /**
- * Galiais 语义化分级触觉反馈体系（对标 Android 14+ 原生线性马达语义常量）：
+ * 语义化分级触觉反馈体系（适配 Android 14+ 原生线性马达语义常量）：
  * - [confirm]: 发送消息、批准操作、复制/保存成功等正向确认；
  * - [reject]: 中断生成、拒绝审批、错误拦截等反向拒止；
  * - [segmentTick]: 模型/档位/权限模式/标签页切换等精密刻度；

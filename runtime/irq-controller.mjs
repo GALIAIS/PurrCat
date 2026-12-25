@@ -1,4 +1,4 @@
-// PurrCat IRQ 自主监控控制器（从 KiroCrew IRQ 状态机移植，零外部依赖）：
+// IRQ 自主监控控制器（零外部依赖）：
 // 提供无噪声状态评估、revision(=)/never(~) 双域重置、盲区兜底(blind backstop)、
 // 窗口聚合(coalescing)与局部触发(partial fire)、静默路径变更时原子持久化(0600)。
 import crypto from "node:crypto";

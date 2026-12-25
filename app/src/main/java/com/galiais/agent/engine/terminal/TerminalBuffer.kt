@@ -10,7 +10,7 @@ data class TerminalSearchMatch(
     val endCol: Int,
 )
 
-/** 终端全文搜索选项（参照 Warp `find.rs`：支持大小写、正则与全词匹配）。 */
+/** 终端全文搜索选项（支持大小写、正则与全词匹配）。 */
 data class TerminalSearchOptions(
     val caseSensitive: Boolean = false,
     val useRegex: Boolean = false,
@@ -52,7 +52,7 @@ data class TerminalLinkSpan(
 )
 
 /**
- * 有界 OSC 8 超链接驻留池（直接参照 Warp `hyperlink_registry.rs`）：
+ * 有界 OSC 8 超链接驻留池：
  * 每个单元格只存 4 字节 Int ID，防止 `ls --hyperlink=auto` / `rg` 海量链接导致内存膨胀。
  */
 class HyperlinkRegistry(
@@ -309,7 +309,7 @@ object UnicodeCellWidth {
         ) 2 else 1
     }
 
-    /** 对应 Warp `ansi_handler.rs`：单宽符号遇到 Emoji 变体选择符 U+FE0F 时是否动态升宽为 2 列。 */
+    /** 单宽符号遇到 Emoji 变体选择符 U+FE0F 时是否动态升宽为 2 列。 */
     fun canUpgradeWithVs16(cp: Int): Boolean =
         cp in 0x2300..0x27BF || cp in 0x2900..0x2BFF || cp == 0x00A9 || cp == 0x00AE ||
             cp == 0x203C || cp == 0x2049 || cp == 0x2122 || cp == 0x2139 ||
@@ -406,7 +406,7 @@ class TerminalBuffer(
         activeHyperlinkId = if (uri.isNullOrEmpty()) 0 else hyperlinkRegistry.intern(uri)
     }
 
-    // Kitty 键盘增强协议模式栈（主/备屏独立维护，深度上限 16，与 Warp `grid_handler.rs` 一致）
+    // Kitty 键盘增强协议模式栈（主/备屏独立维护，深度上限 16）
     private val primaryKittyStack = ArrayDeque<Int>(8)
     private val altKittyStack = ArrayDeque<Int>(8)
     private var primaryKittyFlags: Int = 0
@@ -552,7 +552,7 @@ class TerminalBuffer(
         val mapped = if (graphics) mapDecGraphics(cp) else cp
         val w = UnicodeCellWidth.widthOf(mapped)
         if (w == 0) {
-            // 将零宽组合音标、变体选择符(\uFE0F)、ZWJ 附加到前一个有效格；遇 VS16 参照 Warp 动态将单宽符号升级为双宽 Emoji
+            // 将零宽组合音标、变体选择符(\uFE0F)、ZWJ 附加到前一个有效格；遇 VS16 动态将单宽符号升级为双宽 Emoji
             if (mapped >= 0x20 && mapped != 0x7F && mapped != 0xFEFF) {
                 val row = activeScreen[cursorRow]
                 var prev = if (wrapPending) cursorCol else cursorCol - 1
@@ -1240,7 +1240,7 @@ class TerminalBuffer(
     fun search(query: String, options: TerminalSearchOptions = TerminalSearchOptions(), maxMatches: Int = 500): List<TerminalSearchMatch> =
         snapshotSearchRows().searchTerminalRows(query, options, maxMatches)
 
-    /** 语义词界选词（参照 Warp `selection.rs`：非空白连词优先，遇括号/引号/分号等代码边界自动收束）。 */
+    /** 语义词界选词（非空白连词优先，遇括号/引号/分号等代码边界自动收束）。 */
     fun wordBoundsAtCol(absRow: Int, col: Int): IntRange? {
         val row = rowAtAbsolute(absRow) ?: return null
         if (cols <= 0) return null

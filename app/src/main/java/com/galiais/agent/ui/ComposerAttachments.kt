@@ -66,7 +66,7 @@ private val COMPOSER_TILE_RADIUS = 14.dp
 private const val PASTED_TEXT_DIALOG_PREVIEW_LIMIT = 24_000
 
 /**
- * Codex 26.1212 对标等高横滑附件条：
+ * 等高横滑附件条：
  * - 图片缩略图、导入中骨架占位、PDF/文档卡与超长粘贴文本卡统一采用等高圆角方块，单行横向滚动永不撑爆输入框；
  * - 触屏常显高对比移除按钮与标注入口；底部附紧凑汇总栏与「前后对比」快捷入口。
  */

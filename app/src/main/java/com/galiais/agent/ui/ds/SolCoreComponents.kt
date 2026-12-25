@@ -179,7 +179,7 @@ fun SolIconButton(
 }
 
 /**
- * 通用长按防误触按钮（吸收 beUI `Hold Action Button` + Inspora `Hold to Delete`）：
+ * 通用长按防误触按钮：
  * - 轻按（`< spec.holdDurationMs` 松手）：触发可选 [onTap]（如暂停或弹出长按提示）；
  * - 长按满 [SolHoldSpec.holdDurationMs]：按压底轨从左至右平滑填充，每秒给触觉节拍，满时立即触发 [onHoldComplete]；
  * - 拖离控件范围：立即复位取消，不触发任何动作；

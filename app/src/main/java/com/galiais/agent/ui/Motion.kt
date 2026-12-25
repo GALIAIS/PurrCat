@@ -76,7 +76,7 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
-/** GALIAIS 统一动效规范：兼顾克制编辑风与 Material 3 强调缓动曲线。 */
+/** 统一动效规范：兼顾克制编辑风与标准强调缓动曲线。 */
 object GaliaisMotion {
     const val NAV_ENTER_DURATION = 260
     const val NAV_EXIT_DURATION = 240
@@ -84,25 +84,25 @@ object GaliaisMotion {
     const val FADE_DURATION = 140
     const val POPOVER_DURATION = 180
 
-    /** Material 3 标准流畅减速曲线：标准减速曲线，避免突兀生硬。 */
+    /** 标准流畅减速曲线，避免突兀生硬。 */
     internal val NavEasing = CubicBezierEasing(0.2f, 0.0f, 0.0f, 1.0f)
 
-    /** 干脆指数减速曲线（对标 Claude `cds_ease_out`）：起手零滞后、收尾丝滑，专用于浮窗、按钮与微弹出。 */
+    /** 指数减速曲线：起手零滞后、收尾平滑，专用于浮窗、按钮与微弹出。 */
     val SnappyEaseOut = CubicBezierEasing(0.0f, 0.0f, 0.0f, 1.0f)
 
-    /** 利落退场加速曲线（对标 Claude `cds_ease_exit`）：收起不拖沓。 */
+    /** 退场加速曲线：收起不拖沓。 */
     val SnappyEaseExit = CubicBezierEasing(0.3f, 0.0f, 1.0f, 1.0f)
 
-    /** 出版级四次方丝滑减速曲线（对标 Claude `Lj80/cj`：`CubicBezier(0.165, 0.84, 0.44, 1.0)`）。 */
+    /** 四次方平滑减速曲线：`CubicBezier(0.165, 0.84, 0.44, 1.0)`。 */
     val QuartOutEasing = CubicBezierEasing(0.165f, 0.84f, 0.44f, 1.0f)
 
     /** 干脆阻尼按压弹簧（高刚度无过冲回弹，杜绝松手时的微抖闪烁）。 */
     val BouncyPressSpring = spring<Float>(dampingRatio = 0.86f, stiffness = 950f)
 
-    /** 多级弹窗/菜单堆叠景深弹簧（对标 ChatGPT `PopupMenuStack`：`dampingRatio = 1.0f, stiffness = 1500f`）。 */
+    /** 多级弹窗/菜单堆叠景深弹簧（`dampingRatio = 1.0f, stiffness = 1500f`）。 */
     val PopupStackSpring = spring<Float>(dampingRatio = 1.0f, stiffness = 1_500f)
 
-    /** 多级弹窗按压栈深度缩放公式（对标 ChatGPT `Lyhx0`：每下沉一层微缩 3%，下限 0.80f）。 */
+    /** 多级弹窗按压栈深度缩放公式（每下沉一层微缩 3%，下限 0.80f）。 */
     fun popupMenuStackScale(depth: Int): Float =
         (1f - depth.coerceAtLeast(0) * 0.03f).coerceIn(0.80f, 1f)
 
@@ -141,7 +141,7 @@ fun Modifier.bouncyPressScale(
     }
 }
 
-/** 多级浮层堆叠景深微缩（对标 ChatGPT `PopupMenuStack`：`depth=0` 原尺寸，每退后一层平滑微缩 3%，减弱动效时静默）。 */
+/** 多级浮层堆叠景深微缩（`depth=0` 原尺寸，每退后一层平滑微缩 3%，减弱动效时静默）。 */
 fun Modifier.popupMenuStackDepth(depth: Int): Modifier = composed {
     if (LocalReducedMotion.current) return@composed this
     val scale by animateFloatAsState(
@@ -223,7 +223,7 @@ fun AnimatedChevron(
 internal val LocalPageAnimationsActive = compositionLocalOf { true }
 
 /**
- * 减弱动效一等设计状态（对标系统 `ANIMATOR_DURATION_SCALE == 0f` 或用户/测试显式覆写）：
+ * 减弱动效一等设计状态（遵循系统 `ANIMATOR_DURATION_SCALE == 0f` 或用户/测试显式覆写）：
  * 开启时禁止位移动画、按压缩放、连续流光与旋转，保留颜色/透明度状态反馈与清晰文字提示。
  */
 val LocalReducedMotion = compositionLocalOf { false }

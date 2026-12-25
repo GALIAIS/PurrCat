@@ -59,7 +59,7 @@ import kotlinx.coroutines.delay
 
 /**
  * Galiais 扩展包 A（Part 2）：可滑动清除的 Toast 通知栈与命令面板（Command Palette）。
- * 吸收 beUI `Animated Toast Stack` / `Command Palette`、Base UI `Toast` 与 shadcn `Command`。
+ * 涵盖堆叠通知条与全局命令面板原语。
  */
 
 @Immutable
@@ -193,7 +193,7 @@ fun filterSolCommands(
     return matched.groupBy { it.group.ifBlank { "常用" } }
 }
 
-/** 全局命令面板（对标 shadcn `Command` / beUI `Command Palette` / Beautiful UI `15 Search`）。 */
+/** 全局命令面板。 */
 @Composable
 fun SolCommandPalette(
     visible: Boolean,

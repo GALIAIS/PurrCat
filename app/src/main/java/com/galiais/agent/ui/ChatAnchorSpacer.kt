@@ -3,7 +3,7 @@ package com.galiais.agent.ui
 import androidx.compose.foundation.lazy.LazyListLayoutInfo
 
 /**
- * Claude 式「提问置顶 + 动态底部留白（BottomSpacer）」流式阅读几何计算器。
+ * 「提问置顶 + 动态底部留白（BottomSpacer）」流式阅读几何计算器。
  *
  * 工作原理：
  * 1. 用户发送新消息时，在时间线末尾插入动态高度留白，让刚发出的用户气泡平滑吸附至视口顶部；

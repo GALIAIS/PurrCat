@@ -75,7 +75,7 @@ import java.math.BigDecimal
 
 /**
  * Galiais 扩展包 A（Part 1）：表单、数值微调、OTP 验证码、可搜索组合选择与锚定浮层。
- * 吸收 Base UI `Field / Input / NumberField / OTPField / Combobox / Popover` 与 Cilo 架构。
+ * 涵盖表单字段、输入控件、数值步进器、验证码框、组合框与锚定浮层原语。
  */
 
 /** 纯函数数值步进并安全钳位到 `[min, max]`，避免浮点尾差与异常边界。 */
@@ -129,7 +129,7 @@ fun filterSolOptions(options: List<SolSelectOption>, query: String): List<SolSel
     }
 }
 
-/** 统一表单字段框架（对标 Base UI `Field`）：标签 + 必填 `*` + 控件槽位 + 帮助/错误文案。 */
+/** 统一表单字段框架：标签 + 必填 `*` + 控件槽位 + 帮助/错误文案。 */
 @Composable
 fun SolField(
     label: String,
@@ -324,7 +324,7 @@ fun SolTextInput(
     }
 }
 
-/** 数值步进器（对标 Base UI / Cilo `Number Field`）：支持上下限钳位、等宽读数与触觉刻度。 */
+/** 数值步进器：支持上下限钳位、等宽读数与触觉刻度。 */
 @Composable
 fun SolNumberField(
     value: Double,
@@ -407,7 +407,7 @@ fun SolNumberField(
     }
 }
 
-/** 分格验证码输入框（对标 Base UI `OTP Field` / Rare UI `OTP Input`）：支持掩码与激活格高亮。 */
+/** 分格验证码输入框：支持掩码与激活格高亮。 */
 @Composable
 fun SolOtpField(
     value: String,
@@ -492,7 +492,7 @@ fun SolOtpField(
     )
 }
 
-/** 可搜索单选/多选组合框（对标 Base UI `Combobox` + affectUI `Tag Input`）：支持已选芯片条与实时过滤。 */
+/** 可搜索单选/多选组合框：支持已选芯片条与实时过滤。 */
 @Composable
 fun SolCombobox(
     options: List<SolSelectOption>,
@@ -612,7 +612,7 @@ fun SolCombobox(
     }
 }
 
-/** 锚定浮层原语（对标 Base UI `Popover` / `Tooltip`）：支持减弱动效瞬间显隐与点击外部关闭。 */
+/** 锚定浮层原语：支持减弱动效瞬间显隐与点击外部关闭。 */
 @Composable
 fun SolPopover(
     expanded: Boolean,

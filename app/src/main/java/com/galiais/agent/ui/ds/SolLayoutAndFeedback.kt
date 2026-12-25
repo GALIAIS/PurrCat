@@ -185,7 +185,7 @@ fun SolCardFooter(
 }
 
 /**
- * 减弱动效友好折叠容器（吸收 Base UI `Collapsible` + beUI `Bouncy Accordion`）：
+ * 减弱动效友好折叠容器：
  * 折叠切换采用统一减速曲线与同步旋转箭头；开启 `LocalReducedMotion` 时瞬间展开/收起，无跳动残影。
  */
 @Composable
@@ -291,7 +291,7 @@ fun SolDisclosure(
     }
 }
 
-/** 语义警示/信息横幅（对标 shadcn `Alert` + SDUI `callout`）：自动配对柔底、细框与高对比度前景。 */
+/** 语义警示/信息横幅：自动配对柔底、细框与高对比度前景。 */
 @Composable
 fun SolCallout(
     title: String,
@@ -333,7 +333,7 @@ fun SolCallout(
     }
 }
 
-/** 等宽键帽徽章（对标 shadcn `Kbd` / affectUI `Kbd`）：适用于命令提示、快捷键与斜杠指令展示。 */
+/** 等宽键帽徽章：适用于命令提示、快捷键与斜杠指令展示。 */
 @Composable
 fun SolKbd(
     keys: String,
@@ -359,7 +359,7 @@ fun SolKbd(
     }
 }
 
-/** 统一空状态视图（对标 shadcn `Empty` + affectUI `Empty State`）。 */
+/** 统一空状态视图。 */
 @Composable
 fun SolEmptyState(
     title: String,
@@ -460,7 +460,7 @@ fun computeSolIndeterminateSpan(phase: Float): Pair<Float, Float> {
 }
 
 /**
- * 统一无断层圆角线性进度条（替代 Material 3 默认带右端停止圆点 `drawStopIndicator` 与 `gapSize` 断层的 `LinearProgressIndicator`）：
+ * 统一无断层圆角线性进度条（零外部停止圆点与轨道断层）：
  * - 确定态：`progress != null`，全程无右端圆点、无轨道缺口，支持柔和落位插值与减弱动效零时长降级；
  * - 不定态：`progress == null`，通过全局节流 `AmbientAnimationClock` 在 Draw 阶段平滑扫过连续滑段（零重组、尊重系统减弱动效）。
  */
@@ -535,7 +535,7 @@ fun SolLinearProgress(
 }
 
 /**
- * 已知区间量表（吸收 Base UI `Meter` + Cilo `Meter` + affectUI `Usage Meter`）：
+ * 已知区间量表：
  * 支持自动阈值变色、等宽数字读数、越界/不可用状态文案与条形/环形双形态。
  */
 @Composable
