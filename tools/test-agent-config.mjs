@@ -281,12 +281,25 @@ export async function testAgentConfig() {
     const ompArgs = {agentId: "omp", scope: "global", cwd, file: ".omp/agent/config.yml"};
     const ompInitial = await store.read(ompArgs);
     assert.equal(ompInitial.exists, false);
-    assert.equal(ompInitial.format, "text");
+    assert.equal(ompInitial.format, "yaml");
     const ompContent = "tools:\n  approvalMode: yolo\n# keep\n";
     const ompSaved = await store.write({...ompArgs, content: ompContent, revision: ompInitial.revision});
     assert.equal(ompSaved.content, ompContent);
     assert.equal((await fs.stat(ompSaved.file)).mode & 0o777, 0o600);
     assert.equal(ompSaved.hasBackup, true);
+    assert.ok(ompSaved.fields.some(f => f.pointer === "/tools/approvalMode" && f.value === "yolo"));
+    const ompEdited = await store.editField({...ompArgs, content: ompContent, pointer: "/tools/approvalMode", kind: "string", value: "auto"});
+    assert.ok(ompEdited.fields.some(f => f.pointer === "/tools/approvalMode" && f.value === "auto"));
+    const ompBatch = await store.editField({
+      ...ompArgs,
+      content: ompEdited.content,
+      edits: [
+        {pointer: "/thinking/enabled", kind: "json", value: "true"},
+        {pointer: "/tools/blocked", kind: "json", value: '["rm","sudo"]'},
+      ],
+    });
+    assert.ok(ompBatch.fields.some(f => f.pointer === "/thinking/enabled" && f.valueType === "boolean"));
+    assert.ok(ompBatch.fields.some(f => f.pointer === "/tools/blocked" && f.valueType === "array"));
     const ompRevision = await store.revision({agentId: "omp", cwd});
     await store.write({...ompArgs, content: "tools:\n  approvalMode: always-ask\n", revision: ompSaved.revision});
     assert.notEqual((await store.revision({agentId: "omp", cwd})).startup, ompRevision.startup);
@@ -316,7 +329,8 @@ export async function testAgentConfig() {
     const jsoncArgs = {agentId: "opencode2", scope: "project", cwd, file: "opencode.jsonc"};
     const jsoncInitial = await store.read(jsoncArgs);
     const jsoncSaved = await store.write({...jsoncArgs, content: '{\n  // keep\n  "model": "test",\n}\n', revision: jsoncInitial.revision});
-    assert.equal(jsoncSaved.format, "text");
+    assert.equal(jsoncSaved.format, "jsonc");
+    assert.ok(jsoncSaved.fields.some(f => f.pointer === "/model" && f.value === "test"));
     const ocGlobalArgs = {agentId: "opencode2", scope: "global", cwd, file: ".config/opencode/opencode.json"};
     const ocGlobalInitial = await store.read(ocGlobalArgs);
     const ocBefore = await store.revision({agentId: "opencode2", cwd});

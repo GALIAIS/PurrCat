@@ -1,5 +1,6 @@
 import {spawn} from "node:child_process";
 import {randomUUID} from "node:crypto";
+import {readLaunchControlSync, buildPiLaunchArgs} from "./agent-control.mjs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import {AcpStreamStallError, isDuplicateErrorAgentText, isSoftAgentErrorReply, isSyntheticInterruptMessageText} from "./acp-driver.mjs";
@@ -297,9 +298,12 @@ export class PiRpcDriver {
   async _doStart() {
     if (this.closed) throw new Error("Pi RPC 驱动已关闭");
     const cmd = this.manifest?.launch?.command || "pi";
-    const baseArgs = Array.isArray(this.manifest?.launch?.args) && this.manifest.launch.args.length
-      ? [...this.manifest.launch.args]
-      : ["--mode", "rpc"];
+    const ctrl = readLaunchControlSync(this.agentId || "pi", {home: this.env?.HOME || process.env.HOME || "/home/agent"});
+    const baseArgs = buildPiLaunchArgs(
+      Array.isArray(this.manifest?.launch?.args) && this.manifest.launch.args.length ? [...this.manifest.launch.args] : ["--mode", "rpc"],
+      ctrl,
+      {home: this.env?.HOME || process.env.HOME || "/home/agent"},
+    );
     if (!baseArgs.includes("--mode")) baseArgs.push("--mode", "rpc");
     if (this.sessionDir && !baseArgs.includes("--session-dir")) {
       await fs.mkdir(this.sessionDir, {recursive: true, mode: 0o700});

@@ -40,6 +40,7 @@ fun AgentControlCenterDialog(
     var draft by remember(agentId) { mutableStateOf(AgentControlDraft()) }
     var savedBaseline by remember(agentId) { mutableStateOf(AgentControlDraft()) }
     var capture by remember(agentId) { mutableStateOf<WireCaptureSnapshot?>(null) }
+    var codexFeatures by remember(agentId) { mutableStateOf<List<CodexFeatureInfo>>(DEFAULT_CODEX_FEATURE_CATALOG) }
     var defaultArtifactsPrompt by remember(agentId) { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var statusMessage by remember { mutableStateOf("") }
@@ -52,7 +53,7 @@ fun AgentControlCenterDialog(
     val requestClose = {
         if (dirty && !busy) showDiscardConfirm = true else onClose()
     }
-    BackHandler { requestClose() }
+    BackHandler(enabled = dirty || busy) { requestClose() }
 
     fun loadFromHub() {
         if (!runtime.ready) return
@@ -68,6 +69,7 @@ fun AgentControlCenterDialog(
                         res.optString("defaultArtifactsPrompt", ""),
                     )
                 }
+                res.optJSONArray("codexFeatures")?.let { codexFeatures = parseCodexFeatureCatalog(it) }
                 AgentControlBadgeCache.put(agentId, parsed.enabled)
                 draft = parsed
                 savedBaseline = parsed
@@ -142,6 +144,8 @@ fun AgentControlCenterDialog(
         "claude" -> "Claude Code"
         "antigravity" -> "Antigravity"
         "pi" -> "Pi"
+        "opencode2" -> "OpenCode"
+        "omp" -> "OMP"
         else -> agentId
     }
     val tabOptions = remember { ControlCenterTab.entries.map { it to it.label } }
@@ -164,9 +168,9 @@ fun AgentControlCenterDialog(
                     SettingsToggleRow(
                         title = "启用自定义设置",
                         subtitle = if (draft.enabled) {
-                            "可调整 $agentId 的内置提示词、工具列表和请求参数"
+                            "已接管 $agentId 的提示词、工具、内置开关与线级参数"
                         } else {
-                            "已停用覆写和抓包"
+                            "已停用覆写和抓包（出厂默认）"
                         },
                         checked = draft.enabled,
                         onCheckedChange = { draft = draft.copy(enabled = it) },
@@ -239,6 +243,7 @@ fun AgentControlCenterDialog(
                             ControlCenterTab.Injections -> injectionsControlTabItems(
                                 baseEngine = baseEngine,
                                 draft = draft.injections,
+                                codexFeatures = codexFeatures,
                                 onChange = { draft = draft.copy(injections = it) },
                             )
                             ControlCenterTab.Tools -> toolsControlTabItems(

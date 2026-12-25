@@ -10,6 +10,7 @@ import {agyFailureMessage, agyToolDetails} from "./tool-details.mjs";
 import {
   readAgentControlProfileSync,
   readLaunchControlSync,
+  applyAgyControlLaunchArgs,
   computeAgentControlFingerprint,
 } from "./agent-control.mjs";
 import {
@@ -402,7 +403,7 @@ export function agyConversationArgs(
     const inj = ctrl.injections || {};
     if (inj.agyDisableSlashCommands === true) args.push("--disable-slash-commands");
     if (inj.agyPrintTimeoutSec != null) args.push("--print-timeout", String(inj.agyPrintTimeoutSec));
-    if (inj.agyOverrideUserAgent?.trim()) args.push("--override_user_agent_name", inj.agyOverrideUserAgent.trim());
+    applyAgyControlLaunchArgs(args, ctrl, {acp: false});
     if (Array.isArray(ctrl.runtime?.extraCliArgs) && ctrl.runtime.extraCliArgs.length) {
       args.push(...ctrl.runtime.extraCliArgs);
     }

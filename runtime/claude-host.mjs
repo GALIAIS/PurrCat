@@ -26,7 +26,7 @@ import {listClaudeSubagentsMerged, getClaudeSubagentMessagesMerged} from "./clau
 import {isSyntheticNonUserMessageText, isUserInitiatedInterruptMarkerText} from "./acp-driver.mjs";
 import {
   DEFAULT_GALIAIS_ARTIFACTS_PROMPT,
-  readLaunchControlSync,
+  readLaunchControlSync, applyClaudeControlExtras,
   computeAgentControlFingerprint,
   resolveCustomSystemPromptTextSync,
   applyRuntimeEnvOverrides,
@@ -1098,7 +1098,7 @@ async function openSession(params) {
     if (params.ultracode === true) extraSettings.ultracode = true;
     if (params.precomputeCompactionEnabled === true) extraSettings.precomputeCompactionEnabled = true;
     if (params.commitAttribution === false) extraSettings.attribution = {commit: ""};
-    const mergedSettings = (control.enabled && controlInj.claudeSettingsPatch && Object.keys(controlInj.claudeSettingsPatch).length)
+    const mergedSettingsBase = (control.enabled && controlInj.claudeSettingsPatch && Object.keys(controlInj.claudeSettingsPatch).length)
       ? deepMergePlainSettings(extraSettings, controlInj.claudeSettingsPatch)
       : extraSettings;
     const additionalDirs = [];
@@ -1148,6 +1148,7 @@ async function openSession(params) {
       const parsedExtraArgs = parseExtraCliArgsToRecord(control.runtime?.extraCliArgs);
       if (Object.keys(parsedExtraArgs).length) controlSdkExtras.extraArgs = parsedExtraArgs;
     }
+    const mergedSettings = applyClaudeControlExtras(mergedSettingsBase, controlSdkExtras, control);
     const baseDisallowedTools = Array.isArray(controlSdkExtras.disallowedTools) ? [...controlSdkExtras.disallowedTools] : [];
     session.baseDisallowedTools = baseDisallowedTools;
     const effectiveDisallowedTools = (proxiedSearch || session.webSearch === "disabled")

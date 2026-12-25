@@ -19,8 +19,15 @@ const PROMPT_MODES = new Set(["default", "append", "prepend", "replace", "empty"
 const TOOL_MODES = new Set(["default", "allowlist", "blocklist", "none"]);
 const VALID_CODEX_SANDBOX = new Set(["", "danger-full-access", "workspace-write", "read-only"]);
 const VALID_CODEX_VERBOSITY = new Set(["", "low", "medium", "high"]);
+const VALID_CODEX_REVIEWER = new Set(["", "user", "guardian_subagent"]);
+const VALID_CODEX_REASONING_SUMMARY = new Set(["", "auto", "concise", "detailed", "none"]);
+const VALID_CODEX_WEB_SEARCH = new Set(["", "disabled", "cached", "live"]);
 const VALID_CLAUDE_THINKING = new Set(["", "adaptive", "enabled", "disabled"]);
 const VALID_CLAUDE_SOURCES = new Set(["user", "project", "local"]);
+const VALID_PI_THINKING = new Set(["", "off", "minimal", "low", "medium", "high", "xhigh"]);
+const VALID_PI_QUEUE_MODE = new Set(["", "all", "one-at-a-time"]);
+const VALID_OPENCODE_SHARE = new Set(["", "manual", "auto", "disabled"]);
+const VALID_OPENCODE_PERM = new Set(["", "allow", "ask", "deny"]);
 const VALID_TOOL_CHOICE = new Set(["", "auto", "none", "required"]);
 const SENSITIVE_HEADER_RE = /^(?:authorization|x-api-key|api-key|x-goog-api-key|cookie|set-cookie|proxy-authorization)$/i;
 
@@ -79,6 +86,11 @@ export function defaultAgentControlProfile() {
       codexSuppressModelChangeAnnouncements: null,
       codexVerbosity: "",
       codexSandboxMode: "",
+      codexApprovalsReviewer: "",
+      codexServiceTier: "",
+      codexReasoningSummary: "",
+      codexWebSearchMode: "",
+      codexReviewModel: "",
       codexContextWindow: null,
       codexAutoCompactLimit: null,
       codexToolOutputTokenLimit: null,
@@ -95,6 +107,11 @@ export function defaultAgentControlProfile() {
       claudeIncludeHookEvents: null,
       claudeSandboxEnabled: null,
       claudeSandboxConfig: {},
+      claudeBareMode: null,
+      claudeEffortLevel: "",
+      claudeFastMode: null,
+      claudeIncludeCoAuthoredBy: null,
+      claudeBriefMode: null,
       claudeMaxTurns: null,
       claudeMaxThinkingTokens: null,
       claudeThinkingMode: "",
@@ -121,13 +138,49 @@ export function defaultAgentControlProfile() {
       agyPrintTimeoutSec: null,
       agyOverrideUserAgent: "",
       agyAutoReview: null,
+      agyNoServer: null,
+      agyProcessPerSession: null,
+      agyEffortOverride: "",
+      agySandboxForce: null,
+      agyJsonSchema: "",
       agyCustomMeta: {},
+      // Pi 原生 CLI 开关
+      piThinkingLevel: "",
+      piNoTools: null,
+      piNoBuiltinTools: null,
+      piNoExtensions: null,
+      piNoSkills: null,
+      piNoPromptTemplates: null,
+      piNoContextFiles: null,
+      piOffline: null,
+      piVerbose: null,
+      piSteeringMode: "",
+      piFollowUpMode: "",
+      // OpenCode 2 原生配置覆写
+      openCodeSmallModel: "",
+      openCodeDefaultAgent: "",
+      openCodeShare: "",
+      openCodeAutoCompact: null,
+      openCodePruneCompact: null,
+      openCodePermissionEdit: "",
+      openCodePermissionBash: "",
+      openCodePermissionWebfetch: "",
+      openCodeDisableAutoupdate: null,
+      openCodeConfigPatch: {},
+      // OMP 原生启动与配置覆写
+      ompAutoApprove: null,
+      ompThinkingLevel: "",
+      ompDisableContextFiles: null,
+      ompDisableHooks: null,
+      ompDisableSkills: null,
+      ompConfigPatch: {},
     },
     tools: {
       mode: "default",
       allowedTools: [],
       disallowedTools: [],
       toolAliases: {},
+      toolDescriptionPatches: {},
       disableDynamicDelegationTools: false,
     },
     runtime: {
@@ -137,6 +190,8 @@ export function defaultAgentControlProfile() {
     },
     wire: {
       enableForOfficial: false,
+      modelOverride: "",
+      reasoningEffortOverride: "",
       temperature: null,
       topP: null,
       topK: null,
@@ -305,6 +360,11 @@ export function normalizeAgentControlProfile(raw = {}) {
       codexSuppressModelChangeAnnouncements: optBool(inj.codexSuppressModelChangeAnnouncements),
       codexVerbosity: VALID_CODEX_VERBOSITY.has(inj.codexVerbosity) ? inj.codexVerbosity : "",
       codexSandboxMode: VALID_CODEX_SANDBOX.has(inj.codexSandboxMode) ? inj.codexSandboxMode : "",
+      codexApprovalsReviewer: VALID_CODEX_REVIEWER.has(inj.codexApprovalsReviewer) ? inj.codexApprovalsReviewer : "",
+      codexServiceTier: cleanStr(inj.codexServiceTier ?? "", 64).trim(),
+      codexReasoningSummary: VALID_CODEX_REASONING_SUMMARY.has(inj.codexReasoningSummary) ? inj.codexReasoningSummary : "",
+      codexWebSearchMode: VALID_CODEX_WEB_SEARCH.has(inj.codexWebSearchMode) ? inj.codexWebSearchMode : "",
+      codexReviewModel: cleanStr(inj.codexReviewModel ?? "", 160).trim(),
       codexContextWindow: optInt(inj.codexContextWindow, 1024, 10_000_000),
       codexAutoCompactLimit: optInt(inj.codexAutoCompactLimit, 1024, 10_000_000),
       codexToolOutputTokenLimit: optInt(inj.codexToolOutputTokenLimit, 256, 2_000_000),
@@ -321,12 +381,18 @@ export function normalizeAgentControlProfile(raw = {}) {
       claudeIncludeHookEvents: optBool(inj.claudeIncludeHookEvents),
       claudeSandboxEnabled: optBool(inj.claudeSandboxEnabled),
       claudeSandboxConfig: sanitizeJsonObject(inj.claudeSandboxConfig),
+      claudeBareMode: optBool(inj.claudeBareMode),
+      claudeEffortLevel: cleanStr(inj.claudeEffortLevel ?? "", 32).trim(),
+      claudeFastMode: optBool(inj.claudeFastMode),
+      claudeIncludeCoAuthoredBy: optBool(inj.claudeIncludeCoAuthoredBy),
+      claudeBriefMode: optBool(inj.claudeBriefMode),
       claudeMaxTurns: optInt(inj.claudeMaxTurns, 1, 10000),
       claudeMaxThinkingTokens: optInt(inj.claudeMaxThinkingTokens, 0, 1_000_000),
       claudeThinkingMode: VALID_CLAUDE_THINKING.has(inj.claudeThinkingMode) ? inj.claudeThinkingMode : "",
       claudeTaskBudget: optInt(inj.claudeTaskBudget, 1000, 100_000_000),
       claudeBetas: cleanStrList(inj.claudeBetas, 32, 128),
-      claudeSkillsMode: ["", "all", "none", "custom"].includes(inj.claudeSkillsMode) ? inj.claudeSkillsMode : "",
+      claudeSkillsMode: inj.claudeSkillsMode === "custom" ? "allowlist"
+        : ["", "all", "none", "allowlist"].includes(inj.claudeSkillsMode) ? inj.claudeSkillsMode : "",
       claudeSkillsList: cleanStrList(inj.claudeSkillsList, 128, 128),
       claudeMcpToolTimeoutMs: optInt(inj.claudeMcpToolTimeoutMs, 1000, 86_400_000),
       claudeDisableNonEssentialTraffic: optBool(inj.claudeDisableNonEssentialTraffic),
@@ -347,13 +413,49 @@ export function normalizeAgentControlProfile(raw = {}) {
       agyPrintTimeoutSec: optInt(inj.agyPrintTimeoutSec, 5, 86_400),
       agyOverrideUserAgent: cleanStr(inj.agyOverrideUserAgent ?? "", 160).trim(),
       agyAutoReview: optBool(inj.agyAutoReview),
+      agyNoServer: optBool(inj.agyNoServer),
+      agyProcessPerSession: optBool(inj.agyProcessPerSession),
+      agyEffortOverride: cleanStr(inj.agyEffortOverride ?? "", 32).trim(),
+      agySandboxForce: optBool(inj.agySandboxForce),
+      agyJsonSchema: cleanStr(inj.agyJsonSchema ?? "", 32768).trim(),
       agyCustomMeta: sanitizeJsonObject(inj.agyCustomMeta),
+
+      piThinkingLevel: VALID_PI_THINKING.has(inj.piThinkingLevel) ? inj.piThinkingLevel : "",
+      piNoTools: optBool(inj.piNoTools),
+      piNoBuiltinTools: optBool(inj.piNoBuiltinTools),
+      piNoExtensions: optBool(inj.piNoExtensions),
+      piNoSkills: optBool(inj.piNoSkills),
+      piNoPromptTemplates: optBool(inj.piNoPromptTemplates),
+      piNoContextFiles: optBool(inj.piNoContextFiles),
+      piOffline: optBool(inj.piOffline),
+      piVerbose: optBool(inj.piVerbose),
+      piSteeringMode: VALID_PI_QUEUE_MODE.has(inj.piSteeringMode) ? inj.piSteeringMode : "",
+      piFollowUpMode: VALID_PI_QUEUE_MODE.has(inj.piFollowUpMode) ? inj.piFollowUpMode : "",
+
+      openCodeSmallModel: cleanStr(inj.openCodeSmallModel ?? "", 160).trim(),
+      openCodeDefaultAgent: cleanStr(inj.openCodeDefaultAgent ?? "", 128).trim(),
+      openCodeShare: VALID_OPENCODE_SHARE.has(inj.openCodeShare) ? inj.openCodeShare : "",
+      openCodeAutoCompact: optBool(inj.openCodeAutoCompact),
+      openCodePruneCompact: optBool(inj.openCodePruneCompact),
+      openCodePermissionEdit: VALID_OPENCODE_PERM.has(inj.openCodePermissionEdit) ? inj.openCodePermissionEdit : "",
+      openCodePermissionBash: VALID_OPENCODE_PERM.has(inj.openCodePermissionBash) ? inj.openCodePermissionBash : "",
+      openCodePermissionWebfetch: VALID_OPENCODE_PERM.has(inj.openCodePermissionWebfetch) ? inj.openCodePermissionWebfetch : "",
+      openCodeDisableAutoupdate: optBool(inj.openCodeDisableAutoupdate),
+      openCodeConfigPatch: sanitizeJsonObject(inj.openCodeConfigPatch),
+
+      ompAutoApprove: optBool(inj.ompAutoApprove),
+      ompThinkingLevel: VALID_PI_THINKING.has(inj.ompThinkingLevel) ? inj.ompThinkingLevel : "",
+      ompDisableContextFiles: optBool(inj.ompDisableContextFiles),
+      ompDisableHooks: optBool(inj.ompDisableHooks),
+      ompDisableSkills: optBool(inj.ompDisableSkills),
+      ompConfigPatch: sanitizeJsonObject(inj.ompConfigPatch),
     },
     tools: {
       mode: TOOL_MODES.has(t.mode) ? t.mode : "default",
       allowedTools: cleanStrList(t.allowedTools, 256, 128),
       disallowedTools: cleanStrList(t.disallowedTools, 256, 128),
       toolAliases: cleanStringMap(t.toolAliases, 128, 128, 128),
+      toolDescriptionPatches: cleanStringMap(t.toolDescriptionPatches, 64, 128, 2048),
       disableDynamicDelegationTools: Boolean(t.disableDynamicDelegationTools),
     },
     runtime: {
@@ -363,6 +465,8 @@ export function normalizeAgentControlProfile(raw = {}) {
     },
     wire: {
       enableForOfficial: Boolean(w.enableForOfficial),
+      modelOverride: cleanStr(w.modelOverride ?? "", 160).trim(),
+      reasoningEffortOverride: cleanStr(w.reasoningEffortOverride ?? "", 48).trim(),
       temperature: optNum(w.temperature, 0, 2),
       topP: optNum(w.topP, 0, 1),
       topK: optInt(w.topK, 1, 10000),
@@ -648,6 +752,8 @@ export function hasActiveWireOverrides(profile) {
   if (p.stripXmlBlocks?.length) return true;
   if (p.promptPatches?.some(x => x?.enabled && x.find)) return true;
   if (t.mode && t.mode !== "default") return true;
+  if (Object.keys(t.toolDescriptionPatches || {}).length) return true;
+  if (w.modelOverride || w.reasoningEffortOverride) return true;
   if (w.temperature != null || w.topP != null || w.topK != null || w.maxOutputTokens != null) return true;
   if (w.stopSequences?.length || w.parallelToolCalls != null || w.toolChoice) return true;
   if (Object.keys(w.extraHeaders || {}).length || w.removeHeaders?.length) return true;
@@ -887,10 +993,63 @@ export function applyAgentControlToWirePayload(payload, protocol, profile, {home
     }
   }
 
+  // 2.5) 工具描述线级补丁（支持追加或覆盖任意内置工具的 description）
+  if (isPlainObject(t.toolDescriptionPatches) && Object.keys(t.toolDescriptionPatches).length && Array.isArray(body.tools)) {
+    const patchDesc = (name, prevDesc) => {
+      const rule = t.toolDescriptionPatches[name];
+      if (!rule) return prevDesc;
+      return rule.startsWith("=") ? rule.slice(1) : (prevDesc ? `${prevDesc}\n${rule}` : rule);
+    };
+    if (protocol === "google_gemini") {
+      for (const group of body.tools) {
+        if (Array.isArray(group?.functionDeclarations)) {
+          for (const fn of group.functionDeclarations) {
+            if (fn?.name && t.toolDescriptionPatches[fn.name]) {
+              fn.description = patchDesc(fn.name, fn.description || "");
+              mutated = true;
+            }
+          }
+        }
+      }
+    } else {
+      for (const item of body.tools) {
+        const name = extractToolName(item, protocol);
+        if (!name || !t.toolDescriptionPatches[name]) continue;
+        if (protocol === "openai_chat" && isPlainObject(item.function)) {
+          item.function.description = patchDesc(name, item.function.description || "");
+          mutated = true;
+        } else if (isPlainObject(item)) {
+          item.description = patchDesc(name, item.description || "");
+          mutated = true;
+        }
+      }
+    }
+  }
+
   // 3) 采样与生成参数线级覆写
   const isGemini = protocol === "google_gemini";
   const isAnthropic = protocol === "anthropic_messages";
   const isResponses = protocol === "openai_responses";
+  if (w.modelOverride && !isGemini) {
+    body.model = w.modelOverride;
+    mutated = true;
+  }
+  if (w.reasoningEffortOverride) {
+    if (isResponses) {
+      body.reasoning = {...(isPlainObject(body.reasoning) ? body.reasoning : {}), effort: w.reasoningEffortOverride};
+      mutated = true;
+    } else if (isAnthropic) {
+      body.output_config = {...(isPlainObject(body.output_config) ? body.output_config : {}), effort: w.reasoningEffortOverride};
+      mutated = true;
+    } else if (isGemini) {
+      body.generationConfig = isPlainObject(body.generationConfig) ? {...body.generationConfig} : {};
+      body.generationConfig.thinkingConfig = {...(isPlainObject(body.generationConfig.thinkingConfig) ? body.generationConfig.thinkingConfig : {}), thinkingLevel: w.reasoningEffortOverride.toUpperCase()};
+      mutated = true;
+    } else {
+      body.reasoning_effort = w.reasoningEffortOverride;
+      mutated = true;
+    }
+  }
   if (isGemini && (w.temperature != null || w.topP != null || w.topK != null || w.maxOutputTokens != null || w.stopSequences?.length)) {
     body.generationConfig = isPlainObject(body.generationConfig) ? {...body.generationConfig} : {};
   }
@@ -1020,6 +1179,11 @@ export function buildCodexLaunchArgs(baseArgs, profile) {
     }
   }
   if (inj.codexVerbosity) extra.push("-c", `model_verbosity=${JSON.stringify(inj.codexVerbosity)}`);
+  if (inj.codexApprovalsReviewer) extra.push("-c", `approvals_reviewer=${JSON.stringify(inj.codexApprovalsReviewer)}`);
+  if (inj.codexServiceTier) extra.push("-c", `service_tier=${JSON.stringify(inj.codexServiceTier)}`);
+  if (inj.codexReasoningSummary) extra.push("-c", `model_reasoning_summary=${JSON.stringify(inj.codexReasoningSummary)}`);
+  if (inj.codexWebSearchMode) extra.push("-c", `web_search=${JSON.stringify(inj.codexWebSearchMode)}`);
+  if (inj.codexReviewModel) extra.push("-c", `review_model=${JSON.stringify(inj.codexReviewModel)}`);
   if (inj.codexContextWindow != null) extra.push("-c", `model_context_window=${inj.codexContextWindow}`);
   if (inj.codexAutoCompactLimit != null) extra.push("-c", `model_auto_compact_token_limit=${inj.codexAutoCompactLimit}`);
   if (inj.codexToolOutputTokenLimit != null) extra.push("-c", `tool_output_token_limit=${inj.codexToolOutputTokenLimit}`);
@@ -1083,6 +1247,11 @@ export function applyCodexRpcOverrides(msg, profile, {home = process.env.HOME ||
     if (inj.codexSkipHostSkillDiscovery !== null) cfg["features.skip_host_skill_discovery"] = inj.codexSkipHostSkillDiscovery;
     if (inj.codexSuppressModelChangeAnnouncements !== null) cfg["features.suppress_model_change_announcements"] = inj.codexSuppressModelChangeAnnouncements;
     setIf("model_verbosity", inj.codexVerbosity);
+    setIf("approvals_reviewer", inj.codexApprovalsReviewer);
+    setIf("service_tier", inj.codexServiceTier);
+    setIf("model_reasoning_summary", inj.codexReasoningSummary);
+    setIf("web_search", inj.codexWebSearchMode);
+    setIf("review_model", inj.codexReviewModel);
     setIf("model_context_window", inj.codexContextWindow);
     setIf("model_auto_compact_token_limit", inj.codexAutoCompactLimit);
     setIf("tool_output_token_limit", inj.codexToolOutputTokenLimit);
@@ -1147,6 +1316,117 @@ export function buildAgySessionMeta(profile, home = process.env.HOME || os.homed
   if (inj.agyAutoReview !== null) agyMeta.autoReview = inj.agyAutoReview;
   if (!Object.keys(agyMeta).length) return null;
   return {antigravity: agyMeta};
+}
+
+/** 将 Antigravity 1.6.x 控制中心参数注入 CLI 启动参数（兼容 ACP 与 stream-json）。 */
+export function applyAgyControlLaunchArgs(args, profile, {acp = false} = {}) {
+  if (!profile?.enabled || !Array.isArray(args)) return args;
+  const inj = profile.injections || {};
+  if (inj.agyIncludeDefaultCustomizations === false && !args.includes("--include-default-customizations=false")) {
+    args.push("--include-default-customizations=false");
+  }
+  if (inj.agyOverrideUserAgent?.trim() && !args.includes("--override_user_agent_name")) {
+    args.push("--override_user_agent_name", inj.agyOverrideUserAgent.trim());
+  }
+  if (inj.agySandboxForce === true && !args.includes("--sandbox")) args.push("--sandbox");
+  if (inj.agyNoServer === true && !acp && !args.includes("--no-server")) args.push("--no-server");
+  if (inj.agyProcessPerSession === true && acp && !args.includes("--process-per-session")) args.push("--process-per-session");
+  if (inj.agyEffortOverride && !acp && !args.includes("--effort")) args.push("--effort", inj.agyEffortOverride);
+  if (inj.agyJsonSchema && !acp && !args.includes("--json-schema")) args.push("--json-schema", inj.agyJsonSchema);
+  return args;
+}
+
+/** 将 Claude 2.1.x 控制中心新增开关并入 settings 与 SDK extraArgs。 */
+export function applyClaudeControlExtras(mergedSettings, controlSdkExtras, profile) {
+  if (!profile?.enabled) return mergedSettings;
+  const inj = profile.injections || {};
+  const next = isPlainObject(mergedSettings) ? {...mergedSettings} : {};
+  if (inj.claudeEffortLevel) next.effortLevel = inj.claudeEffortLevel;
+  if (inj.claudeFastMode != null) next.fastMode = inj.claudeFastMode;
+  if (inj.claudeIncludeCoAuthoredBy != null) next.includeCoAuthoredBy = inj.claudeIncludeCoAuthoredBy;
+  const extraArgs = isPlainObject(controlSdkExtras.extraArgs) ? {...controlSdkExtras.extraArgs} : {};
+  if (inj.claudeBareMode === true) extraArgs.bare = null;
+  if (inj.claudeBriefMode === true) extraArgs.brief = null;
+  if (Object.keys(extraArgs).length) controlSdkExtras.extraArgs = extraArgs;
+  return next;
+}
+
+/** 将 Pi 0.74.x 控制中心参数注入 `pi --mode rpc` 启动参数。 */
+export function buildPiLaunchArgs(baseArgs, profile, {home = process.env.HOME || os.homedir()} = {}) {
+  const args = Array.isArray(baseArgs) ? [...baseArgs] : ["--mode", "rpc"];
+  if (!profile?.enabled) return args;
+  const inj = profile.injections || {};
+  const t = profile.tools || {};
+  const p = profile.prompt || {};
+  if (inj.piThinkingLevel && !args.includes("--thinking")) args.push("--thinking", inj.piThinkingLevel);
+  if (inj.piNoTools === true || t.mode === "none") {
+    if (!args.includes("--no-tools")) args.push("--no-tools");
+  } else if (t.mode === "allowlist" && t.allowedTools?.length && !args.includes("--tools")) {
+    args.push("--tools", t.allowedTools.join(","));
+  }
+  if (inj.piNoBuiltinTools === true && !args.includes("--no-builtin-tools")) args.push("--no-builtin-tools");
+  if (inj.piNoExtensions === true && !args.includes("--no-extensions")) args.push("--no-extensions");
+  if (inj.piNoSkills === true && !args.includes("--no-skills")) args.push("--no-skills");
+  if (inj.piNoPromptTemplates === true && !args.includes("--no-prompt-templates")) args.push("--no-prompt-templates");
+  if (inj.piNoContextFiles === true && !args.includes("--no-context-files")) args.push("--no-context-files");
+  if (inj.piOffline === true && !args.includes("--offline")) args.push("--offline");
+  if (inj.piVerbose === true && !args.includes("--verbose")) args.push("--verbose");
+  const customPrompt = resolveCustomSystemPromptTextSync(profile, home).trim();
+  if (p.mode === "replace" && customPrompt && !args.includes("--system-prompt")) {
+    args.push("--system-prompt", customPrompt);
+  } else if (p.mode === "empty" && !args.includes("--system-prompt")) {
+    args.push("--system-prompt", "");
+  } else {
+    const appendParts = [p.mode === "append" || p.mode === "prepend" ? customPrompt : "", p.developerInstructions?.trim()].filter(Boolean);
+    if (appendParts.length) args.push("--append-system-prompt", appendParts.join("\n\n"));
+  }
+  if (Array.isArray(profile.runtime?.extraCliArgs) && profile.runtime.extraCliArgs.length) {
+    args.push(...profile.runtime.extraCliArgs);
+  }
+  return args;
+}
+
+/** 将 OpenCode 2.x 控制中心参数合并进 `OPENCODE_CONFIG_CONTENT`。 */
+export function applyOpenCodeControlConfig(config, profile) {
+  const out = isPlainObject(config) ? structuredClone(config) : {};
+  if (!profile?.enabled) return out;
+  const inj = profile.injections || {};
+  if (inj.openCodeSmallModel) out.small_model = inj.openCodeSmallModel;
+  if (inj.openCodeDefaultAgent) out.default_agent = inj.openCodeDefaultAgent;
+  if (inj.openCodeShare) out.share = inj.openCodeShare;
+  if (inj.openCodeDisableAutoupdate === true) out.autoupdate = false;
+  else if (inj.openCodeDisableAutoupdate === false) out.autoupdate = true;
+  if (inj.openCodeAutoCompact != null || inj.openCodePruneCompact != null) {
+    out.compaction = {
+      ...(isPlainObject(out.compaction) ? out.compaction : {}),
+      ...(inj.openCodeAutoCompact != null ? {auto: inj.openCodeAutoCompact} : {}),
+      ...(inj.openCodePruneCompact != null ? {prune: inj.openCodePruneCompact} : {}),
+    };
+  }
+  if (inj.openCodePermissionEdit || inj.openCodePermissionBash || inj.openCodePermissionWebfetch) {
+    out.permission = {
+      ...(isPlainObject(out.permission) ? out.permission : {}),
+      ...(inj.openCodePermissionEdit ? {edit: inj.openCodePermissionEdit} : {}),
+      ...(inj.openCodePermissionBash ? {bash: inj.openCodePermissionBash} : {}),
+      ...(inj.openCodePermissionWebfetch ? {webfetch: inj.openCodePermissionWebfetch} : {}),
+    };
+  }
+  if (isPlainObject(inj.openCodeConfigPatch) && Object.keys(inj.openCodeConfigPatch).length) {
+    return deepMergePlain(out, inj.openCodeConfigPatch);
+  }
+  return out;
+}
+
+/** 将 OMP 控制中心参数应用到启动参数数组。 */
+export function applyOmpControlArgs(args, profile) {
+  if (!profile?.enabled || !Array.isArray(args)) return args;
+  const inj = profile.injections || {};
+  if (inj.ompAutoApprove === true && !args.includes("--auto-approve")) args.unshift("--auto-approve");
+  if (inj.ompThinkingLevel && !args.includes("--thinking")) args.push("--thinking", inj.ompThinkingLevel);
+  if (inj.ompDisableContextFiles === true && !args.includes("--no-context-files")) args.push("--no-context-files");
+  if (inj.ompDisableHooks === true && !args.includes("--no-hooks")) args.push("--no-hooks");
+  if (inj.ompDisableSkills === true && !args.includes("--no-skills")) args.push("--no-skills");
+  return args;
 }
 
 /** 记录最新一次线级请求抓包快照（不含任何密钥与鉴权头），供 UI 实时查看 CLI 实际注入的提示词与工具列表。 */

@@ -235,6 +235,7 @@
     "guest-mux.mjs",
     "agent-model-options.mjs",
     "agent-config.mjs",
+    "agent-config-helpers.mjs",
     "agent-control.mjs",
     "agent-migration.mjs",
     "session-telemetry.mjs",

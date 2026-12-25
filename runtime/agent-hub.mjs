@@ -18,6 +18,7 @@ import {
   mergeOmpGatewayProvider,
 } from "./unified-gateway-models.mjs";
 import {createAgentConfigStore} from "./agent-config.mjs";
+import {discoverCodexFeatures} from "./agent-config-helpers.mjs";
 import {
   DEFAULT_GALIAIS_ARTIFACTS_PROMPT,
   resolveControlBaseEngine,
@@ -28,7 +29,7 @@ import {
   resetAgentControlProfile,
   applyRuntimeEnvOverrides,
   hasActiveWireOverrides,
-  buildAgySessionMeta,
+  buildAgySessionMeta, applyAgyControlLaunchArgs, applyOpenCodeControlConfig, applyOmpControlArgs,
   readCapturedWireSnapshot,
   clearCapturedWireSnapshot,
 } from "./agent-control.mjs";
@@ -1326,12 +1327,7 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
     agyLogFile = path.join(logDir, `galiais-acp-${safeSid}-${Date.now()}.log`);
     const disableTelemetry = !(ctrl.enabled && ctrl.injections?.agyDisableTelemetry === false);
     if (disableTelemetry && !baseArgs.includes("--disable-telemetry")) baseArgs.push("--disable-telemetry");
-    if (ctrl.enabled && ctrl.injections?.agyIncludeDefaultCustomizations === false && !baseArgs.includes("--include-default-customizations=false")) {
-      baseArgs.push("--include-default-customizations=false");
-    }
-    if (ctrl.enabled && ctrl.injections?.agyOverrideUserAgent?.trim()) {
-      baseArgs.push("--override_user_agent_name", ctrl.injections.agyOverrideUserAgent.trim());
-    }
+    applyAgyControlLaunchArgs(baseArgs, ctrl, {acp: true});
     if (!baseArgs.includes("--gemini-dir")) baseArgs.push("--gemini-dir", agyGeminiDir);
     if (!baseArgs.includes("--log-file")) baseArgs.push("--log-file", agyLogFile);
     if (launchOpts.bypassPermissions === true) baseArgs.push("--dangerously-skip-permissions");
@@ -1359,7 +1355,7 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
     if (providerInfo?.id && gatewayConfig?.token) {
       env.GALIAIS_GATEWAY_TOKEN = gatewayConfig.token;
     }
-    const args = Array.isArray(effectiveManifest.launch?.args) ? [...effectiveManifest.launch.args] : ["acp"];
+    const args = applyOmpControlArgs(Array.isArray(effectiveManifest.launch?.args) ? [...effectiveManifest.launch.args] : ["acp"], ctrl);
     if (launchOpts.bypassPermissions === true && !args.includes("--auto-approve")) args.unshift("--auto-approve");
     const ompCwd = cwd || path.join(HOME, "workspace");
     if (!args.includes("--cwd")) args.push("--cwd", ompCwd);
@@ -1371,7 +1367,7 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
   }
   if (isOpenCodeAgent) {
     const openCodeCwd = cwd || path.join(HOME, "workspace");
-    const config = parseOpenCodeConfigContent(env.OPENCODE_CONFIG_CONTENT);
+    const config = applyOpenCodeControlConfig(parseOpenCodeConfigContent(env.OPENCODE_CONFIG_CONTENT), ctrl);
     if (providerInfo?.id) {
       if (gatewayConfig?.token) env.GALIAIS_GATEWAY_TOKEN = gatewayConfig.token;
       const gw = buildOpenCodeGatewayConfig(providerInfo, id, sessionId);
@@ -4849,6 +4845,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         fingerprint,
         capture: readCapturedWireSnapshot(targetId, {home: HOME}),
         defaultArtifactsPrompt: DEFAULT_GALIAIS_ARTIFACTS_PROMPT,
+        ...(baseEngineId === "codex" ? {codexFeatures: await discoverCodexFeatures(HOME)} : {}),
       };
     }
     case "agentControl/write": {
@@ -4863,6 +4860,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         fingerprint,
         capture: readCapturedWireSnapshot(targetId, {home: HOME}),
         defaultArtifactsPrompt: DEFAULT_GALIAIS_ARTIFACTS_PROMPT,
+        ...(baseEngineId === "codex" ? {codexFeatures: await discoverCodexFeatures(HOME)} : {}),
       };
     }
     case "agentControl/reset": {
@@ -4877,6 +4875,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         fingerprint,
         capture: readCapturedWireSnapshot(targetId, {home: HOME}),
         defaultArtifactsPrompt: DEFAULT_GALIAIS_ARTIFACTS_PROMPT,
+        ...(baseEngineId === "codex" ? {codexFeatures: await discoverCodexFeatures(HOME)} : {}),
       };
     }
     case "agentControl/clearCapture": {

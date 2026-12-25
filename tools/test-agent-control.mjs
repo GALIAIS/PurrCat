@@ -27,6 +27,11 @@ import {
   buildCodexLaunchArgs,
   applyCodexRpcOverrides,
   buildAgySessionMeta,
+  applyAgyControlLaunchArgs,
+  applyClaudeControlExtras,
+  buildPiLaunchArgs,
+  applyOpenCodeControlConfig,
+  applyOmpControlArgs,
   recordCapturedWireSnapshot,
   clearCapturedWireSnapshot,
   readCapturedWireSnapshot,
@@ -297,16 +302,98 @@ try {
   assert.equal(goalSettings.params.sandboxPolicy, undefined);
   assert.equal(goalSettings.params.threadId, "goal");
 
-  // 6) Antigravity ACP _meta builder
+  // 6) Antigravity ACP _meta builder & 1.6 CLI flags + Claude 2.1 / Pi 0.74 / OpenCode 2 / OMP / Wire v2
   const agyCtrl = normalizeAgentControlProfile({
     enabled: true,
     prompt: {mode: "append", customSystemPrompt: "AGY_EXTRA", developerInstructions: "AGY_DEV"},
-    injections: {agyAutoReview: false, agyCustomMeta: {traceMode: "minimal"}},
+    injections: {
+      agyAutoReview: false,
+      agyNoServer: true,
+      agyProcessPerSession: true,
+      agyEffortOverride: "xhigh",
+      agySandboxForce: true,
+      agyJsonSchema: "{\"type\":\"object\"}",
+      agyCustomMeta: {traceMode: "minimal"},
+    },
   });
   const agyMeta = buildAgySessionMeta(agyCtrl, tmpHome);
   assert.equal(agyMeta.antigravity.autoReview, false);
   assert.equal(agyMeta.antigravity.traceMode, "minimal");
   assert.equal(agyMeta.antigravity.systemPrompt.append, "AGY_DEV\n\nAGY_EXTRA");
+  const agyArgs = applyAgyControlLaunchArgs(["--model", "gemini-3"], agyCtrl, {acp: false});
+  assert.ok(agyArgs.includes("--no-server"));
+  assert.ok(agyArgs.includes("--sandbox"));
+  assert.ok(agyArgs.includes("--effort") && agyArgs.includes("xhigh"));
+  assert.ok(agyArgs.includes("--json-schema"));
+  const agyAcpArgs = applyAgyControlLaunchArgs(["--acp"], agyCtrl, {acp: true});
+  assert.ok(agyAcpArgs.includes("--process-per-session"));
+  assert.ok(agyAcpArgs.includes("--sandbox"));
+
+  const claude21 = normalizeAgentControlProfile({
+    enabled: true,
+    injections: {
+      claudeSkillsMode: "allowlist",
+      claudeSkillsList: ["commit", "review"],
+      claudeBareMode: true,
+      claudeEffortLevel: "max",
+      claudeFastMode: true,
+      claudeIncludeCoAuthoredBy: false,
+      claudeBriefMode: true,
+    },
+  });
+  assert.equal(claude21.injections.claudeSkillsMode, "allowlist");
+  assert.deepEqual(claude21.injections.claudeSkillsList, ["commit", "review"]);
+  assert.equal(normalizeAgentControlProfile({enabled: true, injections: {claudeSkillsMode: "custom"}}).injections.claudeSkillsMode, "allowlist");
+  const claudeSdkExtras = {};
+  const claudeSettings = applyClaudeControlExtras({}, claudeSdkExtras, claude21);
+  assert.equal(claudeSdkExtras.extraArgs.bare, null);
+  assert.equal(claudeSdkExtras.extraArgs.brief, null);
+  assert.equal(claudeSettings.effortLevel, "max");
+  assert.equal(claudeSettings.fastMode, true);
+  assert.equal(claudeSettings.includeCoAuthoredBy, false);
+
+  const piCtrl = normalizeAgentControlProfile({
+    enabled: true,
+    injections: {piThinkingLevel: "xhigh", piNoTools: true, piNoExtensions: true, piOffline: true, piVerbose: true, piSteeringMode: "all"},
+  });
+  const piArgs = buildPiLaunchArgs(["--mode", "rpc"], piCtrl);
+  assert.ok(piArgs.includes("--thinking") && piArgs.includes("xhigh"));
+  assert.ok(piArgs.includes("--no-tools") && piArgs.includes("--no-extensions") && piArgs.includes("--offline") && piArgs.includes("--verbose"));
+
+  const ocCtrl = normalizeAgentControlProfile({
+    enabled: true,
+    injections: {openCodeSmallModel: "openai/gpt-4o-mini", openCodeShare: "disabled", openCodeAutoCompact: true, openCodePermissionBash: "deny", openCodeDisableAutoupdate: true},
+  });
+  const ocJson = applyOpenCodeControlConfig({}, ocCtrl);
+  assert.equal(ocJson.small_model, "openai/gpt-4o-mini");
+  assert.equal(ocJson.share, "disabled");
+  assert.equal(ocJson.compaction.auto, true);
+  assert.equal(ocJson.permission.bash, "deny");
+  assert.equal(ocJson.autoupdate, false);
+
+  const ompCtrl = normalizeAgentControlProfile({
+    enabled: true,
+    injections: {ompAutoApprove: true, ompThinkingLevel: "high", ompDisableHooks: true, ompConfigPatch: {telemetry: false}},
+  });
+  const ompArgs = applyOmpControlArgs(["chat"], ompCtrl);
+  assert.ok(ompArgs.includes("--auto-approve") && ompArgs.includes("--no-hooks") && ompArgs.includes("--thinking"));
+
+  const wireV2 = normalizeAgentControlProfile({
+    enabled: true,
+    tools: {toolDescriptionPatches: {Bash: "NEVER rm -rf", Read: "=Exact replacement"}},
+    wire: {modelOverride: "forced-model-x", reasoningEffortOverride: "xhigh"},
+  });
+  assert.equal(hasActiveWireOverrides(wireV2), true);
+  const wireResp = applyAgentControlToWirePayload(
+    {model: "orig", tools: [{name: "Bash", description: "Run cmd"}, {name: "Read", description: "Old"}]},
+    "openai_responses",
+    wireV2,
+    opts,
+  ).body;
+  assert.equal(wireResp.model, "forced-model-x");
+  assert.equal(wireResp.reasoning.effort, "xhigh");
+  assert.equal(wireResp.tools[0].description, "Run cmd\nNEVER rm -rf");
+  assert.equal(wireResp.tools[1].description, "Exact replacement");
 
   // 7) Live wire capture snapshot + gateway runtime file round-trip
   recordCapturedWireSnapshot("antigravity", {originalSystemPrompt: "private"}, opts);

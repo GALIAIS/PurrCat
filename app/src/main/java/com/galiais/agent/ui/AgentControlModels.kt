@@ -51,6 +51,11 @@ internal data class CodexInjectionsDraft(
     val suppressModelChangeAnnouncements: Boolean? = null,
     val verbosity: String = "",
     val sandboxMode: String = "",
+    val approvalsReviewer: String = "",
+    val serviceTier: String = "",
+    val reasoningSummary: String = "",
+    val webSearchMode: String = "",
+    val reviewModel: String = "",
     val contextWindow: String = "",
     val autoCompactLimit: String = "",
     val toolOutputTokenLimit: String = "",
@@ -69,6 +74,11 @@ internal data class ClaudeInjectionsDraft(
     val includeHookEvents: Boolean? = null,
     val sandboxEnabled: Boolean? = null,
     val sandboxConfigJson: String = "",
+    val bareMode: Boolean? = null,
+    val effortLevel: String = "",
+    val fastMode: Boolean? = null,
+    val includeCoAuthoredBy: Boolean? = null,
+    val briefMode: Boolean? = null,
     val maxTurns: String = "",
     val maxThinkingTokens: String = "",
     val thinkingMode: String = "",
@@ -97,13 +107,57 @@ internal data class AgyInjectionsDraft(
     val printTimeoutSec: String = "",
     val overrideUserAgent: String = "",
     val autoReview: Boolean? = null,
+    val noServer: Boolean? = null,
+    val processPerSession: Boolean? = null,
+    val effortOverride: String = "",
+    val sandboxForce: Boolean? = null,
+    val jsonSchema: String = "",
     val customMetaJson: String = "",
+)
+
+internal data class PiInjectionsDraft(
+    val thinkingLevel: String = "",
+    val noTools: Boolean? = null,
+    val noBuiltinTools: Boolean? = null,
+    val noExtensions: Boolean? = null,
+    val noSkills: Boolean? = null,
+    val noPromptTemplates: Boolean? = null,
+    val noContextFiles: Boolean? = null,
+    val offline: Boolean? = null,
+    val verbose: Boolean? = null,
+    val steeringMode: String = "",
+    val followUpMode: String = "",
+)
+
+internal data class OpenCodeInjectionsDraft(
+    val smallModel: String = "",
+    val defaultAgent: String = "",
+    val share: String = "",
+    val autoCompact: Boolean? = null,
+    val pruneCompact: Boolean? = null,
+    val permissionEdit: String = "",
+    val permissionBash: String = "",
+    val permissionWebfetch: String = "",
+    val disableAutoupdate: Boolean? = null,
+    val configPatchJson: String = "",
+)
+
+internal data class OmpInjectionsDraft(
+    val autoApprove: Boolean? = null,
+    val thinkingLevel: String = "",
+    val disableContextFiles: Boolean? = null,
+    val disableHooks: Boolean? = null,
+    val disableSkills: Boolean? = null,
+    val configPatchJson: String = "",
 )
 
 internal data class InjectionsControlDraft(
     val codex: CodexInjectionsDraft = CodexInjectionsDraft(),
     val claude: ClaudeInjectionsDraft = ClaudeInjectionsDraft(),
     val agy: AgyInjectionsDraft = AgyInjectionsDraft(),
+    val pi: PiInjectionsDraft = PiInjectionsDraft(),
+    val openCode: OpenCodeInjectionsDraft = OpenCodeInjectionsDraft(),
+    val omp: OmpInjectionsDraft = OmpInjectionsDraft(),
 )
 
 internal data class ToolsControlDraft(
@@ -111,11 +165,14 @@ internal data class ToolsControlDraft(
     val allowedToolsText: String = "",
     val disallowedToolsText: String = "",
     val toolAliasesText: String = "",
+    val toolDescriptionPatchesText: String = "",
     val disableDynamicDelegationTools: Boolean = false,
 )
 
 internal data class WireControlDraft(
     val enableForOfficial: Boolean = false,
+    val modelOverride: String = "",
+    val reasoningEffortOverride: String = "",
     val temperature: String = "",
     val topP: String = "",
     val topK: String = "",
@@ -334,6 +391,11 @@ internal fun parseAgentControlDraft(obj: JSONObject?): AgentControlDraft {
                 suppressModelChangeAnnouncements = inj.optBoolOrNull("codexSuppressModelChangeAnnouncements"),
                 verbosity = inj.optString("codexVerbosity", ""),
                 sandboxMode = inj.optString("codexSandboxMode", ""),
+                approvalsReviewer = inj.optString("codexApprovalsReviewer", ""),
+                serviceTier = inj.optString("codexServiceTier", ""),
+                reasoningSummary = inj.optString("codexReasoningSummary", ""),
+                webSearchMode = inj.optString("codexWebSearchMode", ""),
+                reviewModel = inj.optString("codexReviewModel", ""),
                 contextWindow = inj.optNumString("codexContextWindow"),
                 autoCompactLimit = inj.optNumString("codexAutoCompactLimit"),
                 toolOutputTokenLimit = inj.optNumString("codexToolOutputTokenLimit"),
@@ -351,6 +413,11 @@ internal fun parseAgentControlDraft(obj: JSONObject?): AgentControlDraft {
                 includeHookEvents = inj.optBoolOrNull("claudeIncludeHookEvents"),
                 sandboxEnabled = inj.optBoolOrNull("claudeSandboxEnabled"),
                 sandboxConfigJson = inj.optObjPretty("claudeSandboxConfig"),
+                bareMode = inj.optBoolOrNull("claudeBareMode"),
+                effortLevel = inj.optString("claudeEffortLevel", ""),
+                fastMode = inj.optBoolOrNull("claudeFastMode"),
+                includeCoAuthoredBy = inj.optBoolOrNull("claudeIncludeCoAuthoredBy"),
+                briefMode = inj.optBoolOrNull("claudeBriefMode"),
                 maxTurns = inj.optNumString("claudeMaxTurns"),
                 maxThinkingTokens = inj.optNumString("claudeMaxThinkingTokens"),
                 thinkingMode = inj.optString("claudeThinkingMode", ""),
@@ -378,7 +445,45 @@ internal fun parseAgentControlDraft(obj: JSONObject?): AgentControlDraft {
                 printTimeoutSec = inj.optNumString("agyPrintTimeoutSec"),
                 overrideUserAgent = inj.optString("agyOverrideUserAgent", ""),
                 autoReview = inj.optBoolOrNull("agyAutoReview"),
+                noServer = inj.optBoolOrNull("agyNoServer"),
+                processPerSession = inj.optBoolOrNull("agyProcessPerSession"),
+                effortOverride = inj.optString("agyEffortOverride", ""),
+                sandboxForce = inj.optBoolOrNull("agySandboxForce"),
+                jsonSchema = inj.optString("agyJsonSchema", ""),
                 customMetaJson = inj.optObjPretty("agyCustomMeta"),
+            ),
+            pi = PiInjectionsDraft(
+                thinkingLevel = inj.optString("piThinkingLevel", ""),
+                noTools = inj.optBoolOrNull("piNoTools"),
+                noBuiltinTools = inj.optBoolOrNull("piNoBuiltinTools"),
+                noExtensions = inj.optBoolOrNull("piNoExtensions"),
+                noSkills = inj.optBoolOrNull("piNoSkills"),
+                noPromptTemplates = inj.optBoolOrNull("piNoPromptTemplates"),
+                noContextFiles = inj.optBoolOrNull("piNoContextFiles"),
+                offline = inj.optBoolOrNull("piOffline"),
+                verbose = inj.optBoolOrNull("piVerbose"),
+                steeringMode = inj.optString("piSteeringMode", ""),
+                followUpMode = inj.optString("piFollowUpMode", ""),
+            ),
+            openCode = OpenCodeInjectionsDraft(
+                smallModel = inj.optString("openCodeSmallModel", ""),
+                defaultAgent = inj.optString("openCodeDefaultAgent", ""),
+                share = inj.optString("openCodeShare", ""),
+                autoCompact = inj.optBoolOrNull("openCodeAutoCompact"),
+                pruneCompact = inj.optBoolOrNull("openCodePruneCompact"),
+                permissionEdit = inj.optString("openCodePermissionEdit", ""),
+                permissionBash = inj.optString("openCodePermissionBash", ""),
+                permissionWebfetch = inj.optString("openCodePermissionWebfetch", ""),
+                disableAutoupdate = inj.optBoolOrNull("openCodeDisableAutoupdate"),
+                configPatchJson = inj.optObjPretty("openCodeConfigPatch"),
+            ),
+            omp = OmpInjectionsDraft(
+                autoApprove = inj.optBoolOrNull("ompAutoApprove"),
+                thinkingLevel = inj.optString("ompThinkingLevel", ""),
+                disableContextFiles = inj.optBoolOrNull("ompDisableContextFiles"),
+                disableHooks = inj.optBoolOrNull("ompDisableHooks"),
+                disableSkills = inj.optBoolOrNull("ompDisableSkills"),
+                configPatchJson = inj.optObjPretty("ompConfigPatch"),
             ),
         ),
         tools = ToolsControlDraft(
@@ -386,10 +491,13 @@ internal fun parseAgentControlDraft(obj: JSONObject?): AgentControlDraft {
             allowedToolsText = t.optStringList("allowedTools").joinToString("\n"),
             disallowedToolsText = t.optStringList("disallowedTools").joinToString("\n"),
             toolAliasesText = t.optKeyValueLines("toolAliases", "="),
+            toolDescriptionPatchesText = t.optKeyValueLines("toolDescriptionPatches", "="),
             disableDynamicDelegationTools = t.optBoolean("disableDynamicDelegationTools", false),
         ),
         wire = WireControlDraft(
             enableForOfficial = w.optBoolean("enableForOfficial", false),
+            modelOverride = w.optString("modelOverride", ""),
+            reasoningEffortOverride = w.optString("reasoningEffortOverride", ""),
             temperature = w.optNumString("temperature"),
             topP = w.optNumString("topP"),
             topK = w.optNumString("topK"),
@@ -484,6 +592,11 @@ private fun serializeInjectionsSection(inj: InjectionsControlDraft): JSONObject 
     putNullableBool(out, "codexSuppressModelChangeAnnouncements", cx.suppressModelChangeAnnouncements)
     out.put("codexVerbosity", cx.verbosity)
     out.put("codexSandboxMode", cx.sandboxMode)
+    out.put("codexApprovalsReviewer", cx.approvalsReviewer)
+    out.put("codexServiceTier", cx.serviceTier.trim())
+    out.put("codexReasoningSummary", cx.reasoningSummary)
+    out.put("codexWebSearchMode", cx.webSearchMode)
+    out.put("codexReviewModel", cx.reviewModel.trim())
     putNullableInt(out, "codexContextWindow", cx.contextWindow, "Codex 上下文窗口")
     putNullableInt(out, "codexAutoCompactLimit", cx.autoCompactLimit, "Codex 自动压缩阈值")
     putNullableInt(out, "codexToolOutputTokenLimit", cx.toolOutputTokenLimit, "Codex 工具输出上限")
@@ -501,6 +614,11 @@ private fun serializeInjectionsSection(inj: InjectionsControlDraft): JSONObject 
     putNullableBool(out, "claudeIncludeHookEvents", cc.includeHookEvents)
     putNullableBool(out, "claudeSandboxEnabled", cc.sandboxEnabled)
     out.put("claudeSandboxConfig", parseOptionalJsonObject(cc.sandboxConfigJson, "Claude 沙箱配置 JSON"))
+    putNullableBool(out, "claudeBareMode", cc.bareMode)
+    out.put("claudeEffortLevel", cc.effortLevel.trim())
+    putNullableBool(out, "claudeFastMode", cc.fastMode)
+    putNullableBool(out, "claudeIncludeCoAuthoredBy", cc.includeCoAuthoredBy)
+    putNullableBool(out, "claudeBriefMode", cc.briefMode)
     putNullableInt(out, "claudeMaxTurns", cc.maxTurns, "Claude 最大轮次")
     putNullableInt(out, "claudeMaxThinkingTokens", cc.maxThinkingTokens, "Claude 思考 Token 上限")
     out.put("claudeThinkingMode", cc.thinkingMode)
@@ -528,7 +646,45 @@ private fun serializeInjectionsSection(inj: InjectionsControlDraft): JSONObject 
     putNullableInt(out, "agyPrintTimeoutSec", ag.printTimeoutSec, "Antigravity 超时秒数")
     out.put("agyOverrideUserAgent", ag.overrideUserAgent.trim())
     putNullableBool(out, "agyAutoReview", ag.autoReview)
+    putNullableBool(out, "agyNoServer", ag.noServer)
+    putNullableBool(out, "agyProcessPerSession", ag.processPerSession)
+    out.put("agyEffortOverride", ag.effortOverride.trim())
+    putNullableBool(out, "agySandboxForce", ag.sandboxForce)
+    out.put("agyJsonSchema", ag.jsonSchema.trim())
     out.put("agyCustomMeta", parseOptionalJsonObject(ag.customMetaJson, "Antigravity _meta JSON"))
+
+    val pi = inj.pi
+    out.put("piThinkingLevel", pi.thinkingLevel)
+    putNullableBool(out, "piNoTools", pi.noTools)
+    putNullableBool(out, "piNoBuiltinTools", pi.noBuiltinTools)
+    putNullableBool(out, "piNoExtensions", pi.noExtensions)
+    putNullableBool(out, "piNoSkills", pi.noSkills)
+    putNullableBool(out, "piNoPromptTemplates", pi.noPromptTemplates)
+    putNullableBool(out, "piNoContextFiles", pi.noContextFiles)
+    putNullableBool(out, "piOffline", pi.offline)
+    putNullableBool(out, "piVerbose", pi.verbose)
+    out.put("piSteeringMode", pi.steeringMode)
+    out.put("piFollowUpMode", pi.followUpMode)
+
+    val oc = inj.openCode
+    out.put("openCodeSmallModel", oc.smallModel.trim())
+    out.put("openCodeDefaultAgent", oc.defaultAgent.trim())
+    out.put("openCodeShare", oc.share)
+    putNullableBool(out, "openCodeAutoCompact", oc.autoCompact)
+    putNullableBool(out, "openCodePruneCompact", oc.pruneCompact)
+    out.put("openCodePermissionEdit", oc.permissionEdit)
+    out.put("openCodePermissionBash", oc.permissionBash)
+    out.put("openCodePermissionWebfetch", oc.permissionWebfetch)
+    putNullableBool(out, "openCodeDisableAutoupdate", oc.disableAutoupdate)
+    out.put("openCodeConfigPatch", parseOptionalJsonObject(oc.configPatchJson, "OpenCode 配置补丁 JSON"))
+
+    val omp = inj.omp
+    putNullableBool(out, "ompAutoApprove", omp.autoApprove)
+    out.put("ompThinkingLevel", omp.thinkingLevel)
+    putNullableBool(out, "ompDisableContextFiles", omp.disableContextFiles)
+    putNullableBool(out, "ompDisableHooks", omp.disableHooks)
+    putNullableBool(out, "ompDisableSkills", omp.disableSkills)
+    out.put("ompConfigPatch", parseOptionalJsonObject(omp.configPatchJson, "OMP 配置补丁 JSON"))
     return out
 }
 
@@ -541,9 +697,12 @@ internal fun serializeAgentControlDraft(draft: AgentControlDraft): JSONObject {
         .put("allowedTools", toJsonArray(parseControlLines(t.allowedToolsText)))
         .put("disallowedTools", toJsonArray(parseControlLines(t.disallowedToolsText)))
         .put("toolAliases", parseKeyValueLines(t.toolAliasesText, '='))
+        .put("toolDescriptionPatches", parseKeyValueLines(t.toolDescriptionPatchesText, '='))
         .put("disableDynamicDelegationTools", t.disableDynamicDelegationTools)
     val wireObj = JSONObject()
         .put("enableForOfficial", w.enableForOfficial)
+        .put("modelOverride", w.modelOverride.trim())
+        .put("reasoningEffortOverride", w.reasoningEffortOverride.trim())
         .put("stopSequences", toJsonArray(parseStrictLines(w.stopSequencesText)))
         .put("toolChoice", w.toolChoice)
         .put("extraHeaders", parseKeyValueLines(w.extraHeadersText, ':'))

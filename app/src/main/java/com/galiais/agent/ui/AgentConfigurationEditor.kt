@@ -1,6 +1,9 @@
 package com.galiais.agent.ui
 
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.activity.compose.BackHandler
@@ -8,8 +11,11 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -271,8 +277,13 @@ fun AgentConfigurationEntry(app: GaliaisApplication, agentId: String) {
         if (controlEnabled != latest) controlEnabled = latest
     }
 
+    val appNavigate = LocalAppNavigate.current
+    val encodedAgentId = remember(agentId) { java.net.URLEncoder.encode(agentId, "UTF-8").replace("+", "%20") }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        CrispCard(onClick = { openControl = true }) {
+        CrispCard(onClick = {
+            if (appNavigate != null) appNavigate("agent/$encodedAgentId/control")
+            else openControl = true
+        }) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
@@ -297,7 +308,10 @@ fun AgentConfigurationEntry(app: GaliaisApplication, agentId: String) {
                 color = G.inkMuted,
             )
         }
-        CrispCard(onClick = { openConfig = true }) {
+        CrispCard(onClick = {
+            if (appNavigate != null) appNavigate("agent/$encodedAgentId/config")
+            else openConfig = true
+        }) {
             Text("原生配置文件与源码编辑", style = SolTheme.typography.titleSmall, color = G.ink)
             Text("全局与项目配置 · SYSTEM.md · 可视化／源码编辑 · 校验与恢复", style = SolTheme.typography.bodySmall, color = G.inkMuted)
         }
@@ -306,8 +320,10 @@ fun AgentConfigurationEntry(app: GaliaisApplication, agentId: String) {
         val dialogOrder = remember { nextModalLayerOrder() }
         Dialog(onDismissRequest = {}, properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = false)) {
             InWindowModalHost(layerOrder = dialogOrder) {
-                SyncFullscreenDialogWindow(G.canvas)
-                AgentControlCenterDialog(app, agentId) { openControl = false }
+                SyncTransparentModalDialogWindow()
+                SolFullscreenPageHost(onDismiss = { openControl = false }) { requestClose ->
+                    AgentControlCenterDialog(app, agentId, onClose = requestClose)
+                }
             }
         }
     }
@@ -315,17 +331,20 @@ fun AgentConfigurationEntry(app: GaliaisApplication, agentId: String) {
         val dialogOrder = remember { nextModalLayerOrder() }
         Dialog(onDismissRequest = {}, properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = false)) {
             InWindowModalHost(layerOrder = dialogOrder) {
-                SyncFullscreenDialogWindow(G.canvas)
-                AgentConfigurationEditor(app, agentId) { openConfig = false }
+                SyncTransparentModalDialogWindow()
+                SolFullscreenPageHost(onDismiss = { openConfig = false }) { requestClose ->
+                    AgentConfigurationEditor(app, agentId, onClose = requestClose)
+                }
             }
         }
     }
 }
 
 @Composable
-private fun AgentConfigurationEditor(app: GaliaisApplication, agentId: String, onClose: () -> Unit) {
+internal fun AgentConfigurationEditor(app: GaliaisApplication, agentId: String, onClose: () -> Unit) {
     val runtime by app.runtime.snapshot.collectAsState()
     val coroutineScope = rememberCoroutineScope()
+    val baseEngine = remember(agentId) { resolveControlBaseEngine(agentId) }
     var scope by remember { mutableStateOf("global") }
     val reloads by app.conversations.cliUpdates.reloads.collectAsState()
     val reload = reloads[agentId]
@@ -341,7 +360,8 @@ private fun AgentConfigurationEditor(app: GaliaisApplication, agentId: String, o
     var original by remember { mutableStateOf("") }
     var revision by remember { mutableStateOf("") }
     var fields by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
-    var visual by remember { mutableStateOf(false) }
+    var codexFeatures by remember { mutableStateOf<List<CodexFeatureInfo>>(DEFAULT_CODEX_FEATURE_CATALOG) }
+    var visual by remember { mutableStateOf(true) }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
     var error by remember { mutableStateOf("") }
@@ -349,6 +369,8 @@ private fun AgentConfigurationEditor(app: GaliaisApplication, agentId: String, o
     var pending by remember { mutableStateOf<(() -> Unit)?>(null) }
     var restorePrompt by remember { mutableStateOf(false) }
     var loadedLocation by remember { mutableStateOf("") }
+    var showCreateCustomFile by remember { mutableStateOf(false) }
+    var showFilePicker by remember { mutableStateOf(false) }
     val dirty = draft != original
     fun change(action: () -> Unit) { if (busy) return; if (dirty) pending = action else action() }
     fun params() = jsonOf("agentId" to agentId, "scope" to scope, "cwd" to cwd, "file" to file,
@@ -359,8 +381,11 @@ private fun AgentConfigurationEditor(app: GaliaisApplication, agentId: String, o
         original = draft
         revision = result.optString("revision")
         fields = result.arr("fields").objects()
+        result.optJSONArray("codexFeatures")?.let { codexFeatures = parseCodexFeatureCatalog(it) }
+        val fmt = result.optString("format", "text")
+        visual = fmt != "text" && result.optString("validationError", "").isEmpty()
         val relative = result.optString("relative", file)
-        val entry = jsonOf("file" to relative, "exists" to result.optBoolean("exists"), "format" to result.optString("format"))
+        val entry = jsonOf("file" to relative, "exists" to result.optBoolean("exists"), "format" to fmt)
         files = if (files.any { it.optString("file") == relative }) files.map { if (it.optString("file") == relative) entry else it } else files + entry
         error = result.optString("validationError", "")
         message = ""
@@ -380,18 +405,39 @@ private fun AgentConfigurationEditor(app: GaliaisApplication, agentId: String, o
             file = name; fileDraft = name; accept(result)
         }
     }
+    fun applyVisualEdits(edits: List<JSONObject>) {
+        if (edits.isEmpty() || busy) return
+        run {
+            val arr = org.json.JSONArray()
+            edits.forEach { arr.put(it) }
+            val result = app.hostOps.agentConfigRequest("editField", params().put("edits", arr))
+            draft = result.optString("content")
+            fields = result.arr("fields").objects()
+            error = result.optString("validationError", "")
+            message = "已更新草稿，点「保存配置」生效"
+        }
+    }
     val close = { change(onClose) }
-    BackHandler { close() }
+    BackHandler(enabled = dirty || busy) { close() }
     LaunchedEffect(scope, cwd, runtime.ready) {
         if (!runtime.ready) return@LaunchedEffect
         busy = true; error = ""
         try {
             val result = app.hostOps.agentConfigRequest("list", params())
-            files = result.arr("files").objects()
+            val listed = result.arr("files").objects()
+            files = listed
             directories = result.arr("directories").strings().joinToString("、")
             if (loadedLocation != "$scope:$cwd") {
                 document = null; file = ""; fileDraft = ""; draft = ""; original = ""; fields = emptyList()
                 loadedLocation = "$scope:$cwd"
+                val primary = listed.firstOrNull { it.optBoolean("exists") && it.optString("format") != "text" }
+                    ?: listed.firstOrNull { it.optString("format") != "text" }
+                    ?: listed.firstOrNull()
+                if (primary != null) {
+                    val primaryName = primary.optString("file")
+                    val docRes = app.hostOps.agentConfigRequest("read", params().put("file", primaryName))
+                    file = primaryName; fileDraft = primaryName; accept(docRes)
+                }
             }
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { error = e.message ?: "读取失败" }
@@ -399,7 +445,7 @@ private fun AgentConfigurationEditor(app: GaliaisApplication, agentId: String, o
     }
     Surface(Modifier.fillMaxSize(), color = G.canvas) {
         SubPageScaffold(title = "${AgentCatalog.find(agentId)?.name ?: agentId} 配置", onBack = close, loading = busy) {
-            Text("编辑原生配置文件；会话内手动选择优先生效，保存后新会话生效。",
+            Text("可视化直接修改最新原生配置；也可切至源码保留注释，保存后自动备份旧版。",
                 style = SolTheme.typography.bodySmall, color = G.inkMuted)
             if (!runtime.ready) {
                 PrimaryPillButton("启动运行环境", enabled = runtime.bound && !runtime.busy, onClick = app.runtime::start)
@@ -420,60 +466,121 @@ private fun AgentConfigurationEditor(app: GaliaisApplication, agentId: String, o
                     )
                     SecondaryPillButton("读取项目配置", enabled = !busy && cwdDraft.isNotBlank(), onClick = { change { cwd = cwdDraft.trim() } })
                 }
-                SectionLabel("配置文件")
-                LazyColumn(Modifier.fillMaxWidth().heightIn(max = 220.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    itemsIndexed(files, key = { idx, it -> "$idx:${it.optString("file")}" }, contentType = { _, _ -> "config-file" }) { _, entry ->
-                        val name = entry.optString("file")
-                        SecondaryPillButton((if (name == file) "✓ " else "") + name + if (entry.optBoolean("exists")) "" else " · 新建",
-                            enabled = !busy, onClick = { openFile(name) }, modifier = Modifier.fillMaxWidth())
+                val existingCount = remember(files) { files.count { it.optBoolean("exists") } }
+                val quickCoreFiles = remember(files, file) {
+                    val cores = files.filter { entry ->
+                        val p = entry.optString("file")
+                        entry.optBoolean("exists") && configFileCategory(p) <= 1
+                    }.take(4)
+                    val curEntry = files.firstOrNull { it.optString("file") == file }
+                    if (curEntry != null && cores.none { it.optString("file") == file }) (listOf(curEntry) + cores).take(4) else cores
+                }
+                CrispCard {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text("当前配置文件", style = SolTheme.typography.labelSmall, color = G.inkMuted)
+                                Text(
+                                    file.ifBlank { "未选择文件" } + if (dirty) " *" else "",
+                                    style = SolTheme.typography.bodyMedium,
+                                    color = G.ink,
+                                    fontFamily = Mono,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            SolButton(
+                                text = "切换文件（$existingCount）",
+                                size = SolSize.Sm,
+                                variant = SolButtonVariant.Tonal,
+                                enabled = !busy && files.isNotEmpty(),
+                                onClick = { showFilePicker = true },
+                            )
+                            TagPill(
+                                text = if (showCreateCustomFile) "收起" else "+ 路径",
+                                fg = G.accent,
+                                bg = G.accentContainer,
+                                onClick = { showCreateCustomFile = !showCreateCustomFile },
+                            )
+                        }
+                        if (quickCoreFiles.size > 1) {
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                quickCoreFiles.forEach { entry ->
+                                    val name = entry.optString("file")
+                                    val shortName = name.substringAfterLast('/')
+                                    SelectableChip(
+                                        text = shortName,
+                                        selected = name == file,
+                                        enabled = !busy,
+                                        onClick = { if (name != file) openFile(name) },
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
-                GaliaisTextField(
-                    value = fileDraft,
-                    onValueChange = { fileDraft = it },
-                    label = { Text("配置文件相对路径") },
-                    singleLine = true,
-                    enabled = !busy,
-                    shape = D.fieldShape,
-                    colors = galiaisTextFieldColors(),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Text("可新建规则、命令或子代理文件：$directories", style = SolTheme.typography.bodySmall, color = G.inkMuted)
-                SecondaryPillButton("打开／新建", enabled = !busy && fileDraft.isNotBlank(), onClick = { openFile(fileDraft.trim()) })
+                if (showCreateCustomFile) {
+                    CrispCard {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            GaliaisTextField(
+                                value = fileDraft,
+                                onValueChange = { fileDraft = it },
+                                label = { Text("配置文件相对路径") },
+                                singleLine = true,
+                                enabled = !busy,
+                                shape = D.fieldShape,
+                                colors = galiaisTextFieldColors(),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Text("支持目录：$directories", style = SolTheme.typography.bodySmall, color = G.inkMuted)
+                            SecondaryPillButton("打开／新建此文件", enabled = !busy && fileDraft.isNotBlank(), onClick = {
+                                showCreateCustomFile = false
+                                openFile(fileDraft.trim())
+                            })
+                        }
+                    }
+                }
             }
             if (error.isNotEmpty()) Text(error, color = G.danger, style = SolTheme.typography.bodySmall)
             if (message.isNotEmpty()) Text(message, color = G.success, style = SolTheme.typography.bodySmall)
             document?.let { doc ->
-                SectionLabel(file + if (dirty) " · 未保存" else "")
-                if (doc.optString("format") != "text") {
-                    AgentOptionChips("编辑方式", listOf("source" to "源码", "visual" to "可视化"), if (visual) "visual" else "source") { mode ->
-                        if (mode == "visual") run {
-                            val result = app.hostOps.agentConfigRequest("validate", params())
-                            fields = result.arr("fields").objects(); visual = true
-                        } else visual = false
-                    }
+                val fmt = doc.optString("format", "text")
+                if (fmt != "text") {
+                    SegmentedPillBar(
+                        options = listOf("visual" to "可视化表单", "source" to "源码 (${fmt.uppercase()})"),
+                        selected = if (visual) "visual" else "source",
+                        onSelect = { mode ->
+                            if (mode == "visual") run {
+                                val result = app.hostOps.agentConfigRequest("validate", params())
+                                fields = result.arr("fields").objects(); visual = true
+                            } else visual = false
+                        },
+                        compact = true,
+                    )
                 }
-                if (visual && doc.optString("format") != "text") {
-                    Text("表单修改会重排格式；保留注释请在源码模式编辑。", style = SolTheme.typography.bodySmall, color = G.inkMuted)
-                    LazyColumn(Modifier.fillMaxWidth().heightIn(max = 420.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        itemsIndexed(fields, key = { idx, it -> "$idx:${it.optString("pointer")}" }, contentType = { _, _ -> "config-field" }) { _, field ->
-                            CrispCard(onClick = { if (!busy) fieldEditor = field }) {
-                                Text(field.optString("pointer"), style = SolTheme.typography.labelMedium, color = G.ink)
-                                val sensitive = SENSITIVE_CONFIG_KEY_RE.containsMatchIn(field.optString("pointer"))
-                                Text(if (sensitive) "••••••" else field.optString("value").take(180),
-                                    style = SolTheme.typography.bodySmall, color = G.inkMuted, maxLines = 3)
-                            }
-                        }
-                    }
-                    SecondaryPillButton("添加配置字段", enabled = !busy, onClick = { fieldEditor = jsonOf("pointer" to "/", "kind" to "string", "value" to "") })
+                if (visual && fmt != "text") {
+                    NativeConfigVisualEditorBody(
+                        baseEngine = baseEngine,
+                        relativePath = file,
+                        fields = fields,
+                        codexFeatures = codexFeatures,
+                        busy = busy,
+                        onApplyEdits = ::applyVisualEdits,
+                        onOpenFieldDialog = { fieldEditor = it },
+                    )
                 } else {
                     GaliaisTextField(
                         value = draft,
                         onValueChange = { draft = it },
-                        label = { Text("${doc.optString("format").uppercase()} 内容") },
+                        label = { Text("${fmt.uppercase()} 源码内容") },
                         shape = D.fieldShape,
                         colors = galiaisTextFieldColors(),
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 260.dp, max = 500.dp),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 260.dp, max = 520.dp),
                         textStyle = LocalTextStyle.current.copy(fontFamily = Mono),
                         enabled = !busy,
                     )
@@ -552,6 +659,17 @@ private fun AgentConfigurationEditor(app: GaliaisApplication, agentId: String, o
             onDismiss = { restorePrompt = false },
         )
     }
+    if (showFilePicker) {
+        ConfigFilePickerDialog(
+            files = files,
+            currentFile = file,
+            onDismiss = { showFilePicker = false },
+            onSelect = { chosen ->
+                showFilePicker = false
+                if (chosen != file) openFile(chosen)
+            },
+        )
+    }
     fieldEditor?.let { field ->
         ConfigFieldDialog(field, busy, error, onDismiss = { fieldEditor = null }) { pointer, kind, value, remove ->
             run {
@@ -564,18 +682,46 @@ private fun AgentConfigurationEditor(app: GaliaisApplication, agentId: String, o
 
 @Composable
 private fun ConfigFieldDialog(field: JSONObject, busy: Boolean, error: String, onDismiss: () -> Unit, onApply: (String, String, String, Boolean) -> Unit) {
-    var pointer by remember(field) { mutableStateOf(field.optString("pointer")) }
-    var kind by remember(field) { mutableStateOf(field.optString("kind")) }
-    var value by remember(field) { mutableStateOf(field.optString("value")) }
+    var pointer by remember(field) { mutableStateOf(field.optString("pointer").ifBlank { "/" }) }
+    val initType = remember(field) {
+        when (field.optString("valueType", field.optString("kind"))) {
+            "boolean" -> "boolean"
+            "number" -> "number"
+            "array" -> "array"
+            "object", "literal" -> "json"
+            else -> "string"
+        }
+    }
+    var valType by remember(field) { mutableStateOf(initType) }
+    var textValue by remember(field) {
+        val raw = if (initType == "json") field.optString("jsonValue").ifBlank { field.optString("value") } else field.optString("value")
+        mutableStateOf(raw)
+    }
+    var boolValue by remember(field) { mutableStateOf(field.optString("value") == "true") }
+    var listItems by remember(field) {
+        val raw = field.optString("jsonValue").ifBlank { field.optString("value") }
+        val arr = runCatching { org.json.JSONArray(raw) }.getOrNull()
+        val parsedList: List<String> = if (arr != null) (0 until arr.length()).mapNotNull { arr.optString(it).takeIf(String::isNotBlank) } else emptyList()
+        mutableStateOf(parsedList)
+    }
     GaliaisAlertDialog(
         title = "编辑配置字段",
         onDismissRequest = { if (!busy) onDismiss() },
         confirmButton = {
-            CompactActionButton(text = "应用到草稿", primary = true, enabled = !busy, onClick = { onApply(pointer, kind, value, false) })
+            CompactActionButton(text = "应用到草稿", primary = true, enabled = !busy, onClick = {
+                val (wireKind, wireVal) = when (valType) {
+                    "boolean" -> "boolean" to boolValue.toString()
+                    "number" -> "json" to textValue.trim()
+                    "array" -> "json" to org.json.JSONArray(listItems).toString()
+                    "json" -> "json" to textValue.trim()
+                    else -> "string" to textValue
+                }
+                onApply(pointer, wireKind, wireVal, false)
+            })
         },
         dismissButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                CompactActionButton(text = "删除字段", danger = true, enabled = !busy, onClick = { onApply(pointer, kind, value, true) })
+                CompactActionButton(text = "删除字段", danger = true, enabled = !busy, onClick = { onApply(pointer, "string", "", true) })
                 CompactActionButton(text = "取消", ghost = true, enabled = !busy, onClick = onDismiss)
             }
         },
@@ -589,26 +735,184 @@ private fun ConfigFieldDialog(field: JSONObject, busy: Boolean, error: String, o
             singleLine = true,
             shape = D.fieldShape,
             colors = galiaisTextFieldColors(),
+            textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono),
             modifier = Modifier.fillMaxWidth(),
         )
-        AgentOptionChips("类型", listOf("string" to "文本", "boolean" to "开关", "literal" to "数值／数组／对象"), kind) {
-            if (it != null) {
-                kind = it
-                if (it == "boolean") value = "false"
-            }
-        }
-        if (kind == "boolean") {
-            GaliaisSwitch(checked = value == "true", onCheckedChange = { value = it.toString() }, enabled = !busy)
-        } else {
-            GaliaisTextField(
-                value = value,
-                onValueChange = { value = it },
-                label = { Text(if (kind == "string") "值" else "原格式的值，如 1000 或 [\"read\"]") },
+        SegmentedPillBar(
+            options = listOf("string" to "文本", "boolean" to "开关", "number" to "数字", "array" to "列表", "json" to "对象"),
+            selected = valType,
+            onSelect = { valType = it },
+            compact = true,
+        )
+        when (valType) {
+            "boolean" -> SettingsToggleRow("启用此开关", if (boolValue) "true" else "false", boolValue, onCheckedChange = { boolValue = it })
+            "array" -> VisualChipListEditor(
+                title = "列表条目",
+                items = listItems,
+                onChange = { listItems = it },
+                placeholder = "输入条目后点添加",
+                enabled = !busy,
+            )
+            else -> GaliaisTextField(
+                value = textValue,
+                onValueChange = { textValue = if (valType == "number") it.filter { c -> c.isDigit() || c == '.' || c == '-' } else it },
+                label = { Text(when (valType) { "number" -> "数值"; "json" -> "JSON 对象"; else -> "文本内容" }) },
                 enabled = !busy,
                 shape = D.fieldShape,
                 colors = galiaisTextFieldColors(),
+                textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono),
                 modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp),
             )
+        }
+    }
+}
+
+/** 配置文件分类：0=核心配置，1=提示词/规则/MCP，2=自定义技能与扩展，3=系统内置技能(.system)。 */
+internal fun configFileCategory(relativePath: String): Int {
+    val p = relativePath.replace('\\', '/').lowercase()
+    if (p.contains("/.system/") || p.startsWith(".system/")) return 3
+    if (
+        p.contains("/skills/") || p.contains("/agents/") || p.contains("/commands/") ||
+        p.contains("/plugins/") || p.contains("/extensions/") || p.contains("/prompts/") ||
+        p.contains("/workflows/") || p.contains("/themes/") || p.contains("/output-styles/")
+    ) return 2
+    val base = p.substringAfterLast('/')
+    if (
+        base in setOf("config.toml", "requirements.toml", "settings.json", "settings.local.json", "config.json", "config.yml", "config.yaml", "models.json", "models.yml", "models.yaml", "opencode.json", "opencode.jsonc", "tui.json", "tui.jsonc", "keybindings.json", ".claude.json")
+    ) return 0
+    return 1
+}
+
+private fun configFileCategoryLabel(cat: Int): String = when (cat) {
+    0 -> "核心配置"
+    1 -> "提示词、规则与 Hooks/MCP"
+    2 -> "自定义技能与扩展"
+    else -> "系统内置技能 (.system)"
+}
+
+@Composable
+private fun ConfigFilePickerDialog(
+    files: List<JSONObject>,
+    currentFile: String,
+    onDismiss: () -> Unit,
+    onSelect: (String) -> Unit,
+) {
+    var query by remember { mutableStateOf("") }
+    var onlyExisting by remember { mutableStateOf(true) }
+    val expandedGroups = remember { mutableStateMapOf(0 to true, 1 to true, 2 to false, 3 to false) }
+
+    val existingCount = remember(files) { files.count { it.optBoolean("exists") } }
+    val q = query.trim().lowercase()
+    val filtered = remember(files, onlyExisting, q) {
+        files.filter { entry ->
+            if (onlyExisting && !entry.optBoolean("exists")) return@filter false
+            if (q.isEmpty()) true else entry.optString("file").lowercase().contains(q)
+        }
+    }
+    val grouped = remember(filtered) {
+        filtered.groupBy { configFileCategory(it.optString("file")) }.toSortedMap()
+    }
+
+    GaliaisAlertDialog(
+        title = "选择配置文件",
+        onDismissRequest = onDismiss,
+        confirmButton = {
+            CompactActionButton(text = "关闭", ghost = true, onClick = onDismiss)
+        },
+    ) {
+        GaliaisTextField(
+            value = query,
+            onValueChange = { query = it },
+            placeholder = { Text("搜索路径或文件名…") },
+            singleLine = true,
+            shape = D.fieldShape,
+            colors = galiaisTextFieldColors(),
+            textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        SegmentedPillBar(
+            options = listOf("existing" to "仅已存在 ($existingCount)", "all" to "全部路径 (${files.size})"),
+            selected = if (onlyExisting) "existing" else "all",
+            onSelect = { onlyExisting = it == "existing" },
+            compact = true,
+        )
+        if (grouped.isEmpty()) {
+            Text("没有匹配的配置文件", style = SolTheme.typography.bodySmall, color = G.inkMuted, modifier = Modifier.padding(vertical = 12.dp))
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth().heightIn(max = 380.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                grouped.forEach { (cat, list) ->
+                    val isExpanded = q.isNotEmpty() || (expandedGroups[cat] == true)
+                    item(key = "grp-$cat") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(D.shape(8.dp))
+                                .background(G.surfaceSubtle)
+                                .clickable { expandedGroups[cat] = !(expandedGroups[cat] == true) }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "${if (isExpanded) "▾" else "▸"} ${configFileCategoryLabel(cat)}（${list.size}）",
+                                style = SolTheme.typography.labelMedium,
+                                color = G.ink,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                    if (isExpanded) {
+                        items(items = list, key = { it.optString("file") }) { entry ->
+                            val pathStr = entry.optString("file")
+                            val exists = entry.optBoolean("exists")
+                            val fmt = entry.optString("format", "text").uppercase()
+                            val selected = pathStr == currentFile
+                            val baseName = pathStr.substringAfterLast('/')
+                            val dirPart = pathStr.substringBeforeLast('/', "")
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(D.shape(8.dp))
+                                    .background(if (selected) G.accentContainer else G.surface)
+                                    .clickable { onSelect(pathStr) }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        baseName + if (!exists) " · 未创建" else "",
+                                        style = SolTheme.typography.bodySmall,
+                                        color = if (selected) G.accent else G.ink,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                        fontFamily = Mono,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (dirPart.isNotEmpty()) {
+                                        Text(
+                                            dirPart,
+                                            style = SolTheme.typography.labelSmall,
+                                            color = G.inkMuted,
+                                            fontFamily = Mono,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                                TagPill(
+                                    text = if (selected) "当前" else fmt,
+                                    fg = if (selected) G.accent else G.inkMuted,
+                                    bg = if (selected) G.surface else G.surfaceSubtle,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

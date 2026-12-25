@@ -443,6 +443,14 @@ fun GaliaisApp(app: GaliaisApplication) {
                     )
                 }
             }
+            composable("agent/{id}/control", arguments = listOf(navArgument("id") { type = NavType.StringType })) { entry ->
+                val id = ConversationKey.decodeRouteId(entry.arguments!!.getString("id")!!)
+                AgentControlCenterDialog(app, id, onClose = ::safePopBack)
+            }
+            composable("agent/{id}/config", arguments = listOf(navArgument("id") { type = NavType.StringType })) { entry ->
+                val id = ConversationKey.decodeRouteId(entry.arguments!!.getString("id")!!)
+                AgentConfigurationEditor(app, id, onClose = ::safePopBack)
+            }
             composable("settings/agents") {
                 AgentsScreen(
                     app = app,

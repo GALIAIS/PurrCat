@@ -7,22 +7,26 @@ import {computeAgentControlFingerprint, readLaunchControlSync, readProfileLaunch
 import {resolveProfilePaths} from "./profile-manager.mjs";
 import toml from "./vendor-smol-toml.cjs";
 import {resolveSafeHomePath} from "./safe-file-io.mjs";
+import {discoverCodexFeatures, parseSimpleYaml, stringifySimpleYaml} from "./agent-config-helpers.mjs";
 
 // smol-toml 1.4.2, vendored from npm; license shipped alongside the parser.
 const SPECS = {
   codex: {
-    global: [".codex/config.toml", ".codex/SYSTEM.md", ".codex/AGENTS.md", ".codex/AGENTS.override.md", ".codex/rules/default.rules", ".codex/hooks.json"],
-    project: [".codex/config.toml", ".codex/hooks.json", "AGENTS.md", "AGENTS.override.md"],
+    global: [".codex/config.toml", ".codex/requirements.toml", ".codex/SYSTEM.md", ".codex/AGENTS.md", ".codex/AGENTS.override.md", ".codex/rules/default.rules", ".codex/hooks.json", ".codex/mcp.json"],
+    project: [".codex/config.toml", ".codex/hooks.json", ".codex/rules/default.rules", "AGENTS.md", "AGENTS.override.md"],
     dirs: [".codex/agents", ".codex/rules", ".codex/prompts", ".codex/skills", ".codex/plugins", ".agents/skills"],
   },
   claude: {
-    global: [".claude/settings.json", ".claude/SYSTEM.md", ".claude/CLAUDE.md", ".claude/keybindings.json", ".claude.json"],
-    project: [".claude/settings.json", ".claude/settings.local.json", ".mcp.json", "CLAUDE.md", "CLAUDE.local.md", ".claude/CLAUDE.md"],
+    global: [".claude/settings.json", ".claude/settings.local.json", ".claude/hooks.json", ".claude/SYSTEM.md", ".claude/CLAUDE.md", ".claude/keybindings.json", ".claude.json"],
+    project: [".claude/settings.json", ".claude/settings.local.json", ".mcp.json", "CLAUDE.md", "CLAUDE.local.md", ".claude/CLAUDE.md", ".claude/CLAUDE.local.md"],
     dirs: [".claude/agents", ".claude/rules", ".claude/commands", ".claude/hooks", ".claude/skills", ".claude/output-styles", ".claude/plugins"],
   },
   antigravity: {
     global: [
       ".gemini/antigravity-cli/settings.json",
+      ".gemini/antigravity-cli/mcp_config.json",
+      ".gemini/antigravity-cli/hooks.json",
+      ".gemini/antigravity-cli/GEMINI.md",
       ".gemini/config/config.json",
       ".gemini/config/mcp_config.json",
       ".gemini/config/hooks.json",
@@ -33,7 +37,7 @@ const SPECS = {
       ".gemini/config/rules.json",
       ".gemini/settings.json",
     ],
-    project: [".gemini/settings.json", ".agents/hooks.json", "GEMINI.md", "AGENTS.md", ".agents/rules/GEMINI.md"],
+    project: [".gemini/antigravity-cli/settings.json", ".gemini/settings.json", ".agents/hooks.json", "GEMINI.md", "AGENTS.md", ".agents/rules/GEMINI.md"],
     dirs: [
       ".gemini/config/skills",
       ".gemini/config/plugins",
@@ -58,7 +62,7 @@ const SPECS = {
       ".pi/agent/SYSTEM.md",
       ".pi/agent/APPEND_SYSTEM.md",
     ],
-    project: [".pi/settings.json", ".pi/mcp.json", "AGENTS.md", "AGENTS.override.md"],
+    project: [".pi/settings.json", ".pi/mcp.json", ".pi/SYSTEM.md", ".pi/APPEND_SYSTEM.md", "AGENTS.md", "AGENTS.override.md"],
     dirs: [
       ".pi/agent/extensions",
       ".pi/agent/skills",
@@ -119,6 +123,8 @@ const SPECS = {
     global: [
       ".config/opencode/opencode.json",
       ".config/opencode/opencode.jsonc",
+      ".config/opencode/tui.json",
+      ".config/opencode/tui.jsonc",
       ".config/opencode/AGENTS.md",
     ],
     project: [
@@ -126,6 +132,8 @@ const SPECS = {
       "opencode.jsonc",
       ".opencode/opencode.json",
       ".opencode/opencode.jsonc",
+      ".opencode/tui.json",
+      ".opencode/AGENTS.md",
       "AGENTS.md",
     ],
     dirs: [
@@ -257,12 +265,23 @@ function stripJsonc(text) {
   return out.replace(/,\s*([}\]])/g, "$1");
 }
 
-const formatOf = file => file.endsWith(".toml") ? "toml" : file.endsWith(".json") ? "json" : "text";
+const formatOf = file => file.endsWith(".toml") ? "toml"
+  : file.endsWith(".jsonc") ? "jsonc"
+  : file.endsWith(".json") ? "json"
+  : /\.(?:yml|yaml)$/i.test(file) ? "yaml"
+  : "text";
 const pointer = keys => "/" + keys.map(k => k.replace(/~/g, "~0").replace(/\//g, "~1")).join("/");
 function parse(content, format) {
-  const data = format === "toml" ? toml.parse(content) : JSON.parse(stripJsonc(content));
+  const data = format === "toml" ? toml.parse(content)
+    : format === "yaml" ? parseSimpleYaml(content)
+    : JSON.parse(stripJsonc(content));
   if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("配置根节点必须为对象");
   return data;
+}
+function stringifyStructured(obj, format) {
+  if (format === "toml") return toml.stringify(obj);
+  if (format === "yaml") return stringifySimpleYaml(obj);
+  return JSON.stringify(obj, null, 2) + "\n";
 }
 function literal(value, format) {
   if (format !== "toml") return JSON.stringify(value);
@@ -273,12 +292,29 @@ function literal(value, format) {
   if (value && typeof value === "object") return `{${Object.entries(value).map(([k, v]) => `${JSON.stringify(k)} = ${literal(v, format)}`).join(", ")}}`;
   return JSON.stringify(value);
 }
+function safeJsonValue(val) {
+  return JSON.stringify(val, (_, v) => typeof v === "bigint" ? Number(v) : v);
+}
+function valueTypeOf(val) {
+  if (val === null) return "null";
+  if (Array.isArray(val)) return "array";
+  if (typeof val === "boolean") return "boolean";
+  if (typeof val === "number" || typeof val === "bigint") return "number";
+  if (typeof val === "string") return "string";
+  if (val instanceof Date) return "string";
+  return "object";
+}
 function fieldsOf(value, keys = [], out = [], format = "json") {
   for (const [key, val] of Object.entries(value)) {
     const next = [...keys, key];
     if (val && typeof val === "object" && !Array.isArray(val) && !(val instanceof Date) && Object.keys(val).length) fieldsOf(val, next, out, format);
-    else out.push({pointer: pointer(next), kind: typeof val === "string" ? "string" : typeof val === "boolean" ? "boolean" : "literal",
-      value: typeof val === "string" ? val : literal(val, format)});
+    else out.push({
+      pointer: pointer(next),
+      kind: typeof val === "string" ? "string" : typeof val === "boolean" ? "boolean" : "literal",
+      valueType: valueTypeOf(val),
+      value: typeof val === "string" ? val : literal(val, format),
+      jsonValue: safeJsonValue(val),
+    });
   }
   return out;
 }
@@ -610,10 +646,15 @@ export function createAgentConfigStore(home, {
   }
   async function read(params) {
     const t = await target(params);
+    const specId = resolveAgentSpecId(params.agentId);
     const state = await snapshot(t.file);
-    if (!state.exists && t.format === "json") state.content = "{}\n";
+    if (!state.exists && (t.format === "json" || t.format === "jsonc")) state.content = "{}\n";
     const hasBackup = await fs.access(backupPath(t.file)).then(() => true, () => false);
-    return {...t, ...state, ...describe(state.content, t.format, resolveAgentSpecId(params.agentId), t.relative), hasBackup};
+    const extra = {};
+    if (specId === "codex" && t.relative.endsWith("config.toml")) {
+      extra.codexFeatures = await discoverCodexFeatures(home);
+    }
+    return {...t, ...state, ...describe(state.content, t.format, specId, t.relative), hasBackup, ...extra};
   }
   return {
     revision: params => revision(params),
@@ -671,20 +712,27 @@ export function createAgentConfigStore(home, {
       if (t.format === "text") throw new Error("此文件请使用文本编辑");
       check(params.content, t.format);
       const obj = parse(params.content, t.format);
-      if (!String(params.pointer || "").startsWith("/")) throw new Error("字段路径以 / 开头，例如 /permissions/allow");
-      const keys = params.pointer.slice(1).split("/").map(k => k.replace(/~1/g, "/").replace(/~0/g, "~"));
-      if (keys.some(k => ["__proto__", "constructor", "prototype"].includes(k))) throw new Error("无效字段名");
-      let parent = obj;
-      for (const key of keys.slice(0, -1)) {
-        if (!Object.hasOwn(parent, key)) parent[key] = {};
-        if (!parent[key] || typeof parent[key] !== "object" || Array.isArray(parent[key])) throw new Error("父字段不是对象");
-        parent = parent[key];
+      const batch = Array.isArray(params.edits) && params.edits.length
+        ? params.edits
+        : [{pointer: params.pointer, kind: params.kind, value: params.value, remove: params.remove}];
+      for (const op of batch) {
+        if (!String(op.pointer || "").startsWith("/")) throw new Error("字段路径以 / 开头，例如 /permissions/allow");
+        const keys = op.pointer.slice(1).split("/").map(k => k.replace(/~1/g, "/").replace(/~0/g, "~"));
+        if (keys.some(k => ["__proto__", "constructor", "prototype"].includes(k))) throw new Error("无效字段名");
+        let parent = obj;
+        for (const key of keys.slice(0, -1)) {
+          if (!Object.hasOwn(parent, key)) parent[key] = {};
+          if (!parent[key] || typeof parent[key] !== "object" || Array.isArray(parent[key])) throw new Error("父字段不是对象");
+          parent = parent[key];
+        }
+        const key = keys.at(-1);
+        if (op.remove) delete parent[key];
+        else if (op.kind === "string") parent[key] = String(op.value ?? "");
+        else if (op.kind === "json") parent[key] = JSON.parse(String(op.value));
+        else if (op.kind === "boolean") parent[key] = op.value === true || String(op.value).trim() === "true";
+        else parent[key] = t.format === "toml" ? toml.parse(`value = ${op.value}`).value : JSON.parse(op.value);
       }
-      const key = keys.at(-1);
-      if (params.remove) delete parent[key];
-      else parent[key] = params.kind === "string" ? String(params.value ?? "")
-        : t.format === "toml" ? toml.parse(`value = ${params.value}`).value : JSON.parse(params.value);
-      const content = t.format === "toml" ? toml.stringify(obj) : JSON.stringify(obj, null, 2) + "\n";
+      const content = stringifyStructured(obj, t.format);
       check(content, t.format);
       return {content, ...describe(content, t.format, resolveAgentSpecId(params.agentId), t.relative)};
     },
