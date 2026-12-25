@@ -465,7 +465,8 @@ class ClaudeEngine(
                         claudeUserMessage(message)?.takeUnless { isSyntheticNonUserTimelineMessage(it.text) }
                             ?.let { upsertLocal(repo.restoreHistoryMessage(key, it)) }
                         val blocks = (content as? JSONArray)?.objects() ?: continue
-                        for (result in blocks.filter { it.optString("type") == "tool_result" }) {
+                        val results = blocks.filter { it.optString("type") == "tool_result" }
+                        for (result in results) {
                             val output = blockText(result.opt("content"))
                             val status = if (result.optBoolean("is_error")) ItemStatus.FAILED else ItemStatus.COMPLETED
                             val toolUseId = result.optString("tool_use_id")
@@ -477,7 +478,7 @@ class ClaudeEngine(
                             val existing = items[existingIdx]
                             items[existingIdx] = when (existing) {
                                 is TimelineItem.CommandRun -> existing.copy(output = output.takeLast(200_000), status = existing.status.afterClaudeResult(status), exitCode = result.str("exit_code")?.toIntOrNull() ?: existing.exitCode)
-                                is TimelineItem.FileEdit -> existing.copy(status = status)
+                                is TimelineItem.FileEdit -> existing.claudeResult(status, message, result, results.size == 1)
                                 is TimelineItem.ToolCall -> existing.copy(result = claudeToolResultText(existing.name, output, message, result),
                                     status = existing.status.afterClaudeResult(status))
                                 is TimelineItem.Delegation -> existing.copy(result = output.take(20_000), status = status)
@@ -2224,7 +2225,8 @@ class ClaudeEngine(
 
     /** 从 Claude 编辑类工具的输入生成 diff 预览。 */
     private fun fileDiffs(tool: String, input: JSONObject): List<FileDiff> {
-        val path = input.optString("file_path").ifBlank { input.optString("notebook_path") }
+        val path = input.str("file_path") ?: input.str("notebook_path") ?: input.str("filePath") ?: input.optString("path")
+        if (path.isBlank()) return emptyList()
         return when (tool) {
             "Write" -> listOf(FileDiff(path, "add", unifiedDiff(path, "", input.optString("content"))))
             "Edit" -> listOf(FileDiff(path, "update", unifiedDiff(path, input.optString("old_string"), input.optString("new_string"))))
@@ -2833,7 +2835,8 @@ class ClaudeEngine(
                         if (live) recordClaudeUuidItem(key.id, message.str("uuid"), u.id)
                     }
                 val blocks = (content as? JSONArray)?.objects() ?: return
-                for (result in blocks.filter { it.optString("type") == "tool_result" }) {
+                val results = blocks.filter { it.optString("type") == "tool_result" }
+                for (result in results) {
                     val output = blockText(result.opt("content"))
                     val status = if (result.optBoolean("is_error")) ItemStatus.FAILED else ItemStatus.COMPLETED
                     val toolUseId = result.optString("tool_use_id")
@@ -2853,7 +2856,7 @@ class ClaudeEngine(
                                 durationMs = dur ?: existing.durationMs,
                             )
                         }
-                        is TimelineItem.FileEdit -> existing.copy(status = status)
+                        is TimelineItem.FileEdit -> existing.claudeResult(status, message, result, results.size == 1)
                         is TimelineItem.ToolCall -> existing.copy(result = claudeToolResultText(existing.name, output, message, result),
                             status = existing.status.afterClaudeResult(status))
                         is TimelineItem.Delegation -> existing.copy(result = output.take(20_000), status = status)

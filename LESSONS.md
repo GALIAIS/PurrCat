@@ -4,6 +4,13 @@
 
 每节的 JVM 和设备行列出相对 `com.galiais.agent` 和 `com.galiais.agent.acceptance` 的测试方法。Node 行列出脚本路径，Python 行列出维护工具测试类和方法。设备行只代表必须验收的入口。
 
+## Codex 和 Claude Code 的已编辑文件缺失或包含未成功的操作
+
+2026-12-24 Codex 的轮次补丁曾只进入差异抽屉，空的完成通知会覆盖预览。Claude Code 主要依赖编辑输入，忽略了工具结果里的实际补丁。时间线还会把拒绝和失败的操作计入汇总。用合成事件复现错误计数，另用重新加载历史的样本复现卡片消失。现在优先使用已完成的原生编辑，按路径补齐轮次差异。解析历史时也用会话目录对齐绝对路径和相对路径，避免同一文件重复计数。重载时只给 ID 匹配的轮次恢复本地补丁。命令行修改在本地 Git 仓库按轮次前后的路径变化补充，排除原有修改和有并发冲突的目录。
+
+- JVM `ToolDetailsTest.editedFilesOnlyCountConfirmedPathsAndKeepStatusOnlyCompletions` `ToolDetailsTest.codexDiffOnlyTurnAddsOneCardWithoutDuplicatingNativeChanges` `ToolDetailsTest.codexRawCreatedAndDeletedContentsAndEmptyPreviewsHaveAccurateStats` `ToolDetailsTest.claudeStructuredPatchReportsAppliedHunksAndDoesNotBorrowOtherToolResults` `ToolDetailsTest.reloadingHistoryKeepsLocalFileSummaryOnlyForTheSameTurn` `PerfAndFlickerTest.cachedPreviewNeverOverwritesALiveReplyOrNewerMetadata`
+- Node `tools/test-turn-file-revert.mjs`
+
 ## CLI 下载退回单连接后残留分片
 
 2026-12-24 某个分段收到长度错误的 HTTP 206 响应时，安装器停止并行任务后直接退回单连接。先前的分片和元数据仍留在缓存，且刚被终止的下载进程也可能留下恰好符合预期长度的文件。现在只接收正常退出并通过范围检查的分片。无效分段响应触发回退时，等待所有并行任务退出，再统一清理该文件的分片和元数据。用户取消或普通网络重试仍保留可续传的有效分片。
@@ -12,7 +19,7 @@
 
 ## 空闲时会话首页读取全部 Bot 历史，取消加载后误报离线
 
-2026-12-24 仅打开会话页，Bot 观察器也会反序列化当前环境的全部轮次。空闲且归属完整时改用会话索引，旧库首次读取、归属缺失、启用中的规则和未结束的轮次保留完整恢复。旧版写入同一数据库会使相关环境的空闲标记失效。第一次实现按需读取时，退出房间取消读取也会清空在线状态，再次进入发送时提示“请先启动运行环境”。详情读取现在沿用观察器同步的连接状态。
+2026-12-24 仅打开会话页，Bot 观察器也会反序列化当前环境的全部轮次。空闲且归属完整时改用会话索引，未标记空闲的环境保留完整恢复。当前版本只读写分表，在保存事务内更新空闲标记，不再迁移旧单表或安装旧版回写触发器。第一次实现按需读取时，退出房间取消读取也会清空在线状态，再次进入发送时提示“请先启动运行环境”。详情读取现在沿用观察器同步的连接状态。
 
 - JVM `BotCoordinatorTest.idleBotInboxDoesNotLoadRoomHistoryUntilOpened` `BotCoordinatorTest.botStartupRecoversLiveWorkAndDoesNotHideLegacyKeysOrSkipScheduledWork` `BotCoordinatorTest.cancellingRoomLoadDoesNotTakeTheNextVisitOffline`
 - 设备 `BotRoomAcceptanceTest.diskCommitRestoresSessionsAndDeletesOnlyTheSelectedEnvironment`

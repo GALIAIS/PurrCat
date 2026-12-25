@@ -1361,7 +1361,7 @@ data class ConversationState(
 
 internal fun ConversationState.mergeHistoryItems(before: ConversationState?, page: List<TimelineItem>): List<TimelineItem> {
     val previous = items.associateBy { it.id }
-    val restored = page.map { it.preserveUserImages(previous[it.id]) }
+    val restored = page.map { it.preserveUserImages(previous[it.id]) }.restoreTurnEdits(previous, summary.cwd)
     val hasUnknown = items.any { it is TimelineItem.UserMessage && it.submissionUnknown }
     if (items.isEmpty() || (items === before?.items && !running && !hasUnknown)) {
         return if (restored.size == items.size && restored == items) items else restored

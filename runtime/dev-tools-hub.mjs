@@ -5,6 +5,7 @@ import {randomUUID} from "node:crypto";
 import {execFile, spawn} from "node:child_process";
 import {promisify} from "node:util";
 import {createInterface} from "node:readline";
+import {assertPathAccess} from "./security-policy.mjs";
 import {createTerminalHub} from "./terminal-hub.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -245,6 +246,51 @@ export function createDevToolsHub({home, baseEnv, notify, prepareSshPtyLaunch = 
     return {ok: true};
   }
 
+  // Only paths clean at turn start are eligible. The caller keeps the baseline, never file contents.
+  async function turnFiles({cwd, before}) {
+    const git = async args => (await execFileAsync("/usr/bin/git", [
+      "--no-optional-locks", "--literal-pathspecs", "-c", "core.quotepath=false",
+      "-c", "core.fsmonitor=false", ...args,
+    ], {cwd, timeout: 2500, maxBuffer: 256 * 1024})).stdout;
+    const status = await git(["status", "--porcelain=v2", "--branch", "--no-renames", "-z",
+      "--untracked-files=all", "--ignore-submodules=all", "--", "."]);
+    const rows = status.split("\0");
+    const head = rows.find(row => row.startsWith("# branch.oid "))?.slice(13);
+    const dirty = new Map();
+    for (const row of rows) {
+      if (row.startsWith("? ")) dirty.set(row.slice(2), true);
+      else if (row.startsWith("1 ")) dirty.set(row.split(" ").slice(8).join(" "), false);
+      else if (row.startsWith("u ")) dirty.set(row.split(" ").slice(10).join(" "), false);
+    }
+    if (!before) return {head, paths: [...dirty.keys()]};
+    if (!head || before.head !== head || !Array.isArray(before.paths)) return {diff: ""};
+    for (const name of before.paths) dirty.delete(name);
+    if (!dirty.size || dirty.size > 100) return {diff: ""};
+    const prefix = (await git(["rev-parse", "--show-prefix"])).replace(/\n$/, "");
+    const tracked = [], added = [];
+    for (const [name, fresh] of dirty) {
+      if (!name.startsWith(prefix) || /[\r\n\uFFFD]/.test(name)) continue;
+      const rel = name.slice(prefix.length);
+      if (!rel || rel !== rel.trim() || rel.startsWith("/") || rel.split("/").includes("..")) continue;
+      try { assertPathAccess(path.join(cwd, rel), "read", {homeDir: home, allowedRoot: cwd}); } catch { continue; }
+      (fresh ? added : tracked).push(rel);
+    }
+    const opts = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color"];
+    let diff = tracked.length && head !== "(initial)"
+      ? await git([...opts, "--relative", head, "--", ...tracked]) : "";
+    // git diff --no-index exits with 1 on a difference. Never read link targets or binary previews.
+    for (const rel of added.slice(0, 12)) {
+      const stat = await fs.lstat(path.join(cwd, rel)).catch(() => null);
+      if (!stat?.isFile() || stat.size > 65536) continue;
+      const patch = await git([...opts, "--no-index", "--", "/dev/null", rel])
+        .catch(error => error.code === 1 ? error.stdout : "");
+      if (!patch?.includes("\nnew file mode 100") || patch.includes("\nBinary files ")) continue;
+      if (diff.length + patch.length > 200000) break;
+      diff += patch;
+    }
+    return {diff: diff.length <= 200000 ? diff : ""};
+  }
+
   async function captureGitDiff(cwd) {
     try {
       const {stdout} = await execFileAsync("/usr/bin/git", ["diff", "HEAD"], {
@@ -376,6 +422,6 @@ export function createDevToolsHub({home, baseEnv, notify, prepareSshPtyLaunch = 
     ...terminals,
     ensureSshKey, cloneRepo,
     listListeningPorts, openTcp, writeTcp, endTcp, closeTcp,
-    captureGitDiff, latexStatus, compileLatex, closeAll,
+    turnFiles, captureGitDiff, latexStatus, compileLatex, closeAll,
   };
 }

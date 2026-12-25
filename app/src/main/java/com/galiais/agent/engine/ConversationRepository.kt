@@ -462,6 +462,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         onNotify = ::notify,
     )
     private val clonedNativeAdapters = mutableMapOf<String, EngineAdapter>()
+    private val shellEdits = ShellTurnEdits(this)
     val hub = AgentHubController(this)
     internal val agentStore = SuperAgentStore(runtime.app)
     internal val executionJournal = ExecutionJournal(this)
@@ -1063,7 +1064,10 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         if (next === existing) return
         val summaryChanged = existing.summary != next.summary || existing.running != next.running || !current.containsKey(key)
         publishConversations(current + (key to next), syncSummaryList = summaryChanged)
-        if (existing.running != next.running) extensions.observeTurnTransition(key, existing, next)
+        if (existing.running != next.running) {
+            shellEdits.transition(key, next, restoringHistory)
+            extensions.observeTurnTransition(key, existing, next)
+        }
         if (next.loaded && !existing.loaded) recordLoadedAndEvictIfNeeded(key)
         // 指纹防抖持久化：仅在空闲且有已加载消息时异步分块落盘；若回退至空会话则同步清理旧快照，避免重开闪出已撤销消息
         if (next.loaded && !next.running) {
@@ -1124,6 +1128,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     }
 
     fun remove(key: ConversationKey) {
+        shellEdits.clear(key)
         pendingDeltas.remove(key)
         lastFlushAtMs.remove(key)
         loadingJobs.remove(key)?.cancel()

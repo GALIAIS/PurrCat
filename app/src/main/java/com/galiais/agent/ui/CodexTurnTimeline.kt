@@ -389,8 +389,9 @@ private fun buildSingleTurnBlock(
 
     val byPath = linkedMapOf<String, MutableList<FileDiff>>()
     for (it in cleaned) {
-        if (it is TimelineItem.FileEdit) {
+        if (it is TimelineItem.FileEdit && it.status == ItemStatus.COMPLETED) {
             for (c in it.changes) {
+                if (c.path.isBlank()) continue
                 byPath.getOrPut(c.path) { mutableListOf() } += c
             }
         }

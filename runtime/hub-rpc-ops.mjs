@@ -110,6 +110,10 @@ export function createOpsRpcDispatcher(ctx) {
       case "pty/list":
         return {handled: true, value: devTools.listPtys()};
 
+      case "git/turnFiles": {
+        const cwd = await resolveSafeHomePath(params.cwd, {allowedRoot: HOME, enforcePolicyLeaves: true});
+        return {handled: true, value: await devTools.turnFiles({cwd, before: params.before})};
+      }
       case "git/sshKey":
         return {handled: true, value: await devTools.ensureSshKey()};
       case "git/clone":

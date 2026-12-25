@@ -2,6 +2,8 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
+import {execFileSync} from "node:child_process";
+import {createDevToolsHub} from "../runtime/dev-tools-hub.mjs";
 import path from "node:path";
 import {
   applyUnifiedDiffReverse,
@@ -26,6 +28,37 @@ async function runTest(name, fn) {
 }
 
 try {
+  await runTest("turn summary excludes older edits and handles nested projects, deletes and new text", async () => {
+    const repo = path.join(tmpRoot, "sample");
+    const work = path.join(repo, "nested");
+    await fs.mkdir(work, {recursive: true});
+    const git = (...args) => execFileSync("git", args, {cwd: repo, env: {...process.env, GIT_CONFIG_NOSYSTEM: "1"}});
+    git("init", "-q");
+    for (const name of ["先前.txt", "改 动.txt", "gone.txt"]) await fs.writeFile(path.join(work, name), "old\n");
+    git("add", ".");
+    git("-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-qm", "sample");
+    await fs.writeFile(path.join(work, "先前.txt"), "previous\n");
+    await fs.writeFile(path.join(work, "prior.txt"), "prior\n");
+    const hub = createDevToolsHub({home: tmpRoot});
+    const before = await hub.turnFiles({cwd: work});
+    await fs.writeFile(path.join(work, "改 动.txt"), "new\n");
+    await fs.unlink(path.join(work, "gone.txt"));
+    await fs.writeFile(path.join(work, "added.txt"), "added\n");
+    await fs.writeFile(path.join(work, "binary"), Buffer.from([0, 7]));
+    await fs.symlink("prior.txt", path.join(work, "link"));
+    await fs.writeFile(path.join(repo, "unrelated.txt"), "other\n");
+    const {diff} = await hub.turnFiles({cwd: work, before});
+    assert.match(diff, /diff --git a\/改 动.txt b\/改 动.txt/);
+    assert.match(diff, /-old\n\+new/);
+    assert.match(diff, /deleted file mode/);
+    assert.match(diff, /new file mode/);
+    assert.match(diff, /\+added/);
+    assert.doesNotMatch(diff, /prior|previous|先前|binary|link|unrelated/);
+    assert.equal((await hub.turnFiles({cwd: work, before: await hub.turnFiles({cwd: work})})).diff, "");
+    assert.equal((await hub.turnFiles({cwd: work, before: {...before, head: "different"}})).diff, "");
+    await hub.closeAll();
+  });
+
   await runTest("forceNotExisted checkpoint deletes newly created file and saves undo backup", async () => {
     const file = path.join(cwd, "brand-new.txt");
     await fs.writeFile(file, "created by agent\n", "utf8");

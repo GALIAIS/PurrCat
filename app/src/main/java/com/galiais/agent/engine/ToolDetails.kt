@@ -296,8 +296,24 @@ internal fun TimelineItem.preserveToolDetails(previous: TimelineItem?, preserveS
             status = statusOrPrevious(status, previous.status),
         )
         this is TimelineItem.FileEdit && previous is TimelineItem.FileEdit -> copy(
-            changes = changes.ifEmpty { previous.changes }, status = statusOrPrevious(status, previous.status),
+            changes = changes.ifEmpty { previous.changes }.map { change ->
+                if (change.diff.isNotBlank()) change else previous.changes.find { it.path == change.path } ?: change
+            },
+            status = statusOrPrevious(status, previous.status),
         )
         else -> this
     }
+}
+
+internal fun summarizeCommandActions(arr: JSONArray?): String? {
+    if (arr == null || arr.length() == 0) return null
+    val labels = arr.objects().mapNotNull { a ->
+        when (a.optString("type")) {
+            "read" -> "读取 " + (a.str("name") ?: a.str("path")?.substringAfterLast('/') ?: "文件")
+            "listFiles" -> "列出目录" + (a.str("path")?.let { " ${it.substringAfterLast('/')}" } ?: "")
+            "search" -> "搜索" + (a.str("query")?.let { " \"$it\"" } ?: "")
+            else -> null
+        }
+    }.distinct()
+    return labels.take(2).joinToString(" · ").takeIf { it.isNotBlank() }
 }

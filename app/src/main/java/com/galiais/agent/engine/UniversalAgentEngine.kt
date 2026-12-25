@@ -1916,22 +1916,7 @@ class AgentHubController(val repo: ConversationRepository) {
                 deduplicateTurnReasoningAndReplies(finishedItems, targetUserMessageId = targetUser?.id),
             )
             if (!effectiveDiff.isNullOrBlank()) {
-                val postRange = resolveTurnSliceRange(nextItems, targetUser?.id)
-                val slice = nextItems.subList(postRange.startIdx, postRange.endExclusive)
-                if (slice.none { it is TimelineItem.FileEdit }) {
-                    val parsedDiffs = splitMultiFileDiff(effectiveDiff)
-                    if (parsedDiffs.isNotEmpty()) {
-                        val diffItem = TimelineItem.FileEdit("turn-diff-${targetUser?.id ?: newId()}", parsedDiffs, ItemStatus.COMPLETED)
-                        var insertAt = postRange.endExclusive
-                        for (i in postRange.endExclusive - 1 downTo postRange.startIdx) {
-                            if (nextItems[i] is TimelineItem.AgentMessage) {
-                                insertAt = i
-                                break
-                            }
-                        }
-                        nextItems = nextItems.toMutableList().apply { add(insertAt, diffItem) }
-                    }
-                }
+                nextItems = nextItems.withTurnEdits(splitMultiFileDiff(effectiveDiff), targetUser?.id, state.summary.cwd, fallbackOnly = true)
             }
             if (keepRunning) {
                 state.copy(

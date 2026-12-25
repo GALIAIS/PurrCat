@@ -767,6 +767,7 @@ class CodexEngine(
                 if (tid != null && durMs != null) durs[tid] = durMs
                 if (durMs != null) turn.str("clientTurnId")?.let { durs[it] = durMs }
                 var attachedDur = false
+                val start = list.size
                 val turnItems = turn.arr("items").objects()
                 turnItems.forEachIndexed { index, raw ->
                     val liveOutput = codexHistoryItemIsStreaming(turn.optString("status"), raw, index == turnItems.lastIndex)
@@ -780,6 +781,11 @@ class CodexEngine(
                     } else if (mapped is TimelineItem.AgentMessage) {
                         list += mapped.copy(timestampMs = mapped.timestampMs ?: turnEndMs ?: turnStartMs)
                     } else list += mapped
+                }
+                turn.str("diff")?.takeIf { it.isNotBlank() }?.let { patch ->
+                    val slice = list.subList(start, list.size)
+                    val withEdits = slice.withTurnEdits(splitMultiFileDiff(patch), null, repo.state(key)?.summary?.cwd)
+                    if (withEdits !== slice) { slice.clear(); list.addAll(withEdits) }
                 }
                 turn.obj("error")?.let { list += TimelineItem.Notice("error-${turn.optString("id")}", formatCodexTurnError(it, it.optString("message")), error = true) }
                 if (turn.optString("status") == "inProgress") runningTurn = tid
@@ -2531,19 +2537,6 @@ class CodexEngine(
         else -> ItemStatus.RUNNING
     }
 
-    private fun summarizeCommandActions(arr: JSONArray?): String? {
-        if (arr == null || arr.length() == 0) return null
-        val labels = arr.objects().mapNotNull { a ->
-            when (a.optString("type")) {
-                "read" -> "读取 " + (a.str("name") ?: a.str("path")?.substringAfterLast('/') ?: "文件")
-                "listFiles" -> "列出目录" + (a.str("path")?.let { " ${it.substringAfterLast('/')}" } ?: "")
-                "search" -> "搜索" + (a.str("query")?.let { " \"$it\"" } ?: "")
-                else -> null
-            }
-        }.distinct()
-        return labels.take(2).joinToString(" · ").takeIf { it.isNotBlank() }
-    }
-
     private fun mapItem(key: ConversationKey, item: JSONObject, live: Boolean): TimelineItem? {
         val id = item.optString("id")
         return when (item.optString("type")) {
@@ -2596,9 +2589,8 @@ class CodexEngine(
                 actionSummary = summarizeCommandActions(item.optJSONArray("commandActions")),
                 durationMs = if (item.has("durationMs") && !item.isNull("durationMs")) item.optLong("durationMs", -1L).takeIf { it >= 0L } else null,
             )
-            "fileChange" -> TimelineItem.FileEdit(id, item.arr("changes").objects().map {
-                FileDiff(it.optString("path"), it.obj("kind")?.optString("type") ?: "update", it.optString("diff"))
-            }, status(item.str("status")))
+            "fileChange" -> TimelineItem.FileEdit(id, item.codexChanges(),
+                status(item.str("status") ?: if (live) "inProgress" else "completed"))
             "mcpToolCall" -> TimelineItem.ToolCall(id, item.optString("server") + "." + item.optString("tool"), item.opt("arguments").pretty(),
                 toolOutputText(item.opt("result")) ?: toolOutputText(item.opt("error")),
                 status(item.str("status")))
@@ -2865,7 +2857,7 @@ class CodexEngine(
                 repo.update(key) { it.copy(running = true, activeTurnId = startedTurnId, turnStartedAt = now,
                     turnDiff = null, guardianDenied = null, focusText = null, codexGoal = it.codexGoal.copy(detached = false)) }
             }
-            "turn/diff/updated" -> threadKey?.let { key -> repo.update(key) { it.copy(turnDiff = params.str("diff")?.takeIf { d -> d.isNotBlank() }) } }
+            "turn/diff/updated" -> threadKey?.let { key -> repo.update(key) { it.receiveCodexDiff(params.str("turnId"), params.str("diff")) } }
             "turn/plan/updated" -> threadKey?.let { key ->
                 clearTransientNetworkFocusIfPresent(repo, key)
                 val steps = parsePlanSteps(params.arr("plan"))
@@ -2981,9 +2973,10 @@ class CodexEngine(
             }
             "item/fileChange/patchUpdated" -> threadKey?.let { key ->
                 val id = params.optString("itemId")
-                val changes = params.arr("changes").objects().map { FileDiff(it.optString("path"), it.obj("kind")?.optString("type") ?: "update", it.optString("diff")) }
+                val changes = params.codexChanges()
+                if (changes.isEmpty()) return@let
                 repo.mutateItem(key, id, { TimelineItem.FileEdit(id, changes, ItemStatus.RUNNING) }) {
-                    if (it is TimelineItem.FileEdit) it.copy(changes = changes) else it
+                    if (it is TimelineItem.FileEdit) it.copy(changes = changes).preserveToolDetails(it) else it
                 }
             }
             "turn/completed" -> threadKey?.let { key ->
@@ -3098,7 +3091,8 @@ class CodexEngine(
                         turnStartedAt = null,
                         focusText = null,
                         turnDurations = nextDurations,
-                        items = normalizeSoftErrorTimelineItems(deduplicateTurnReasoningAndReplies(settledItems)),
+                        items = normalizeSoftErrorTimelineItems(deduplicateTurnReasoningAndReplies(settledItems))
+                            .withTurnEdits(splitMultiFileDiff(turn.str("diff") ?: state.turnDiff.orEmpty()), lastUser?.id, state.summary.cwd),
                     )
                 }
                 turnWaiters.remove(key.id)?.let { waiter ->
@@ -3260,6 +3254,7 @@ class CodexEngine(
                             artifactType = "implementation_plan",
                         )
                     }
+                    mapped is TimelineItem.FileEdit -> mapped.preserveToolDetails(previous, preserveStatus = event.method == "item/started")
                     mapped is TimelineItem.ToolCall -> mapped.preserveToolDetails(previous)
                     mapped is TimelineItem.CommandRun && previous is TimelineItem.CommandRun && mapped.output.length < previous.output.length ->
                         mapped.copy(output = previous.output)

@@ -1,12 +1,109 @@
 package com.galiais.agent
 
 import com.galiais.agent.engine.*
+import com.galiais.agent.ui.groupIntoTurnBlocks
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
 class ToolDetailsTest {
+    @Test fun reloadingHistoryKeepsLocalFileSummaryOnlyForTheSameTurn() {
+        val user = TimelineItem.UserMessage("local", "修改", turnId = "t1")
+        val reply = TimelineItem.AgentMessage("m", "完成")
+        val file = FileDiff("a.txt", "update", "-a\n+b\n")
+        val edit = TimelineItem.FileEdit("turn-diff-local", listOf(file), ItemStatus.COMPLETED)
+        val key = ConversationKey(EngineKind.CODEX, "s")
+        val state = ConversationState(ConversationSummary(key, "", "", "/repo", 0), listOf(user, edit, reply))
+        val confirmed = user.copy(id = "confirmed")
+        val merged = state.mergeHistoryItems(state, listOf(confirmed, reply))
+        assertEquals(listOf(file), merged.filterIsInstance<TimelineItem.FileEdit>().flatMap { it.changes })
+        assertEquals(reply, merged.last())
+        val native = edit.copy(id = "native", changes = listOf(file.copy(path = "/repo/a.txt")))
+        assertEquals(listOf(confirmed, native, reply), state.mergeHistoryItems(state, listOf(confirmed, native, reply)))
+        val other = listOf(user.copy(id = "other", turnId = "t2"), reply.copy(id = "other-m"))
+        assertEquals(other, state.mergeHistoryItems(state, other))
+        assertTrue(state.mergeHistoryItems(state, emptyList()).isEmpty())
+    }
+
+    @Test fun codexDiffOnlyTurnAddsOneCardWithoutDuplicatingNativeChanges() {
+        val raw = "diff --git a/a.txt b/a.txt\n@@ -1 +1 @@\n-a\n+b\n" +
+            "diff --git a/子 目录/新.kt b/子 目录/新.kt\nnew file mode 100644\n@@ -0,0 +1 @@\n+new\n"
+        val user = TimelineItem.UserMessage("user", "修改", turnId = "current")
+        val reply = TimelineItem.AgentMessage("m", "完成", phase = "final_answer")
+        val key = ConversationKey(EngineKind.CODEX, "s")
+        val state = ConversationState(ConversationSummary(key, "", "", "/repo", 0), listOf(user, reply),
+            running = true, activeTurnId = "current")
+        assertSame(state, state.receiveCodexDiff("old", raw))
+        val live = state.receiveCodexDiff("current", raw)
+        assertEquals(raw, live.turnDiff)
+        assertEquals(state.items, live.items)
+        val ended = live.copy(running = false, activeTurnId = null).receiveCodexDiff("current", raw)
+        val again = ended.receiveCodexDiff("current", raw)
+        assertEquals(ended.items, again.items)
+        assertEquals(reply, again.items.last())
+        val block = groupIntoTurnBlocks(again.items, emptyMap(), false).single()
+        assertEquals(listOf("a.txt", "子 目录/新.kt"), block.editedFiles.map { it.path })
+        assertEquals(2, block.editedFiles.sumOf { it.added })
+        assertEquals(1, block.editedFiles.sumOf { it.removed })
+        val native = JSONObject("""{"changes":[{"path":"/repo/a.txt","kind":{"type":"update"},"diff":"-a\\n+b"}]}""").codexChanges()
+        val edit = TimelineItem.FileEdit("file", native, ItemStatus.COMPLETED)
+        val next = TimelineItem.UserMessage("next", "下一个")
+        val mixed = listOf(user, edit, reply, next).withTurnEdits(splitMultiFileDiff(raw), user.id, "/repo")
+        val turns = groupIntoTurnBlocks(mixed, emptyMap(), true)
+        assertEquals(listOf("/repo/a.txt", "子 目录/新.kt"), turns.first().editedFiles.map { it.path })
+        assertTrue(turns.last().editedFiles.isEmpty())
+        val history = listOf(user, edit, reply).withTurnEdits(splitMultiFileDiff(raw), null, state.summary.cwd)
+        assertEquals(turns.first().editedFiles, groupIntoTurnBlocks(history, emptyMap(), false).single().editedFiles)
+        assertSame(mixed, mixed.withTurnEdits(splitMultiFileDiff(raw), "missing", "/repo"))
+    }
+
+    @Test fun codexRawCreatedAndDeletedContentsAndEmptyPreviewsHaveAccurateStats() {
+        val changes = JSONObject("""{"changes":[{"path":"add","kind":"add","diff":"a\nb"},
+            {"path":"del","kind":{"type":"delete"},"diff":"x"}]}""").codexChanges()
+        val user = TimelineItem.UserMessage("u", "修改")
+        val preview = TimelineItem.FileEdit("prior", listOf(FileDiff("/repo/add", "add", "")), ItemStatus.COMPLETED)
+        val items = listOf(user, preview).withTurnEdits(changes, user.id, "/repo")
+        val files = groupIntoTurnBlocks(items, emptyMap(), false).single().editedFiles
+        assertEquals(listOf("/repo/add", "del"), files.map { it.path })
+        assertEquals(2, files.first().added)
+        assertEquals(1, files.last().removed)
+        assertEquals(1, files.first().diffs.size)
+    }
+
+    @Test fun claudeStructuredPatchReportsAppliedHunksAndDoesNotBorrowOtherToolResults() {
+        val raw = JSONObject("""{"tool_use_result":{"filePath":"/repo/file.kt","structuredPatch":[
+            {"oldStart":3,"oldLines":1,"newStart":3,"newLines":2,"lines":["-a","+b","+c"]},
+            {"oldStart":9,"oldLines":1,"newStart":10,"newLines":1,"lines":["-d","+e"]}]}}""")
+        val edit = TimelineItem.FileEdit("e", emptyList(), ItemStatus.RUNNING)
+        val result = edit.claudeResult(ItemStatus.COMPLETED, raw, JSONObject(), true)
+        val files = groupIntoTurnBlocks(listOf(TimelineItem.UserMessage("u", "修改"), result), emptyMap(), false).single().editedFiles
+        assertEquals("/repo/file.kt", files.single().path)
+        assertEquals(3, files.single().added)
+        assertEquals(2, files.single().removed)
+        assertTrue(edit.claudeResult(ItemStatus.FAILED, raw, JSONObject(), true).changes.isEmpty())
+        assertTrue(edit.claudeResult(ItemStatus.COMPLETED, raw, JSONObject(), false).changes.isEmpty())
+        val write = JSONObject("""{"toolUseResult":{"filePath":"file.kt","originalFile":"old","content":"new"}}""")
+        assertEquals("update", edit.claudeResult(ItemStatus.COMPLETED, write, JSONObject(), true).changes.single().kind)
+    }
+
+    @Test fun editedFilesOnlyCountConfirmedPathsAndKeepStatusOnlyCompletions() {
+        val diff = FileDiff("a.txt", "update", "@@ -1 +1 @@\n-a\n+b\n")
+        val pending = TimelineItem.FileEdit("e", listOf(diff), ItemStatus.RUNNING)
+        val items = listOf(
+            TimelineItem.UserMessage("u", "修改"),
+            pending.copy(id = "no", status = ItemStatus.DECLINED),
+            pending.copy(id = "failed", status = ItemStatus.FAILED),
+            pending.copy(id = "not-acknowledged"),
+            pending.copy(id = "blank", changes = listOf(diff.copy(path = "")), status = ItemStatus.COMPLETED),
+            pending.copy(changes = emptyList(), status = ItemStatus.COMPLETED).preserveToolDetails(pending),
+            TimelineItem.AgentMessage("m", "完成"),
+        )
+        val files = groupIntoTurnBlocks(items, emptyMap(), false).single().editedFiles
+        assertEquals(listOf("a.txt"), files.map { it.path })
+        assertEquals(listOf(diff), files.single().diffs)
+    }
+
     @Test fun statusOnlyUpdatesKeepInputsOutputsAndToolNames() {
         val original = TimelineItem.ToolCall("t", "read_file", "{\"Path\":\"/workspace/sample.txt\"}", "File content", ItemStatus.RUNNING)
         val update = TimelineItem.ToolCall("t", "工具调用", "{}", null, ItemStatus.COMPLETED)
