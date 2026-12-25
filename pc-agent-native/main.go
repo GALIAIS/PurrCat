@@ -41,24 +41,33 @@ type DesktopAgent struct {
 	usbWatcher       *UsbPhoneWatcher
 	agentBridge      *AgentBridgeManager
 	tray             *TrayController
+	inputGuard       *DesktopInputGuard
+	uiDiff           *DesktopUITreeDiffStore
+	overlay          DesktopOverlay
+	multiCursor      *MultiCursorManager
 	quitFn           func()
 	auditMu          sync.Mutex
 	streamSem        chan struct{}
 }
 
 func newDesktopAgent(cfg *AgentConfig, cfgDir string, ephemeral bool, backend OSBackend) *DesktopAgent {
+	ov := NewPlatformDesktopOverlay()
 	return &DesktopAgent{
-		cfg:         cfg,
-		cfgDir:      cfgDir,
-		stopFile:    filepath.Join(cfgDir, "STOP"),
-		auditFile:   filepath.Join(cfgDir, "audit.jsonl"),
-		ephemeral:   ephemeral,
-		uiSecret:    randomHex(24),
-		startedAt:   time.Now().UnixMilli(),
-		auth:        NewAuthVerifier(cfg.Token),
-		backend:     backend,
-		agentBridge: newAgentBridgeManager(),
-		streamSem:   make(chan struct{}, 4),
+		cfg:           cfg,
+		cfgDir:        cfgDir,
+		stopFile:      filepath.Join(cfgDir, "STOP"),
+		auditFile:     filepath.Join(cfgDir, "audit.jsonl"),
+		ephemeral:     ephemeral,
+		uiSecret:      randomHex(24),
+		startedAt:     time.Now().UnixMilli(),
+		auth:          NewAuthVerifier(cfg.Token),
+		backend:       backend,
+		agentBridge:   newAgentBridgeManager(),
+		inputGuard:    NewDesktopInputGuard(),
+		uiDiff:        NewDesktopUITreeDiffStore(),
+		overlay:       ov,
+		multiCursor:   NewMultiCursorManager(ov),
+		streamSem:     make(chan struct{}, 4),
 	}
 }
 
@@ -98,6 +107,12 @@ func (a *DesktopAgent) toggleEmergencyStop() (bool, error) {
 	}
 	if err := os.WriteFile(a.stopFile, []byte("stopped-by-user\n"), 0o600); err != nil {
 		return false, err
+	}
+	if a.multiCursor != nil {
+		a.multiCursor.Clear()
+	}
+	if a.overlay != nil {
+		a.overlay.Clear()
 	}
 	go a.logAudit(map[string]any{"method": "console/emergency_stop", "active": true, "ok": true})
 	return true, nil
@@ -150,7 +165,7 @@ func (a *DesktopAgent) dispatchRPC(method string, params map[string]any) (int, a
 			return http.StatusForbidden, nil, fmt.Errorf("请在专用电脑或虚拟机内以 --dedicated-desktop 启动 PC Agent")
 		}
 		switch action {
-		case "screenshot", "ui_tree", "window", "mouse", "keyboard":
+		case "screenshot", "ui_tree", "window", "mouse", "keyboard", "observe", "overlay", "input_guard", "multicursor":
 			method = "pc/" + action
 		default:
 			return http.StatusNotFound, nil, fmt.Errorf("未知独立桌面操作")
@@ -209,6 +224,12 @@ func (a *DesktopAgent) dispatchRPC(method string, params map[string]any) (int, a
 			"codexBridge":         a.agentBridge.CodexState(false),
 			"trayActive":          a.tray != nil && a.tray.Active(),
 			"autostart":           isAutostartInstalled(),
+			"fineControl":         true,
+			"multiScreenPeek":     true,
+			"uiTreePrune":         true,
+			"inputGuard":          true,
+			"desktopOverlay":      a.overlay != nil && a.overlay.Supported(),
+			"multiCursor":         true,
 		}, nil
 
 	case "agent/capabilities":
@@ -225,26 +246,100 @@ func (a *DesktopAgent) dispatchRPC(method string, params map[string]any) (int, a
 			"webmcp":           true,
 			"cdpPipe":          runtime.GOOS != "windows",
 			"appTierGuard":     true,
+			"fineControl":      true,
+			"multiScreenPeek":  true,
+			"uiTreePrune":      true,
+			"inputGuard":       true,
+			"desktopOverlay":   a.overlay != nil && a.overlay.Supported(),
+			"multiCursor":      true,
 		}, nil
 
 	case "pc/screenshot":
-		res, err := a.backend.CaptureScreen(params)
+		res, err := a.captureScreenWithPeek(params)
 		if err != nil {
 			return http.StatusInternalServerError, nil, err
 		}
-		return http.StatusOK, captureResultToRPC(res), nil
+		out := captureResultToRPC(res)
+		out["observationRevision"] = a.markObservationFromBackend()
+		out["userInputRevision"] = a.inputGuard.CurrentUserInputRevision()
+		return http.StatusOK, out, nil
+
+	case "pc/observe":
+		cx, cy, hasCur, activeWin, mons := a.snapshotDesktopContext()
+		out := map[string]any{
+			"ok":                  true,
+			"target":              "pc",
+			"observationRevision": a.inputGuard.MarkObservation(cx, cy, hasCur, activeWin),
+			"userInputRevision":   a.inputGuard.CurrentUserInputRevision(),
+			"activeWindow":        activeWin,
+			"monitors":            mons,
+		}
+		if hasCur {
+			out["cursor"] = map[string]any{"x": cx, "y": cy}
+		}
+		if paramBool(params, "includeScreenshot", true) {
+			if shot, err := a.captureScreenWithPeek(params); err == nil {
+				for k, v := range captureResultToRPC(shot) {
+					out[k] = v
+				}
+			}
+		}
+		if paramBool(params, "includeUiTree", true) {
+			if tree, err := a.executeUiTreeEnhanced(params, activeWin); err == nil {
+				out["uiTree"] = tree
+			}
+		}
+		return http.StatusOK, out, nil
 
 	case "pc/ui_tree":
-		res, err := a.backend.UITree(params)
+		_, _, _, activeWin, _ := a.snapshotDesktopContext()
+		res, err := a.executeUiTreeEnhanced(params, activeWin)
+		if err == nil {
+			res["observationRevision"] = a.markObservationFromBackend()
+			res["userInputRevision"] = a.inputGuard.CurrentUserInputRevision()
+		}
 		return statusFromErr(res, err)
 	case "pc/window":
 		res, err := a.backend.WindowAction(params)
 		return statusFromErr(res, err)
 	case "pc/mouse":
-		res, err := a.backend.MouseAction(params)
+		act := strings.ToLower(strings.TrimSpace(paramStr(params, "action", "click")))
+		if act != "cursor_pos" {
+			if nack := a.guardBeforeMutation("mouse", params); nack != nil {
+				return http.StatusOK, nack, nil
+			}
+		}
+		res, err := a.runGuardedAction(act != "cursor_pos", func() (map[string]any, error) {
+			return a.backend.MouseAction(params)
+		})
+		if err == nil && act != "cursor_pos" && paramBool(params, "showOverlayCursor", false) && a.overlay != nil {
+			if x, okX := res["x"]; okX {
+				if y, okY := res["y"]; okY {
+					if xi, ok1 := x.(int); ok1 {
+						if yi, ok2 := y.(int); ok2 {
+							a.overlay.ShowCursor(xi, yi, paramStr(params, "cursorLabel", "AI "+act), "green", 1400)
+						}
+					}
+				}
+			}
+		}
 		return statusFromErr(res, err)
 	case "pc/keyboard":
-		res, err := a.backend.KeyboardAction(params)
+		if nack := a.guardBeforeMutation("keyboard", params); nack != nil {
+			return http.StatusOK, nack, nil
+		}
+		res, err := a.runGuardedAction(true, func() (map[string]any, error) {
+			return a.backend.KeyboardAction(params)
+		})
+		return statusFromErr(res, err)
+	case "pc/overlay":
+		res, err := a.handleOverlayRPC(params)
+		return statusFromErr(res, err)
+	case "pc/input_guard":
+		res, err := a.handleInputGuardRPC(params)
+		return statusFromErr(res, err)
+	case "pc/multicursor":
+		res, err := a.handleMultiCursorRPC(params)
 		return statusFromErr(res, err)
 	case "pc/shell":
 		res, err := runShellCommand(params)
@@ -1058,6 +1153,12 @@ running:
 		}
 	}
 	cancel()
+	if agent.multiCursor != nil {
+		agent.multiCursor.Clear()
+	}
+	if agent.overlay != nil {
+		agent.overlay.Stop()
+	}
 	agent.agentBridge.StopCodexWS()
 	closeAllCdpPools()
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)

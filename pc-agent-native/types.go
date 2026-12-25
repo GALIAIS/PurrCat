@@ -41,12 +41,13 @@ type AgentConfig struct {
 
 // MonitorInfo describes an attached desktop monitor in virtual screen coordinates.
 type MonitorInfo struct {
-	Index   int  `json:"index"`
-	Primary bool `json:"primary"`
-	X       int  `json:"x"`
-	Y       int  `json:"y"`
-	Width   int  `json:"width"`
-	Height  int  `json:"height"`
+	Index   int    `json:"index"`
+	Name    string `json:"name,omitempty"`
+	Primary bool   `json:"primary"`
+	X       int    `json:"x"`
+	Y       int    `json:"y"`
+	Width   int    `json:"width"`
+	Height  int    `json:"height"`
 }
 
 // ScreenCaptureResult carries raw JPEG bytes plus metadata for RPC & MJPEG streaming.
@@ -59,6 +60,7 @@ type ScreenCaptureResult struct {
 	OriginX      int
 	OriginY      int
 	Monitors     []MonitorInfo
+	PeekTiles    []PeekTile
 }
 
 // WindowItem describes a top-level visible desktop window.
@@ -116,6 +118,14 @@ type OSBackend interface {
 	SystemAction(params map[string]any) (map[string]any, error)
 	ClipboardAction(params map[string]any) (map[string]any, error)
 	Close()
+}
+
+// FineDesktopBackend is an optional extension implemented by native OS backends
+// to expose live cursor coordinates, active window title, and multi-monitor metadata.
+type FineDesktopBackend interface {
+	CursorPos() (int, int, bool)
+	ActiveWindowTitle() string
+	Monitors() []MonitorInfo
 }
 
 func collectNetworks() []NetIfaceInfo {
@@ -280,7 +290,7 @@ func encodeJPEG(img image.Image, quality int) ([]byte, error) {
 }
 
 func captureResultToRPC(r *ScreenCaptureResult) map[string]any {
-	return map[string]any{
+	out := map[string]any{
 		"ok":           true,
 		"width":        r.Width,
 		"height":       r.Height,
@@ -292,6 +302,10 @@ func captureResultToRPC(r *ScreenCaptureResult) map[string]any {
 		"mimeType":     "image/jpeg",
 		"imageBase64":  base64.StdEncoding.EncodeToString(r.JPEG),
 	}
+	if len(r.PeekTiles) > 0 {
+		out["peekTiles"] = r.PeekTiles
+	}
+	return out
 }
 
 func paramStr(m map[string]any, key, def string) string {
@@ -418,4 +432,47 @@ func paramStrSlice(m map[string]any, key string) []string {
 		return out
 	}
 	return nil
+}
+
+// parseCoordPoints parses `points` from RPC params (accepting [{x,y}, ...] or [[x,y], ...]),
+// converting normalized 0..1000 coordinates into absolute desktop pixels when requested.
+func parseCoordPoints(params map[string]any, mons []MonitorInfo) [][2]int {
+	if params == nil {
+		return nil
+	}
+	raw, ok := params["points"]
+	if !ok || raw == nil {
+		return nil
+	}
+	arr, ok := raw.([]any)
+	if !ok || len(arr) == 0 {
+		return nil
+	}
+	out := make([][2]int, 0, len(arr))
+	for _, item := range arr {
+		switch p := item.(type) {
+		case map[string]any:
+			rx := paramFloat(p, "x", 0)
+			ry := paramFloat(p, "y", 0)
+			ax, ay := resolveMonitorCoords(params, mons, rx, ry)
+			out = append(out, [2]int{ax, ay})
+		case []any:
+			if len(p) >= 2 {
+				var rx, ry float64
+				if v, ok := p[0].(float64); ok {
+					rx = v
+				} else if v, ok := p[0].(int); ok {
+					rx = float64(v)
+				}
+				if v, ok := p[1].(float64); ok {
+					ry = v
+				} else if v, ok := p[1].(int); ok {
+					ry = float64(v)
+				}
+				ax, ay := resolveMonitorCoords(params, mons, rx, ry)
+				out = append(out, [2]int{ax, ay})
+			}
+		}
+	}
+	return out
 }

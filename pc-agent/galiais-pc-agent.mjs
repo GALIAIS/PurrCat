@@ -118,9 +118,14 @@ function requiredTierFor(method, params = {}) {
   const act = String(params?.action || "").toLowerCase();
   if (method === "agent/ping") return {tier: "observe", highRisk: false};
   if (method === "pc/screenshot") return {tier: "observe", highRisk: false};
+  if (method === "pc/observe") return {tier: "observe", highRisk: false};
   if (method === "pc/ui_tree") return {tier: params?.clickName || params?.clickNodeId ? "operate" : "observe", highRisk: false};
   if (method === "pc/window") return {tier: (!act || act === "list" || act === "active") ? "observe" : "operate", highRisk: false};
   if (method === "pc/mouse" || method === "pc/keyboard") return {tier: "operate", highRisk: false};
+  if (method === "pc/multicursor") {
+    const mcAct = String(params?.action || params?.operation || "status").toLowerCase();
+    return {tier: (!mcAct || ["status", "list", "swarm_status"].includes(mcAct)) ? "observe" : "operate", highRisk: false};
+  }
   if (method === "pc/clipboard") return {tier: act === "set" ? "operate" : "observe", highRisk: false};
   if (method === "pc/process") {
     if (!act || act === "list") return {tier: "observe", highRisk: false};
@@ -156,6 +161,7 @@ export function createPcAgentApp(options = {}) {
   const auditFile = path.join(cfgDir, "audit.jsonl");
 
   fs.mkdirSync(cfgDir, {recursive: true, mode: 0o700});
+  const multiCursorState = {cursors: new Map(), leases: new Map(), concurrencyLimit: 16};
   if (cfgDir === CONFIG_DIR) importDesktopState(os.homedir());
   let saved = {};
   try {
@@ -273,7 +279,7 @@ export function createPcAgentApp(options = {}) {
     if (method.startsWith("workspace/")) {
       if (!options.dedicatedDesktop) throw Object.assign(new Error("请在专用电脑或虚拟机内以 --dedicated-desktop 启动 PC Agent"), {status: 403});
       const action = method.slice("workspace/".length);
-      if (!["screenshot", "ui_tree", "window", "mouse", "keyboard"].includes(action)) throw new Error("未知独立桌面操作");
+      if (!["screenshot", "ui_tree", "window", "mouse", "keyboard", "observe", "multicursor"].includes(action)) throw new Error("未知独立桌面操作");
       method = "pc/" + action;
     }
     if (method === "pc/files") params = {...params, action: normalizeFileAction(params?.action)};
@@ -288,7 +294,7 @@ export function createPcAgentApp(options = {}) {
       throw Object.assign(new Error(`电脑端拒绝未确认的高危操作：${method}`), {status: 403});
     }
 
-    if (!bypassSensitiveGuard && ["pc/screenshot", "pc/ui_tree", "pc/window", "pc/mouse", "pc/keyboard", "pc/clipboard"].includes(method)) {
+    if (!bypassSensitiveGuard && ["pc/screenshot", "pc/observe", "pc/ui_tree", "pc/window", "pc/mouse", "pc/keyboard", "pc/clipboard", "pc/multicursor"].includes(method)) {
       let observed;
       try { observed = await backend.desktopSecurity(); }
       catch (cause) { throw Object.assign(new Error("无法核实桌面安全状态，请检查辅助功能权限", {cause}), {status: 403}); }
@@ -309,12 +315,18 @@ export function createPcAgentApp(options = {}) {
           permissionLevel: config.permissionLevel,
           emergencyStopActive: fs.existsSync(stopFile),
           dedicatedDesktop: options.dedicatedDesktop === true,
+          multiCursor: true,
           pairId: config.pairId,
           usbAutoDetect: !options.ephemeralConfig && options.noUsbWatch !== true,
           usbDevices: usbWatcher ? usbWatcher.snapshot() : [],
         };
       case "pc/screenshot":
         return await backend.screenshot(params);
+      case "pc/observe": {
+        const shot = params.includeScreenshot !== false ? await backend.screenshot(params) : {};
+        const uiTree = params.includeUiTree !== false ? await backend.uiTree(params).catch(() => ({nodes: []})) : null;
+        return {ok: true, target: "pc", observationRevision: Date.now(), uiTree, ...shot};
+      }
       case "pc/ui_tree":
         return await backend.uiTree(params);
       case "pc/window":
@@ -323,6 +335,128 @@ export function createPcAgentApp(options = {}) {
         return await backend.mouseAction(params);
       case "pc/keyboard":
         return await backend.keyboardAction(params);
+      case "pc/overlay":
+        return {ok: true, supported: false, reason: "Node 备选代理未启用原生桌面浮层，请使用原生 Go 代理"};
+      case "pc/input_guard":
+        return {ok: true, observationRevision: Date.now(), inputGuard: {observationRevision: Date.now(), userInputRevision: 0}};
+      case "pc/multicursor": {
+        const mc = multiCursorState;
+        const now = Date.now();
+        for (const [k, l] of mc.leases.entries()) if (l.expiresAtMs <= now) mc.leases.delete(k);
+        for (const [k, c] of mc.cursors.entries()) if (c.expiresAtMs && c.expiresAtMs <= now) mc.cursors.delete(k);
+        const op = String(params.action || params.operation || "status").toLowerCase();
+        const normalizeTargetKey = p => {
+          if (p.tabId) return `cdp:${String(p.tabId).trim()}`;
+          if (p.hwnd) {
+            const raw = String(p.hwnd).trim();
+            const n = raw.toLowerCase().startsWith("0x") ? Number.parseInt(raw.slice(2), 16) : Number.parseInt(raw, 10);
+            return Number.isFinite(n) && n > 0 ? `hwnd:${n}` : `hwnd:${raw.toLowerCase()}`;
+          }
+          if (p.windowTitle) return `title:${String(p.windowTitle).trim().toLowerCase()}`;
+          return "";
+        };
+        if (op === "status" || op === "list" || op === "swarm_status") {
+          return {
+            ok: true,
+            focuslessMode: "node_fallback_virtual",
+            overlaySupported: false,
+            defaultCursors: 16,
+            unlimited: true,
+            concurrencyLimit: mc.concurrencyLimit,
+            activeCursors: mc.cursors.size,
+            activeLeases: mc.leases.size,
+            cursors: [...mc.cursors.values()],
+            leases: [...mc.leases.values()],
+          };
+        }
+        if (op === "configure") {
+          const lim = Math.floor(Number(params.concurrencyLimit));
+          if (Number.isFinite(lim) && lim >= 0) mc.concurrencyLimit = lim;
+          return {ok: true, unlimited: true, concurrencyLimit: mc.concurrencyLimit};
+        }
+        if (op === "clear") {
+          const clearedCursors = mc.cursors.size;
+          const clearedLeases = mc.leases.size;
+          mc.cursors.clear();
+          mc.leases.clear();
+          return {ok: true, clearedCursors, clearedLeases};
+        }
+        if (op === "group_pause" || op === "group_resume" || op === "group_clear") {
+          const gid = String(params.groupId || "").trim();
+          let affected = 0;
+          for (const [id, cur] of mc.cursors.entries()) {
+            if (gid && cur.groupId !== gid) continue;
+            if (op === "group_clear") {
+              mc.cursors.delete(id);
+              for (const [lk, l] of mc.leases.entries()) if (l.agentId === id) mc.leases.delete(lk);
+            } else {
+              cur.paused = op === "group_pause";
+              cur.actionState = cur.paused ? "paused" : "idle";
+            }
+            affected++;
+          }
+          return {ok: true, groupId: gid, affected};
+        }
+        const agentId = String(params.agentId || "").trim();
+        if (op === "spawn" || op === "move" || op === "cursor_update" || op === "cursor_pause" || op === "cursor_resume") {
+          if (!agentId) throw new Error("agentId 不能为空");
+          const prev = mc.cursors.get(agentId) || {};
+          const ttlMs = Math.max(5000, Number(params.ttlMs || 45_000));
+          const paused = op === "cursor_pause" ? true : op === "cursor_resume" ? false : (params.paused !== undefined ? Boolean(params.paused) : Boolean(prev.paused));
+          const cur = {
+            ...prev,
+            agentId,
+            label: String(params.label || prev.label || agentId),
+            color: String(params.color || prev.color || "#38BDF8"),
+            groupId: String(params.groupId ?? prev.groupId ?? ""),
+            providerId: String(params.providerId ?? prev.providerId ?? ""),
+            engine: String(params.engine ?? prev.engine ?? ""),
+            model: String(params.model ?? prev.model ?? ""),
+            role: String(params.role ?? prev.role ?? ""),
+            priority: params.priority !== undefined ? Number(params.priority) : (prev.priority || 0),
+            paused,
+            speed: params.speed !== undefined ? Number(params.speed) : (prev.speed || 1.0),
+            badgeStyle: String(params.badgeStyle || prev.badgeStyle || "pill"),
+            x: params.x !== undefined ? Number(params.x) : (prev.x || 0),
+            y: params.y !== undefined ? Number(params.y) : (prev.y || 0),
+            actionState: paused ? "paused" : (op === "move" ? "moving" : (prev.actionState || "idle")),
+            updatedAtMs: now,
+            expiresAtMs: now + ttlMs,
+          };
+          mc.cursors.set(agentId, cur);
+          return {ok: true, cursor: cur, focusStolen: false};
+        }
+        if (op === "remove") {
+          const removed = mc.cursors.delete(agentId);
+          for (const [k, l] of mc.leases.entries()) if (l.agentId === agentId) mc.leases.delete(k);
+          return {ok: true, agentId, removed};
+        }
+        if (op === "claim") {
+          const tKey = normalizeTargetKey(params);
+          if (!tKey || !agentId) throw new Error("claim 需要 agentId 与窗口/标签页标识");
+          const prev = mc.leases.get(tKey);
+          if (prev && prev.agentId !== agentId && prev.expiresAtMs > now) {
+            return {ok: false, conflict: true, code: "target_lease_conflict", ownerAgentId: prev.agentId, ownerLabel: prev.label};
+          }
+          const lease = {targetKey: tKey, agentId, label: String(params.label || agentId), expiresAtMs: now + Math.max(1000, Number(params.leaseMs || 60_000))};
+          mc.leases.set(tKey, lease);
+          return {ok: true, lease};
+        }
+        if (op === "release") {
+          const tKey = normalizeTargetKey(params);
+          let released = 0;
+          if (tKey) {
+            const cur = mc.leases.get(tKey);
+            if (cur && (!agentId || cur.agentId === agentId)) { mc.leases.delete(tKey); released = 1; }
+          } else {
+            for (const [k, l] of mc.leases.entries()) {
+              if (!agentId || l.agentId === agentId) { mc.leases.delete(k); released++; }
+            }
+          }
+          return {ok: true, agentId, released};
+        }
+        return {ok: false, error: `Node 备选代理不支持多光标原生无焦点动作 ${op}，请使用原生 Go pc-agent-native`};
+      }
       case "pc/shell":
         return await runShellCommand(params);
       case "pc/process":
@@ -610,6 +744,7 @@ export function createPcAgentApp(options = {}) {
     stopFile,
     tlsFingerprint,
     server,
+    handleSignedRpcPayload,
     start: () => new Promise((resolve, reject) => {
       server.once("error", reject);
       server.listen(config.port, config.host, () => {

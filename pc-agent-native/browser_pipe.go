@@ -14,7 +14,7 @@ import (
 )
 
 // cdpPipeSession 管理零 TCP 端口的 Chrome --remote-debugging-pipe (fd 3/4) NUL 分隔 JSON-RPC 通道，
-// 对齐 Antigravity browserEngine/cdpPipe.js，避免向本机任意进程暴露调试端口。
+// 使用私有管道通信，避免向本机任意进程暴露调试端口。
 type cdpPipeSession struct {
 	mu       sync.Mutex
 	cmd      *exec.Cmd
@@ -259,7 +259,7 @@ func (s *cdpPipeSession) Close() {
 	}
 }
 
-// webMcpDiscoverJS 在页面内探测声明式与编程式 WebMCP 工具（对齐 Codex IAB 与 Antigravity guestWebMcpController）。
+// webMcpDiscoverJS 在页面内探测声明式与编程式 WebMCP 工具。
 const webMcpDiscoverJS = `(() => {
   const tools = [];
   const seen = new Set();

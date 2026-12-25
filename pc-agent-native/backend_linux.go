@@ -11,6 +11,7 @@ import (
 	"image/draw"
 	_ "image/jpeg"
 	_ "image/png"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -92,13 +93,91 @@ type linuxBackend struct {
 var linuxResRe = regexp.MustCompile(`(\d{3,5})x(\d{3,5})`)
 
 func (b *linuxBackend) detectMonitors() []MonitorInfo {
+	// 1. Wayland multi-monitor via wlr-randr
+	if os.Getenv("WAYLAND_DISPLAY") != "" && hasBin("wlr-randr") {
+		if out, err := exec.Command("wlr-randr").Output(); err == nil {
+			var list []MonitorInfo
+			var cur *MonitorInfo
+			for _, line := range strings.Split(string(out), "\n") {
+				if line == "" {
+					continue
+				}
+				if line[0] != ' ' && line[0] != '\t' {
+					if cur != nil && cur.Width > 0 && cur.Height > 0 {
+						list = append(list, *cur)
+					}
+					name := strings.Fields(line)[0]
+					cur = &MonitorInfo{Index: len(list), Name: name, Primary: len(list) == 0}
+					continue
+				}
+				if cur == nil {
+					continue
+				}
+				trim := strings.TrimSpace(line)
+				if strings.Contains(trim, "current") {
+					if m := linuxResRe.FindStringSubmatch(trim); len(m) == 3 {
+						cur.Width, _ = strconv.Atoi(m[1])
+						cur.Height, _ = strconv.Atoi(m[2])
+					}
+				} else if strings.HasPrefix(trim, "Position:") {
+					pos := strings.TrimSpace(strings.TrimPrefix(trim, "Position:"))
+					xy := strings.Split(pos, ",")
+					if len(xy) == 2 {
+						cur.X, _ = strconv.Atoi(strings.TrimSpace(xy[0]))
+						cur.Y, _ = strconv.Atoi(strings.TrimSpace(xy[1]))
+					}
+				}
+			}
+			if cur != nil && cur.Width > 0 && cur.Height > 0 {
+				list = append(list, *cur)
+			}
+			if len(list) > 0 {
+				return list
+			}
+		}
+	}
+	// 2. X11 multi-monitor via xrandr --listmonitors
+	if hasBin("xrandr") && os.Getenv("DISPLAY") != "" {
+		if out, err := exec.Command("xrandr", "--listmonitors").Output(); err == nil {
+			var list []MonitorInfo
+			for _, line := range strings.Split(string(out), "\n") {
+				f := strings.Fields(line)
+				if len(f) < 4 || !strings.HasSuffix(f[0], ":") {
+					continue
+				}
+				parts := strings.Split(f[2], "+")
+				if len(parts) < 3 {
+					continue
+				}
+				wh := strings.Split(parts[0], "x")
+				if len(wh) != 2 {
+					continue
+				}
+				w, _ := strconv.Atoi(strings.Split(wh[0], "/")[0])
+				h, _ := strconv.Atoi(strings.Split(wh[1], "/")[0])
+				x, _ := strconv.Atoi(parts[1])
+				y, _ := strconv.Atoi(parts[2])
+				if w > 0 && h > 0 {
+					list = append(list, MonitorInfo{
+						Index:   len(list),
+						Name:    f[3],
+						Primary: strings.Contains(f[1], "*"),
+						X:       x, Y: y, Width: w, Height: h,
+					})
+				}
+			}
+			if len(list) > 0 {
+				return list
+			}
+		}
+	}
 	b.dimMu.Lock()
 	w, h := b.lastW, b.lastH
 	b.dimMu.Unlock()
 	if w > 0 && h > 0 {
-		return []MonitorInfo{{Index: 0, Primary: true, X: 0, Y: 0, Width: w, Height: h}}
+		return []MonitorInfo{{Index: 0, Name: "Primary Display", Primary: true, X: 0, Y: 0, Width: w, Height: h}}
 	}
-	// Fallback query via xrandr / xdpyinfo / wlr-randr.
+	// Fallback query via xrandr --current / xdpyinfo.
 	tryParse := func(name string, args ...string) (int, int) {
 		if !hasBin(name) {
 			return 0, 0
@@ -120,9 +199,6 @@ func (b *linuxBackend) detectMonitors() []MonitorInfo {
 		}
 		return 0, 0
 	}
-	if os.Getenv("WAYLAND_DISPLAY") != "" {
-		w, h = tryParse("wlr-randr")
-	}
 	if w == 0 {
 		w, h = tryParse("xrandr", "--current")
 	}
@@ -133,9 +209,46 @@ func (b *linuxBackend) detectMonitors() []MonitorInfo {
 		b.dimMu.Lock()
 		b.lastW, b.lastH = w, h
 		b.dimMu.Unlock()
-		return []MonitorInfo{{Index: 0, Primary: true, X: 0, Y: 0, Width: w, Height: h}}
+		return []MonitorInfo{{Index: 0, Name: "Primary Display", Primary: true, X: 0, Y: 0, Width: w, Height: h}}
 	}
 	return nil
+}
+
+func (b *linuxBackend) Monitors() []MonitorInfo { return b.detectMonitors() }
+
+func (b *linuxBackend) CursorPos() (int, int, bool) {
+	if !hasBin("xdotool") {
+		return 0, 0, false
+	}
+	out, err := exec.Command("xdotool", "getmouselocation", "--shell").Output()
+	if err != nil {
+		return 0, 0, false
+	}
+	var x, y int
+	var okX, okY bool
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.HasPrefix(line, "X=") {
+			if v, e := strconv.Atoi(strings.TrimSpace(line[2:])); e == nil {
+				x, okX = v, true
+			}
+		} else if strings.HasPrefix(line, "Y=") {
+			if v, e := strconv.Atoi(strings.TrimSpace(line[2:])); e == nil {
+				y, okY = v, true
+			}
+		}
+	}
+	return x, y, okX && okY
+}
+
+func (b *linuxBackend) ActiveWindowTitle() string {
+	if hasBin("xdotool") {
+		if out, err := exec.Command("xdotool", "getactivewindow", "getwindowname").Output(); err == nil {
+			if t := strings.TrimSpace(string(out)); t != "" {
+				return t
+			}
+		}
+	}
+	return ""
 }
 
 func newOSBackend() OSBackend { return &linuxBackend{} }
@@ -158,16 +271,28 @@ func (b *linuxBackend) CaptureScreen(params map[string]any) (*ScreenCaptureResul
 	tmp := filepath.Join(os.TempDir(), "galiais-lin-"+randomHex(6)+".png")
 	defer os.Remove(tmp)
 
+	mons := b.detectMonitors()
+	monIdx := paramInt(params, "monitor", 0)
+	var targetMon *MonitorInfo
+	if monIdx >= 0 && monIdx < len(mons) && len(mons) > 1 {
+		targetMon = &mons[monIdx]
+	}
+
 	isWayland := os.Getenv("WAYLAND_DISPLAY") != ""
 	desktopEnv := strings.ToLower(os.Getenv("XDG_CURRENT_DESKTOP") + " " + os.Getenv("DESKTOP_SESSION"))
 	isGNOME := strings.Contains(desktopEnv, "gnome") || strings.Contains(desktopEnv, "ubuntu")
 	isKDE := strings.Contains(desktopEnv, "kde") || strings.Contains(desktopEnv, "plasma")
+	alreadyCropped := false
 	var cmd *exec.Cmd
 	switch {
 	case isWayland && !isGNOME && !isKDE && hasBin("grim"):
 		var args []string
 		if reg, ok := params["region"].(map[string]any); ok && paramInt(reg, "width", 0) > 0 {
 			args = append(args, "-g", fmt.Sprintf("%d,%d %dx%d", paramInt(reg, "x", 0), paramInt(reg, "y", 0), paramInt(reg, "width", 0), paramInt(reg, "height", 0)))
+			alreadyCropped = true
+		} else if targetMon != nil && targetMon.Name != "" && targetMon.Name != "Primary Display" {
+			args = append(args, "-o", targetMon.Name)
+			alreadyCropped = true
 		}
 		args = append(args, tmp)
 		cmd = exec.Command("grim", args...)
@@ -179,9 +304,17 @@ func (b *linuxBackend) CaptureScreen(params map[string]any) (*ScreenCaptureResul
 		var args []string
 		if reg, ok := params["region"].(map[string]any); ok && paramInt(reg, "width", 0) > 0 {
 			args = append(args, "-g", fmt.Sprintf("%d,%d %dx%d", paramInt(reg, "x", 0), paramInt(reg, "y", 0), paramInt(reg, "width", 0), paramInt(reg, "height", 0)))
+			alreadyCropped = true
+		} else if targetMon != nil && targetMon.Name != "" && targetMon.Name != "Primary Display" {
+			args = append(args, "-o", targetMon.Name)
+			alreadyCropped = true
 		}
 		args = append(args, tmp)
 		cmd = exec.Command("grim", args...)
+	case hasBin("import") && targetMon != nil:
+		crop := fmt.Sprintf("%dx%d+%d+%d", targetMon.Width, targetMon.Height, targetMon.X, targetMon.Y)
+		cmd = exec.Command("import", "-window", "root", "-crop", crop, tmp)
+		alreadyCropped = true
 	case hasBin("scrot"):
 		cmd = exec.Command("scrot", "-o", tmp)
 	case hasBin("import"):
@@ -202,13 +335,28 @@ func (b *linuxBackend) CaptureScreen(params map[string]any) (*ScreenCaptureResul
 	}
 	sb := img.Bounds()
 	b.dimMu.Lock()
-	b.lastW, b.lastH = sb.Dx(), sb.Dy()
+	if !alreadyCropped {
+		b.lastW, b.lastH = sb.Dx(), sb.Dy()
+	}
 	b.dimMu.Unlock()
 	rgba, ok := img.(*image.RGBA)
 	if !ok || sb.Min != (image.Point{}) {
 		rgba = image.NewRGBA(image.Rect(0, 0, sb.Dx(), sb.Dy()))
 		draw.Draw(rgba, rgba.Bounds(), img, sb.Min, draw.Src)
 	}
+	ox, oy := 0, 0
+	if !alreadyCropped && targetMon != nil {
+		cropRect := image.Rect(targetMon.X, targetMon.Y, targetMon.X+targetMon.Width, targetMon.Y+targetMon.Height).Intersect(rgba.Bounds())
+		if cropRect.Dx() > 0 && cropRect.Dy() > 0 {
+			cropped := image.NewRGBA(image.Rect(0, 0, cropRect.Dx(), cropRect.Dy()))
+			draw.Draw(cropped, cropped.Bounds(), rgba, cropRect.Min, draw.Src)
+			rgba = cropped
+			ox, oy = cropRect.Min.X, cropRect.Min.Y
+		}
+	} else if targetMon != nil {
+		ox, oy = targetMon.X, targetMon.Y
+	}
+	fullW, fullH := rgba.Bounds().Dx(), rgba.Bounds().Dy()
 	scaled := resizeRGBA(rgba, paramInt(params, "maxWidth", 1280))
 	jpg, err := encodeJPEG(scaled, paramInt(params, "quality", 72))
 	if err != nil {
@@ -216,7 +364,7 @@ func (b *linuxBackend) CaptureScreen(params map[string]any) (*ScreenCaptureResul
 	}
 	return &ScreenCaptureResult{
 		JPEG: jpg, Width: scaled.Bounds().Dx(), Height: scaled.Bounds().Dy(),
-		ScreenWidth: sb.Dx(), ScreenHeight: sb.Dy(),
+		ScreenWidth: fullW, ScreenHeight: fullH, OriginX: ox, OriginY: oy, Monitors: mons,
 	}, nil
 }
 
@@ -378,8 +526,60 @@ func (b *linuxBackend) WindowAction(params map[string]any) (map[string]any, erro
 	}
 }
 
+func linuxMouseBtnCode(button string) (xdotoolBtn string, ydoDown, ydoUp, ydoClick string) {
+	switch strings.ToLower(strings.TrimSpace(button)) {
+	case "right":
+		return "3", "0x41", "0x81", "0xC1"
+	case "middle":
+		return "2", "0x42", "0x82", "0xC2"
+	default:
+		return "1", "0x40", "0x80", "0xC0"
+	}
+}
+
+func (b *linuxBackend) moveSmoothLinux(tx, ty, durationMs int, useYdo bool) error {
+	if durationMs <= 25 {
+		if useYdo {
+			return exec.Command("ydotool", "mousemove", "-a", "-x", strconv.Itoa(tx), "-y", strconv.Itoa(ty)).Run()
+		}
+		return exec.Command("xdotool", "mousemove", "--", strconv.Itoa(tx), strconv.Itoa(ty)).Run()
+	}
+	sx, sy, ok := b.CursorPos()
+	if !ok {
+		if useYdo {
+			return exec.Command("ydotool", "mousemove", "-a", "-x", strconv.Itoa(tx), "-y", strconv.Itoa(ty)).Run()
+		}
+		return exec.Command("xdotool", "mousemove", "--", strconv.Itoa(tx), strconv.Itoa(ty)).Run()
+	}
+	if durationMs > 2000 {
+		durationMs = 2000
+	}
+	steps := maxInt(5, minInt(20, durationMs/25))
+	sleepDur := time.Duration(durationMs/steps) * time.Millisecond
+	for i := 1; i <= steps; i++ {
+		t := float64(i) / float64(steps)
+		ease := t * t * (3 - 2*t)
+		ix := sx + int(math.Round(float64(tx-sx)*ease))
+		iy := sy + int(math.Round(float64(ty-sy)*ease))
+		if useYdo {
+			_ = exec.Command("ydotool", "mousemove", "-a", "-x", strconv.Itoa(ix), "-y", strconv.Itoa(iy)).Run()
+		} else {
+			_ = exec.Command("xdotool", "mousemove", "--", strconv.Itoa(ix), strconv.Itoa(iy)).Run()
+		}
+		time.Sleep(sleepDur)
+	}
+	if useYdo {
+		return exec.Command("ydotool", "mousemove", "-a", "-x", strconv.Itoa(tx), "-y", strconv.Itoa(ty)).Run()
+	}
+	return exec.Command("xdotool", "mousemove", "--", strconv.Itoa(tx), strconv.Itoa(ty)).Run()
+}
+
 func (b *linuxBackend) MouseAction(params map[string]any) (map[string]any, error) {
 	act := strings.ToLower(strings.TrimSpace(paramStr(params, "action", "click")))
+	if act == "cursor_pos" {
+		cx, cy, ok := b.CursorPos()
+		return map[string]any{"ok": ok, "action": act, "x": cx, "y": cy, "monitors": b.detectMonitors()}, nil
+	}
 	var mons []MonitorInfo
 	if paramBool(params, "normalized", false) {
 		mons = b.detectMonitors()
@@ -387,15 +587,28 @@ func (b *linuxBackend) MouseAction(params map[string]any) (map[string]any, error
 	rawX := paramFloat(params, "x", 0)
 	rawY := paramFloat(params, "y", 0)
 	x, y := resolveMonitorCoords(params, mons, rawX, rawY)
+	btnX, ydoDown, ydoUp, ydoClick := linuxMouseBtnCode(paramStr(params, "button", "left"))
 	if os.Getenv("WAYLAND_DISPLAY") != "" && hasBin("ydotool") {
-		if err := exec.Command("ydotool", "mousemove", "-a", "-x", strconv.Itoa(x), "-y", strconv.Itoa(y)).Run(); err != nil {
-			return nil, fmt.Errorf("ydotool mousemove 失败: %w", err)
+		if _, hasX := params["x"]; hasX && act != "move_smooth" && act != "drag_path" {
+			if err := exec.Command("ydotool", "mousemove", "-a", "-x", strconv.Itoa(x), "-y", strconv.Itoa(y)).Run(); err != nil {
+				return nil, fmt.Errorf("ydotool mousemove 失败: %w", err)
+			}
 		}
 		switch act {
 		case "move":
-		case "click":
-			if err := exec.Command("ydotool", "click", "0xC0").Run(); err != nil {
+		case "move_smooth":
+			if err := b.moveSmoothLinux(x, y, paramInt(params, "durationMs", 220), true); err != nil {
 				return nil, err
+			}
+		case "click":
+			cnt := maxInt(1, minInt(5, paramInt(params, "count", 1)))
+			for i := 0; i < cnt; i++ {
+				if err := exec.Command("ydotool", "click", ydoClick).Run(); err != nil {
+					return nil, err
+				}
+				if i+1 < cnt {
+					time.Sleep(40 * time.Millisecond)
+				}
 			}
 		case "right_click":
 			if err := exec.Command("ydotool", "click", "0xC1").Run(); err != nil {
@@ -406,44 +619,84 @@ func (b *linuxBackend) MouseAction(params map[string]any) (map[string]any, error
 				return nil, err
 			}
 		case "double_click":
-			if err := exec.Command("ydotool", "click", "0xC0").Run(); err != nil {
-				return nil, err
+			for i := 0; i < 2; i++ {
+				if err := exec.Command("ydotool", "click", ydoClick).Run(); err != nil {
+					return nil, err
+				}
+				if i == 0 {
+					time.Sleep(40 * time.Millisecond)
+				}
 			}
-			if err := exec.Command("ydotool", "click", "0xC0").Run(); err != nil {
-				return nil, err
+		case "triple_click":
+			for i := 0; i < 3; i++ {
+				if err := exec.Command("ydotool", "click", ydoClick).Run(); err != nil {
+					return nil, err
+				}
+				if i < 2 {
+					time.Sleep(40 * time.Millisecond)
+				}
 			}
 		case "down":
-			if err := exec.Command("ydotool", "click", "0x40").Run(); err != nil {
+			if err := exec.Command("ydotool", "click", ydoDown).Run(); err != nil {
 				return nil, err
 			}
 		case "up":
-			if err := exec.Command("ydotool", "click", "0x80").Run(); err != nil {
+			if err := exec.Command("ydotool", "click", ydoUp).Run(); err != nil {
 				return nil, err
 			}
 		case "drag":
 			tx, ty := resolveMonitorCoords(params, mons, paramFloat(params, "toX", rawX), paramFloat(params, "toY", rawY))
-			if err := exec.Command("ydotool", "click", "0x40").Run(); err != nil {
+			if err := exec.Command("ydotool", "click", ydoDown).Run(); err != nil {
 				return nil, err
 			}
-			moveErr := exec.Command("ydotool", "mousemove", "-a", "-x", strconv.Itoa(tx), "-y", strconv.Itoa(ty)).Run()
-			upErr := exec.Command("ydotool", "click", "0x80").Run()
+			moveErr := b.moveSmoothLinux(tx, ty, paramInt(params, "durationMs", 220), true)
+			upErr := exec.Command("ydotool", "click", ydoUp).Run()
 			if moveErr != nil {
 				return nil, moveErr
 			}
 			if upErr != nil {
 				return nil, upErr
 			}
+			x, y = tx, ty
+		case "drag_path":
+			pts := parseCoordPoints(params, mons)
+			if len(pts) < 2 {
+				return nil, fmt.Errorf("drag_path 至少需要 2 个坐标点")
+			}
+			_ = exec.Command("ydotool", "mousemove", "-a", "-x", strconv.Itoa(pts[0][0]), "-y", strconv.Itoa(pts[0][1])).Run()
+			if err := exec.Command("ydotool", "click", ydoDown).Run(); err != nil {
+				return nil, err
+			}
+			segDur := maxInt(35, paramInt(params, "durationMs", 360)/(len(pts)-1))
+			for i := 1; i < len(pts); i++ {
+				_ = b.moveSmoothLinux(pts[i][0], pts[i][1], segDur, true)
+			}
+			if err := exec.Command("ydotool", "click", ydoUp).Run(); err != nil {
+				return nil, err
+			}
+			x, y = pts[len(pts)-1][0], pts[len(pts)-1][1]
 		case "scroll":
-			dy := paramInt(params, "deltaY", -120)
-			step := dy / 40
-			if step == 0 {
-				if dy >= 0 {
-					step = 1
+			dy := paramInt(params, "deltaY", 0)
+			dx := paramInt(params, "deltaX", 0)
+			if dy == 0 && dx == 0 {
+				dy = -120
+			}
+			stepY, stepX := dy/40, dx/40
+			if dy != 0 && stepY == 0 {
+				if dy > 0 {
+					stepY = 1
 				} else {
-					step = -1
+					stepY = -1
 				}
 			}
-			if err := exec.Command("ydotool", "mousemove", "-w", "--", "0", strconv.Itoa(step)).Run(); err != nil {
+			if dx != 0 && stepX == 0 {
+				if dx > 0 {
+					stepX = 1
+				} else {
+					stepX = -1
+				}
+			}
+			if err := exec.Command("ydotool", "mousemove", "-w", "--", strconv.Itoa(stepX), strconv.Itoa(stepY)).Run(); err != nil {
 				return nil, err
 			}
 		default:
@@ -458,44 +711,168 @@ func (b *linuxBackend) MouseAction(params map[string]any) (map[string]any, error
 	switch act {
 	case "move":
 		return map[string]any{"ok": true, "x": x, "y": y}, exec.Command("xdotool", "mousemove", "--", xs, ys).Run()
+	case "move_smooth":
+		return map[string]any{"ok": true, "action": act, "x": x, "y": y}, b.moveSmoothLinux(x, y, paramInt(params, "durationMs", 220), false)
 	case "click":
-		return map[string]any{"ok": true, "x": x, "y": y}, exec.Command("xdotool", "mousemove", "--", xs, ys, "click", "1").Run()
+		cnt := maxInt(1, minInt(5, paramInt(params, "count", 1)))
+		return map[string]any{"ok": true, "x": x, "y": y, "count": cnt}, exec.Command("xdotool", "mousemove", "--", xs, ys, "click", "--repeat", strconv.Itoa(cnt), btnX).Run()
 	case "double_click":
-		return map[string]any{"ok": true, "x": x, "y": y}, exec.Command("xdotool", "mousemove", "--", xs, ys, "click", "--repeat", "2", "1").Run()
+		return map[string]any{"ok": true, "x": x, "y": y}, exec.Command("xdotool", "mousemove", "--", xs, ys, "click", "--repeat", "2", btnX).Run()
+	case "triple_click":
+		return map[string]any{"ok": true, "x": x, "y": y}, exec.Command("xdotool", "mousemove", "--", xs, ys, "click", "--repeat", "3", btnX).Run()
 	case "right_click":
 		return map[string]any{"ok": true, "x": x, "y": y}, exec.Command("xdotool", "mousemove", "--", xs, ys, "click", "3").Run()
 	case "middle_click":
 		return map[string]any{"ok": true, "x": x, "y": y}, exec.Command("xdotool", "mousemove", "--", xs, ys, "click", "2").Run()
 	case "down":
-		btn := "1"
-		switch strings.ToLower(paramStr(params, "button", "left")) {
-		case "right":
-			btn = "3"
-		case "middle":
-			btn = "2"
-		}
-		return map[string]any{"ok": true, "x": x, "y": y}, exec.Command("xdotool", "mousemove", "--", xs, ys, "mousedown", btn).Run()
+		return map[string]any{"ok": true, "x": x, "y": y}, exec.Command("xdotool", "mousemove", "--", xs, ys, "mousedown", btnX).Run()
 	case "up":
-		btn := "1"
-		switch strings.ToLower(paramStr(params, "button", "left")) {
-		case "right":
-			btn = "3"
-		case "middle":
-			btn = "2"
-		}
-		return map[string]any{"ok": true, "x": x, "y": y}, exec.Command("xdotool", "mousemove", "--", xs, ys, "mouseup", btn).Run()
+		return map[string]any{"ok": true, "x": x, "y": y}, exec.Command("xdotool", "mousemove", "--", xs, ys, "mouseup", btnX).Run()
 	case "drag":
 		tx, ty := resolveMonitorCoords(params, mons, paramFloat(params, "toX", rawX), paramFloat(params, "toY", rawY))
-		return map[string]any{"ok": true, "x": x, "y": y}, exec.Command("xdotool", "mousemove", "--", xs, ys, "mousedown", "1", "mousemove", "--", strconv.Itoa(tx), strconv.Itoa(ty), "mouseup", "1").Run()
-	case "scroll":
-		btn := "5"
-		if paramInt(params, "deltaY", -120) > 0 {
-			btn = "4"
+		if err := exec.Command("xdotool", "mousemove", "--", xs, ys, "mousedown", btnX).Run(); err != nil {
+			return nil, err
 		}
-		return map[string]any{"ok": true, "action": "scroll"}, exec.Command("xdotool", "mousemove", "--", xs, ys, "click", "--repeat", "3", btn).Run()
+		moveErr := b.moveSmoothLinux(tx, ty, paramInt(params, "durationMs", 220), false)
+		upErr := exec.Command("xdotool", "mouseup", btnX).Run()
+		if moveErr != nil {
+			return nil, moveErr
+		}
+		return map[string]any{"ok": true, "action": act, "x": tx, "y": ty}, upErr
+	case "drag_path":
+		pts := parseCoordPoints(params, mons)
+		if len(pts) < 2 {
+			return nil, fmt.Errorf("drag_path 至少需要 2 个坐标点")
+		}
+		if err := exec.Command("xdotool", "mousemove", "--", strconv.Itoa(pts[0][0]), strconv.Itoa(pts[0][1]), "mousedown", btnX).Run(); err != nil {
+			return nil, err
+		}
+		segDur := maxInt(35, paramInt(params, "durationMs", 360)/(len(pts)-1))
+		for i := 1; i < len(pts); i++ {
+			_ = b.moveSmoothLinux(pts[i][0], pts[i][1], segDur, false)
+		}
+		err := exec.Command("xdotool", "mouseup", btnX).Run()
+		return map[string]any{"ok": true, "action": act, "x": pts[len(pts)-1][0], "y": pts[len(pts)-1][1]}, err
+	case "scroll":
+		dy := paramInt(params, "deltaY", 0)
+		dx := paramInt(params, "deltaX", 0)
+		if dy == 0 && dx == 0 {
+			dy = -120
+		}
+		if _, hasX := params["x"]; hasX {
+			_ = exec.Command("xdotool", "mousemove", "--", xs, ys).Run()
+		}
+		if dy != 0 {
+			btn := "5"
+			if dy > 0 {
+				btn = "4"
+			}
+			rep := maxInt(1, minInt(15, absInt(dy)/40))
+			if err := exec.Command("xdotool", "click", "--repeat", strconv.Itoa(rep), btn).Run(); err != nil {
+				return nil, err
+			}
+		}
+		if dx != 0 {
+			btn := "7"
+			if dx < 0 {
+				btn = "6"
+			}
+			rep := maxInt(1, minInt(15, absInt(dx)/40))
+			if err := exec.Command("xdotool", "click", "--repeat", strconv.Itoa(rep), btn).Run(); err != nil {
+				return nil, err
+			}
+		}
+		return map[string]any{"ok": true, "action": "scroll", "x": x, "y": y}, nil
 	default:
 		return nil, fmt.Errorf("未知鼠标动作: %s", act)
 	}
+}
+
+func linuxKeySym(k string) string {
+	switch strings.ToLower(strings.TrimSpace(k)) {
+	case "enter", "return":
+		return "Return"
+	case "esc", "escape":
+		return "Escape"
+	case "backspace":
+		return "BackSpace"
+	case "tab":
+		return "Tab"
+	case "space":
+		return "space"
+	case "ctrl", "control":
+		return "ctrl"
+	case "cmd", "command", "meta", "super", "win", "windows", "lwin":
+		return "Super_L"
+	case "alt", "option":
+		return "Alt_L"
+	case "shift":
+		return "Shift_L"
+	case "up":
+		return "Up"
+	case "down":
+		return "Down"
+	case "left":
+		return "Left"
+	case "right":
+		return "Right"
+	case "home":
+		return "Home"
+	case "end":
+		return "End"
+	case "pageup", "pgup":
+		return "Page_Up"
+	case "pagedown", "pgdn":
+		return "Page_Down"
+	case "delete", "del":
+		return "Delete"
+	case "insert", "ins":
+		return "Insert"
+	case "-", "minus":
+		return "minus"
+	case "=", "equal", "equals":
+		return "equal"
+	case "[", "left_bracket":
+		return "bracketleft"
+	case "]", "right_bracket":
+		return "bracketright"
+	case "\\", "backslash":
+		return "backslash"
+	case ";", "semicolon":
+		return "semicolon"
+	case "'", "apostrophe", "quote":
+		return "apostrophe"
+	case ",", "comma":
+		return "comma"
+	case ".", "period":
+		return "period"
+	case "/", "slash":
+		return "slash"
+	case "`", "grave":
+		return "grave"
+	default:
+		return strings.TrimSpace(k)
+	}
+}
+
+func linuxEvdevKeyCode(k string) (int, bool) {
+	ev := map[string]int{
+		"esc": 1, "escape": 1, "1": 2, "2": 3, "3": 4, "4": 5, "5": 6, "6": 7, "7": 8, "8": 9, "9": 10, "0": 11,
+		"-": 12, "minus": 12, "=": 13, "equal": 13, "backspace": 14, "tab": 15,
+		"q": 16, "w": 17, "e": 18, "r": 19, "t": 20, "y": 21, "u": 22, "i": 23, "o": 24, "p": 25,
+		"[": 26, "left_bracket": 26, "]": 27, "right_bracket": 27, "enter": 28, "return": 28,
+		"ctrl": 29, "control": 29, "a": 30, "s": 31, "d": 32, "f": 33, "g": 34, "h": 35, "j": 36, "k": 37, "l": 38,
+		";": 39, "semicolon": 39, "'": 40, "apostrophe": 40, "`": 41, "grave": 41,
+		"shift": 42, "\\": 43, "backslash": 43, "z": 44, "x": 45, "c": 46, "v": 47, "b": 48, "n": 49, "m": 50,
+		",": 51, "comma": 51, ".": 52, "period": 52, "/": 53, "slash": 53,
+		"alt": 56, "option": 56, "space": 57, "capslock": 58,
+		"f1": 59, "f2": 60, "f3": 61, "f4": 62, "f5": 63, "f6": 64, "f7": 65, "f8": 66, "f9": 67, "f10": 68,
+		"f11": 87, "f12": 88, "home": 102, "up": 103, "pageup": 104, "left": 105, "right": 106,
+		"end": 107, "down": 108, "pagedown": 109, "insert": 110, "delete": 111, "del": 111,
+		"win": 125, "super": 125, "meta": 125, "cmd": 125,
+	}
+	c, ok := ev[strings.ToLower(strings.TrimSpace(k))]
+	return c, ok
 }
 
 func (b *linuxBackend) KeyboardAction(params map[string]any) (map[string]any, error) {
@@ -513,13 +890,20 @@ func (b *linuxBackend) KeyboardAction(params map[string]any) (map[string]any, er
 			}
 			return map[string]any{"ok": true, "backend": "wtype", "action": "type"}, nil
 		case "key":
-			k := paramStr(params, "key", "Return")
-			if strings.EqualFold(k, "enter") {
-				k = "Return"
-			} else if strings.EqualFold(k, "esc") {
-				k = "Escape"
+			k := linuxKeySym(paramStr(params, "key", "Return"))
+			cnt := maxInt(1, minInt(20, paramInt(params, "count", 1)))
+			for i := 0; i < cnt; i++ {
+				if err := exec.Command("wtype", "-k", k).Run(); err != nil {
+					return nil, err
+				}
 			}
-			return map[string]any{"ok": true, "backend": "wtype", "action": "key"}, exec.Command("wtype", "-k", k).Run()
+			return map[string]any{"ok": true, "backend": "wtype", "action": "key", "count": cnt}, nil
+		case "key_down":
+			k := linuxKeySym(paramStr(params, "key", ""))
+			return map[string]any{"ok": true, "backend": "wtype", "action": act}, exec.Command("wtype", "-P", k).Run()
+		case "key_up":
+			k := linuxKeySym(paramStr(params, "key", ""))
+			return map[string]any{"ok": true, "backend": "wtype", "action": act}, exec.Command("wtype", "-p", k).Run()
 		case "hotkey":
 			keys := paramStrSlice(params, "keys")
 			if len(keys) == 0 {
@@ -532,18 +916,14 @@ func (b *linuxBackend) KeyboardAction(params map[string]any) (map[string]any, er
 				switch strings.ToLower(raw) {
 				case "ctrl", "control":
 					mods = append(mods, "ctrl")
-				case "alt":
+				case "alt", "option":
 					mods = append(mods, "alt")
 				case "shift":
 					mods = append(mods, "shift")
-				case "win", "super", "meta", "logo":
+				case "win", "super", "meta", "logo", "cmd":
 					mods = append(mods, "logo")
-				case "enter":
-					mainKey = "Return"
-				case "esc":
-					mainKey = "Escape"
 				default:
-					mainKey = raw
+					mainKey = linuxKeySym(raw)
 				}
 			}
 			for _, m := range mods {
@@ -561,7 +941,8 @@ func (b *linuxBackend) KeyboardAction(params map[string]any) (map[string]any, er
 		}
 	}
 	if os.Getenv("WAYLAND_DISPLAY") != "" && hasBin("ydotool") {
-		if act == "type" {
+		switch act {
+		case "type":
 			if err := exec.Command("ydotool", "type", "--", paramStr(params, "text", "")).Run(); err != nil {
 				return nil, err
 			}
@@ -571,6 +952,40 @@ func (b *linuxBackend) KeyboardAction(params map[string]any) (map[string]any, er
 				}
 			}
 			return map[string]any{"ok": true, "backend": "ydotool", "action": "type"}, nil
+		case "key_down", "key_up":
+			if code, ok := linuxEvdevKeyCode(paramStr(params, "key", "")); ok {
+				state := "1"
+				if act == "key_up" {
+					state = "0"
+				}
+				return map[string]any{"ok": true, "backend": "ydotool", "action": act}, exec.Command("ydotool", "key", fmt.Sprintf("%d:%s", code, state)).Run()
+			}
+		case "key":
+			if code, ok := linuxEvdevKeyCode(paramStr(params, "key", "enter")); ok {
+				cnt := maxInt(1, minInt(20, paramInt(params, "count", 1)))
+				for i := 0; i < cnt; i++ {
+					if err := exec.Command("ydotool", "key", fmt.Sprintf("%d:1", code), fmt.Sprintf("%d:0", code)).Run(); err != nil {
+						return nil, err
+					}
+				}
+				return map[string]any{"ok": true, "backend": "ydotool", "action": "key", "count": cnt}, nil
+			}
+		case "hotkey":
+			keys := paramStrSlice(params, "keys")
+			var seq []string
+			var codes []int
+			for _, k := range keys {
+				if c, ok := linuxEvdevKeyCode(k); ok {
+					codes = append(codes, c)
+					seq = append(seq, fmt.Sprintf("%d:1", c))
+				}
+			}
+			for i := len(codes) - 1; i >= 0; i-- {
+				seq = append(seq, fmt.Sprintf("%d:0", codes[i]))
+			}
+			if len(seq) > 0 {
+				return map[string]any{"ok": true, "backend": "ydotool", "action": "hotkey"}, exec.Command("ydotool", append([]string{"key"}, seq...)...).Run()
+			}
 		}
 	}
 	if !hasBin("xdotool") {
@@ -578,7 +993,7 @@ func (b *linuxBackend) KeyboardAction(params map[string]any) (map[string]any, er
 	}
 	switch act {
 	case "type":
-		if err := exec.Command("xdotool", "type", "--delay", "5", "--", paramStr(params, "text", "")).Run(); err != nil {
+		if err := exec.Command("xdotool", "type", "--clearmodifiers", "--delay", "6", "--", paramStr(params, "text", "")).Run(); err != nil {
 			return nil, err
 		}
 		if paramBool(params, "pressEnter", false) {
@@ -588,23 +1003,32 @@ func (b *linuxBackend) KeyboardAction(params map[string]any) (map[string]any, er
 		}
 		return map[string]any{"ok": true, "action": "type"}, nil
 	case "key":
-		return map[string]any{"ok": true, "action": "key"}, exec.Command("xdotool", "key", "--", paramStr(params, "key", "Return")).Run()
+		k := linuxKeySym(paramStr(params, "key", "Return"))
+		cnt := maxInt(1, minInt(20, paramInt(params, "count", 1)))
+		holdMs := paramInt(params, "holdMs", 0)
+		for i := 0; i < cnt; i++ {
+			if holdMs > 20 {
+				_ = exec.Command("xdotool", "keydown", "--", k).Run()
+				time.Sleep(time.Duration(minInt(3000, holdMs)) * time.Millisecond)
+				if err := exec.Command("xdotool", "keyup", "--", k).Run(); err != nil {
+					return nil, err
+				}
+			} else if err := exec.Command("xdotool", "key", "--", k).Run(); err != nil {
+				return nil, err
+			}
+		}
+		return map[string]any{"ok": true, "action": "key", "count": cnt}, nil
+	case "key_down":
+		k := linuxKeySym(paramStr(params, "key", ""))
+		return map[string]any{"ok": true, "action": act, "key": k}, exec.Command("xdotool", "keydown", "--", k).Run()
+	case "key_up":
+		k := linuxKeySym(paramStr(params, "key", ""))
+		return map[string]any{"ok": true, "action": act, "key": k}, exec.Command("xdotool", "keyup", "--", k).Run()
 	case "hotkey":
 		keys := paramStrSlice(params, "keys")
 		mapped := make([]string, 0, len(keys))
 		for _, k := range keys {
-			switch strings.ToLower(k) {
-			case "ctrl", "control":
-				mapped = append(mapped, "ctrl")
-			case "win", "super", "meta":
-				mapped = append(mapped, "Super_L")
-			case "esc":
-				mapped = append(mapped, "Escape")
-			case "enter":
-				mapped = append(mapped, "Return")
-			default:
-				mapped = append(mapped, k)
-			}
+			mapped = append(mapped, linuxKeySym(k))
 		}
 		return map[string]any{"ok": true, "action": "hotkey"}, exec.Command("xdotool", "key", "--", strings.Join(mapped, "+")).Run()
 	default:
@@ -673,10 +1097,13 @@ func (b *linuxBackend) ProcessAction(params map[string]any) (map[string]any, err
 func (b *linuxBackend) SystemAction(params map[string]any) (map[string]any, error) {
 	act := strings.ToLower(strings.TrimSpace(paramStr(params, "action", "info")))
 	switch act {
-	case "info", "monitors":
+	case "info":
 		m := collectSystemInfo()
 		m["ok"] = true
+		m["monitors"] = b.detectMonitors()
 		return m, nil
+	case "monitors":
+		return map[string]any{"ok": true, "monitors": b.detectMonitors()}, nil
 	case "volume":
 		lvl := paramInt(params, "level", 50)
 		if hasBin("pactl") {

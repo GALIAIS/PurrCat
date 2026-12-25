@@ -143,7 +143,7 @@ type actionPolicy struct {
 func requiredPolicyFor(method string, params map[string]any) actionPolicy {
 	act := strings.ToLower(strings.TrimSpace(paramStr(params, "action", "")))
 	switch method {
-	case "agent/ping", "agent/capabilities", "pc/screenshot":
+	case "agent/ping", "agent/capabilities", "pc/screenshot", "pc/observe":
 		return actionPolicy{Tier: "observe"}
 	case "pc/ui_tree":
 		if paramStr(params, "clickName", "") != "" || paramStr(params, "clickNodeId", "") != "" {
@@ -155,7 +155,30 @@ func requiredPolicyFor(method string, params map[string]any) actionPolicy {
 			return actionPolicy{Tier: "observe"}
 		}
 		return actionPolicy{Tier: "operate"}
-	case "pc/mouse", "pc/keyboard":
+	case "pc/mouse":
+		if act == "cursor_pos" {
+			return actionPolicy{Tier: "observe"}
+		}
+		return actionPolicy{Tier: "operate"}
+	case "pc/keyboard":
+		return actionPolicy{Tier: "operate"}
+	case "pc/overlay":
+		op := strings.ToLower(strings.TrimSpace(paramStr(params, "operation", paramStr(params, "action", "status"))))
+		if op == "" || op == "status" || op == "clear" || op == "hide_cursor" {
+			return actionPolicy{Tier: "observe"}
+		}
+		return actionPolicy{Tier: "operate"}
+	case "pc/input_guard":
+		op := strings.ToLower(strings.TrimSpace(paramStr(params, "operation", paramStr(params, "action", "status"))))
+		if op == "" || op == "status" {
+			return actionPolicy{Tier: "observe"}
+		}
+		return actionPolicy{Tier: "operate"}
+	case "pc/multicursor":
+		op := strings.ToLower(strings.TrimSpace(paramStr(params, "action", paramStr(params, "operation", "status"))))
+		if op == "" || op == "status" || op == "list" || op == "swarm_status" {
+			return actionPolicy{Tier: "observe"}
+		}
 		return actionPolicy{Tier: "operate"}
 	case "pc/clipboard":
 		if act == "set" {
@@ -215,7 +238,7 @@ var hardDenyDesktopAppTokens = []string{
 
 func requiresDesktopSecurity(method string) bool {
 	switch method {
-	case "pc/screenshot", "pc/ui_tree", "pc/window", "pc/mouse", "pc/keyboard", "pc/clipboard":
+	case "pc/screenshot", "pc/observe", "pc/ui_tree", "pc/window", "pc/mouse", "pc/keyboard", "pc/clipboard", "pc/multicursor":
 		return true
 	default:
 		return false
