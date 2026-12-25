@@ -31,7 +31,6 @@ import com.galiais.agent.engine.RUNTIME_MODE_ROOT
 import com.galiais.agent.engine.WorkspaceArchive
 import org.json.JSONObject
 import java.io.File
-import java.io.Reader
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executors
@@ -1203,7 +1202,7 @@ class VmRuntimeService : Service() {
                 try { error.complete(setup.process.errorStream.bufferedReader().use(::diagnosticTail)) } catch (failure: Exception) { error.completeExceptionally(failure) }
             }
             while (true) {
-                val line = readLine(input) ?: break
+                val line = readRuntimeStatusLine(input) ?: break
                 check(!cancelled.get()) { "已取消组件安装" }
                 if (line.startsWith("GALIAIS_PROGRESS ")) {
                     val rest = line.removePrefix("GALIAIS_PROGRESS ").trim()
@@ -1529,26 +1528,6 @@ class VmRuntimeService : Service() {
         }
     }
 
-    private fun readLine(input: Reader): String? {
-        val line = StringBuilder()
-        while (true) {
-            val value = input.read()
-            if (value < 0) return if (line.isEmpty()) null else error("运行环境状态消息被截断")
-            if (value == 10) return line.toString()
-            check(line.length < 65536) { "运行环境状态消息过长" }
-            line.append(value.toChar())
-        }
-    }
-    private fun diagnosticTail(input: Reader): String {
-        val tail = StringBuilder()
-        val buffer = CharArray(4096)
-        while (true) {
-            val count = input.read(buffer)
-            if (count < 0) return tail.toString()
-            tail.append(buffer, 0, count)
-            if (tail.length > 16384) tail.delete(0, tail.length - 16384)
-        }
-    }
     // Serialize disconnect handling with startup and reload. A late callback cannot clear a replacement.
     private fun newOptionalConnection(id: String, launcher: String, mode: String, expectedGeneration: String? = null): CliRpcConnection = synchronized(processLock) {
         check(!stopping.get()) { "运行环境正在停止" }

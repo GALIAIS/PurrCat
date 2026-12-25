@@ -19,6 +19,28 @@ import {
   listSwarmRosterMembersForParent,
 } from "../runtime/agy-swarm-reader.mjs";
 import {listAntigravitySubagents} from "../runtime/history-search.mjs";
+import {collectSessionBrainPlans, listAgyArtifacts, snapshotBrainArtifacts} from "../runtime/agy-session-files.mjs";
+
+test("brain plans use the requested profile and emit each changed file once", async t => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "agy-plans-"));
+  t.after(() => fs.rm(home, {recursive: true, force: true}));
+  const profile = path.join(home, "clone");
+  const session = "test-session";
+  for (const dir of [profile, path.join(home, ".gemini")]) {
+    const brain = path.join(dir, "antigravity-cli", "brain", session);
+    await fs.mkdir(brain, {recursive: true});
+    await fs.writeFile(path.join(brain, "task.md"), "# " + path.basename(dir));
+  }
+  const baseline = await snapshotBrainArtifacts(session, profile);
+  assert.equal(baseline.size, 1);
+  assert.deepEqual(await collectSessionBrainPlans(session, profile, baseline), []);
+  const plan = path.join(profile, "antigravity-cli", "brain", session, "plan.md");
+  await fs.writeFile(plan, "# New plan");
+  const changes = await collectSessionBrainPlans(session, profile, baseline);
+  assert.deepEqual(changes.map(p => [p.path, p.title, p.requestFeedback]), [[plan, "New plan", true]]);
+  assert.deepEqual(await collectSessionBrainPlans(session, profile, baseline), []);
+  assert.deepEqual((await listAgyArtifacts(home)).artifacts.map(a => a.name), ["task.md"]);
+});
 
 test("mention, channel-mention and seq citation parsing", () => {
   const names = ["coordinator", "worker-1", "worker-2", "reviewer", "narrator"];

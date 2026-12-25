@@ -1,3 +1,4 @@
+import {parseIsoOrNumMs, decodeTranscriptArg} from "./agy-session-files.mjs";
 // 跨三引擎统一历史全文检索引擎：
 // 1) Antigravity: Node 22 内置 node:sqlite 只读查询 conversation_summaries.db FTS5 索引（无表时安全降级 LIKE）
 // 2) Claude Code: 64 KiB -> 512 KiB 两阶段流式读取 + O_NOFOLLOW 防符号链接劫持
@@ -1312,43 +1313,6 @@ async function resolveHubSessionRecord(home, engine, sessionId, liveHubSessions)
     }
   }
   return bestPrefix;
-}
-
-function parseIsoOrNumMs(val) {
-  if (typeof val === "number") return Number.isFinite(val) && val > 0 ? val : 0;
-  const s = String(val ?? "").trim();
-  if (!s) return 0;
-  if (/^\d+(?:\.\d+)?$/.test(s)) {
-    const n = Number(s);
-    return Number.isFinite(n) && n > 0 ? n : 0;
-  }
-  const normalized = s.replace(" ", "T").replace(/(\.\d{3})\d+/, "$1");
-  const parsed = Date.parse(normalized);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
-}
-
-function decodeTranscriptArg(val) {
-  if (val == null) return "";
-  if (typeof val !== "string") return val;
-  let cur = val.trim();
-  for (let i = 0; i < 2; i++) {
-    const looksJson =
-      (cur.startsWith("\"") && cur.endsWith("\"")) ||
-      (cur.startsWith("{") && cur.endsWith("}")) ||
-      (cur.startsWith("[") && cur.endsWith("]"));
-    if (!looksJson) break;
-    try {
-      const parsed = JSON.parse(cur);
-      if (typeof parsed === "string") {
-        cur = parsed;
-        continue;
-      }
-      return parsed;
-    } catch {
-      break;
-    }
-  }
-  return cur;
 }
 
 function normalizePromptFingerprint(text) {

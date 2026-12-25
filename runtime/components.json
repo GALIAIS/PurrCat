@@ -171,6 +171,7 @@
     "session-images.mjs",
     "agent-hub.mjs",
     "agy-stream-driver.mjs",
+    "agy-session-files.mjs",
     "hub-rpc-ops.mjs",
     "hub-cli-installer.mjs",
     "workspace-service.mjs",

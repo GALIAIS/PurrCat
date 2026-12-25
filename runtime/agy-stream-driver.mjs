@@ -1,3 +1,4 @@
+import {watch as watchFileSync} from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -1208,5 +1209,105 @@ export function createAgyStreamDriverClass(deps = {}) {
       }
       this.settingsFiles.clear();
     }
+  };
+}
+
+export function startAgyLogMonitor(logFile, onInternalRetry, onActivity = null) {
+  if (!logFile || typeof onInternalRetry !== "function") return {stop() {}};
+  let stopped = false;
+  let offset = 0;
+  let remainder = "";
+  let polling = false;
+  let watcher = null;
+  let fallbackTimer = null;
+  let fallbackIntervalMs = 0;
+  const syncFallbackTimer = () => {
+    if (stopped) return;
+    // inotify (fs.watch) 正常挂载时毫秒级感知，兜底轮询降至 15s（大幅减少空闲 stat/read 唤醒）；
+    // 仅在日志文件尚未创建或 fs.watch 不可用时短时回退至 500ms。
+    const desired = watcher ? 15000 : 500;
+    if (fallbackTimer && fallbackIntervalMs === desired) return;
+    if (fallbackTimer) clearInterval(fallbackTimer);
+    fallbackIntervalMs = desired;
+    fallbackTimer = setInterval(() => { void poll(); }, desired);
+    fallbackTimer.unref?.();
+  };
+  const attachWatcher = () => {
+    if (stopped || watcher) return;
+    try {
+      watcher = watchFileSync(logFile, {persistent: false}, () => { void poll(); });
+      watcher.on("error", () => {
+        try { watcher?.close(); } catch {}
+        watcher = null;
+        syncFallbackTimer();
+      });
+    } catch {
+      watcher = null;
+    }
+    syncFallbackTimer();
+  };
+  const initPromise = fs.stat(logFile).then(st => {
+    offset = st.size;
+    attachWatcher();
+  }, () => {
+    offset = 0;
+    syncFallbackTimer();
+  });
+  const poll = async () => {
+    if (stopped || polling) return;
+    polling = true;
+    try {
+      await initPromise;
+      if (stopped) return;
+      const st = await fs.stat(logFile).catch(() => null);
+      if (!st) return;
+      if (!watcher) attachWatcher();
+      if (st.size < offset) {
+        offset = 0;
+        remainder = "";
+      }
+      if (st.size <= offset) return;
+      const readLen = Math.min(st.size - offset, 65_536);
+      const fh = await fs.open(logFile, "r");
+      let chunk = "";
+      try {
+        const buf = Buffer.allocUnsafe(readLen);
+        const {bytesRead} = await fh.read(buf, 0, readLen, offset);
+        offset += bytesRead;
+        chunk = buf.subarray(0, bytesRead).toString("utf8");
+      } finally {
+        await fh.close();
+      }
+      if (stopped || !chunk) return;
+      const combined = remainder + chunk;
+      const lines = combined.split(/\r?\n/);
+      remainder = lines.pop() || "";
+      let sawActivity = false;
+      for (const line of lines) {
+        if (stopped) break;
+        const parsed = parseAgyInternalRetryLine(line);
+        if (parsed) {
+          onInternalRetry(parsed);
+        } else if (!sawActivity && /(?:llm_monitor\.go|cascade_manager\.go|streamGenerateContent)/i.test(line) && !/(?:fetchAvailableModels|loadCodeAssist|reconcile)/i.test(line)) {
+          sawActivity = true;
+        }
+      }
+      if (sawActivity && !stopped && typeof onActivity === "function") onActivity();
+    } catch {}
+    finally { polling = false; }
+  };
+  syncFallbackTimer();
+  return {
+    stop() {
+      stopped = true;
+      if (fallbackTimer) {
+        clearInterval(fallbackTimer);
+        fallbackTimer = null;
+      }
+      if (watcher) {
+        try { watcher.close(); } catch {}
+        watcher = null;
+      }
+    },
   };
 }

@@ -1,3 +1,4 @@
+import {collectSessionBrainPlans, extractHubPlanTitle, listAgyArtifacts, snapshotBrainArtifacts} from "./agy-session-files.mjs";
 import {legacyName} from "./agent-migration.mjs";
 import {DurableTurnGuard} from "./durable-turn-guard.mjs";
 import {RopeSafeTextBuffer} from "./stream-coalescer.mjs";
@@ -55,7 +56,6 @@ import {
   splitTrailingSoftAgentError,
   isRetryableAcpError,
   formatAcpNetworkReason,
-  parseAgyInternalRetryLine,
   deduplicateTimelineThoughts,
   DEFAULT_NETWORK_MAX_RETRIES,
   computeRetryDelayMs,
@@ -147,7 +147,7 @@ import {
   writeAgyCustomSettings,
   providerContextWindow,
   inferModelContextWindow, resolveNormalizedTotalInput, agyConversationArgs,
-  createAgyStreamDriverClass, resolveAcpWireMode, effectiveSessionBypass, normalizeAgySessionMode, resolveSetModeTransition, extractAgyTurnUsage, computeAgyStepDelta, enrichAgyUsageUpdate,
+  startAgyLogMonitor, createAgyStreamDriverClass, resolveAcpWireMode, effectiveSessionBypass, normalizeAgySessionMode, resolveSetModeTransition, extractAgyTurnUsage, computeAgyStepDelta, enrichAgyUsageUpdate,
 } from "./agy-stream-driver.mjs";
 import {installDaemonTelemetry} from "./credential-redactor.mjs";
 import {createOpsRpcDispatcher} from "./hub-rpc-ops.mjs";
@@ -206,8 +206,8 @@ async function resolveAntigravityWithFallback() {
   const inst = await resolveCliInstallation("antigravity");
   if (inst.bundled || !inst.version) return inst;
   try {
-    await execFileAsync(inst.binary, ["--version"], {timeout: 15_000, maxBuffer: 65_536});
-    return inst;
+    const {stdout, stderr} = await execFileAsync(inst.binary, ["--version"], {timeout: 15_000, maxBuffer: 65_536});
+    return {...inst, checkedVersion: (stdout || stderr || "").trim().split(/\r?\n/)[0]};
   } catch (err) {
     const fallback = bundledCliInstallation("antigravity");
     if (!fallback.bundled) return {...fallback, warning: "Antigravity 启动检查失败，请重新安装"};
@@ -215,14 +215,17 @@ async function resolveAntigravityWithFallback() {
   }
 }
 
-let antigravityInstallation = await resolveAntigravityWithFallback();
+// 初始化和读取本地历史不启动 CLI。首次使用时校验更新版，所有分身共用同一次自检。
+const antigravityInstallation = bundledCliInstallation("antigravity");
+let initialAgyCheck;
+function ensureAntigravityReady() {
+  return initialAgyCheck ??= resolveAntigravityWithFallback().then(applyAntigravityInstallation);
+}
 let CLI_DIRECTORIES = await cliPathDirectories();
 
-async function hotReloadAntigravityCli() {
-  const next = await resolveAntigravityWithFallback();
-  if (!next.version || next.warning) throw new Error(next.warning || "Antigravity 未能启动");
-  antigravityInstallation = next;
-  CLI_DIRECTORIES = await cliPathDirectories();
+function applyAntigravityInstallation(next) {
+  // 运行中的 RPC 分发器持有此对象的引用。
+  Object.assign(antigravityInstallation, {warning: null, checkedVersion: null}, next);
   for (const [mid, m] of manifests.entries()) {
     if (!isAgyEngine(m)) continue;
     manifests.set(mid, {
@@ -235,6 +238,13 @@ async function hotReloadAntigravityCli() {
       },
     });
   }
+}
+
+async function hotReloadAntigravityCli() {
+  const next = await resolveAntigravityWithFallback();
+  if (!next.version || next.warning) throw new Error(next.warning || "Antigravity 未能启动");
+  applyAntigravityInstallation(next);
+  CLI_DIRECTORIES = await cliPathDirectories();
   // 回收所有空闲的 Antigravity 驱动进程，使新版本无需重启整个运行环境即刻生效
   for (const [key, drv] of [...drivers.entries()]) {
     if (!isAgyEngine(drv.agentId)) continue;
@@ -580,7 +590,12 @@ async function resolveBinary(manifest) {
 
 async function probeAgent(manifest) {
   const id = manifest.id;
-  const bin = isAgyEngine(manifest) && !antigravityInstallation.version ? null : await resolveBinary(manifest);
+  const agy = isAgyEngine(manifest);
+  if (agy) {
+    await ensureAntigravityReady();
+    manifest = manifests.get(id) || manifest;
+  }
+  const bin = agy && !antigravityInstallation.version ? null : await resolveBinary(manifest);
   const running = [...drivers.values()].some(drv => drv.agentId === id && !drv.closed && (drv.child || drv.activeProcs?.size > 0));
   let activeSessions = 0;
   for (const s of sessions.values()) if (s.agentId === id) activeSessions++;
@@ -591,7 +606,10 @@ async function probeAgent(manifest) {
   let error = null;
   const verArgs = Array.isArray(manifest?.install?.versionArgs) ? manifest.install.versionArgs.map(String) : ["--version"];
   try {
-    const {stdout, stderr} = await execFileAsync(bin, verArgs, {timeout: 15000, maxBuffer:65536, env: baseEnv(manifest, null)});
+    const reuse = agy && bin === antigravityInstallation.binary && verArgs.length === 1 && verArgs[0] === "--version";
+    const checked = reuse && antigravityInstallation.checkedVersion;
+    const {stdout, stderr} = checked ? {stdout: checked}
+      : await execFileAsync(bin, verArgs, {timeout: 15000, maxBuffer:65536, env: baseEnv(manifest, null)});
     const raw = (stdout || stderr || "").trim().split(/\r?\n/)[0] || "";
     if (!raw) throw new Error("版本命令没有返回输出");
     version = cleanInstallOutput(raw).slice(0, 80);
@@ -1276,6 +1294,10 @@ async function getDriver(manifest, cwd, providerInfo, sessionId, extraApiKey = n
   const effectiveKey = activeAgyRemote ? null : extraApiKey ?? sessionApiKeys.get(key) ?? null;
   const effectiveKeyHash = effectiveKey ? createHash("sha256").update(String(effectiveKey)).digest("hex").slice(0, 16) : "";
   const isAgy = isAgyEngine(manifest);
+  if (isAgy && !activeAgyRemote) {
+    await ensureAntigravityReady();
+    manifest = manifests.get(id) || manifest;
+  }
   const forceHttp1 = isAgy && !providerInfo?.id && (launchOverrides?.forceHttp1 !== false || sessionForceHttp1.get(key) === true);
   const launchOpts = {
     ...(launchOverrides || {}),
@@ -2114,6 +2136,7 @@ async function prepareNativeCli(cwd, options) {
   sessionFile(agentId, sessionId);
   const userEnv = await envSsh.loadEffectiveUserEnv(cwd, process.env.PATH || "");
   if (isAgyEngine(agentId)) {
+    await ensureAntigravityReady();
     const record = await loadStoredSession(agentId, sessionId);
     if (!record?.remoteSessionId) throw new Error("请先发送一条消息，待 Antigravity 保存会话后再打开原生 CLI");
     if ((options.provider?.id || null) !== (record.providerId || null)) throw new Error("会话配置已更新，请重新打开");
@@ -3404,6 +3427,7 @@ const AgyStreamJsonDriver = createAgyStreamDriverClass({
 });
 
 async function queryAgyCatalog(extraApiKey = null) {
+  await ensureAntigravityReady();
   const env = baseEnv(manifests.get("antigravity") || null, null, networkConfig, userGlobalEnv, extraApiKey);
   const bin = antigravityInstallation.binary;
   const models = [];
@@ -3852,153 +3876,6 @@ async function handlePiAuth(params = {}) {
     return {ok: true, providers: summarize(next)};
   }
   throw new Error("不支持的 Pi 认证操作：" + action);
-}
-
-async function listAgyArtifacts() {
-  const dirs = [
-    path.join(HOME, ".gemini", "antigravity-cli", "brain"),
-    path.join(HOME, ".gemini", "antigravity", "brain"),
-  ];
-  const out = [];
-  const seen = new Set();
-  for (const brainDir of dirs) {
-    const convDirs = await fs.readdir(brainDir, {withFileTypes: true}).catch(() => []);
-    for (const d of convDirs) {
-      if (!d.isDirectory()) continue;
-      const fullConv = path.join(brainDir, d.name);
-      const files = await fs.readdir(fullConv, {withFileTypes: true}).catch(() => []);
-      for (const f of files) {
-        if (!f.isFile() || f.name.startsWith(".")) continue;
-        if (!/\.(md|html|svg|tex|txt|json|csv|png|jpg|webp|pdf)$/i.test(f.name)) continue;
-        const fullPath = path.join(fullConv, f.name);
-        if (seen.has(fullPath)) continue;
-        seen.add(fullPath);
-        const st = await fs.stat(fullPath).catch(() => null);
-        if (!st) continue;
-        out.push({
-          id: `${d.name}/${f.name}`,
-          name: f.name,
-          path: fullPath,
-          size: st.size,
-          updatedAt: st.mtimeMs,
-          sessionDir: d.name,
-        });
-      }
-    }
-  }
-  out.sort((a, b) => b.updatedAt - a.updatedAt);
-  return {artifacts: out.slice(0, 60)};
-}
-
-const BRAIN_MD_EXT_RE = /\.(md|markdown)$/i;
-const BRAIN_IGNORE_FILE_RE = /(?:^|\.)metadata\.json$|\.resolved(?:\.\d+)?$/i;
-
-
-function extractHubPlanTitle(markdown, fallbackPath = "") {
-  const lines = String(markdown || "").split(/\r?\n/);
-  for (const raw of lines) {
-    const t = raw.trim();
-    if (t.startsWith("#")) {
-      const cleaned = t.replace(/^#+/, "").trim().slice(0, 48);
-      if (cleaned) return cleaned;
-    }
-  }
-  const base = path.basename(String(fallbackPath || "")).replace(/\.(md|markdown)$/i, "").toLowerCase();
-  if (base === "implementation_plan") return "实施计划";
-  if (base === "walkthrough") return "实施总结";
-  if (base === "task") return "任务清单";
-  return base ? base.slice(0, 40) : "执行计划";
-}
-
-function getBrainDirsForSession(remoteSessionId, agentId = "antigravity") {
-  const sid = String(remoteSessionId || "").trim();
-  if (!sid || !/^[a-zA-Z0-9._-]{4,120}$/.test(sid)) return [];
-  const gDir = geminiDirForAgent(agentId);
-  return [
-    path.join(gDir, "antigravity-cli", "brain", sid),
-    path.join(gDir, "antigravity", "brain", sid),
-  ];
-}
-
-function inferBrainArtifactMeta(fileName, content, companionMeta = null) {
-  const lower = String(fileName || "").toLowerCase();
-  const metaType = String(companionMeta?.artifactType || companionMeta?.ArtifactType || "").toLowerCase();
-  let artifactType = "artifact";
-  if (lower === "implementation_plan.md" || lower === "plan.md" || metaType.includes("implementation_plan")) {
-    artifactType = "implementation_plan";
-  } else if (lower === "walkthrough.md" || metaType.includes("walkthrough")) {
-    artifactType = "walkthrough";
-  } else if (lower === "task.md" || metaType.includes("task")) {
-    artifactType = "task";
-  }
-  const explicitFeedback = companionMeta?.requestFeedback ?? companionMeta?.RequestFeedback;
-  const requestFeedback = typeof explicitFeedback === "boolean"
-    ? explicitFeedback
-    : artifactType === "implementation_plan";
-  const summary = String(companionMeta?.summary || companionMeta?.Summary || "").trim();
-  return {
-    artifactType,
-    requestFeedback,
-    summary,
-    title: extractHubPlanTitle(content, fileName),
-  };
-}
-
-async function snapshotBrainArtifacts(remoteSessionId, agentId = "antigravity") {
-  const mtimes = new Map();
-  for (const dir of getBrainDirsForSession(remoteSessionId, agentId)) {
-    const entries = await fs.readdir(dir, {withFileTypes: true}).catch(() => []);
-    for (const ent of entries) {
-      if (!ent.isFile() || ent.name.startsWith(".") || BRAIN_IGNORE_FILE_RE.test(ent.name)) continue;
-      if (!BRAIN_MD_EXT_RE.test(ent.name)) continue;
-      const fullPath = path.join(dir, ent.name);
-      const st = await fs.stat(fullPath).catch(() => null);
-      const metaSt = await fs.stat(`${fullPath}.metadata.json`).catch(() => null);
-      if (st) mtimes.set(fullPath, Math.max(st.mtimeMs, metaSt?.mtimeMs || 0));
-    }
-  }
-  return mtimes;
-}
-
-async function collectSessionBrainPlans(remoteSessionId, baselineMtimes = null, agentId = "antigravity") {
-  const results = [];
-  const seen = new Set();
-  for (const dir of getBrainDirsForSession(remoteSessionId, agentId)) {
-    const entries = await fs.readdir(dir, {withFileTypes: true}).catch(() => []);
-    for (const ent of entries) {
-      if (!ent.isFile() || ent.name.startsWith(".") || BRAIN_IGNORE_FILE_RE.test(ent.name)) continue;
-      if (!BRAIN_MD_EXT_RE.test(ent.name)) continue;
-      const fullPath = path.join(dir, ent.name);
-      if (seen.has(fullPath)) continue;
-      seen.add(fullPath);
-      const st = await fs.stat(fullPath).catch(() => null);
-      if (!st || st.size === 0 || st.size > 262_144) continue;
-      const metaSt = await fs.stat(`${fullPath}.metadata.json`).catch(() => null);
-      const effectiveMtime = Math.max(st.mtimeMs, metaSt?.mtimeMs || 0);
-      if (baselineMtimes && effectiveMtime <= (baselineMtimes.get(fullPath) || 0)) continue;
-      const content = await fs.readFile(fullPath, "utf8").catch(() => "");
-      if (!content.trim()) continue;
-      if (baselineMtimes) baselineMtimes.set(fullPath, effectiveMtime);
-      let companionMeta = null;
-      const metaRaw = await fs.readFile(`${fullPath}.metadata.json`, "utf8").catch(() => "");
-      if (metaRaw) {
-        try { companionMeta = JSON.parse(metaRaw); } catch {}
-      }
-      const meta = inferBrainArtifactMeta(ent.name, content, companionMeta);
-      results.push({
-        id: `brain-${ent.name.replace(/[^a-zA-Z0-9._-]/g, "_")}`,
-        path: fullPath,
-        title: meta.title,
-        markdown: content.slice(0, 160_000),
-        requestFeedback: meta.requestFeedback,
-        summary: meta.summary,
-        artifactType: meta.artifactType,
-        updatedAt: effectiveMtime,
-      });
-    }
-  }
-  results.sort((a, b) => a.updatedAt - b.updatedAt);
-  return results;
 }
 
 function commitTurnStep(turn) {
@@ -4660,106 +4537,6 @@ function sleepCancellable(turn, delayMs) {
   });
 }
 
-function startAgyLogMonitor(logFile, onInternalRetry, onActivity = null) {
-  if (!logFile || typeof onInternalRetry !== "function") return {stop() {}};
-  let stopped = false;
-  let offset = 0;
-  let remainder = "";
-  let polling = false;
-  let watcher = null;
-  let fallbackTimer = null;
-  let fallbackIntervalMs = 0;
-  const syncFallbackTimer = () => {
-    if (stopped) return;
-    // inotify (fs.watch) 正常挂载时毫秒级感知，兜底轮询降至 15s（大幅减少空闲 stat/read 唤醒）；
-    // 仅在日志文件尚未创建或 fs.watch 不可用时短时回退至 500ms。
-    const desired = watcher ? 15000 : 500;
-    if (fallbackTimer && fallbackIntervalMs === desired) return;
-    if (fallbackTimer) clearInterval(fallbackTimer);
-    fallbackIntervalMs = desired;
-    fallbackTimer = setInterval(() => { void poll(); }, desired);
-    fallbackTimer.unref?.();
-  };
-  const attachWatcher = () => {
-    if (stopped || watcher) return;
-    try {
-      watcher = watchFileSync(logFile, {persistent: false}, () => { void poll(); });
-      watcher.on("error", () => {
-        try { watcher?.close(); } catch {}
-        watcher = null;
-        syncFallbackTimer();
-      });
-    } catch {
-      watcher = null;
-    }
-    syncFallbackTimer();
-  };
-  const initPromise = fs.stat(logFile).then(st => {
-    offset = st.size;
-    attachWatcher();
-  }, () => {
-    offset = 0;
-    syncFallbackTimer();
-  });
-  const poll = async () => {
-    if (stopped || polling) return;
-    polling = true;
-    try {
-      await initPromise;
-      if (stopped) return;
-      const st = await fs.stat(logFile).catch(() => null);
-      if (!st) return;
-      if (!watcher) attachWatcher();
-      if (st.size < offset) {
-        offset = 0;
-        remainder = "";
-      }
-      if (st.size <= offset) return;
-      const readLen = Math.min(st.size - offset, 65_536);
-      const fh = await fs.open(logFile, "r");
-      let chunk = "";
-      try {
-        const buf = Buffer.allocUnsafe(readLen);
-        const {bytesRead} = await fh.read(buf, 0, readLen, offset);
-        offset += bytesRead;
-        chunk = buf.subarray(0, bytesRead).toString("utf8");
-      } finally {
-        await fh.close();
-      }
-      if (stopped || !chunk) return;
-      const combined = remainder + chunk;
-      const lines = combined.split(/\r?\n/);
-      remainder = lines.pop() || "";
-      let sawActivity = false;
-      for (const line of lines) {
-        if (stopped) break;
-        const parsed = parseAgyInternalRetryLine(line);
-        if (parsed) {
-          onInternalRetry(parsed);
-        } else if (!sawActivity && /(?:llm_monitor\.go|cascade_manager\.go|streamGenerateContent)/i.test(line) && !/(?:fetchAvailableModels|loadCodeAssist|reconcile)/i.test(line)) {
-          sawActivity = true;
-        }
-      }
-      if (sawActivity && !stopped && typeof onActivity === "function") onActivity();
-    } catch {}
-    finally { polling = false; }
-  };
-  syncFallbackTimer();
-  return {
-    stop() {
-      stopped = true;
-      if (fallbackTimer) {
-        clearInterval(fallbackTimer);
-        fallbackTimer = null;
-      }
-      if (watcher) {
-        try { watcher.close(); } catch {}
-        watcher = null;
-      }
-    },
-  };
-}
-
 async function handleRequest(method, params = {}) {
   if (method === "agents/install" || method === "agents/uninstall") {
     if (packageOperation) throw new Error("已有安装或卸载任务正在执行，请完成后重试");
@@ -4921,6 +4698,13 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
     return {version: "guap-1.0", protocols: ["acp", "pi-rpc", "ndjson", "exec-stream"], capabilities: {asyncPrompt: true, universalSteer: true, durableTurnGuard: true}, pluginGeneration: pluginKernel.generationId, durableRecovery: durableBootRecoveryReport};
   }
   if (!initialized) throw new Error("Agent Hub 尚未初始化");
+  if (["agy/changelog", "agy/doctor", "agy/authenticate", "agy/authLogout", "agy/plugins", "agy/mcp",
+       "agy/compactDb", "agy/conversationsClean"].includes(method)
+      || (method === "remote/controlStart" && (!params.engine || params.engine === "antigravity"))
+      || (isAgyEngine(params.agentId || params.manifest) &&
+          ["agents/authStart", "agents/authLogout", "agents/authStatus", "cli/install", "cli/restore"].includes(method))) {
+    await ensureAntigravityReady();
+  }
 
   switch (method) {
     case "durable/status":
@@ -5121,6 +4905,8 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       const targetId = params.agentId;
       const list = targetId ? (manifests.has(targetId) ? [manifests.get(targetId)] : []) : [...manifests.values()];
       const statuses = await Promise.all(list.map(m => probeAgent(m)));
+      // 仅首批探测复用自检输出。用户再次刷新时运行实际命令。
+      if (list.some(isAgyEngine)) antigravityInstallation.checkedVersion = null;
       return {statuses};
     }
 
@@ -5632,7 +5418,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         const existingPaths = new Set(
           (record.messages || []).filter(msg => msg.role === "plan" && msg.filePath).map(msg => msg.filePath),
         );
-        const found = await collectSessionBrainPlans(record.remoteSessionId, null, agentId).catch(() => []);
+        const found = await collectSessionBrainPlans(record.remoteSessionId, geminiDirForAgent(agentId)).catch(() => []);
         brainPlans = found.filter(p => !existingPaths.has(p.path));
       }
       const loadedBypass = effectiveSessionBypass(record);
@@ -5748,7 +5534,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         if (firstPreview) notify("agent/event", {agentId: m.id, sessionId: record.id, kind: "session-title", title: sessionTitle(record)});
         key = `${m.id}:${record.id}`;
         brainBaseline = isAgyPrompt && record.remoteSessionId
-          ? await snapshotBrainArtifacts(record.remoteSessionId, m.id).catch(() => new Map())
+          ? await snapshotBrainArtifacts(record.remoteSessionId, geminiDirForAgent(m.id)).catch(() => new Map())
           : null;
         if (deletedSessions.has(key)) throw new Error("会话已删除");
       } catch (preErr) {
@@ -5899,7 +5685,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
           turn._scanningBrain = true;
           try {
             if (!turn.brainBaseline) turn.brainBaseline = new Map();
-            const fresh = await collectSessionBrainPlans(record.remoteSessionId, turn.brainBaseline, m.id);
+            const fresh = await collectSessionBrainPlans(record.remoteSessionId, geminiDirForAgent(m.id), turn.brainBaseline);
             for (const plan of fresh) {
               const checklist = plan.artifactType === "task" ? parsePlanChecklist(plan.markdown) : null;
               if (checklist !== null) {
@@ -6113,7 +5899,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
                         await applyAcpMode(drv, record.remoteSessionId, record.mode, record.modeViaConfig);
                       }
                       if (isAgyPrompt && record.remoteSessionId && (!turn.brainBaseline || record.remoteSessionId !== prevRemoteId)) {
-                        turn.brainBaseline = await snapshotBrainArtifacts(record.remoteSessionId, m.id).catch(() => new Map());
+                        turn.brainBaseline = await snapshotBrainArtifacts(record.remoteSessionId, geminiDirForAgent(m.id)).catch(() => new Map());
                       }
                       if (record.remoteSessionId && record.remoteSessionId !== prevRemoteId) {
                         await saveSession(record).catch(() => {});
@@ -7285,11 +7071,11 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
         }
         const remoteId = String(existingRec?.remoteSessionId || "").trim();
         if (/^[a-zA-Z0-9_-]{8,128}$/.test(remoteId)) {
-          execFileAsync(antigravityInstallation.binary, ["conversations", "clean", "--yes", remoteId], {
+          ensureAntigravityReady().then(() => execFileAsync(antigravityInstallation.binary, ["conversations", "clean", "--yes", remoteId], {
             env: baseEnv(manifests.get(agentId) || manifests.get("antigravity") || null, null),
             timeout: 10_000,
             maxBuffer: 64 * 1024,
-          }).catch(() => {});
+          })).catch(() => {});
         }
       }
       if (isPiEngine(agentId)) {
@@ -7990,7 +7776,7 @@ async function dispatchRequest(method, params = {}, releaseReservation) {
       });
     }
     case "agy/artifacts":
-      return await listAgyArtifacts();
+      return await listAgyArtifacts(HOME);
     case "usage/summary":
       return await usageLedger.queryUsageSummary(params);
     case "usage/exportCsv":
@@ -8591,6 +8377,7 @@ async function fetchCachedAgyLiveQuota({force = false, accountKey = "", credHash
     invalidateAgyQuotaCache({clearLsEndpoints: false});
     return null;
   }
+  await ensureAntigravityReady();
   const now = Date.now();
   const sameCachedAccount = agyQuotaCache.accountKey === curKey && agyQuotaCache.credHash === curCredHash;
   if (!force && sameCachedAccount && agyQuotaCache.quota && (now - agyQuotaCache.fetchedAt) < 60_000) {
@@ -8719,7 +8506,6 @@ usageLedger.subscribeUsageUpdates(() => {
   void usageLedger.getLedgerFileVersion().then(v => scheduleUsageUpdatedNotify(v)).catch(() => scheduleUsageUpdatedNotify());
 });
 void usageLedger.getLedgerFileVersion().then(v => { lastNotifiedLedgerVersion = v; }).catch(() => {});
-void usageLedger.queryUsageSummary({view: "overview", period: "7d"}).catch(() => {});
 syncUsageWatchers();
 
 const rl = createInterface({input: process.stdin, crlfDelay: Infinity});

@@ -142,14 +142,9 @@ fun SshScreen(
     val uniqueTunnels = remember(savedTunnels) { savedTunnels.distinctBy { it.id } }
     val uniqueKeys = remember(keys) { keys.distinctBy { it.name } }
 
-    LaunchedEffect(Unit) {
-        runCatching { app.envSsh.refreshSshKeys() }
-    }
+    LaunchedEffect(Unit) { runCatching { app.envSsh.refreshSshKeys() } }
     LaunchedEffect(runtime.ready) {
-        if (runtime.ready) {
-            runCatching { app.envSsh.refreshSshKeys() }
-            runCatching { app.envSsh.refreshActiveTunnels() }
-        }
+        if (runtime.ready) runCatching { app.envSsh.refreshActiveTunnels() }
     }
 
     Column(modifier.fillMaxSize()) {
@@ -185,12 +180,12 @@ fun SshScreen(
                             scope.launch {
                                 refreshing = true
                                 try {
-                                    app.envSsh.refreshSshKeys()
-                                    app.envSsh.refreshActiveTunnels()
-                                    if (runtime.ready && app.envSsh.syncAllOnReady()) {
-                                        app.conversations.notify("已同步本地 SSH 配置与原生密钥")
-                                    } else if (!runtime.ready) {
+                                    if (!runtime.ready || !app.runtime.hubAvailable) {
+                                        app.envSsh.refreshSshKeys()
+                                        app.envSsh.refreshActiveTunnels()
                                         app.conversations.notify("已刷新原生密钥与隧道状态")
+                                    } else if (app.envSsh.syncAllOnReady()) {
+                                        app.conversations.notify("已同步本地 SSH 配置与原生密钥")
                                     }
                                 } catch (e: Exception) {
                                     app.conversations.notify("刷新失败：${e.message}")

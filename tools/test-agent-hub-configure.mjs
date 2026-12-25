@@ -88,12 +88,42 @@ async function installedConfiguration(home) {
     JSON.stringify({version: AGY_VERSION, release}));
   await fs.writeFile(path.join(directory, "release.json"), JSON.stringify({id: "antigravity", version: AGY_VERSION}));
   const binary = path.join(directory, "agy");
-  await fs.writeFile(binary, "#!/bin/sh\nprintf '" + AGY_VERSION + "\\n'\n", {mode: 0o755});
+  // A deliberately blocked --version must not prevent the first sessions/list response.
+  await fs.writeFile(binary, `#!/bin/sh
+echo version >> "$0.probing"
+while [ ! -f "$0.release" ]; do sleep 0.05; done
+printf '%s\\n' '${AGY_VERSION}'
+`, {mode: 0o755});
   await withHub(home, async rpc => {
-    const configured = await rpc("hub/configure", {manifests: [antigravityManifest("antigravity", "Antigravity")]});
-    assert.deepEqual(configured, {ok: true, count: 1});
-    const {statuses} = await rpc("agents/status", {agentId: "antigravity"});
-    assert.equal(statuses.length, 1);
+    await rpc("cli/status");
+    const configured = await rpc("hub/configure", {manifests: [
+      antigravityManifest("antigravity", "Antigravity"),
+      antigravityManifest("ag_clone1", "Antigravity Clone"),
+    ]});
+    assert.deepEqual(configured, {ok: true, count: 2});
+    const exists = file => fs.access(file).then(() => true, () => false);
+    assert.equal(await exists(binary + ".probing"), false);
+    const status = rpc("agents/status");
+    try {
+      for (let i = 0; i < 250 && !await exists(binary + ".probing"); i++) {
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      assert.equal(await exists(binary + ".probing"), true);
+      const list = await Promise.race([
+        rpc("sessions/list"),
+        status.then(() => { throw new Error("sessions/list waited for the blocked probe"); }),
+      ]);
+      assert.ok(Array.isArray(list.sessions));
+    } finally {
+      await fs.writeFile(binary + ".release", "");
+    }
+    const {statuses} = await status;
+    assert.equal(statuses.length, 2);
+    assert.equal(statuses[1].binaryPath, binary);
+    assert.equal(statuses[1].version, AGY_VERSION);
+    assert.equal(await fs.readFile(binary + ".probing", "utf8"), "version\n");
+    await rpc("agents/status", {agentId: "antigravity"});
+    assert.equal(await fs.readFile(binary + ".probing", "utf8"), "version\nversion\n");
     assert.equal(statuses[0].installed, true);
     assert.equal(statuses[0].version, AGY_VERSION);
     assert.equal(statuses[0].binaryPath, binary);

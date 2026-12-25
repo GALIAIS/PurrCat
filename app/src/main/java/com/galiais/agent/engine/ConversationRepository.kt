@@ -480,6 +480,8 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     private var wasReady = false
     private var lastReadyMode: String? = null
     private var startupSyncJob: Job? = null
+    private var hubExtrasJob: Job? = null
+    private var restoreTasksPending = false
     private var refreshJob: Job? = null
     private val providerSyncMutex = kotlinx.coroutines.sync.Mutex()
     private var syncedProvidersFingerprint: String? = null
@@ -612,7 +614,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                             catch (cancel: CancellationException) { throw cancel }
                             catch (error: Exception) { Log.w("GALIAIS", "读取本地 Agent 安装状态失败", error) }
                             if (!runtime.isServiceReady) return@launch
-                            try { hub.configureAndProbe() }
+                            try { hub.configure() }
                             catch (cancel: CancellationException) { throw cancel }
                             catch (error: Exception) {
                                 Log.w("GALIAIS", "同步 Agent Hub 失败", error)
@@ -623,26 +625,8 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                             initialSyncDoneFlow.value = true
                             loadingFlow.value = false
                             if (!runtime.isServiceReady) return@launch
-                            try { envSsh.syncAllOnReady() }
-                            catch (cancel: CancellationException) { throw cancel }
-                            catch (error: Exception) { Log.w("GALIAIS", "同步环境与 SSH 失败", error) }
-                            if (!runtime.isServiceReady) return@launch
-                            try { extensions.syncNow() }
-                            catch (cancel: CancellationException) { throw cancel }
-                            catch (error: Exception) {
-                                Log.w("GALIAIS", "同步扩展中心失败", error)
-                                if (runtime.isServiceReady) notify("扩展同步失败：${error.message}")
-                            }
-                            if (!runtime.isServiceReady) return@launch
-                            try { extensions.refreshHostPlugins() }
-                            catch (cancel: CancellationException) { throw cancel }
-                            catch (error: Exception) { Log.w("GALIAIS", "拉取 Host 插件快照失败", error) }
-                            try { syncSelfBuildConfigNow() }
-                            catch (cancel: CancellationException) { throw cancel }
-                            catch (error: Exception) { Log.w("GALIAIS", "同步本机构建设置失败", error) }
-                            try { superAgent.loadPersisted(); maintenance.ready() }
-                            catch (cancel: CancellationException) { throw cancel }
-                            catch (error: Exception) { Log.w("GALIAIS", "恢复工单失败", error) }
+                            restoreTasksPending = true
+                            syncHubExtras()
                         } finally {
                             initialSyncDoneFlow.value = true
                             loadingFlow.value = false
@@ -652,6 +636,8 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
                 else if (!snapshot.ready && wasReady && snapshot.state !in setOf("connecting", "backing-up")) {
                     wasReady = false
                     startupSyncJob?.cancel(); startupSyncJob = null
+                    hubExtrasJob?.cancel(); hubExtrasJob = null
+                    restoreTasksPending = false
                     refreshJob?.cancel(); refreshJob = null
                     loadingFlow.value = false
                     initialSyncDoneFlow.value = false
@@ -876,8 +862,10 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     /** 冷启动首屏列表就绪后，在后台静默预热最近 3 个活跃会话的快照与时间线分组/尾屏 AST 缓存，消除重启后首次点进会话的卡顿。 */
     private fun scheduleRecentSnapshotPrewarm(limit: Int = 3) {
         if (recentPrewarmJob?.isActive == true) return
+        val approvals = requestsFlow.value.mapNotNull { it.conversation }.toSet()
         val candidates = summariesFlow.value
             .asSequence()
+            .filter { it.visibleInInbox(approvals) }
             .map { it.key }
             .filter { k ->
                 val st = conversationsFlow.value[k]
@@ -2779,12 +2767,43 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     }
     fun cancelDelegation(parent: ConversationKey, itemId: String? = null) =
         launchOperation("取消委派失败") { delegation.cancel(parent, itemId) }
+
+    // 列表和历史恢复不等待版本探测。断线或 Hub 重启时取消旧环境的同步。
+    private fun syncHubExtras() {
+        hubExtrasJob?.cancel()
+        hubExtrasJob = scope.launch {
+            suspend fun sync(label: String, report: Boolean = false, action: suspend () -> Unit) {
+                if (!runtime.isServiceReady) return
+                try { action() }
+                catch (cancel: CancellationException) { throw cancel }
+                catch (error: Exception) {
+                    Log.w("GALIAIS", label, error)
+                    if (report && runtime.isServiceReady) notify("$label：${error.message}")
+                }
+            }
+            val probe = launch { sync("探测外部 Agent 版本失败") { hub.refreshStatuses() } }
+            sync("同步环境与 SSH 失败") { envSsh.syncAllOnReady() }
+            sync("扩展同步失败", report = true) { extensions.syncNow() }
+            sync("拉取 Host 插件快照失败") { extensions.refreshHostPlugins() }
+            sync("同步本机构建设置失败") { syncSelfBuildConfigNow() }
+            // 工单可能立即调度外部 Agent。保留其就绪顺序，Hub 中途重启时由新任务接手。
+            if (restoreTasksPending) {
+                probe.join()
+                sync("恢复工单失败") {
+                    superAgent.loadPersisted()
+                    maintenance.ready()
+                    restoreTasksPending = false
+                }
+            }
+        }
+    }
+
     private suspend fun handleDaemonRecovery(event: EngineEvent) {
         val channel = event.engine.id
         if (event.method == "galiais/daemonRestarting") {
             when (channel) {
                 "gateway" -> syncedProvidersFingerprint = null
-                "agent-hub" -> { extensions.disconnectHostPlugins(); hub.reset(); envSsh.resetRuntimeState() }
+                "agent-hub" -> { hubExtrasJob?.cancel(); extensions.disconnectHostPlugins(); hub.reset(); envSsh.resetRuntimeState() }
                 else -> { if (event.engine.isClaudeFamily) envSsh.clearSyncedClaudeSecrets(channel); if (event.engine.isCodexFamily || event.engine.isClaudeFamily) adapter(event.engine).reset() }
             }
             val disconnected = event.params.optBoolean("disconnected")
@@ -2807,13 +2826,14 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
         } else {
             if (channel == "gateway" || event.engine.isCodexFamily) syncProviderConfigurations(force = true)
             if (event.engine.isClaudeFamily) envSsh.syncClaudeSecretsForChannel(channel)
-            if (channel == "gateway") hub.configureAndProbe()
+            if (channel == "gateway") hub.configure()
             if (channel == "agent-hub") {
-                cliUpdates.refresh(); hub.configureAndProbe(); envSsh.syncAllOnReady()
-                extensions.syncNow(); extensions.refreshHostPlugins(); syncSelfBuildConfigNow()
+                cliUpdates.refresh()
+                hub.configure()
             }
             refresh()
             recoveryReloadKeys.remove(channel).orEmpty().forEach { open(it, reload = true) }
+            if (channel == "agent-hub") syncHubExtras()
         }
     }
 
@@ -3156,106 +3176,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     suspend fun exportMarkdown(key: ConversationKey): String {
         val snapshot = state(key) ?: return ""
         val state = completeHistory(snapshot)
-        return withContext(Dispatchers.Default) { formatMarkdown(state) }
-    }
-
-    private fun formatMarkdown(state: ConversationState): String {
-        val key = state.summary.key
-        val sb = StringBuilder()
-        sb.appendLine("# ${state.summary.title}")
-        sb.appendLine()
-        sb.appendLine("- **引擎**：${key.engine.label}")
-        state.model?.let { sb.appendLine("- **模型**：`$it`") }
-        state.summary.cwd?.let { sb.appendLine("- **工作目录**：`$it`") }
-        state.tokenUsage?.let { sb.appendLine("- **Token 用量**：${it.compactLabel()}") }
-        sb.appendLine()
-        sb.appendLine("---")
-        sb.appendLine()
-        for (item in state.items) {
-            when (item) {
-                is TimelineItem.UserMessage -> {
-                    sb.appendLine("## 用户")
-                    if (item.imageCount > 0) sb.appendLine("_附带 ${item.imageCount} 张图片_")
-                    sb.appendLine(com.galiais.agent.engine.browser.InAppBrowserPromptFormatter.stripAmbientContext(item.text))
-                    sb.appendLine()
-                }
-                is TimelineItem.AgentMessage -> {
-                    sb.appendLine("## ${key.engine.label}")
-                    sb.appendLine(item.text)
-                    sb.appendLine()
-                }
-                is TimelineItem.Reasoning -> {
-                    if (item.summaryText.isNotBlank()) {
-                        sb.appendLine("<details><summary>推理摘要</summary>")
-                        sb.appendLine()
-                        sb.appendLine(item.summaryText)
-                        sb.appendLine()
-                        sb.appendLine("</details>")
-                        sb.appendLine()
-                    }
-                }
-                is TimelineItem.Plan -> {
-                    sb.appendLine("### 执行计划")
-                    sb.appendLine(item.text)
-                    sb.appendLine()
-                }
-                is TimelineItem.CommandRun -> {
-                    sb.appendLine("### 终端命令 `${item.command}`" + (item.exitCode?.let { " · 退出码 $it" } ?: ""))
-                    if (item.output.isNotBlank()) {
-                        sb.appendLine("```")
-                        sb.appendLine(item.output.takeLast(8000))
-                        sb.appendLine("```")
-                    }
-                    sb.appendLine()
-                }
-                is TimelineItem.FileEdit -> {
-                    sb.appendLine("### 文件修改")
-                    for (c in item.changes) {
-                        sb.appendLine("#### `${c.path}` · ${c.kind}")
-                        sb.appendLine("```diff")
-                        sb.appendLine(c.diff)
-                        sb.appendLine("```")
-                    }
-                    sb.appendLine()
-                }
-                is TimelineItem.ToolCall -> {
-                    sb.appendLine("### 工具调用 `${item.name}`")
-                    if (item.input.isNotBlank()) {
-                        sb.appendLine("```json")
-                        sb.appendLine(item.input.take(4000))
-                        sb.appendLine("```")
-                    }
-                    sb.appendLine()
-                }
-                is TimelineItem.Delegation -> {
-                    val heading = item.description?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
-                    sb.appendLine("### 跨 Agent 委派 → ${item.target.label}$heading")
-                    val meta = buildList {
-                        item.model?.takeIf { it.isNotBlank() }?.let { add("模型：$it") }
-                        item.effort?.takeIf { it.isNotBlank() }?.let { add("强度：$it") }
-                        item.durationMs?.let { add("耗时：${formatDelegationDuration(it)}") }
-                        if (item.toolCount > 0) add("工具：${item.toolCount}")
-                        if (item.fileEditCount > 0) add("文件：${item.fileEditCount}")
-                    }
-                    if (meta.isNotEmpty()) sb.appendLine("_${meta.joinToString(" · ")}_")
-                    sb.appendLine(item.task)
-                    item.result?.let { sb.appendLine().appendLine(it) }
-                    sb.appendLine()
-                }
-                is TimelineItem.InteractionReceipt -> {
-                    sb.appendLine("### ${item.title}")
-                    for ((k, v) in item.entries) {
-                        sb.appendLine("- **$k**：$v")
-                    }
-                    sb.appendLine()
-                }
-                is TimelineItem.Notice -> {
-                    sb.appendLine("> ${item.text}")
-                    sb.appendLine()
-                }
-            }
-        }
-        return sb.toString().trim()
+        return withContext(Dispatchers.Default) { formatConversationMarkdown(state) }
     }
 }
 
@@ -3319,71 +3240,4 @@ internal fun relocatePendingSteerUserMessage(
     reordered += merged
     reordered.addAll(remainingPending)
     return reordered
-}
-
-/**
- * 会话删除在途态与短期墓碑守卫：
- * - 在乐观秒删与后端 IPC 落盘期间保留 `prevState` 快照，供引擎层（如 Claude `session/delete`）读取原始 `cwd` 与 `desktop`；
- * - 在删除进行中及完成后短期墓碑窗口（默认 15s）内，拦截在途流式残片、关闭事件回执、后台快照预热及并发 `refresh()` 将已删会话闪回列表；
- * - 显式新建、恢复归档或复用同 Key 会话时立即清除墓碑。
- */
-internal class ConversationDeleteTombstoneTracker(
-    private val ttlMs: Long = 15_000L,
-) {
-    private val inFlight = java.util.concurrent.ConcurrentHashMap.newKeySet<ConversationKey>()
-    private val snapshots = java.util.concurrent.ConcurrentHashMap<ConversationKey, ConversationState>()
-    private val tombstoneUntilMs = java.util.concurrent.ConcurrentHashMap<ConversationKey, Long>()
-
-    fun beginDelete(
-        key: ConversationKey,
-        prevState: ConversationState?,
-        nowMs: Long = System.currentTimeMillis(),
-    ) {
-        if (prevState != null) snapshots[key] = prevState
-        inFlight.add(key)
-        markTombstone(key, nowMs)
-    }
-
-    fun markTombstone(key: ConversationKey, nowMs: Long = System.currentTimeMillis()) {
-        pruneExpired(nowMs)
-        tombstoneUntilMs[key] = nowMs + ttlMs
-    }
-
-    fun finishDelete(key: ConversationKey) {
-        inFlight.remove(key)
-        snapshots.remove(key)
-    }
-
-    fun rollbackDelete(key: ConversationKey) {
-        inFlight.remove(key)
-        snapshots.remove(key)
-        tombstoneUntilMs.remove(key)
-    }
-
-    fun clear(key: ConversationKey) {
-        inFlight.remove(key)
-        snapshots.remove(key)
-        tombstoneUntilMs.remove(key)
-    }
-
-    fun isInFlight(key: ConversationKey): Boolean = key in inFlight
-
-    fun snapshot(key: ConversationKey): ConversationState? = snapshots[key]
-
-    fun isBlocked(key: ConversationKey, nowMs: Long = System.currentTimeMillis()): Boolean {
-        if (key in inFlight) return true
-        val until = tombstoneUntilMs[key] ?: return false
-        if (nowMs <= until) return true
-        tombstoneUntilMs.remove(key, until)
-        return false
-    }
-
-    private fun pruneExpired(nowMs: Long) {
-        if (tombstoneUntilMs.size < 64) return
-        val it = tombstoneUntilMs.entries.iterator()
-        while (it.hasNext()) {
-            val e = it.next()
-            if (nowMs > e.value && e.key !in inFlight) it.remove()
-        }
-    }
 }
