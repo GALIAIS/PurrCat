@@ -12,6 +12,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.*
 import com.galiais.agent.ui.*
+import java.util.UUID
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -61,6 +62,78 @@ class IdleToolsTest {
         compose.waitUntil(6_000) { sent(method).size > index }
         complete(sent(method)[index], result)
         compose.waitForIdle()
+    }
+
+    @Test fun idleBoardStopsUntilRefreshAndActiveBoardPausesInBackground() {
+        val key = ConversationKey(EngineKind.of("antigravity"), UUID.randomUUID().toString())
+        screen({
+            SwarmBoardSheet(app, key, onInspectMember = {}, onInsertDraft = {}, onDismiss = {})
+        }) {
+            respond("agy/swarm")
+            respond("agy/swarmList")
+            compose.mainClock.advanceTimeBy(3_100)
+            Thread.sleep(3_100)
+            assertEquals(1, sent("agy/swarm").size)
+            compose.onNodeWithText("刷新").performClick()
+            val active = jsonOf("hasSwarm" to true, "swarmId" to "fixture", "summary" to jsonOf("active" to 1))
+            respond("agy/swarm", 1, active)
+            respond("agy/swarm", 2, active)
+            inst.runOnMainSync { owner.lifecycle.currentState = Lifecycle.State.STARTED }
+            compose.mainClock.advanceTimeBy(3_100)
+            Thread.sleep(3_100)
+            assertEquals(3, sent("agy/swarm").size)
+            inst.runOnMainSync { owner.lifecycle.currentState = Lifecycle.State.RESUMED }
+            respond("agy/swarm", 3, jsonOf("hasSwarm" to true, "swarmId" to "fixture"))
+            compose.mainClock.advanceTimeBy(3_100)
+            Thread.sleep(3_100)
+            assertEquals(4, sent("agy/swarm").size)
+            assertEquals(1, sent("agy/swarmList").size)
+        }
+    }
+
+    @Test fun runningSessionFindsANewSwarmAndReconnectsWithoutPollingOffline() {
+        val key = ConversationKey(EngineKind.of("antigravity"), UUID.randomUUID().toString())
+        screen({
+            SwarmBoardSheet(app, key, sessionRunning = true, onInspectMember = {}, onInsertDraft = {}, onDismiss = {})
+        }) {
+            respond("agy/swarm")
+            respond("agy/swarmList")
+            respond("agy/swarm", 1)
+            val active = jsonOf("hasSwarm" to true, "swarmId" to "new", "summary" to jsonOf("waiting" to 1))
+            respond("agy/swarm", 2, active)
+            assertEquals(1, sent("agy/swarmList").size)
+            @Suppress("UNCHECKED_CAST")
+            val runtime = getField(app.runtime, "snapshotFlow") as MutableStateFlow<RuntimeSnapshot>
+            val online = runtime.value
+            compose.runOnIdle { runtime.value = online.copy(engineInfo = null) }
+            compose.onNodeWithText("刷新").assertIsNotEnabled()
+            compose.mainClock.advanceTimeBy(3_100)
+            Thread.sleep(3_100)
+            assertEquals(3, sent("agy/swarm").size)
+            compose.runOnIdle { runtime.value = online }
+            respond("agy/swarm", 3, active)
+            compose.onNodeWithText("刷新").assertIsEnabled()
+        }
+    }
+
+    @Test fun swarmHeaderWaitsForResumeAndRetainsSnapshotOnReadFailure() {
+        val key = ConversationKey(EngineKind.of("antigravity"), UUID.randomUUID().toString())
+        val session = ChatSessionUiState()
+        screen({
+            SwarmSessionProbe(app, key, true, false, false, session)
+        }) {
+            val active = jsonOf("hasSwarm" to true, "swarmId" to "fixture", "summary" to jsonOf("waiting" to 1))
+            respond("agy/swarm", result = active)
+            compose.waitUntil(4_000) { session.swarmSnapshot != null }
+            inst.runOnMainSync { owner.lifecycle.currentState = Lifecycle.State.STARTED }
+            compose.mainClock.advanceTimeBy(13_000)
+            assertEquals(1, sent("agy/swarm").size)
+            inst.runOnMainSync { owner.lifecycle.currentState = Lifecycle.State.RESUMED }
+            compose.waitUntil(4_000) { sent("agy/swarm").size == 2 }
+            complete(sent("agy/swarm")[1], error = "temporary")
+            compose.waitForIdle()
+            assertEquals(1, session.swarmSnapshot?.summary?.waiting)
+        }
     }
 
     @Test fun hostListDefersAuditAndBuildUntilSelected() {

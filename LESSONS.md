@@ -774,3 +774,9 @@ Codex 0.177.3 默认关闭 `step_model_switching`，会拒绝当前轮更新。�
 主机列表曾重复获取安全策略并查询审计、构建状态，首次切到构建页又发出两次查询。主机列表保留急停、安全策略和 USB 发现。审计和构建页仅在选中时自动读取，主动操作后的更新单独保留。
 
 - 设备 `IdleToolsTest.hostListDefersAuditAndBuildUntilSelected`
+
+## 空闲集群看板反复查询详情和历史
+
+看板曾在空闲和退到后台后每 2.5 秒查询，摘要读取失败时还会清空状态。前台首次打开、恢复连接和手动刷新仍读取一次。运行中会话和有活动或等待成员的集群继续更新，退到后台暂停摘要、详情和回放。临时失败保留上次快照。
+
+- 设备 `IdleToolsTest.idleBoardStopsUntilRefreshAndActiveBoardPausesInBackground` `IdleToolsTest.runningSessionFindsANewSwarmAndReconnectsWithoutPollingOffline` `IdleToolsTest.swarmHeaderWaitsForResumeAndRetainsSnapshotOnReadFailure`

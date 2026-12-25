@@ -2104,7 +2104,7 @@ fun ChatScreen(
                     onManage = { agentsDrawerState.open() },
                 )
             }
-            if (key.engine.isAntigravityFamily) SwarmChatHeader(app, key, runtime.ready, state, sessionUi)
+            if (key.engine.isAntigravityFamily) SwarmChatHeader(app, key, runtime.ready && app.runtime.hubAvailable, state, sessionUi)
             if (!runtime.ready) {
                 Surface(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp), shape = D.shape(10.dp), color = G.dangerTint) {
                     Row(

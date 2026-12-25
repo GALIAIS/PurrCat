@@ -30,6 +30,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.UiComposable
 import androidx.compose.runtime.getValue
@@ -55,6 +56,9 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.ConversationKey
 import com.galiais.agent.engine.ConversationState
@@ -74,6 +78,7 @@ import com.galiais.agent.engine.SwarmWorkstream
 import com.galiais.agent.ui.ds.SolLinearProgress
 import com.galiais.agent.ui.ds.SolTextRole
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.PI
@@ -163,9 +168,11 @@ internal fun SwarmChatHeader(
 ) {
     // 看板打开后由详情负责查询，关闭时再恢复摘要轮询。
     if (!sessionUi.showSwarmBoard) {
-        val hasSignal = state?.items?.any {
-            it is TimelineItem.ToolCall && it.name.trim().removePrefix("Run ").trim().lowercase() in swarmTools
-        } == true
+        val hasSignal = remember(state?.items) {
+            state?.items?.any {
+                it is TimelineItem.ToolCall && it.name.trim().removePrefix("Run ").trim().lowercase() in swarmTools
+            } == true
+        }
         SwarmSessionProbe(app, key, ready, state?.running == true, hasSignal, sessionUi)
     }
     sessionUi.swarmSnapshot?.let { snapshot ->
@@ -186,27 +193,29 @@ internal fun SwarmSessionProbe(
     hasSwarmToolSignal: Boolean,
     sessionUi: ChatSessionUiState,
 ) {
-    LaunchedEffect(key, runtimeReady, sessionRunning, hasSwarmToolSignal) {
-        if (!key.engine.isAntigravityFamily || !runtimeReady) {
-            if (!key.engine.isAntigravityFamily) sessionUi.swarmSnapshot = null
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(key, runtimeReady, sessionRunning, hasSwarmToolSignal, lifecycle) {
+        if (!key.engine.isAntigravityFamily) {
+            sessionUi.swarmSnapshot = null
             return@LaunchedEffect
         }
-        suspend fun pollOnce(): SwarmSnapshot? {
-            val fresh = runCatching { app.conversations.hub.agySwarm(key, tail = 80) }.getOrNull()
-            if (fresh != null) {
-                if (sessionUi.swarmSnapshot?.etag != fresh.etag) sessionUi.swarmSnapshot = fresh
-            } else if (!hasSwarmToolSignal) {
-                sessionUi.swarmSnapshot = null
+        if (!runtimeReady) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (isActive) {
+                val fresh = try {
+                    app.conversations.hub.agySwarm(key, tail = 80)
+                } catch (_: Exception) {
+                    ensureActive()
+                    // Keep the last snapshot on transport failure.
+                    sessionUi.swarmSnapshot
+                }
+                ensureActive()
+                if (fresh == null || !fresh.sameWindowAs(sessionUi.swarmSnapshot)) sessionUi.swarmSnapshot = fresh
+                if (fresh == null && !hasSwarmToolSignal) break
+                val fast = sessionRunning || (fresh?.summary?.active ?: 0) > 0
+                if (!fast && (fresh?.summary?.waiting ?: 0) == 0) break
+                delay(if (fast) 3_500L else 12_000L)
             }
-            return fresh
-        }
-        var current = pollOnce()
-        while (isActive && (current != null || hasSwarmToolSignal)) {
-            val summary = current?.summary
-            val fast = sessionRunning || (summary?.active ?: 0) > 0
-            if (!fast && (summary?.waiting ?: 0) == 0) break
-            delay(if (fast) 3_500L else 12_000L)
-            current = pollOnce()
         }
     }
 }
@@ -335,11 +344,11 @@ fun SwarmBoardSheet(
     app: GaliaisApplication,
     key: ConversationKey,
     initialSnapshot: SwarmSnapshot? = null,
+    sessionRunning: Boolean = false,
     onInspectMember: (SubagentInspectTarget) -> Unit,
     onInsertDraft: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val scope = rememberCoroutineScope()
     var snapshot by remember(key) { mutableStateOf(initialSnapshot) }
     var recentSwarms by remember(key) { mutableStateOf<List<SwarmListItem>>(emptyList()) }
     var loading by remember(key) { mutableStateOf(initialSnapshot == null) }
@@ -365,29 +374,37 @@ fun SwarmBoardSheet(
 
     val boardListState = rememberLazyListState()
 
-    suspend fun fetchSnapshot(showProgress: Boolean) {
-        if (showProgress) loading = true
-        runCatching {
-            app.conversations.hub.agySwarm(key, tail = 300)
-        }.onSuccess { fresh ->
-            errorMsg = null
-            if (fresh != null) {
-                if (!fresh.sameWindowAs(snapshot)) snapshot = fresh
-            } else {
-                snapshot = null
-                recentSwarms = runCatching { app.conversations.hub.agySwarmList(key.engine.id, limit = 8) }.getOrDefault(emptyList())
-            }
-        }.onFailure { err ->
-            if (snapshot == null) errorMsg = err.message ?: "读取集群状态失败"
+    val runtime by app.runtime.snapshot.collectAsState()
+    val ready = runtime.ready && app.runtime.hubAvailable
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(key, ready, sessionRunning, refreshTick, lifecycle) {
+        if (!ready) {
+            loading = false
+            errorMsg = "运行环境未就绪，连接后自动刷新"
+            return@LaunchedEffect
         }
-        loading = false
-    }
-
-    LaunchedEffect(key, refreshTick) {
-        fetchSnapshot(showProgress = snapshot == null)
-        while (isActive) {
-            delay(2_500L)
-            fetchSnapshot(showProgress = false)
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            var first = true
+            while (isActive) {
+                loading = first && snapshot == null
+                try {
+                    val fresh = app.conversations.hub.agySwarm(key, tail = 300)
+                    ensureActive()
+                    val loadRecent = fresh == null && (first || snapshot != null)
+                    if (fresh == null || !fresh.sameWindowAs(snapshot)) snapshot = fresh
+                    errorMsg = null
+                    if (loadRecent) recentSwarms = app.conversations.hub.agySwarmList(key.engine.id, limit = 8)
+                } catch (err: Exception) {
+                    ensureActive()
+                    if (snapshot == null) errorMsg = err.message ?: "读取集群状态失败"
+                } finally {
+                    loading = false
+                }
+                first = false
+                val summary = snapshot?.summary
+                if (!sessionRunning && (summary?.active ?: 0) == 0 && (summary?.waiting ?: 0) == 0) break
+                delay(2_500L)
+            }
         }
     }
 
@@ -426,7 +443,7 @@ fun SwarmBoardSheet(
             CompactActionButton(
                 text = "刷新",
                 tonal = true,
-                enabled = !loading,
+                enabled = ready && !loading,
                 onClick = { refreshTick++ },
             )
         },
@@ -448,7 +465,7 @@ fun SwarmBoardSheet(
                         onDismiss()
                         onInsertDraft("/swarm ")
                     },
-                    onRetry = { refreshTick++ },
+                    onRetry = if (ready) { { refreshTick++ } } else null,
                 )
             } else {
                 if (snap.systemAttention.isNotEmpty()) {
@@ -549,7 +566,7 @@ private fun SwarmEmptyState(
     errorMsg: String?,
     recentSwarms: List<SwarmListItem>,
     onInsertLaunchPrompt: () -> Unit,
-    onRetry: () -> Unit,
+    onRetry: (() -> Unit)?,
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -575,7 +592,7 @@ private fun SwarmEmptyState(
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         PrimaryPillButton("插入 /swarm 指令", onClick = onInsertLaunchPrompt)
-                        if (errorMsg != null) {
+                        if (errorMsg != null && onRetry != null) {
                             SecondaryPillButton("重试", onClick = onRetry)
                         }
                     }
@@ -1580,16 +1597,19 @@ private fun SwarmGraphTab(
         snap.messages.filter { it.control == null }.map { it.seq }
     }
 
-    LaunchedEffect(playing, replaySteps) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(playing, replaySteps, lifecycle) {
         if (!playing || replaySteps.isEmpty()) return@LaunchedEffect
-        var curIdx = replaySeq?.let { seq -> replaySteps.indexOfFirst { it >= seq }.takeIf { it >= 0 } } ?: 0
-        while (isActive && playing) {
-            replaySeq = replaySteps[curIdx]
-            delay(550L)
-            curIdx++
-            if (curIdx >= replaySteps.size) {
-                playing = false
-                replaySeq = null
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            var curIdx = replaySeq?.let { seq -> replaySteps.indexOfFirst { it >= seq }.takeIf { it >= 0 } } ?: 0
+            while (isActive && playing) {
+                replaySeq = replaySteps[curIdx]
+                delay(550L)
+                curIdx++
+                if (curIdx >= replaySteps.size) {
+                    playing = false
+                    replaySeq = null
+                }
             }
         }
     }

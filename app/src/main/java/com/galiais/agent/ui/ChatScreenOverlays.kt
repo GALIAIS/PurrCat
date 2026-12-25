@@ -597,6 +597,7 @@ internal fun ChatScreenSecondarySheets(
             app = app,
             key = key,
             initialSnapshot = sessionUi.swarmSnapshot,
+            sessionRunning = state?.running == true,
             onInspectMember = { target ->
                 sessionUi.showSwarmBoard = false
                 sessionUi.subagentInitialTarget = target
