@@ -213,7 +213,7 @@
       "jvm": [
         "PiRoamAdoptionsTest", "MobileUseAndParityTest", "DesktopParityAndRemoteTest", "ComputerUseModelTest", "MobileServerAndMcpTest", "MobileAssistArchitectureTest"
       ],
-      "device": ["MobileUseImeTest", "ChatAcceptanceTest", "AsyncQuestionAcceptanceTest", "DesktopConnectTest"]
+      "device": ["MobileUseImeTest", "ChatAcceptanceTest", "AsyncQuestionAcceptanceTest", "IdleToolsTest", "DesktopConnectTest"]
     },
     "持续维护": {
       "paths": [

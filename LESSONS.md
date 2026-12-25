@@ -768,3 +768,9 @@ Codex 0.177.3 默认关闭 `step_model_switching`，会拒绝当前轮更新。�
 只有未来定时规则的 Bot 曾在每个外部任务结束时重扫历史并重建闹钟。仅在执行名额或写入目录被占用时等待下一次释放，在申请前记录版本，避免漏掉刚刚释放的名额。定时规则仍独立唤醒。
 
 - JVM `BotCoordinatorTest.unrelatedReleasesLeaveFutureRoutineAsleep` `BotCoordinatorTest.sharedAdmissionWaitsForOtherWorkersAndReleasesOnStop` `BotCoordinatorTest.schedulesCoalesceMissedIntervalsAndPauseIndependentlyOfActiveTurns`
+
+## 电脑操控主机列表提前加载其他页
+
+主机列表曾重复获取安全策略并查询审计、构建状态，首次切到构建页又发出两次查询。主机列表保留急停、安全策略和 USB 发现。审计和构建页仅在选中时自动读取，主动操作后的更新单独保留。
+
+- 设备 `IdleToolsTest.hostListDefersAuditAndBuildUntilSelected`

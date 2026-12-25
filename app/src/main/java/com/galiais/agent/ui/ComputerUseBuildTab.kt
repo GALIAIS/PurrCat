@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -47,10 +46,6 @@ fun ComputerUseBuildTab(
     var deployAutoTls by remember { mutableStateOf(false) }
     var deployService by remember { mutableStateOf(true) }
     var lastDeploySummary by remember { mutableStateOf<String?>(null) }
-
-    LaunchedEffect(runtimeReady) {
-        if (runtimeReady) runCatching { app.computerUse.refreshBuildStatus() }
-    }
 
     // 1. 实时构建/部署进度条
     progress?.let { p ->

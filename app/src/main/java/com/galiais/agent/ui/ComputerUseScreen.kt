@@ -57,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.withResumed
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.PcHostDraft
 import com.galiais.agent.engine.PcHostInfo
@@ -64,6 +65,7 @@ import com.galiais.agent.engine.PcUsbDetectedHost
 import com.galiais.agent.engine.PcWindowItem
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 /** Computer Use 原生跨平台电脑操控中心（chroot / PRoot 通用：多机管理、实时画面触控直点、快捷热键、剪贴板协同、急停与审计）。 */
@@ -127,17 +129,30 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
             ?: hosts.firstOrNull()
     }
 
-    LaunchedEffect(runtime.ready) {
-        if (runtime.ready) {
-            runCatching { app.computerUse.refreshHosts() }
-            runCatching { app.computerUse.refreshGuardPolicy() }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val ready = runtime.ready && app.runtime.hubAvailable
+    // The host list also supplies emergency stop and guard policy for every section.
+    LaunchedEffect(ready, lifecycleOwner) {
+        if (!ready) return@LaunchedEffect
+        lifecycleOwner.lifecycle.withResumed { }
+        runCatching { app.computerUse.refreshHosts() }
+        if (lifecycleOwner.lifecycle.withResumed { section == "hosts" && !app.computerUse.emergencyStop.value }) {
             runCatching { app.computerUse.discoverUsbHosts(autoNotify = false) }
-            runCatching { app.computerUse.refreshAudit() }
-            runCatching { app.computerUse.refreshBuildStatus() }
+        }
+    }
+    LaunchedEffect(ready, section, lifecycleOwner) {
+        if (!ready) return@LaunchedEffect
+        when (lifecycleOwner.lifecycle.withResumed { section }) {
+            "build" -> runCatching { app.computerUse.refreshBuildStatus() }
+            "audit" -> {
+                runCatching { app.computerUse.refreshGuardPolicy() }
+                ensureActive()
+                lifecycleOwner.lifecycle.withResumed { }
+                runCatching { app.computerUse.refreshAudit() }
+            }
         }
     }
 
-    val lifecycleOwner = LocalLifecycleOwner.current
     LaunchedEffect(section, refreshMode, selectedMonitor, includePeek, activeHost?.id, runtime.ready, emergencyStop, lifecycleOwner) {
         if (section == "remote" && refreshMode != "manual" && activeHost != null && runtime.ready && !emergencyStop) {
             val intervalMs = when (refreshMode) { "stream" -> 400L; else -> 2000L }
@@ -267,13 +282,6 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                 if (it == "remote" && runtime.ready && !emergencyStop && activeHost != null && liveFrame?.hostId != activeHost.id) {
                     refreshFrameOnce(activeHost.id)
                 }
-                if (it == "audit" && runtime.ready) {
-                    scope.launch {
-                        runCatching { app.computerUse.refreshGuardPolicy() }
-                        runCatching { app.computerUse.refreshAudit() }
-                    }
-                }
-                if (it == "build" && runtime.ready) scope.launch { runCatching { app.computerUse.refreshBuildStatus() } }
             },
             modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp),
         )
