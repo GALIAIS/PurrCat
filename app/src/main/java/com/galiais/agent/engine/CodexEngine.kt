@@ -63,6 +63,7 @@ class CodexEngine(
     private val settings get() = repo.settings.state.value
     /** 当前 app-server 进程中已 resume/start 的线程；运行环境重启后清空。 */
     private val attached = mutableSetOf<String>()
+    private val threadProtocol = CodexThreadProtocol(repo, kind)
     private val queueReadLock = Mutex()
     private val queuedAttachmentsCache = java.util.concurrent.ConcurrentHashMap<String, List<ImageAttachment>>()
     private val pendingQueuedAttachments = java.util.concurrent.ConcurrentHashMap<String, MutableList<Pair<String, List<ImageAttachment>>>>()
@@ -141,7 +142,7 @@ class CodexEngine(
         val title = if (rawTitle == "新会话" && (nickname != null || role != null)) {
             listOfNotNull(nickname, role).joinToString(" · ")
         } else rawTitle
-        val nativeSubagentParent = thread.codexParentThreadId()?.let(::key)
+        val nativeSubagentParent = threadProtocol.parent(thread)
         val resolvedParent = nativeSubagentParent ?: parent
         val resolvedParentKind = when {
             resolvedParent == null -> null
@@ -2738,11 +2739,15 @@ class CodexEngine(
         if (event.isRequest) { onRequest(event); return }
         val params = event.params
         val threadKey = params.str("threadId")?.let(::key)
+        if (threadKey != null) {
+            if (event.method == "thread/status/changed" && params.obj("status")?.str("type") == "notLoaded") attached -= threadKey.id
+            if (!threadProtocol.accepts(threadKey, event, threadKey.id in turnWaiters)) return
+        }
         when (event.method) {
             "thread/started" -> params.obj("thread")?.let { thread ->
                 val tid = thread.getString("id")
                 val key = key(tid)
-                val parentKey = thread.codexParentThreadId()?.let(::key)
+                val parentKey = threadProtocol.parent(thread)
                 val wire = thread.str("modelProvider")
                 val startedProvider = if (wire == null || isGatewayWire(wire)) {
                     threadProviderIds[tid] ?: repo.state(key)?.providerId
@@ -2762,7 +2767,6 @@ class CodexEngine(
             }
             "thread/status/changed" -> threadKey?.let { key ->
                 val type = params.obj("status")?.str("type") ?: return@let
-                if (type == "notLoaded") attached -= key.id
                 // thread/resume 期间服务端会立刻广播当前 idle 状态，轮末也可能先于 turn/completed 到达 idle；
                 // 本地正准备发送或仍在等待 turn/completed 结算时，保留 running 防止提前丢弃 ShellTurnEdits 基线。
                 val preparingSend = key.id in hydratingThreads || pendingSubmits.containsKey(key)
@@ -3698,6 +3702,7 @@ class CodexEngine(
     override fun reset() = resetConnection(restarting = false)
 
     internal fun resetConnection(restarting: Boolean) {
+        threadProtocol.clear()
         goalEpoch++
         pendingSubmits.values.forEach { it.requestCancel() }
         titleJobs.values.toList().forEach { it.cancel() }

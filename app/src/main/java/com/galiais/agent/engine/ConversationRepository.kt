@@ -920,6 +920,8 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
 
     private val stream = ConversationStreamBuffer(scope, { deletingConversations.isBlocked(it) }) { key, merge ->
         val current = conversationsFlow.value
+        // A list refresh may have dropped an unlisted Codex worker between enqueue and flush.
+        if (key.engine.isCodexFamily && key !in current) return@ConversationStreamBuffer
         val existing = current[key] ?: initialState(ConversationSummary(key, "新会话", "", null, System.currentTimeMillis()))
         val next = merge(existing)
         if (next !== existing) publishConversations(current + (key to next), syncSummaryList = false)
@@ -1152,6 +1154,7 @@ class ConversationRepository(val runtime: RuntimeClient, val settings: AppSettin
     /** 将用户对结构化提问、Elicitation 表单及退出计划模式的决策写入时间线回执，避免审批卡消失后无迹可寻。 */
     private fun recordInteractionReceipt(request: PendingRequest, decision: Decision) {
         val key = request.conversation ?: return
+        if (key.engine.isCodexFamily && state(key) == null) return
         val receipt: TimelineItem.InteractionReceipt = when (request) {
             is PendingRequest.UserInput -> {
                 if (decision is Decision.Answers && decision.values.isNotEmpty()) {

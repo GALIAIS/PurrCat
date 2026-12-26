@@ -25,10 +25,104 @@ import org.junit.Test
 class SessionStartupTest {
     @get:Rule val compose = createEmptyComposeRule()
 
+    @Test fun codexWorkerTailAfterListRefreshKeepsOnlyTheRoot() = measure("workers")
     @Test fun localHistorySurvivesOptionalProbe() = measure(InstrumentationRegistry.getArguments().getString("scenario") ?: "failure")
     @Test fun rejectedEditRestoresDocumentForExplicitRetryAfterSwitch() = measure("edit")
     @Test fun supersededInitialRefreshWaitsForReplacement() = measure("superseded")
     @Test fun hubRecoveryKeepsApprovalAndNeverResendsUnknownSubmission() = measure("recovery")
+
+    private class CodexWorkers(val repo: ConversationRepository) {
+        val root = ConversationKey(EngineKind.CODEX, UUID.randomUUID().toString())
+        val workers = List(3) { ConversationKey(root.engine, UUID.randomUUID().toString()) }
+        val keys = workers + root
+        fun emit(method: String, params: JSONObject, requestId: String? = null) {
+            repo.codex.onEvent(EngineEvent(root.engine, jsonOf("method" to method, "params" to params).put("id", requestId)))
+        }
+        fun start(key: ConversationKey, parent: Boolean = false) {
+            val thread = jsonOf("id" to key.id, "modelProvider" to "openai", "updatedAt" to System.currentTimeMillis())
+            if (parent) thread.put("parentThreadId", root.id)
+            emit("thread/started", jsonOf("thread" to thread))
+        }
+        fun status(key: ConversationKey, type: String) = emit("thread/status/changed",
+            jsonOf("threadId" to key.id, "status" to jsonOf("type" to type)))
+        fun announce(key: ConversationKey, activity: Boolean = false) {
+            val item = if (activity) jsonOf("type" to "subAgentActivity", "kind" to "started",
+                "agentThreadId" to key.id, "agentPath" to "/root/worker")
+            else jsonOf("type" to "collabAgentToolCall", "tool" to "spawnAgent", "senderThreadId" to root.id,
+                "status" to "completed", "receiverThreadIds" to JSONArray(listOf(key.id)))
+            emit("item/completed", jsonOf("threadId" to root.id, "turnId" to "parent-turn", "item" to item.put("id", "spawn-${key.id}")))
+        }
+        fun inbox(): List<ConversationKey> {
+            val pending = repo.requests.value.mapNotNull { it.conversation }.toSet()
+            return com.galiais.agent.ui.filterConversations(repo.summaries.value.filter { it.key in keys },
+                com.galiais.agent.ui.FILTER_ALL, "", pending).map { it.key }
+        }
+    }
+
+    private fun verifyCodexWorkers(block: CodexWorkers.() -> Unit) {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        check(inst.targetContext.packageName == "com.galiais.agent.acceptance")
+        check(InstrumentationRegistry.getArguments().getString("liveRuntime") != "true")
+        val fixture = CodexWorkers((inst.targetContext.applicationContext as GaliaisApplication).conversations)
+        inst.runOnMainSync {
+            with(fixture) {
+                try {
+                    start(root)
+                    block()
+                } finally {
+                    keys.forEach { repo.remove(it) }
+                }
+            }
+        }
+    }
+
+    @Test fun codexSparseWorkerEventsNeverCreateStandaloneSessions() = verifyCodexWorkers {
+        start(workers[1], parent = true)
+        check(inbox() == listOf(root))
+        // Normal thread/list omits workers. The app server can still send tail notifications.
+        repo.remove(workers[1])
+        workers.forEachIndexed { index, child ->
+            if (index == 0) announce(child)
+            status(child, "active")
+            emit("turn/started", jsonOf("threadId" to child.id, "turn" to jsonOf("id" to "run-$index")))
+            emit("item/agentMessage/delta", jsonOf("threadId" to child.id, "itemId" to "msg", "delta" to "worker"))
+            repo.flushStreamingDeltas(child)
+            status(child, "notLoaded")
+            if (index == 2) announce(child, activity = true)
+        }
+        val leaked = repo.summaries.value.filter { it.key in workers }
+        check(leaked.isEmpty()) { "Unexpected Codex sessions: ${leaked.map { it.title to it.cwd }}" }
+        check(workers.none { repo.state(it) != null })
+        check(inbox() == listOf(root))
+        status(root, "active")
+        check(repo.state(root)?.running == true)
+        check(repo.state(root)?.items?.size == 2)
+    }
+
+    @Test fun codexSpawnOwnershipOutlivesRefreshAndApproval() = verifyCodexWorkers {
+        val (first, second, third) = workers
+        announce(first)
+        start(first)
+        start(second)
+        announce(second, activity = true)
+        start(third, parent = true)
+        start(third)
+        workers.forEach { key ->
+            val summary = checkNotNull(repo.state(key)).summary
+            check(summary.parent == root && summary.parentKind == ConversationParentKind.SUBAGENT)
+        }
+        check(inbox() == listOf(root))
+        val request = "approve-${first.id}"
+        emit("item/commandExecution/requestApproval", jsonOf("threadId" to first.id, "command" to "pwd"), request)
+        check(inbox().toSet() == setOf(root, first))
+        emit("serverRequest/resolved", jsonOf("threadId" to first.id, "requestId" to request))
+        check(inbox() == listOf(root))
+        repo.remove(first)
+        status(first, "idle")
+        check(repo.state(first) == null)
+        start(first)
+        check(inbox() == listOf(root))
+    }
 
     @Suppress("UNCHECKED_CAST")
     private fun measure(scenario: String) {
@@ -124,6 +218,41 @@ class SessionStartupTest {
                     compose.onAllNodes(row).fetchSemanticsNodes(false).isNotEmpty()
                 }
                 val listed = elapsedRealtime()
+                if (scenario == "workers") {
+                    val repo = app.conversations
+                    val root = ConversationKey(EngineKind.CODEX, "$prefix-0")
+                    val workers = (1..3).map { ConversationKey(root.engine, "$prefix-$it") }
+                    fun send(method: String, params: JSONObject) = rpc.emit(root.engine, jsonOf("method" to method, "params" to params))
+                    fun status(key: ConversationKey, type: String) = send("thread/status/changed",
+                        jsonOf("threadId" to key.id, "status" to jsonOf("type" to type)))
+                    inst.runOnMainSync {
+                        workers.forEach { key ->
+                            send("thread/started", jsonOf("thread" to jsonOf("id" to key.id, "parentThreadId" to root.id,
+                                "modelProvider" to "openai", "status" to jsonOf("type" to "active"))))
+                        }
+                    }
+                    compose.waitUntil(5_000) { workers.all { repo.state(it)?.summary?.parent == root } }
+                    inst.runOnMainSync { repo.refresh() }
+                    compose.waitUntil(8_000) { pump(); rpc.sent("thread/list").size >= 2 && !repo.loading.value }
+                    check(workers.none { repo.state(it) != null })
+                    inst.runOnMainSync {
+                        for (key in workers) {
+                            status(key, "idle")
+                            send("turn/completed", jsonOf("threadId" to key.id,
+                                "turn" to jsonOf("id" to "done", "status" to "completed")))
+                            send("thread/closed", jsonOf("threadId" to key.id))
+                            status(key, "notLoaded")
+                        }
+                        status(root, "active")
+                    }
+                    compose.waitUntil(5_000) { repo.state(root)?.running == true }
+                    inst.runOnMainSync { status(root, "idle") }
+                    compose.waitUntil(5_000) { repo.state(root)?.running == false }
+                    check(repo.summaries.value.filter { it.key.id.startsWith(prefix) }.map { it.key } == listOf(root))
+                    check(workers.none { repo.state(it) != null })
+                    compose.onNode(row).assertIsDisplayed()
+                    compose.onNodeWithText("未指定目录").assertDoesNotExist()
+                }
                 compose.onNode(row).assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
                 compose.waitUntil(12_000) {
                     pump()

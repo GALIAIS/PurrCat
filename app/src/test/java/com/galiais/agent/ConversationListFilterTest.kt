@@ -6,6 +6,7 @@ import com.galiais.agent.engine.ConversationSummary
 import org.json.JSONObject
 import com.galiais.agent.engine.preserveUserImages
 import com.galiais.agent.engine.codexParentThreadId
+import com.galiais.agent.engine.codexSpawnedThreadIds
 import com.galiais.agent.engine.EngineKind
 import com.galiais.agent.ui.ConversationFilterChip
 import com.galiais.agent.ui.collaborationActions
@@ -24,6 +25,24 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ConversationListFilterTest {
+    @Test fun onlyNativeSpawnAndStartIdentifyDirectCodexChildren() {
+        val spawn = JSONObject("""{"type":"collabAgentToolCall","tool":"spawnAgent","status":"completed",
+            "senderThreadId":"root","receiverThreadIds":["child","child","root","",null],
+            "agentsStates":{"foreign":{"status":"running"}}}""")
+        assertEquals(listOf("child"), spawn.codexSpawnedThreadIds("root"))
+        assertTrue(spawn.codexSpawnedThreadIds("foreign").isEmpty())
+        assertTrue(JSONObject(spawn.toString()).put("status", "failed").codexSpawnedThreadIds("root").isEmpty())
+        for (tool in listOf("wait", "sendMessage", "followupTask", "listAgents", "resumeAgent")) {
+            assertTrue(spawn.put("tool", tool).codexSpawnedThreadIds("root").isEmpty())
+        }
+        val start = JSONObject("""{"type":"subAgentActivity","kind":"started","agentThreadId":"child","agentPath":"/worker"}""")
+        assertEquals(listOf("child"), start.codexSpawnedThreadIds("root"))
+        assertTrue(start.codexSpawnedThreadIds("child").isEmpty())
+        assertTrue(start.put("kind", "interacted").codexSpawnedThreadIds("root").isEmpty())
+        assertTrue(JSONObject("""{"type":"subAgentActivity","kind":"started","agentPath":"/worker"}""")
+            .codexSpawnedThreadIds("root").isEmpty())
+    }
+
     @Test fun collaborationMenuOnlyOffersRunnableActions() {
         fun actions(ready: Boolean, bots: Boolean, agents: Int) = collaborationActions(ready, bots, agents).map { it.title }
         assertEquals(listOf("Bot 中心"), actions(false, true, 2))
