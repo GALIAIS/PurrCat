@@ -853,3 +853,12 @@ Python 与 Shell 不一定上报原生编辑事件。Codex 的命令有时只出
 
 - JVM `ConversationListFilterTest.onlyNativeSpawnAndStartIdentifyDirectCodexChildren`
 - 设备 `SessionStartupTest.codexSparseWorkerEventsNeverCreateStandaloneSessions` `SessionStartupTest.codexSpawnOwnershipOutlivesRefreshAndApproval` `SessionStartupTest.codexWorkerTailAfterListRefreshKeepsOnlyTheRoot`
+
+## 手动输入电脑配对令牌误保存整段 JSON
+
+2026-12-26 在独立验收包的局域网表单中粘贴中继配对 JSON，保存回调收到整段原文作为令牌。另一个粘贴入口只接受 JSON，解析器还会把非文本 token 转成字符串。
+
+手填框只提取令牌，保留选定电脑、权限和连接配置。单独导入时才解析完整配置，只有令牌时进入可编辑的新建表单。默认令牌是 64 位十六进制文本，区分大小写，32 位可能是配对 ID，保留自定义值。解析失败不回显原文，手动输入后迟到的 USB 回包不可改写输入。编辑时清空新输入不下发 token。
+
+- JVM `ComputerUseModelTest.pairingJsonRejectsNonTextSecretsAndNeverEchoesBadInput` `ComputerUseModelTest.pcTokenFieldOnlyReadsTokenWhileImportKeepsFullHost`
+- 设备 `DesktopConnectTest.manualPcTokenExtractsOnlySecretAndKeepsDestination` `DesktopConnectTest.editingPcTokenRecoversFromBadPasteAndKeepsSavedSecretWhenCleared` `DesktopConnectTest.pcPasteSheetSupportsBothTokenAndJsonAfterBadInput` `DesktopConnectTest.pcPairingKeepsOriginalSshDetailsAfterRejectedSave`

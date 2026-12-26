@@ -352,7 +352,7 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                             )
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 SecondaryPillButton("扫描局域网", enabled = runtime.ready, onClick = ::triggerLanScan, modifier = Modifier.weight(1f))
-                                SecondaryPillButton("粘贴配对 JSON", enabled = runtime.ready, onClick = { pastePairOpen = true }, modifier = Modifier.weight(1f))
+                                SecondaryPillButton("粘贴配对信息", enabled = runtime.ready, onClick = { pastePairOpen = true }, modifier = Modifier.weight(1f))
                             }
                         }
                     }
@@ -1064,7 +1064,6 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
 
     if (pastePairOpen) {
         PcPastePairSheet(
-            app = app,
             onDismiss = { pastePairOpen = false },
             onParsed = { draft ->
                 prefillDraft = draft
@@ -1206,7 +1205,7 @@ private fun UsbDetectedHostsCard(
                                 onClick = { onCustomizePair(u) },
                             )
                             if (!u.usbAutoPair) {
-                                CompactActionButton("粘贴配对 JSON", onClick = onPasteJson)
+                                CompactActionButton("粘贴配对信息", onClick = onPasteJson)
                             }
                         }
                     }

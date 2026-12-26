@@ -7,7 +7,11 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
@@ -144,6 +148,113 @@ class DesktopConnectTest {
             compose.onNodeWithText("3422").performScrollTo().assertIsDisplayed()
             compose.onNodeWithText("仅保存").performClick()
             compose.runOnIdle { check(saved == draft.copy(sshPort = 3422)) }
+        }
+    }
+
+    private fun maskedInput() = compose.onNode(hasSetTextAction() and SemanticsMatcher.keyIsDefined(SemanticsProperties.Password))
+
+    @Test fun manualPcTokenExtractsOnlySecretAndKeepsDestination() {
+        val app = inst.targetContext.applicationContext as com.galiais.agent.GaliaisApplication
+        val draft = PcHostDraft(name = "已选电脑", transport = "lan", address = "192.0.2.15", port = 29901,
+            pairId = "local-pair", permissionLevel = "observe")
+        val token = "aB1d".repeat(16)
+        var saved: PcHostDraft? = null
+        IsolatedTestDisplay(densityDpi = 540).use { display ->
+            inst.runOnMainSync {
+                display.activity.setContent {
+                    GaliaisTheme(dark = true) {
+                        PcHostEditorSheet(app, null, draft, emptyList(), {}) { input, editing ->
+                            check(!editing)
+                            saved = input
+                        }
+                    }
+                }
+            }
+            val field = maskedInput()
+            field.performScrollTo().performTextReplacement(
+                """{"transport":"relay","pairId":"other","permissionLevel":"admin","token":"$token","relaySecret":"secret"}""")
+            compose.waitForIdle()
+            capture("manual-field", field)
+            compose.onNodeWithText("64 / 64 位 · 格式正确").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText("显示").performScrollTo().performClick()
+            compose.onNodeWithText(token.chunked(8).joinToString(" ")).performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText("隐藏").performScrollTo().assertIsDisplayed()
+            capture("manual-check", compose.onNode(isDialog()))
+            compose.onNodeWithText("隐藏").performClick()
+            maskedInput().assertExists()
+            compose.onNodeWithText("保存").performClick()
+            compose.runOnIdle {
+                val result = checkNotNull(saved)
+                check(result.token == token) { "The token field submitted the whole pairing payload" }
+                check(result == draft.copy(token = token))
+            }
+        }
+    }
+
+    @Test fun editingPcTokenRecoversFromBadPasteAndKeepsSavedSecretWhenCleared() {
+        val app = inst.targetContext.applicationContext as com.galiais.agent.GaliaisApplication
+        val host = PcHostInfo(id = "known", name = "工作站", hasToken = true, transport = "lan", address = "192.0.2.8")
+        var saved: PcHostDraft? = null
+        IsolatedTestDisplay(densityDpi = 540).use { display ->
+            inst.runOnMainSync {
+                display.activity.setContent {
+                    GaliaisTheme(dark = false) {
+                        CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 1.3f)) {
+                            PcHostEditorSheet(app, host, sshAliases = emptyList(), onDismiss = {}) { draft, editing ->
+                                check(editing)
+                                saved = draft
+                            }
+                        }
+                    }
+                }
+            }
+            val field = maskedInput()
+            field.performScrollTo().performTextReplacement("f".repeat(32))
+            compose.onNodeWithText("32 / 64 位 · 请核对是否误填了配对 ID").performScrollTo().assertIsDisplayed()
+            field.performTextReplacement("""{"token":null}""")
+            compose.onNodeWithText("保存").assertIsNotEnabled()
+            compose.onNodeWithText("配对 JSON 需要非空的文本令牌（token）").performScrollTo().assertIsDisplayed()
+            field.performTextReplacement("Token: " + "A02f".repeat(16))
+            compose.onNodeWithText("64 / 64 位 · 格式正确").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText("清空").performScrollTo().assertIsDisplayed()
+            capture("manual-edit", compose.onNode(isDialog()))
+            compose.onNodeWithText("清空").performClick()
+            compose.onNodeWithText("保存").assertIsEnabled().performClick()
+            compose.runOnIdle {
+                val request = checkNotNull(saved).toRpcParams("update")
+                check(request.getString("id") == host.id && !request.has("token"))
+            }
+        }
+    }
+
+    @Test fun pcPasteSheetSupportsBothTokenAndJsonAfterBadInput() {
+        IsolatedTestDisplay().use { display ->
+            for (json in listOf(false, true)) {
+                var parsed: PcHostDraft? = null
+                var dismissed = false
+                inst.runOnMainSync {
+                    display.activity.setContent {
+                        GaliaisTheme(dark = json) {
+                            PcPastePairSheet(onDismiss = { dismissed = true }, onParsed = { parsed = it })
+                        }
+                    }
+                }
+                val field = maskedInput()
+                field.performTextReplacement("""{"token":"private-test", broken}""")
+                compose.onNodeWithText("下一步").performClick()
+                compose.onNodeWithText("无法解析配对信息，请只复制一份完整的配对 JSON").assertIsDisplayed()
+                compose.onNodeWithText("private-test", substring = true).assertDoesNotExist()
+                check(!dismissed && parsed == null)
+                val content = if (json) """{"token":"Ab-c","transport":"lan","address":"192.0.2.9","port":5678}""" else "配对令牌：Ab-c"
+                field.performTextReplacement(content)
+                compose.onNodeWithText("下一步").performClick()
+                compose.runOnIdle {
+                    val draft = checkNotNull(parsed)
+                    check(dismissed && draft.token == "Ab-c")
+                    if (json) check(draft.transport == "lan" && draft.address == "192.0.2.9" && draft.port == 5678)
+                    else check(draft.transport == "usb" && draft.id.isBlank())
+                }
+            }
         }
     }
 

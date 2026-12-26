@@ -1,5 +1,6 @@
 package com.galiais.agent
 
+import com.galiais.agent.engine.ComputerPairingInput
 import com.galiais.agent.engine.PcScreenFrame
 import com.galiais.agent.engine.PcMonitorInfo
 import com.galiais.agent.engine.PcPeekTile
@@ -29,6 +30,41 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ComputerUseModelTest {
+    @Test fun pairingJsonRejectsNonTextSecretsAndNeverEchoesBadInput() {
+        for (value in listOf("null", "false", "42", "{}", "[]", "\"   \"")) {
+            check(runCatching { PcHostDraft.parsePairingJson("""{"token":$value}""") }.isFailure) {
+                "Invalid token type was accepted"
+            }
+        }
+        val bad = """{"token":"private-fixture", broken}"""
+        val err = runCatching { PcHostDraft.parsePairingJson(bad) }.exceptionOrNull()
+        check(err != null && "private-fixture" !in err.message.orEmpty())
+    }
+
+    @Test fun pcTokenFieldOnlyReadsTokenWhileImportKeepsFullHost() {
+        val token = "0Aa9".repeat(16)
+        val json = """{"name":"desk","address":"192.0.2.1","transport":"lan","token":"$token","port":1234,"pairId":"route"}"""
+        val banner = "手机端配对参数:\n$json\n"
+        for (text in listOf(token, "配对令牌： $token ", "Token: $token", token.chunked(8).joinToString(" \n"), banner)) {
+            assertEquals(token, ComputerPairingInput.token(text))
+        }
+        val host = ComputerPairingInput.draft(banner)
+        assertEquals("desk", host.name)
+        assertEquals(1234, host.port)
+        assertEquals("route", host.pairId)
+        assertEquals("lan", host.transport)
+        val bare = ComputerPairingInput.draft("  MiX-custom_token+/=  ")
+        assertEquals("MiX-custom_token+/=", bare.token)
+        assertTrue(bare.id.isEmpty())
+        assertEquals("usb", bare.transport)
+        assertEquals("x y", ComputerPairingInput.token("""{"token":"x y"}"""))
+        for (bad in listOf("", "Token: ", "ab…de", "****", "https://example.org", "two\nvalues", "{}", "{", "$json$json",
+            """{"token":null}""", """{"token":"abc…789"}""", "a".repeat(32769))) {
+            check(runCatching { ComputerPairingInput.token(bad) }.isFailure)
+            check(runCatching { ComputerPairingInput.draft(bad) }.isFailure)
+        }
+    }
+
     @Test fun multiScreenMouseUsesPhysicalBoundsAndObservation() {
         val frame = PcScreenFrame("pc", byteArrayOf(), 900, 300, 3600, 1200, "usb", -1920, -120,
             monitors = listOf(PcMonitorInfo(0, "", true, 0, 0, 1680, 1080), PcMonitorInfo(1, "", false, -1920, -120, 1920, 1200)),

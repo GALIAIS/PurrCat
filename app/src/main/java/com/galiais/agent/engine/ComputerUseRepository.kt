@@ -178,13 +178,8 @@ data class PcHostDraft(
 
         /** 解析电脑端 `galiais-pc-agent.mjs` 启动横幅打印的 JSON 配对串。 */
         fun parsePairingJson(raw: String): PcHostDraft {
-            val trimmed = raw.trim()
-            val start = trimmed.indexOf('{')
-            val end = trimmed.lastIndexOf('}')
-            require(start >= 0 && end > start) { "未在剪贴板文本中找到 JSON 配对对象" }
-            val o = JSONObject(trimmed.substring(start, end + 1))
-            val tok = o.optString("token").trim()
-            require(tok.isNotBlank()) { "配对 JSON 缺少 token 字段" }
+            val o = ComputerPairingInput.json(raw)
+            val tok = ComputerPairingInput.secret(o)
             val trans = o.optString("transport", "usb").lowercase()
             require(trans in setOf("usb", "lan", "ssh", "public", "relay")) { "电脑连接方式无效" }
             fun port(key: String, fallback: Int): Int {

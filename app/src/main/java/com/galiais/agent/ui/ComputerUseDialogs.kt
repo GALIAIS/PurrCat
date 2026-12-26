@@ -29,6 +29,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.galiais.agent.GaliaisApplication
+import com.galiais.agent.engine.ComputerPairingInput
 import com.galiais.agent.engine.PcHostDraft
 import com.galiais.agent.engine.PcHostInfo
 import com.galiais.agent.engine.PcWindowItem
@@ -69,7 +70,9 @@ internal fun PcHostEditorSheet(
     var permissionLevel by remember(initDraft) { mutableStateOf(initDraft.permissionLevel) }
     var allowForeground by remember(initDraft) { mutableStateOf(initDraft.allowForeground) }
     var token by remember(initDraft) { mutableStateOf(initDraft.token) }
+    var tokenError by remember(initDraft) { mutableStateOf<String?>(null) }
     var usbAutoFilledToken by remember(initDraft) { mutableStateOf(false) }
+    val manualToken = token.isNotBlank() && !usbAutoFilledToken
     var usbFetchingToken by remember { mutableStateOf(false) }
     var usbAutoFillStatus by remember { mutableStateOf<String?>(null) }
     var usbAutoFillError by remember { mutableStateOf<String?>(null) }
@@ -96,7 +99,7 @@ internal fun PcHostEditorSheet(
     }
 
     suspend fun autoFillUsbToken(silentFailure: Boolean) {
-        if (transport != "usb" || usbFetchingToken) return
+        if (transport != "usb" || usbFetchingToken || manualToken || saving) return
         val targetPort = portText.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: run {
             usbAutoFillError = "请填写有效的 USB 端口"
             return
@@ -114,6 +117,7 @@ internal fun PcHostEditorSheet(
             val d = res.draft
             usbIdentity = d
             token = d.token
+            tokenError = null
             usbAutoFilledToken = true
             if (name.isBlank()) name = d.name
             if (osVal == "auto" && d.os.isNotBlank()) osVal = d.os
@@ -144,14 +148,15 @@ internal fun PcHostEditorSheet(
 
     GaliaisSheetScaffold(
         title = if (initial == null) "添加远程电脑" else "编辑电脑 · ${initial.name}",
-        subtitle = if (transport == "usb") "USB 直连会自动获取并填入配对令牌。" else "局域网与远程连接需手动输入电脑端配对令牌。",
+        subtitle = if (transport == "usb") "USB 可自动获取令牌，也可手动填写。"
+            else "在电脑端配对页复制令牌，粘贴后核对连接信息。",
         onDismiss = { if (!saving) onDismiss() },
         footer = {
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 error?.let { Text(it, style = SolTheme.typography.bodySmall, color = G.danger, maxLines = 3) }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     SecondaryPillButton("取消", enabled = !saving, onClick = onDismiss)
-                    PrimaryPillButton(if (saving) "保存中" else "保存", enabled = !saving, modifier = Modifier.weight(1f), onClick = {
+                    PrimaryPillButton(if (saving) "保存中" else "保存", enabled = !saving && tokenError == null, modifier = Modifier.weight(1f), onClick = {
                         val n = name.trim()
                         if (n.isBlank()) { error = "请填写主机名称"; return@PrimaryPillButton }
                         if (initial == null && token.isBlank()) { error = "请输入电脑端生成的配对令牌"; return@PrimaryPillButton }
@@ -263,6 +268,7 @@ internal fun PcHostEditorSheet(
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Text(
                                         when {
+                                            manualToken -> "已填入令牌。清空后可通过 USB 重新获取。"
                                             usbFetchingToken -> "正在通过 USB 直连获取配对令牌…"
                                             usbAutoFilledToken -> usbAutoFillStatus ?: "已通过 USB 直连自动填入配对令牌"
                                             else -> "USB 插线连接后可自动读取配对令牌，无需手动抄写。"
@@ -274,14 +280,14 @@ internal fun PcHostEditorSheet(
                                     CompactActionButton(
                                         text = if (usbFetchingToken) "获取中…" else if (usbAutoFilledToken) "重新获取" else "自动填入",
                                         tonal = true,
-                                        enabled = !saving && !usbFetchingToken && app.runtime.hubAvailable,
+                                        enabled = !saving && !manualToken && !usbFetchingToken && app.runtime.hubAvailable,
                                         onClick = { scope.launch { autoFillUsbToken(silentFailure = false) } },
                                     )
                                 }
                                 if (usbAutoFillError != null) {
                                     Text(usbAutoFillError!!, style = SolTheme.typography.labelSmall, color = G.danger)
                                 }
-                                if (!usbAutoFilledToken) {
+                                if (!usbAutoFilledToken && !manualToken) {
                                     Text(
                                         "如未自动建立通道，可在电脑运行 adb reverse tcp:${portText.ifBlank { "29840" }} tcp:${portText.ifBlank { "29840" }}。",
                                         style = SolTheme.typography.labelSmall,
@@ -368,27 +374,27 @@ internal fun PcHostEditorSheet(
                 }
             }
         }
-        GaliaisTextField(
-            enabled = !saving,
-            value = token,
-            onValueChange = {
+        ComputerPairingField(
+            value = token, enabled = !saving, problem = tokenError,
+            label = when {
+                usbAutoFilledToken -> "配对令牌 · USB 自动填入"
+                initial != null -> "配对令牌，留空不变"
+                else -> "电脑端配对令牌"
+            },
+            onInput = { raw ->
                 usbRevision++
-                token = it.trim()
-                usbAutoFilledToken = false
-                usbAutoFillStatus = null
+                usbAutoFillError = null
+                error = null
+                try {
+                    token = if (raw.isEmpty()) "" else ComputerPairingInput.token(raw)
+                    tokenError = null
+                    usbAutoFilledToken = false
+                    usbAutoFillStatus = null
+                } catch (invalid: IllegalArgumentException) {
+                    tokenError = invalid.message
+                }
             },
-            label = {
-                Text(
-                    when {
-                        initial != null -> "配对令牌，留空不变"
-                        transport == "usb" && usbAutoFilledToken -> "配对令牌 · USB 自动填入"
-                        transport == "usb" -> "配对令牌 · USB 自动填入或手填"
-                        else -> "电脑端配对令牌"
-                    },
-                )
-            },
-            singleLine = true, visualTransformation = PasswordVisualTransformation(),
-            shape = D.fieldShape, colors = galiaisTextFieldColors(), modifier = Modifier.fillMaxWidth(),
+            onError = { tokenError = it },
         )
         Text("安全权限档位", style = SolTheme.typography.labelMedium, color = G.inkMuted)
         SegmentedPillBar(
@@ -444,27 +450,45 @@ internal fun PcHostEditorSheet(
 
 @Composable
 internal fun PcPastePairSheet(
-    app: GaliaisApplication,
     onDismiss: () -> Unit,
     onParsed: (PcHostDraft) -> Unit,
 ) {
-    PasteImportSheet(
-        app = app,
-        title = "粘贴电脑配对 JSON",
-        subtitle = "粘贴电脑端代理输出的配对 JSON",
-        placeholder = "{\"id\":\"my-pc\",\"transport\":\"usb\",\"address\":\"127.0.0.1\",\"port\":29840,\"token\":\"...\"}",
-        confirmLabel = "下一步",
+    var raw by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    GaliaisSheetScaffold(
+        title = "粘贴电脑配对信息",
+        subtitle = "只填令牌时，下一步可选择连接方式。配对 JSON 会同时填入电脑信息。",
         onDismiss = onDismiss,
-        onImport = { raw ->
-            try {
-                val draft = PcHostDraft.parsePairingJson(raw)
+        footer = {
+            SecondaryPillButton("取消", onClick = onDismiss)
+            Spacer(Modifier.weight(1f))
+            PrimaryPillButton("下一步", enabled = raw.isNotBlank() && error == null, onClick = {
+                val draft = try {
+                    ComputerPairingInput.draft(raw)
+                } catch (invalid: IllegalArgumentException) {
+                    raw = ""
+                    error = invalid.message
+                    return@PrimaryPillButton
+                }
                 onParsed(draft)
-                null
-            } catch (e: Exception) {
-                e.message ?: "无法解析配对 JSON"
-            }
+                onDismiss()
+            })
         },
-    )
+    ) {
+        ComputerPairingField(
+            value = raw, label = "配对令牌或 JSON", enabled = true, problem = error, importing = true,
+            onInput = {
+                if (it.length > ComputerPairingInput.MAX_INPUT) {
+                    raw = ""
+                    error = "内容过长，请只复制令牌或配对 JSON"
+                } else {
+                    raw = it
+                    error = null
+                }
+            },
+            onError = { error = it },
+        )
+    }
 }
 
 @Composable
