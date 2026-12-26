@@ -862,3 +862,14 @@ Python 与 Shell 不一定上报原生编辑事件。Codex 的命令有时只出
 
 - JVM `ComputerUseModelTest.pairingJsonRejectsNonTextSecretsAndNeverEchoesBadInput` `ComputerUseModelTest.pcTokenFieldOnlyReadsTokenWhileImportKeepsFullHost`
 - 设备 `DesktopConnectTest.manualPcTokenExtractsOnlySecretAndKeepsDestination` `DesktopConnectTest.editingPcTokenRecoversFromBadPasteAndKeepsSavedSecretWhenCleared` `DesktopConnectTest.pcPasteSheetSupportsBothTokenAndJsonAfterBadInput` `DesktopConnectTest.pcPairingKeepsOriginalSshDetailsAfterRejectedSave`
+
+## 电脑扫码配对不再传递长期凭据
+
+2026-12-26 在原生代理中比较配对页的二维码与手动 JSON 生成的图像，旧版两者相同。拍到屏幕就能取得长期令牌，中继配置还可能包含中继密钥。手机「电脑操控」也没有直接扫码入口。
+
+新版原生代理只展示两分钟内一次有效的票据，换码、急停、轮换令牌时作废。手机核对目标后只向固定私有 IPv4 和证书指纹对应的 HTTPS 端点，或本机 USB 回环发起兑换。服务端原子核销。运行时验证签名响应、配对 ID 和急停状态后才保存，拒绝模型工具配对和二维码携带的额外权限。默认回环监听保持不变，临时 Wi-Fi 通道只从已授权的本机控制台开启。
+
+- JVM `ComputerUseModelTest.pcQrAllowsOnlyLocalTargetsAndNeverImportsPermissions`
+- 设备 `DesktopConnectTest.computerQrDecodesAndRequiresOneConfirmation` `DesktopConnectTest.computerQrFailureRequiresRescanAndNeverReplays`
+- Node `tools/test-pc-usb-autodetect.mjs`
+- Go 在 `pc-agent-native` 运行 `go test ./...`，覆盖 `TestPairingQRNeverEmbedsPermanentCredentials`、`TestQrPairBoundSingleUse` 和 `TestQrPairUSBRequiresLocalClient`。

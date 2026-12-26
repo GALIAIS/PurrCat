@@ -407,6 +407,7 @@ private class Camera2QrController(
 fun QrScannerDialog(
     title: String = "扫码连接桌面 Agent",
     subtitle: String = "支持扫描 Claude 远控码、Codex WebSocket 码、SSH 链接或配对 JSON",
+    allowManual: Boolean = true,
     onDismiss: () -> Unit,
     onScanned: (String) -> Unit,
 ) {
@@ -425,7 +426,7 @@ fun QrScannerDialog(
 
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         hasCameraPermission = granted
-        if (!granted) cameraError = "未获得相机权限，可使用下方「从相册选图」或「粘贴链接」"
+        if (!granted) cameraError = "未获得相机权限，可从相册选择二维码"
     }
 
     val galleryLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -648,7 +649,7 @@ fun QrScannerDialog(
                         text = "从相册选二维码",
                         onClick = { galleryLauncher.launch("image/*") },
                     )
-                    CompactActionButton(
+                    if (allowManual) CompactActionButton(
                         text = if (showManual) "返回扫码" else "粘贴链接",
                         primary = showManual,
                         onClick = {

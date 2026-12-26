@@ -53,6 +53,7 @@ import com.galiais.agent.engine.RemoteEndpointKind
 import com.galiais.agent.engine.RemoteQrParser
 import com.galiais.agent.engine.DesktopProbe
 import com.galiais.agent.engine.DesktopSavedException
+import com.galiais.agent.engine.ComputerPairingCode
 import com.galiais.agent.engine.PcHostDraft
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -193,6 +194,7 @@ fun RemoteConnectionsPanel(
     var showPaste by remember { mutableStateOf(false) }
     var pendingDelete by remember { mutableStateOf<RemoteEndpointConfig?>(null) }
     var savedPc by remember { mutableStateOf(false) }
+    var pcQr by remember { mutableStateOf<ComputerPairingCode?>(null) }
     var pcDraft by remember { mutableStateOf<PcHostDraft?>(null) }
     var pendingAction by remember { mutableStateOf("") }
     var actionError by remember { mutableStateOf("") }
@@ -263,6 +265,11 @@ fun RemoteConnectionsPanel(
     }
 
     fun acceptLink(raw: String) {
+        ComputerPairingCode.parseOrNull(raw)?.let {
+            check(runtimeReady) { "请先启动运行环境，再连接电脑" }
+            pcQr = it
+            return
+        }
         when (val parsed = RemoteQrParser.parse(raw)) {
             is ParsedRemoteQr.UpsertEndpoint -> {
                 check(runtimeReady) { "请先启动运行环境，再导入连接" }
@@ -547,6 +554,11 @@ fun RemoteConnectionsPanel(
         PasteImportSheet(app, title = "粘贴桌面连接", subtitle = "支持桌面链接、会话 ID 和配对 JSON",
             placeholder = "粘贴连接信息", confirmLabel = "下一步", onDismiss = { showPaste = false },
             onImport = { raw -> runCatching { acceptLink(raw) }.exceptionOrNull()?.let { it.message ?: "请检查连接信息" } })
+    }
+    pcQr?.let { code ->
+        ComputerPairingDialog(code, app.computerUse::connectQr,
+            onConnected = { pcQr = null; savedPc = true },
+            onRescan = { pcQr = null; showScanner = true }, onDismiss = { pcQr = null })
     }
     pcDraft?.let { draft ->
         PcHostEditorSheet(app, initial = null, prefillDraft = draft, sshAliases = sshHosts.map { it.alias },

@@ -55,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.withResumed
 import com.galiais.agent.GaliaisApplication
+import com.galiais.agent.engine.ComputerPairingCode
 import com.galiais.agent.engine.PcHostDraft
 import com.galiais.agent.engine.PcHostInfo
 import com.galiais.agent.engine.PcMonitorInfo
@@ -92,6 +93,8 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
     var creatingHost by remember { mutableStateOf(false) }
     var prefillDraft by remember { mutableStateOf<PcHostDraft?>(null) }
     var editingHost by remember { mutableStateOf<PcHostInfo?>(null) }
+    var scanPc by remember { mutableStateOf(false) }
+    var qr by remember { mutableStateOf<ComputerPairingCode?>(null) }
     var pastePairOpen by remember { mutableStateOf(false) }
     var lanScanOpen by remember { mutableStateOf(false) }
     var lanScanning by remember { mutableStateOf(false) }
@@ -293,6 +296,12 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
             ) {
         when (activeSection) {
             "hosts" -> {
+                PrimaryPillButton(
+                    text = "扫码连接", icon = GaliaisIcons.QrCode, solid = true,
+                    enabled = runtime.ready && !emergencyStop && !scanPc && qr == null,
+                    modifier = Modifier.fillMaxWidth().height(44.dp),
+                    onClick = { scanPc = true },
+                )
                 if (usbDetectedHosts.isNotEmpty()) {
                     UsbDetectedHostsCard(
                         detected = usbDetectedHosts,
@@ -334,7 +343,7 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                     CompactActionButton("扫局域网", enabled = runtime.ready, onClick = ::triggerLanScan)
                     CompactActionButton("指引", onClick = { showGuide = true })
                     CompactActionButton("粘贴", enabled = runtime.ready, onClick = { pastePairOpen = true })
-                    CompactActionButton("添加", icon = GaliaisIcons.Add, primary = true, enabled = runtime.ready, onClick = { prefillDraft = null; creatingHost = true })
+                    CompactActionButton("添加", icon = GaliaisIcons.Add, primary = false, enabled = runtime.ready, onClick = { prefillDraft = null; creatingHost = true })
                 }
                 if (hosts.isEmpty()) {
                     CrispCard {
@@ -346,7 +355,7 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                             )
                             PrimaryPillButton(
                                 text = "构建并部署到电脑",
-                                solid = true,
+                                solid = false,
                                 onClick = { section = "build" },
                                 modifier = Modifier.fillMaxWidth().height(44.dp),
                             )
@@ -1004,6 +1013,25 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
         }
             }
         }
+    }
+
+    if (scanPc) {
+        QrScannerDialog(
+            title = "扫码连接电脑", subtitle = "扫描电脑端「配对与连接」中的二维码",
+            allowManual = false, onDismiss = { scanPc = false },
+            onScanned = { raw ->
+                if (!scanPc) return@QrScannerDialog
+                scanPc = false
+                val code = runCatching { ComputerPairingCode.parseOrNull(raw) }.getOrNull()
+                if (code == null) app.conversations.notify("请扫描新版 PurrCat 电脑配对码，旧版可用「粘贴」导入")
+                else qr = code
+            },
+        )
+    }
+    qr?.let { code ->
+        ComputerPairingDialog(code, app.computerUse::connectQr,
+            onConnected = { id -> qr = null; selectedHostId = id; section = "remote" },
+            onRescan = { qr = null; scanPc = true }, onDismiss = { qr = null })
     }
 
     if (creatingHost || editingHost != null) {

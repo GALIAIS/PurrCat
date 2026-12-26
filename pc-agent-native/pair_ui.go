@@ -218,7 +218,7 @@ func (a *DesktopAgent) handlePairUI(w http.ResponseWriter, r *http.Request) {
 	cfg := a.configSnapshot()
 	host, _ := os.Hostname()
 	pairJSON := buildPairingJSON(&cfg, a.tlsFingerprint)
-	pairQR := renderQRSVG(pairJSON, "PurrCat 电脑配对二维码")
+	pairQR, caption, _, _ := a.pairingView()
 	usbDevs := a.usbDevicesSnapshot()
 	var usbRows strings.Builder
 	if len(usbDevs) == 0 {
@@ -290,6 +290,10 @@ func (a *DesktopAgent) handlePairUI(w http.ResponseWriter, r *http.Request) {
 <style>
 %s
 %s
+#pairQrSvg { width: 100%%; max-width: 292px; }
+#pairQrSvg svg { max-width: none; }
+#pairWifi[hidden] { display: none; }
+@media (min-width: 800px) { .sol-grid-pair.pc-pair { grid-template-columns: 318px minmax(0, 1fr); } }
 </style>
 </head>
 <body>
@@ -346,14 +350,20 @@ func (a *DesktopAgent) handlePairUI(w http.ResponseWriter, r *http.Request) {
           <h2>扫码快速配对</h2>
           <button type="button" class="sol-btn sm danger" id="btnHoldRotate">按住轮换令牌</button>
         </div>
-        <div class="sol-grid-pair">
+        <div class="sol-grid-pair pc-pair">
           <div class="sol-qr-box">
             <div id="pairQrSvg">%s</div>
-            <span class="sol-caption">用手机 PurrCat「电脑操控 → 扫码」直接导入</span>
+            <span class="sol-caption">手机打开「电脑操控 → 扫码连接」</span>
           </div>
           <div class="sol-main">
+            <p class="sol-setting-title" id="pairCaption" aria-live="polite">%s</p>
+            <div class="sol-row">
+              <button type="button" class="sol-btn solid" id="pairWifi" hidden>开启本次 Wi-Fi 扫码</button>
+              <button type="button" class="sol-btn tonal" id="renewPairQr">换码</button>
+            </div>
+            <details><summary>手动配对</summary>
             <div>
-              <div class="sol-kv-k">配对令牌（USB 直连自动填入，局域网/中继手动输入）</div>
+              <div class="sol-kv-k">配对令牌</div>
               <pre class="sol-code" tabindex="0" id="token">%s</pre>
             </div>
             <div>
@@ -363,7 +373,7 @@ func (a *DesktopAgent) handlePairUI(w http.ResponseWriter, r *http.Request) {
                 <button type="button" class="sol-btn tonal" data-copy="pair" aria-describedby="msg">复制配对 JSON</button>
                 <span class="sol-live" aria-live="polite" id="msg"></span>
               </div>
-            </div>
+            </div></details>
           </div>
         </div>
       </div>
@@ -574,6 +584,7 @@ func (a *DesktopAgent) handlePairUI(w http.ResponseWriter, r *http.Request) {
 		html.EscapeString(autostartLabel),
 		html.EscapeString(a.backend.Name()),
 		pairQR,
+		html.EscapeString(caption),
 		html.EscapeString(cfg.Token),
 		html.EscapeString(pairJSON),
 		usbRows.String(),

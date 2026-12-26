@@ -13,7 +13,7 @@ const solConsoleScript = `
   let activeTab = 'pair';
   let holdCleanups = [];
   let confirmCallback = null;
-  let lastPairJson = '';
+  let lastPairQr = null;
   let lastCodexUrl = '';
   const openSshQr = {};
 
@@ -437,9 +437,15 @@ const solConsoleScript = `
 
     if (d.token && $('token')) $('token').textContent = d.token;
     if (d.pairingJson && $('pair')) $('pair').textContent = d.pairingJson;
-    if (d.pairingQrSvg && $('pairQrSvg') && d.pairingJson !== lastPairJson) {
-      lastPairJson = d.pairingJson || '';
-      $('pairQrSvg').innerHTML = d.pairingQrSvg;
+    if ($('pairQrSvg') && d.pairingQrSvg !== lastPairQr) {
+      lastPairQr = d.pairingQrSvg || '';
+      $('pairQrSvg').innerHTML = lastPairQr;
+    }
+    if ($('pairCaption')) $('pairCaption').textContent = d.pairingCaption || '';
+    if ($('pairWifi')) {
+      $('pairWifi').hidden = !d.pairingWifi;
+      $('pairWifi').disabled = !!d.emergencyStopActive && !d.pairingWifiEnabled;
+      $('pairWifi').textContent = d.pairingWifi || '';
     }
 
     const btnStop = $('btnHoldStop');
@@ -603,8 +609,13 @@ const solConsoleScript = `
       }
     });
 
+    $('renewPairQr')?.addEventListener('click', () => apiAction({action:'renew_pair_qr'}));
+    $('pairWifi')?.addEventListener('click', () => apiAction({action:'pair_wifi', enable: !state?.pairingWifiEnabled}));
     if (isLive && uiKey) {
       apiState().catch(() => {});
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) apiState().catch(() => {});
+      });
       setInterval(() => {
         if (!document.hidden) apiState().catch(() => {});
       }, 5000);

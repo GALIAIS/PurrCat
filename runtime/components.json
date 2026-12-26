@@ -224,6 +224,7 @@
     "web-fetch-proxy.mjs",
     "env-ssh-hub.mjs",
     "computer-use-hub.mjs",
+    "computer-pairing.mjs",
     "computer-use-builder.mjs",
     "toolchain-hub.mjs",
     "toolchain-versions.mjs",

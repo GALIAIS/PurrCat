@@ -8,6 +8,7 @@ import http from "node:http";
 import https from "node:https";
 import tls from "node:tls";
 import net from "node:net";
+import {redeemComputerQr, saveVerifiedRoute} from "./computer-pairing.mjs";
 import dgram from "node:dgram";
 import {spawn} from "node:child_process";
 import {createHash, createHmac, randomBytes, randomUUID, timingSafeEqual} from "node:crypto";
@@ -39,7 +40,7 @@ const SAFE_SSH_TARGET_RE = /^[A-Za-z0-9][A-Za-z0-9._@:-]{0,127}$/;
 const MCP_FORBIDDEN_HOST_ACTIONS = new Set([
   "add", "update", "remove", "set_default", "set_permission",
   "install_toolchain", "build_native", "deploy_ssh",
-  "usb_fetch_token", "usb_auto_pair", "discover_usb",
+  "usb_fetch_token", "usb_auto_pair", "discover_usb", "qr_pair",
   "set_guard_policy", "upsert_guard_rule", "remove_guard_rule", "reset_guard_policy",
 ]);
 const HIGH_RISK_SHELL_RE = /\b(rm\s+-rf|rmdir\s+\/s|del\s+\/[fq]|format\s+[a-z]:|diskpart|shutdown|reboot|poweroff|halt|mkfs|dd\s+if=|reg\s+delete|bcdedit|Remove-Item\s+.*-Recurse\s+.*-Force|Stop-Computer|Restart-Computer|Clear-Disk)\b/i;
@@ -79,7 +80,7 @@ function redactParamsForAudit(params) {
   if (!params || typeof params !== "object") return {};
   const out = {};
   for (const [k, v] of Object.entries(params)) {
-    if (/text|clipboard|token|password|secret|key|base64|content/i.test(k)) {
+    if (/text|clipboard|token|ticket|password|secret|key|base64|content/i.test(k)) {
       out[k] = typeof v === "string" ? {type: "string", chars: v.length, bytes: Buffer.byteLength(v)} : "[redacted]";
     } else if (v && typeof v === "object") {
       out[k] = Array.isArray(v) ? {type: "array", length: v.length} : {type: "object"};
@@ -1366,6 +1367,26 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
         onNotify("computerUse/usbDetected", {hosts: results, matchedHostIds: [...activeMatchedIds]});
       }
       return {ok: true, hosts: results, matchedHostIds: [...activeMatchedIds]};
+    }
+
+    if (act === "qr_pair") {
+      if (origin !== "ui") throw new Error("请在应用内扫码连接");
+      const generation = stopGeneration;
+      const active = () => {
+        if (generation !== stopGeneration || st.emergencyStop) throw new Error("已急停，扫码连接已取消");
+      };
+      active();
+      const start = Date.now();
+      const verified = await redeemComputerQr(params, {httpJsonRequest, callPcRpcDirect, active});
+      active();
+      const saved = saveVerifiedRoute(st.hosts, verified, newHostId);
+      if (!st.defaultHostId) st.defaultHostId = saved.id;
+      usbFastPath.delete(saved.id);
+      await saveState(st);
+      const latencyMs = Date.now() - start;
+      await appendAudit({action: "qr_pair", hostId: saved.id, via: saved.transport, ok: true, ms: latencyMs});
+      onNotify("computerUse/changed", {reason: "qr_pair", hostId: saved.id});
+      return {ok: true, verified: true, latencyMs, host: redactHost(saved)};
     }
 
     if (act === "usb_fetch_token" || act === "usb_auto_pair") {

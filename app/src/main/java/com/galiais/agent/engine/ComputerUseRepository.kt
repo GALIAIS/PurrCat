@@ -1424,6 +1424,24 @@ class ComputerUseRepository(
         return PcUsbTokenClaimResult(draft = draft, latencyMs = res.optInt("latencyMs", 0))
     }
 
+    internal suspend fun connectQr(code: ComputerPairingCode): String {
+        check(runtime.hubAvailable) { "请先启动本地运行环境" }
+        val res = runtime.hubRequest("computerUse/hosts", code.request(), timeoutMs = 15_000)
+        val host = res.getJSONObject("host")
+        check(res.optBoolean("verified") && host.optString("pairId") == code.pairId &&
+            host.optString("address") == code.address && host.optInt("port") == code.port) { "电脑身份验证失败" }
+        val id = host.getString("id")
+        clearHostStatus(id)
+        refreshHosts()
+        pingsFlow.value = pingsFlow.value + (id to PcPingResult(
+            ok = true, via = if (code.usb) "usb(adb-reverse)" else "lan",
+            latencyMs = res.optInt("latencyMs"), hostname = host.optString("name"),
+            platform = host.optString("os"), permissionLevel = host.optString("permissionLevel"),
+        ))
+        onNotify("已连接 ${host.optString("name", code.name)}")
+        return id
+    }
+
     /** 一键 USB 直连自动配对：自动通过 USB 环回获取令牌、HMAC 验签并保存主机。 */
     suspend fun quickPairUsbHost(port: Int = 29840, pairId: String = "", name: String = ""): PcUsbAutoPairResult {
         check(runtime.hubAvailable) { "请先启动本地运行环境" }

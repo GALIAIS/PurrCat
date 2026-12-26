@@ -151,6 +151,66 @@ class DesktopConnectTest {
         }
     }
 
+    @Test fun computerQrDecodesAndRequiresOneConfirmation() {
+        val ticket = "b".repeat(64)
+        val pin = "a".repeat(64)
+        val payload = """{"kind":"purrcat-pair-v1","pairId":"pc1","name":"测试电脑","address":"192.168.1.9","port":29842,"ticket":"$ticket","tlsFingerprint":"$pin"}"""
+        val bitmap = checkNotNull(QrCodeUtils.encodeToImageBitmap(payload, 720)).asAndroidBitmap()
+        val pixels = IntArray(bitmap.width * bitmap.height)
+        bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+        val y = ByteArray(pixels.size) { pixels[it].toByte() }
+        check(QrCodeUtils.decodeYuvLuminance(y, bitmap.width, bitmap.height) == payload)
+        val code = checkNotNull(ComputerPairingCode.parseOrNull(checkNotNull(QrCodeUtils.decodeBitmap(bitmap))))
+        val wait = kotlinx.coroutines.CompletableDeferred<String>()
+        var attempts = 0
+        var result = ""
+        IsolatedTestDisplay(densityDpi = 540).use { display ->
+            inst.runOnMainSync {
+                display.activity.setContent {
+                    GaliaisTheme(dark = false) {
+                        ComputerPairingDialog(code, {
+                            attempts++
+                            check(it.request().getString("pairId") == "pc1")
+                            wait.await()
+                        }, { result = it }, { error("unexpected rescan") }, { error("unexpected close") })
+                    }
+                }
+            }
+            compose.onNodeWithText("测试电脑", substring = true).assertIsDisplayed()
+            compose.onNodeWithText("192.168.1.9:29842", substring = true).assertIsDisplayed()
+            compose.onNodeWithText(ticket, substring = true).assertDoesNotExist()
+            compose.onNodeWithText(pin, substring = true).assertDoesNotExist()
+            check(attempts == 0)
+            capture("qr-connect", compose.onNode(isDialog()))
+            compose.onNodeWithText("连接").performClick()
+            compose.onNodeWithText("验证中…").assertIsNotEnabled()
+            wait.complete("pc1")
+            compose.waitUntil(3000) { result == "pc1" }
+            check(attempts == 1)
+        }
+    }
+
+    @Test fun computerQrFailureRequiresRescanAndNeverReplays() {
+        val code = checkNotNull(ComputerPairingCode.parseOrNull(
+            """{"kind":"purrcat-pair-v1","pairId":"usb","address":"127.0.0.1","port":29840,"ticket":"${"1".repeat(64)}","tlsFingerprint":""}"""))
+        var attempts = 0
+        var rescan = false
+        IsolatedTestDisplay().use { display ->
+            inst.runOnMainSync {
+                display.activity.setContent {
+                    GaliaisTheme(dark = true) {
+                        ComputerPairingDialog(code, { attempts++; error("二维码已失效") }, { error("unexpected save") },
+                            { rescan = true }, {})
+                    }
+                }
+            }
+            compose.onNodeWithText("连接").performClick()
+            compose.onNodeWithText("二维码已失效", substring = true).assertIsDisplayed()
+            compose.onNodeWithText("重新扫码").performClick()
+            compose.runOnIdle { check(rescan && attempts == 1) }
+        }
+    }
+
     private fun maskedInput() = compose.onNode(hasSetTextAction() and SemanticsMatcher.keyIsDefined(SemanticsProperties.Password))
 
     @Test fun manualPcTokenExtractsOnlySecretAndKeepsDestination() {

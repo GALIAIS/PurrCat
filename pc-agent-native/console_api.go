@@ -118,6 +118,7 @@ func (a *DesktopAgent) buildConsoleStatePayload(forceRefresh bool) map[string]an
 	cfg := a.configSnapshot()
 	host, _ := os.Hostname()
 	pairJSON := buildPairingJSON(&cfg, a.tlsFingerprint)
+	qr, caption, wifi, wifiEnabled := a.pairingView()
 	paused := a.stopFileExists()
 	phase := "ready"
 	if paused {
@@ -148,7 +149,10 @@ func (a *DesktopAgent) buildConsoleStatePayload(forceRefresh bool) map[string]an
 		"startedAt":           a.startedAt,
 		"token":               cfg.Token,
 		"pairingJson":         pairJSON,
-		"pairingQrSvg":        renderQRSVG(pairJSON, "PurrCat 电脑配对二维码"),
+		"pairingQrSvg":        qr,
+		"pairingCaption":      caption,
+		"pairingWifi":         wifi,
+		"pairingWifiEnabled":  wifiEnabled,
 		"networks":            collectNetworks(),
 		"usbDevices":          a.usbDevicesSnapshot(),
 		"diagnostics":         collectPlatformDiagnosticsCached(forceRefresh),
@@ -265,6 +269,9 @@ func (a *DesktopAgent) handleConsoleAction(w http.ResponseWriter, r *http.Reques
 			replyErr(http.StatusInternalServerError, saveErr.Error())
 			return
 		}
+		if !enabled {
+			a.pairing.renew()
+		}
 		go a.logAudit(map[string]any{"method": "console/toggle_usb_autopair", "enabled": enabled, "ok": true})
 		if enabled {
 			notice = "已开启 USB 直连自动填入配对令牌"
@@ -313,17 +320,38 @@ func (a *DesktopAgent) handleConsoleAction(w http.ResponseWriter, r *http.Reques
 			notice = "未发现可自动清理的用户级旧版残留"
 		}
 
+	case "renew_pair_qr":
+		a.pairing.renew()
+		notice = "已换码，之前的二维码已失效"
+	case "pair_wifi":
+		if req.Enable == nil {
+			replyErr(http.StatusBadRequest, "请指定连接状态")
+			return
+		}
+		if err := a.setPairWifi(*req.Enable); err != nil {
+			replyErr(http.StatusBadRequest, err.Error())
+			return
+		}
 	case "rotate_token":
 		newTok := randomHex(32)
+		a.pairing.Lock()
 		a.cfgMu.Lock()
+		oldTok := a.cfg.Token
 		a.cfg.Token = newTok
 		saveErr := a.saveConfigLocked()
+		if saveErr != nil {
+			a.cfg.Token = oldTok
+		} else {
+			a.auth.UpdateToken(newTok)
+			a.pairing.code = pairingCode{}
+			a.pairing.redeemed = false
+		}
 		a.cfgMu.Unlock()
+		a.pairing.Unlock()
 		if saveErr != nil {
 			replyErr(http.StatusInternalServerError, saveErr.Error())
 			return
 		}
-		a.auth.UpdateToken(newTok)
 		go a.logAudit(map[string]any{"method": "console/rotate_token", "ok": true})
 		notice = "已轮换配对令牌并更新二维码"
 

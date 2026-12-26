@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -22,9 +23,10 @@ import (
 	"time"
 )
 
-const agentVersion = "2.2.1-sol"
+const agentVersion = "2.3.0-sol"
 
 type DesktopAgent struct {
+	pairing          desktopPairing
 	cfg              *AgentConfig
 	cfgMu            sync.RWMutex
 	cfgDir           string
@@ -158,6 +160,7 @@ func (a *DesktopAgent) toggleEmergencyStop() (bool, error) {
 	if err := os.WriteFile(a.stopFile, []byte("stopped-by-user\n"), 0o600); err != nil {
 		return false, err
 	}
+	a.pairing.renew()
 	if a.multiCursor != nil {
 		a.multiCursor.Clear()
 	}
@@ -696,6 +699,7 @@ func (a *DesktopAgent) httpHandler() http.Handler {
 	})
 	mux.HandleFunc("/usb-hello", a.handleUsbHello)
 	mux.HandleFunc("/usb-pair-token", a.handleUsbPairToken)
+	mux.HandleFunc("/qr-pair", a.handleQrPair)
 	mux.HandleFunc("/pair-ui", a.handlePairUI)
 	mux.HandleFunc("/pair-ui/api/state", a.handleConsoleState)
 	mux.HandleFunc("/pair-ui/api/action", a.handleConsoleAction)
@@ -896,6 +900,17 @@ func main() {
 			}
 		}
 		return
+	}
+	// Opening the app interactively should lead straight to pairing. Background and service launches use flags.
+	if len(os.Args) == 1 && (runtime.GOOS == "windows" || runtime.GOOS == "darwin" || os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != "") {
+		*pairUI = true
+		if st, err := readInstanceState(*cfgDirFlag); err == nil && st.Version == agentVersion && st.PID > 0 && isProcessAlive(st.PID) {
+			if u, err := url.Parse(readLocalUIURL(*cfgDirFlag)); err == nil && (u.Scheme == "http" || u.Scheme == "https") &&
+				u.User == nil && u.Hostname() == "127.0.0.1" && u.Path == "/pair-ui" && u.Query().Get("k") != "" {
+				openURLInBrowser(u.String())
+				return
+			}
+		}
 	}
 	if *openOrStart {
 		var extraArgs []string
@@ -1266,7 +1281,7 @@ func main() {
 		fmt.Printf("公网中继: %s · pairId=%s\n", cfg.RelayURL, cfg.PairID)
 	}
 	fmt.Printf("急停方式: 创建 %s 或按 Ctrl+C\n", agent.stopFile)
-	if isStdoutTerminal() {
+	if isStdoutTerminal() && !*pairUI {
 		fmt.Printf("配对令牌: %s\n", cfg.Token)
 		fmt.Println("----------------------------------------")
 		fmt.Println("手机端配对 JSON:")
@@ -1320,5 +1335,6 @@ running:
 	if uiSrv != nil {
 		_ = uiSrv.Shutdown(shutCtx)
 	}
+	_ = agent.setPairWifi(false)
 	_ = srv.Shutdown(shutCtx)
 }

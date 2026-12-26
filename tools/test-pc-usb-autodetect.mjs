@@ -1,3 +1,4 @@
+import http from "node:http";
 import assert from "node:assert/strict";
 import fsp from "node:fs/promises";
 import os from "node:os";
@@ -9,6 +10,58 @@ import {createPcAgentApp} from "../pc-agent/galiais-pc-agent.mjs";
 import {parseAdbTrackPayload} from "../pc-agent/usb-watcher.mjs";
 
 const hostIdPattern = /^pc-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+
+async function testQrPairing(home, agent, token) {
+  const hub = createComputerUseHub({home});
+  let next = "a".repeat(64), badSignature = true;
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = Buffer.concat(chunks).toString();
+    if (req.url === "/qr-pair" && req.headers["x-purrcat-pair"] === "1" && JSON.parse(body).ticket === next) {
+      next = null;
+      return res.end(JSON.stringify({ok: true, pairId: agent.config.pairId, token}));
+    }
+    if (req.url === "/rpc") {
+      if (badSignature) return res.end(JSON.stringify({ok: true}));
+      const rpc = await agent.handleSignedRpcPayload(req.headers, body);
+      res.writeHead(rpc.status).end(rpc.body);
+      return;
+    }
+    res.writeHead(403).end();
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const request = {action: "qr_pair", address: "127.0.0.1", port: server.address().port, pairId: agent.config.pairId,
+      tlsFingerprint: "", ticket: next, permissionLevel: "admin", allowForeground: true, id: "untrusted"};
+    await assert.rejects(hub.hosts(request, {origin: "mcp"}), /拒绝/);
+    for (const address of ["10.0.0.1", "example.com", "192.168.1.4", "127.0.0.1:1/path"]) {
+      await assert.rejects(hub.hosts({...request, address}), /二维码无效/);
+    }
+    await assert.rejects(hub.hosts(request), /签名/);
+    assert.equal((await hub.hosts()).hosts.length, 0);
+    badSignature = false;
+    next = request.ticket = "b".repeat(64);
+    const result = await hub.hosts(request);
+    assert.ok(result.verified && !JSON.stringify(result).includes(token));
+    assert.match(result.host.id, hostIdPattern);
+    assert.equal(result.host.permissionLevel, "operate");
+    assert.equal(result.host.allowForeground, false);
+    await assert.rejects(hub.hosts(request), /换码/);
+    next = request.ticket = "c".repeat(64);
+    assert.equal((await hub.hosts(request)).host.id, result.host.id);
+    const stored = await fsp.readFile(path.join(home, ".galiais/computer-use/hosts.json"), "utf8");
+    assert.equal(JSON.parse(stored).hosts.length, 1);
+    assert.ok(!stored.includes(request.ticket) && !JSON.stringify(await hub.hosts({action: "audit"})).includes(request.ticket));
+    await hub.hosts({action: "emergency_stop", enabled: true});
+    next = request.ticket = "d".repeat(64);
+    await assert.rejects(hub.hosts(request), /急停/);
+    assert.equal(next, request.ticket);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+}
 
 async function testHostIdentity(home) {
   const hub = createComputerUseHub({home});
@@ -170,6 +223,7 @@ export async function testPcUsbAutodetect() {
       assert.equal(withProxy.status, 403);
 
       await testHostIdentity(path.join(tmp, "identity"));
+      await testQrPairing(path.join(tmp, "qr"), usbAgent, usbToken);
       await testUsbIdentity(path.join(tmp, "identity-usb"), helloJson);
       await testSshDeploymentIdentity(path.join(tmp, "identity-ssh"));
 

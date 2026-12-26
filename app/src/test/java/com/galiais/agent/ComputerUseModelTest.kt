@@ -1,5 +1,6 @@
 package com.galiais.agent
 
+import com.galiais.agent.engine.ComputerPairingCode
 import com.galiais.agent.engine.ComputerPairingInput
 import com.galiais.agent.engine.PcScreenFrame
 import com.galiais.agent.engine.PcMonitorInfo
@@ -30,6 +31,33 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ComputerUseModelTest {
+    @Test fun pcQrAllowsOnlyLocalTargetsAndNeverImportsPermissions() {
+        val pin = "a".repeat(64)
+        val ticket = "f".repeat(64)
+        val qr = JSONObject().put("kind", "purrcat-pair-v1").put("address", "192.168.0.7")
+            .put("name", "Desk").put("port", 29842).put("ticket", ticket).put("tlsFingerprint", pin)
+            .put("pairId", "pair1").put("permissionLevel", "admin").put("allowForeground", true)
+            .put("url", "http://unexpected.invalid").put("token", "ignore")
+        val code = checkNotNull(ComputerPairingCode.parseOrNull(qr.toString()))
+        val request = code.request()
+        assertEquals("qr_pair", request.getString("action"))
+        assertFalse(code.usb || ticket in code.toString())
+        assertFalse(listOf("allowForeground", "permissionLevel", "url", "token").any { request.has(it) })
+        assertEquals(pin, request.getString("tlsFingerprint"))
+        assertEquals(ticket, request.getString("ticket"))
+        for ((key, value) in listOf("address" to "127.0.0.2", "address" to "172.32.0.5",
+            "address" to "010.7.0.8", "address" to "192.168.1.9/path", "address" to "8.8.8.8",
+            "ticket" to "short", "port" to 0, "port" to 65536, "tlsFingerprint" to "", "pairId" to "")) {
+            val bad = JSONObject(qr.toString()).put(key, value)
+            val err = runCatching { ComputerPairingCode.parseOrNull(bad.toString()) }.exceptionOrNull()
+            check(err != null && ticket !in err.message.orEmpty())
+        }
+        val local = qr.put("address", "127.0.0.1").put("tlsFingerprint", "")
+        assertTrue(checkNotNull(ComputerPairingCode.parseOrNull(local.toString())).usb)
+        assertEquals(null, ComputerPairingCode.parseOrNull("""{"token":"manual"}"""))
+        assertEquals(null, ComputerPairingCode.parseOrNull("https://example.org"))
+    }
+
     @Test fun pairingJsonRejectsNonTextSecretsAndNeverEchoesBadInput() {
         for (value in listOf("null", "false", "42", "{}", "[]", "\"   \"")) {
             check(runCatching { PcHostDraft.parsePairingJson("""{"token":$value}""") }.isFailure) {

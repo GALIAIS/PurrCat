@@ -4447,6 +4447,7 @@ async function testComputerUseEndToEnd() {
   // 1. 全量语法检查（computer-use-hub / pc-agent / backends / relay / sync-signing-credentials）
   for (const rel of [
     "runtime/computer-use-hub.mjs",
+    "runtime/computer-pairing.mjs",
     "runtime/computer-use-builder.mjs",
     "pc-agent/galiais-pc-agent.mjs",
     "pc-agent/galiais-relay.mjs",
