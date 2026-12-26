@@ -1,3 +1,4 @@
+import os from "node:os";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -91,4 +92,36 @@ export async function testLatestThreeAgentProtocolAdaptations() {
   assert.equal(manifest.sdk.version, "0.3.358");
   assert.equal(manifest.sdk.archive, "claude-agent-sdk-0.3.358.tgz");
   assert.equal(manifest.engines.antigravity, "1.6.4");
+
+  // Antigravity lists hook groups by name, even when the plugin is disabled.
+  const {agyPluginSummary, reviewAgyPlugin} = await import("../runtime/agent-config-helpers.mjs");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "agy-review-"));
+  try {
+    const dir = path.join(home, ".gemini/config/plugins/fixture-hooks");
+    fs.mkdirSync(dir, {recursive: true});
+    const file = path.join(dir, "hooks.json");
+    const plugin = {name: "fixture-hooks", path: dir, enabled: false, version: "1.0.0", hooks: ["fixture-hooks"]};
+    const writeHook = command => fs.writeFileSync(file, JSON.stringify({
+      "fixture-hooks": {PreToolUse: [{matcher: "*", hooks: [{type: "command", command, timeout: 60}]}]}
+    }));
+    writeHook("echo fixture");
+    assert.equal(agyPluginSummary(plugin).hasHooks, true);
+    assert.equal(agyPluginSummary({...plugin, enabled: true, needsReview: true}).enabled, false);
+    assert.equal(agyPluginSummary(plugin).path, undefined);
+    assert.equal(reviewAgyPlugin({...plugin, hooks: []}, home), null);
+    const review = reviewAgyPlugin(plugin, home);
+    assert.match(review.commands, /PreToolUse.*echo fixture/s);
+    assert.equal(reviewAgyPlugin(plugin, home, review.id), null);
+    writeHook("echo changed");
+    assert.notEqual(reviewAgyPlugin(plugin, home, review.id).id, review.id);
+    assert.throws(() => reviewAgyPlugin({...plugin, path: home}, home), /plugin/);
+    assert.throws(() => reviewAgyPlugin({...plugin, hooks: ["absent"]}, home), /plugin/);
+    fs.writeFileSync(file, "x".repeat(65537));
+    assert.throws(() => reviewAgyPlugin(plugin, home), /plugin/);
+    fs.renameSync(file, path.join(home, "elsewhere"));
+    fs.symlinkSync(path.join(home, "elsewhere"), file);
+    assert.throws(() => reviewAgyPlugin(plugin, home), /plugin/);
+  } finally {
+    fs.rmSync(home, {recursive: true, force: true});
+  }
 }

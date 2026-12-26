@@ -780,7 +780,12 @@ data class AgyPluginSummary(
     val enabled: Boolean = true,
     val description: String = "",
     val version: String = "",
+    val hasHooks: Boolean = false,
+    val needsReview: Boolean = false,
 )
+@Immutable
+data class AgyPluginReview(val name: String, val id: String, val commands: String)
+
 @Immutable
 data class AgyArtifactEntry(
     val id: String,

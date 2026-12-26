@@ -502,7 +502,7 @@ fun antigravityPermissionModeLabel(mode: String?): String = when (mode) {
     "auto" -> "自动审批"
     "plan" -> "计划模式"
     "bypass" -> "完全访问"
-    else -> "默认询问"
+    else -> "请求审查"
 }
 
 fun codexPermissionModeLabel(policy: String?, reviewer: String?, sandbox: String? = null): String = when {
@@ -1475,7 +1475,7 @@ fun ModelPickerSheet(
                             ).filter { (id, _) -> id != "auto" || supportsAutoMode }
                         } else {
                             listOf(
-                                "default" to "默认询问",
+                                "default" to "请求审查",
                                 "accept-edits" to "自动允许编辑",
                                 "auto" to "自动审批",
                                 "plan" to "计划模式",

@@ -58,6 +58,7 @@ import com.galiais.agent.engine.AgentProviderBridge
 import com.galiais.agent.engine.AgyArtifactEntry
 import com.galiais.agent.engine.AgyGrantRule
 import com.galiais.agent.engine.AgyGrantsSnapshot
+import com.galiais.agent.engine.AgyPluginReview
 import com.galiais.agent.engine.AgyPluginSummary
 import com.galiais.agent.engine.ArtifactKind
 import com.galiais.agent.engine.ChatArtifact
@@ -138,6 +139,21 @@ fun UniversalAgentDetailScreen(
     var pluginBusy by remember { mutableStateOf(false) }
     var refreshTick by remember { mutableStateOf(0) }
     var loadingDetail by remember { mutableStateOf(false) }
+    var pluginReview by remember(agentId) { mutableStateOf<AgyPluginReview?>(null) }
+
+    fun togglePlugin(name: String, enabled: Boolean, reviewId: String? = null) {
+        if (pluginBusy) return
+        pluginBusy = true
+        scope.launch {
+            runCatching { app.conversations.hub.toggleAgyPlugin(name, enabled, reviewId) }
+                .onSuccess { review ->
+                    pluginReview = review
+                    if (review == null) refreshTick++
+                }
+                .onFailure { app.conversations.notify("切换插件失败：${it.message}") }
+            pluginBusy = false
+        }
+    }
 
     val navSettled = rememberNavTransitionSettled(key = "agent-detail:$agentId")
 
@@ -557,7 +573,7 @@ fun UniversalAgentDetailScreen(
                         Hairline()
                         Text("默认权限模式", style = SolTheme.typography.titleSmall, color = G.ink)
                         listOf(
-                            Triple("default", "默认询问", "编辑文件与执行命令前确认"),
+                            Triple("default", "请求审查", "编辑文件与执行命令前确认"),
                             Triple("accept-edits", "自动允许编辑", "自动放行文件修改，命令仍确认"),
                             Triple("auto", "自动审批", "自动放行安全操作；若当前 ACP 不支持则降级为自动允许编辑"),
                             Triple("plan", "计划模式", "先制定计划，确认后再执行"),
@@ -852,6 +868,9 @@ fun UniversalAgentDetailScreen(
                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                         Text(plugin.name, style = SolTextRole.Code.style(), color = G.ink, fontWeight = FontWeight.Medium)
+                                        if (plugin.needsReview || plugin.hasHooks) {
+                                            Text(if (plugin.enabled) "含命令钩子" else "启用前需审查", style = SolTheme.typography.labelSmall, color = G.warning)
+                                        }
                                         if (plugin.description.isNotBlank()) {
                                             Text(plugin.description, style = SolTheme.typography.bodySmall, color = G.inkMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                         }
@@ -862,13 +881,8 @@ fun UniversalAgentDetailScreen(
                                         bg = G.dangerTint,
                                         onClick = if (!pluginBusy) ({ uninstallPluginTarget = plugin }) else null,
                                     )
-                                    GaliaisSwitch(checked = plugin.enabled, onCheckedChange = { enabled ->
-                                        scope.launch {
-                                            runCatching {
-                                                app.conversations.hub.toggleAgyPlugin(plugin.name, enabled)
-                                                refreshTick++
-                                            }.onFailure { app.conversations.notify("切换插件失败：${it.message}") }
-                                        }
+                                    GaliaisSwitch(checked = plugin.enabled, enabled = !pluginBusy, onCheckedChange = { enabled ->
+                                        togglePlugin(plugin.name, enabled)
                                     })
                                 }
                             }
@@ -1154,6 +1168,18 @@ fun UniversalAgentDetailScreen(
         }
     }
 
+    pluginReview?.let { review ->
+        GaliaisConfirmDialog(
+            title = "审查「${review.name}」的钩子",
+            message = "启用后，插件可在以下事件发生时自动运行命令。请确认你信任这些命令。\n\n${review.commands}",
+            confirmText = "确认启用",
+            onConfirm = {
+                pluginReview = null
+                togglePlugin(review.name, true, review.id)
+            },
+            onDismiss = { pluginReview = null },
+        )
+    }
     uninstallPluginTarget?.let { target ->
         GaliaisConfirmDialog(
             title = "卸载 Antigravity 插件？",
@@ -1175,7 +1201,7 @@ fun UniversalAgentDetailScreen(
     }
     if (installPluginDialog) {
         TextInputDialog(
-            title = "安装 Antigravity 插件",
+            title = "安装 Antigravity 插件（可能自动运行命令，仅安装可信来源）",
             initial = "",
             onDismiss = { installPluginDialog = false },
         ) { target ->

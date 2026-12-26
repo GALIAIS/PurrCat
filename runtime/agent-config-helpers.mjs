@@ -1,3 +1,4 @@
+import {createHash} from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {execFile} from "node:child_process";
@@ -76,6 +77,60 @@ export async function discoverCodexFeatures(home = process.env.HOME || "/home/ag
     }
   } catch {}
   return FALLBACK_CODEX_FEATURES;
+}
+
+export function agyPluginSummary(plugin) {
+  const needsReview = plugin.needsReview === true || plugin.needs_review === true;
+  const hasHooks = Array.isArray(plugin.hooks) ? plugin.hooks.length > 0 : !!plugin.hooks;
+  return {
+    name: String(plugin.name), enabled: !needsReview && plugin.enabled !== false, needsReview, hasHooks,
+    description: String(plugin.description || ""), version: String(plugin.version || "")
+  };
+}
+
+// Only called on enable, with metadata from the CLI. Never accept a client-provided path.
+export function reviewAgyPlugin(plugin, home, approvedId) {
+  const {hasHooks, needsReview} = agyPluginSummary(plugin);
+  if (!hasHooks && !needsReview) return null;
+  try {
+    const root = fs.realpathSync(home);
+    const dir = path.resolve(plugin.path);
+    const file = path.join(dir, "hooks.json");
+    const allowed = ["config", "antigravity-cli"].some(parent =>
+      dir.startsWith(path.join(root, ".gemini", parent, "plugins") + path.sep));
+    if (!allowed || fs.realpathSync(file) !== file) throw new Error();
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    let raw;
+    try {
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile() || stat.size > 65536 || fs.realpathSync("/proc/self/fd/" + fd) !== file) throw new Error();
+      raw = fs.readFileSync(fd, "utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+    const groups = JSON.parse(raw);
+    if (!Array.isArray(plugin.hooks) || !plugin.hooks.length ||
+        plugin.hooks.some(name => !Object.hasOwn(groups, name))) throw new Error();
+    const lines = [];
+    for (const [group, events] of Object.entries(groups)) {
+      for (const [event, rules] of Object.entries(events)) {
+        if (!Array.isArray(rules)) throw new Error();
+        for (const rule of rules) {
+          if (!Array.isArray(rule.hooks)) throw new Error();
+          for (const hook of rule.hooks) {
+            if (hook.type !== "command" || typeof hook.command !== "string" || !hook.command.trim()) throw new Error();
+            lines.push(group + " · " + event + " (" + (rule.matcher || "*") + ")\n" + hook.command);
+          }
+        }
+      }
+    }
+    const commands = lines.join("\n\n");
+    if (!commands || commands.length > 12000 || /[\u0000-\u0008\u000b-\u001f\u202a-\u202e\u2066-\u2069]/u.test(commands)) throw new Error();
+    const id = createHash("sha256").update(JSON.stringify([plugin.name, plugin.version, dir, raw])).digest("hex");
+    return id === approvedId ? null : {id, commands};
+  } catch {
+    throw new Error("无法完整读取插件钩子，请在 Antigravity 的 /plugin 中审查后启用");
+  }
 }
 
 function stripYamlInlineComment(raw) {

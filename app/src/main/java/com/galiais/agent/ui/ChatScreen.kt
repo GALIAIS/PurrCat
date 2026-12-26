@@ -3574,7 +3574,7 @@ fun ChatScreen(
                                                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                                                     )
                                                     listOf(
-                                                        Triple("default", "默认询问", "编辑文件与终端命令均先确认"),
+                                                        Triple("default", "请求审查", "编辑文件与终端命令均先确认"),
                                                         Triple("accept-edits", "自动允许编辑", "自动放行工作区改动，命令询问"),
                                                         Triple("auto", "自动审批", "编辑与安全命令自动放行"),
                                                         Triple("plan", "计划模式", "先分析规划再执行修改"),

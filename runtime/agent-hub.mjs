@@ -35,7 +35,7 @@ import {
   mergeOmpGatewayProvider,
 } from "./unified-gateway-models.mjs";
 import {createAgentConfigStore} from "./agent-config.mjs";
-import {discoverCodexFeatures} from "./agent-config-helpers.mjs";
+import {agyPluginSummary, discoverCodexFeatures, reviewAgyPlugin} from "./agent-config-helpers.mjs";
 import {
   DEFAULT_GALIAIS_ARTIFACTS_PROMPT,
   resolveControlBaseEngine,
@@ -3516,7 +3516,7 @@ async function handleAgyPlugins(params = {}) {
         const parsed = JSON.parse(stdout.trim());
         const arr = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.plugins) ? parsed.plugins : []);
         for (const p of arr) {
-          if (p && p.name) plugins.push({name: String(p.name), enabled: p.enabled !== false, description: String(p.description || ""), version: String(p.version || "")});
+          if (p && p.name) plugins.push(agyPluginSummary(p));
         }
       } catch {
         for (const line of text.split(/\r?\n/)) {
@@ -3542,6 +3542,14 @@ async function handleAgyPlugins(params = {}) {
   }
   const name = String(params.name || "").trim();
   if (!name || !/^[a-zA-Z0-9._/@:~-]{1,180}$/.test(name)) throw new Error("插件名或目标无效");
+  if (action === "enable") {
+    const {stdout} = await execFileAsync(bin, ["plugin", "list", "--json"], {timeout: 15_000, env});
+    const installed = JSON.parse(stdout);
+    const matches = (Array.isArray(installed) ? installed : installed.plugins || []).filter(p => p?.name === name);
+    if (matches.length !== 1) throw new Error("无法确认已安装插件，请在 Antigravity 的 /plugin 中检查");
+    const review = reviewAgyPlugin(matches[0], env.HOME, params.reviewId);
+    if (review) return {ok: false, review};
+  }
   if (["enable", "disable", "install", "uninstall"].includes(action)) {
     const {stdout, stderr} = await execFileAsync(bin, ["plugin", action, name], {timeout: action === "install" ? 120_000 : 25_000, env});
     return {ok: true, output: stripAnsi((stdout || "") + "\n" + (stderr || "")).trim().slice(0, 1500)};

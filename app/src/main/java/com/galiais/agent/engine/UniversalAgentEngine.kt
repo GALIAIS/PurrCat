@@ -955,13 +955,20 @@ class AgentHubController(val repo: ConversationRepository) {
         val res = runtime.hubRequest("agy/plugins", jsonOf("action" to "list"), 20_000)
         return res.arr("plugins").objects().mapNotNull { p ->
             val name = p.str("name") ?: return@mapNotNull null
-            AgyPluginSummary(name = name, enabled = p.optBoolean("enabled", true), description = p.optString("description"), version = p.optString("version"))
+            AgyPluginSummary(
+                name = name, enabled = p.optBoolean("enabled", true),
+                description = p.optString("description"), version = p.optString("version"),
+                hasHooks = p.optBoolean("hasHooks"), needsReview = p.optBoolean("needsReview"),
+            )
         }
     }
 
-    suspend fun toggleAgyPlugin(name: String, enabled: Boolean) {
+    suspend fun toggleAgyPlugin(name: String, enabled: Boolean, reviewId: String? = null): AgyPluginReview? {
         check(runtime.hubAvailable) { "运行环境未就绪" }
-        runtime.hubRequest("agy/plugins", jsonOf("action" to if (enabled) "enable" else "disable", "name" to name), 20_000)
+        val result = runtime.hubRequest("agy/plugins", jsonOf(
+            "action" to if (enabled) "enable" else "disable", "name" to name, "reviewId" to reviewId,
+        ), 45_000)
+        return result.optJSONObject("review")?.let { AgyPluginReview(name, it.getString("id"), it.getString("commands")) }
     }
 
     suspend fun inspectEcosystem(agentId: String, cwd: String? = null): AgentEcosystemSnapshot {

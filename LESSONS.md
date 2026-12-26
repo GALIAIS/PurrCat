@@ -806,3 +806,10 @@ Codex 0.180 的紧凑响应把四元组和完整记录放在 states 数组，dat
 
 - JVM `AgentProtocolAdaptationTest.codexFileLinksNeverGuessAnOriginForRemoteOrAmbiguousPaths`
 - 设备 `AgentUpgradeTest.fileLinksKeepTheirOriginalDirectoryAfterCompletionAndSnapshot` `AgentUpgradeTest.mcpProgressFollowsOneCallAndIgnoresLateEvents` `AgentUpgradeTest.deliveriesStayDistinctFromUserMessagesAndToolResults`
+
+## Antigravity 插件启用前审查
+
+插件列表曾丢弃钩子信息，启用时直接执行切换。仅在用户启用时读取已安装插件的命令，配置变动后重新审查。无法核验路径或完整读取时交给原生 /plugin。请求审查和自动审批使用独立文案，保留已保存的权限值。
+
+- JVM `AgentProtocolAdaptationTest.antigravityReviewAndAutoHaveDifferentLabels`
+- Node `tools/test-agent-protocol-adaptations.mjs`

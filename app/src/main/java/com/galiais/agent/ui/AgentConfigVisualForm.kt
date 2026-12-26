@@ -212,7 +212,7 @@ private val AGY_SETTINGS_SCHEMA = listOf(
             ),
             NativeConfigFieldSpec(
                 "/mode", "默认执行模式", "mode", ConfigFieldControl.CHOICE,
-                options = listOf("" to "默认", "accept-edits" to "自动编辑", "auto" to "自动审批", "plan" to "计划"),
+                options = listOf("" to "跟随 CLI", "accept-edits" to "自动编辑", "auto" to "自动审批", "plan" to "计划"),
             ),
             NativeConfigFieldSpec("/sandbox", "默认启用沙箱", "sandbox", ConfigFieldControl.BOOL),
             NativeConfigFieldSpec("/autoReview", "自动审查代码", "autoReview", ConfigFieldControl.BOOL),

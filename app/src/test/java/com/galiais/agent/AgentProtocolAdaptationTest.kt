@@ -95,6 +95,11 @@ class AgentProtocolAdaptationTest {
         assertNull(checkNotNull(parse(origin.put("environmentId", "remote"))).localDirectory)
     }
 
+    @Test fun antigravityReviewAndAutoHaveDifferentLabels() {
+        assertEquals("请求审查", com.galiais.agent.ui.antigravityPermissionModeLabel("default"))
+        assertEquals("自动审批", com.galiais.agent.ui.antigravityPermissionModeLabel("auto"))
+    }
+
     @Test fun codexCompactFeatureRowsKeepLabelsAndRejectRemovedFlags() {
         val states = JSONArray()
             .put(JSONArray("""["memories","stable",true,false]"""))
