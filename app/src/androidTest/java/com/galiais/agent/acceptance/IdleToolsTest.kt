@@ -256,4 +256,103 @@ class IdleToolsTest {
             assertEquals(listOf("list", "discover_usb", "build_status", "get_guard_policy", "audit"), actions())
         }
     }
+    @Test fun remotePreviewRejectsLateFramesAndPausesOutsideForeground() {
+        screen({ ComputerUseScreen(app, remember { SnackbarHostState() }, {}) }) {
+            val pc = "computerUse/hosts"
+            val hosts = org.json.JSONArray().put(jsonOf("id" to "a", "name" to "工作站甲", "permissionLevel" to "observe"))
+                .put(jsonOf("id" to "b", "name" to "工作站乙", "updatedAt" to 123))
+            respond(pc, result = jsonOf("hosts" to hosts, "defaultHostId" to "a", "guardPolicy" to JSONObject()))
+            respond(pc, 1)
+            fun calls(action: String) = sent("computerUse/execute").filter {
+                it.getJSONObject("params").getString("action") == action
+            }
+            fun shot(index: Int, expected: String): JSONObject {
+                compose.waitUntil(6_000) { calls("screenshot").size > index }
+                val call = calls("screenshot")[index]
+                assertEquals(expected, call.getJSONObject("params").getJSONObject("params").getString("hostId"))
+                return call
+            }
+            fun frame(id: String, width: Int = 1920): JSONObject {
+                val data = java.io.ByteArrayOutputStream()
+                val bmp = android.graphics.Bitmap.createBitmap(16, 9, android.graphics.Bitmap.Config.ARGB_8888)
+                bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, data)
+                bmp.recycle()
+                return jsonOf("hostId" to id, "width" to 16, "height" to 9, "originX" to -1920, "originY" to 0,
+                    "screenWidth" to width, "screenHeight" to 1080, "observationRevision" to 71,
+                    "imageBase64" to android.util.Base64.encodeToString(data.toByteArray(), android.util.Base64.NO_WRAP))
+            }
+            val picture = "远程电脑桌面画面"
+            fun awaitPicture() {
+                try {
+                    compose.waitUntil(6_000) { compose.onAllNodesWithContentDescription(picture).fetchSemanticsNodes().isNotEmpty() }
+                } catch (failure: ComposeTimeoutException) {
+                    val labels = compose.onAllNodes(hasText("", substring = true)).fetchSemanticsNodes()
+                        .mapNotNull { it.config[androidx.compose.ui.semantics.SemanticsProperties.Text] }
+                    throw AssertionError("等待画面超时，当前状态 ${labels.take(24)}", failure)
+                }
+            }
+            compose.onNodeWithText("遥控").performClick()
+            val pending = shot(0, "a")
+            compose.onNodeWithText("工作站乙").performClick()
+            val second = shot(1, "b")
+            complete(second, frame("b"))
+            awaitPicture()
+            complete(pending, frame("a", 2048))
+            compose.onNodeWithText("1920×1080").assertExists()
+            compose.onNodeWithContentDescription(picture).performTouchInput { click(center) }
+            compose.waitUntil(6_000) { calls("mouse").isNotEmpty() }
+            val mouse = calls("mouse").single()
+            val params = mouse.getJSONObject("params").getJSONObject("params")
+            assertEquals("b", params.getString("hostId"))
+            assertEquals(71L, params.getLong("expectedObservationRevision"))
+            assertEquals(123L, params.getLong("expectedHostUpdatedAt"))
+            check(params.getInt("x") in -970..-950)
+            complete(mouse, jsonOf("ok" to false, "nacked" to true, "error" to "旧观测"))
+            compose.waitUntil(6_000) { compose.onAllNodesWithText("旧观测", substring = true).fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithContentDescription(picture).assertDoesNotExist()
+            compose.onNodeWithText("刷新画面").performClick()
+            complete(shot(2, "b"), frame("b"))
+            awaitPicture()
+            compose.onNodeWithText("实时").performClick()
+            complete(shot(3, "b"), frame("b").put("imageBase64", "eA=="))
+            compose.waitUntil(6_000) { compose.onAllNodesWithContentDescription(picture).fetchSemanticsNodes().isEmpty() }
+            complete(shot(4, "b"), frame("b"))
+            awaitPicture()
+            inst.runOnMainSync { owner.lifecycle.currentState = Lifecycle.State.STARTED }
+            compose.onNodeWithContentDescription(picture).assertDoesNotExist()
+            val count = calls("screenshot").size
+            Thread.sleep(750)
+            assertEquals(count, calls("screenshot").size)
+            inst.runOnMainSync { owner.lifecycle.currentState = Lifecycle.State.RESUMED }
+            complete(shot(count, "b"), frame("b"))
+            awaitPicture()
+            compose.onNodeWithText("手动").performClick()
+            compose.waitForIdle()
+            val paused = calls("screenshot").size
+            Thread.sleep(750)
+            assertEquals(paused, calls("screenshot").size)
+            compose.onNodeWithText("工作站甲").performClick()
+            compose.onNodeWithContentDescription(picture).assertDoesNotExist()
+            complete(shot(paused, "a"), frame("a"))
+            awaitPicture()
+            compose.onNodeWithContentDescription(picture).performTouchInput { click(center) }
+            compose.waitForIdle()
+            assertEquals(1, calls("mouse").size)
+            compose.onNodeWithText("实时").performClick()
+            val interrupted = shot(paused + 1, "a")
+            try {
+                compose.runOnIdle { app.computerUse.acceptEmergencyStop(true) }
+                compose.onNodeWithContentDescription(picture).assertDoesNotExist()
+                complete(interrupted, frame("a"))
+                Thread.sleep(750)
+                compose.onNodeWithContentDescription(picture).assertDoesNotExist()
+                assertEquals(paused + 2, calls("screenshot").size)
+            } finally {
+                compose.runOnIdle {
+                    owner.lifecycle.currentState = Lifecycle.State.STARTED
+                    app.computerUse.acceptEmergencyStop(false)
+                }
+            }
+        }
+    }
 }

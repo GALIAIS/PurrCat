@@ -821,3 +821,18 @@ Python 与 Shell 不一定上报原生编辑事件。Codex 的命令有时只出
 - Node `tools/test-turn-file-revert.mjs`
 - JVM `ToolDetailsTest.finalOnlyPythonCommandKeepsItsWorkspaceAndDoesNotBorrowOtherTurns` `ToolDetailsTest.scriptAndNativeDiffUseOneCanonicalFileForTotals`
 - 设备 `ChatTopEdgeTest.codexPythonLiveStatsAndNetSummary` `ChatTopEdgeTest.claudePythonLiveStatsAndNetSummary` `ChatTopEdgeTest.codexFinalOnlyCommandShowsNetSummary`
+
+## 重名电脑、端口复用和连接归属
+
+同名主机并发新增曾丢失记录，USB 端口换机也可能覆盖凭据。电脑首次生成持久配对编号，手机新增记录独立分配 UUID。编辑精确匹配原 ID，USB 自动复用检查令牌和身份冲突，SSH 重部署核对部署配置。新建表单忽略远端给出的主机名式 ID。旧表单请求返回前若用户已改端口或凭据，丢弃结果。
+
+- Node `tools/test-pc-usb-autodetect.mjs` `tools/test-audit-batch3-m6-pc.mjs`
+- JVM `ComputerUseModelTest.usbDiscoveryDoesNotReuseRemoteIdAsLocalRecord`
+
+## 电脑遥控只操作当前连接的画面
+
+全局取帧锁让切换目标时的首帧丢失，解码失败还可能留下可点按的旧图。按前台连接串行拉取，切换和失败时清图。点按与拖拽使用同一帧的几何和观测版本，核对主机配置后再发出。HTTP 成功中的业务拒绝要提示并记录失败，禁止重放。专用后台桌面不支持观察时禁止改取前台。
+
+- JVM `ComputerUseModelTest.multiScreenMouseUsesPhysicalBoundsAndObservation` `ComputerUseModelTest.desktopInputRejectsBusinessErrorsAndWrongTargets`
+- 设备 `IdleToolsTest.remotePreviewRejectsLateFramesAndPausesOutsideForeground`
+- Node `tools/test-pc-usb-autodetect.mjs`

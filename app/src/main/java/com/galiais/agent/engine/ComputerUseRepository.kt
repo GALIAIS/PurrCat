@@ -288,6 +288,10 @@ data class PcScreenFrame(
     val monitors: List<PcMonitorInfo> = emptyList(),
     val peekTiles: List<PcPeekTile> = emptyList(),
     val capturedAtMs: Long = System.currentTimeMillis(),
+    val observationRevision: Long? = null,
+    val monitor: Int = 0,
+    val physicalBounds: Boolean = false,
+    val hostUpdatedAt: Long = 0,
 )
 
 @Immutable
@@ -368,7 +372,6 @@ data class PcUsbDetectedHost(
         get() = matchedHostName.ifBlank { name.ifBlank { hostname.ifBlank { "USB 电脑 · 端口 $port" } } }
 
     fun toDraft(token: String = "") = PcHostDraft(
-        id = id,
         name = name.ifBlank { hostname.ifBlank { "USB 电脑" } },
         os = os.ifBlank { "auto" },
         transport = "usb",
@@ -992,8 +995,6 @@ class ComputerUseRepository(
     val auditIntegrityFlow: StateFlow<PcAuditIntegrity?> = _auditIntegrityFlow.asStateFlow()
     val auditIntegrity: StateFlow<PcAuditIntegrity?> = auditIntegrityFlow
 
-    private val liveFrameFlow = MutableStateFlow<PcScreenFrame?>(null)
-    val liveFrame: StateFlow<PcScreenFrame?> = liveFrameFlow.asStateFlow()
 
     private val pendingApprovalFlow = MutableStateFlow<PcHighRiskApproval?>(null)
     val pendingApproval: StateFlow<PcHighRiskApproval?> = pendingApprovalFlow.asStateFlow()
@@ -1151,7 +1152,6 @@ class ComputerUseRepository(
     private fun clearHostStatus(hostId: String) {
         pingsFlow.value = pingsFlow.value - hostId
         swarmStatesFlow.value = swarmStatesFlow.value - hostId
-        if (liveFrameFlow.value?.hostId == hostId) liveFrameFlow.value = null
         usbDetectedFlow.value = usbDetectedFlow.value.filterNot { it.matchedHostId == hostId }
     }
 
@@ -1187,7 +1187,6 @@ class ComputerUseRepository(
     fun acceptEmergencyStop(enabled: Boolean) {
         emergencyStopFlow.value = enabled
         if (enabled) {
-            liveFrameFlow.value = null
             pingsFlow.value = emptyMap()
             swarmStatesFlow.value = emptyMap()
             usbDetectedFlow.value = emptyList()
@@ -1269,15 +1268,17 @@ class ComputerUseRepository(
         }
     }
 
-    suspend fun captureScreenshot(
-        hostId: String,
+    internal suspend fun captureScreenshot(
+        host: PcHostInfo,
         maxWidth: Int = 1080,
         quality: Int = 70,
         monitor: Int? = null,
         includePeek: Boolean = false,
     ): PcScreenFrame {
         check(runtime.hubAvailable) { "请先启动本地运行环境" }
-        val p = jsonOf("hostId" to hostId, "maxWidth" to maxWidth, "quality" to quality)
+        val hostId = host.id
+        val p = jsonOf("hostId" to hostId, "maxWidth" to maxWidth, "quality" to quality,
+            "expectedHostUpdatedAt" to host.updatedAt)
         if (monitor != null) p.put("monitor", monitor)
         if (includePeek) p.put("includePeek", true)
         val raw = runtime.hubRequest(
@@ -1285,49 +1286,38 @@ class ComputerUseRepository(
             jsonOf("action" to "screenshot", "params" to p),
             timeoutMs = 30_000,
         )
+        checkDesktopResult(raw, hostId)
         val bytes = withContext(Dispatchers.Default) {
             val data = raw.optString("_mcpImageBase64").ifEmpty { raw.optString("imageBase64") }
             check(data.isNotBlank()) { "电脑未返回画面数据" }
+            check(data.length <= 12 * 1024 * 1024) { "电脑画面数据过大" }
             Base64.decode(data, Base64.DEFAULT)
         }
-        val frame = PcScreenFrame(
+        return PcScreenFrame(
             hostId = hostId,
             bytes = bytes,
-            width = raw.optInt("width", 1280),
-            height = raw.optInt("height", 720),
-            screenWidth = raw.optInt("screenWidth", raw.optInt("width", 1920)),
-            screenHeight = raw.optInt("screenHeight", raw.optInt("height", 1080)),
+            width = raw.optInt("width"),
+            height = raw.optInt("height"),
+            screenWidth = raw.optInt("screenWidth", raw.optInt("width")),
+            screenHeight = raw.optInt("screenHeight", raw.optInt("height")),
             via = raw.optString("via"),
-            originX = raw.optInt("originX", 0),
-            originY = raw.optInt("originY", 0),
+            originX = raw.optInt("originX"),
+            originY = raw.optInt("originY"),
             monitors = raw.arr("monitors").objects().map(PcMonitorInfo::fromJson),
             peekTiles = raw.arr("peekTiles").objects().map(PcPeekTile::fromJson),
+            observationRevision = raw.optLong("observationRevision").takeIf { it > 0 },
+            monitor = monitor ?: 0,
+            hostUpdatedAt = host.updatedAt,
+            physicalBounds = listOf("originX", "originY", "screenWidth", "screenHeight").all { raw.opt(it) is Number },
         )
-        liveFrameFlow.value = frame
-        return frame
     }
 
-    suspend fun mouseDragNormalized(
-        hostId: String,
-        fromX: Float,
-        fromY: Float,
-        toX: Float,
-        toY: Float,
-        monitor: Int? = null,
-    ) {
-        check(runtime.hubAvailable) { "请先启动本地运行环境" }
-        val params = jsonOf(
-            "hostId" to hostId,
-            "action" to "drag",
-            "x" to (fromX.coerceIn(0f, 1f) * 1000f).toInt(),
-            "y" to (fromY.coerceIn(0f, 1f) * 1000f).toInt(),
-            "toX" to (toX.coerceIn(0f, 1f) * 1000f).toInt(),
-            "toY" to (toY.coerceIn(0f, 1f) * 1000f).toInt(),
-            "normalized" to true,
-        )
-        if (monitor != null && monitor >= 0) params.put("monitor", monitor)
-        runtime.hubRequest("computerUse/execute", jsonOf("action" to "mouse", "params" to params), timeoutMs = 15_000)
-    }
+    internal suspend fun mouseOnFrame(
+        frame: PcScreenFrame,
+        action: String,
+        end: Pair<Float, Float>,
+        start: Pair<Float, Float>? = null,
+    ) = desktopInput(frame, "mouse", frame.mouseParams(action, end, start))
 
     suspend fun discoverLanHosts(timeoutMs: Int = 1800): List<PcDiscoveredHost> {
         check(runtime.hubAvailable) { "请先启动本地运行环境" }
@@ -1419,8 +1409,10 @@ class ComputerUseRepository(
         val h = res.getJSONObject("host")
         val tok = h.optString("token").trim()
         check(tok.isNotBlank()) { "USB 通道未返回有效配对令牌" }
+        check(h.optInt("port", port) == port && (pairId.isBlank() || pairId.trim() == h.optString("pairId"))) {
+            "USB 电脑已更换，请重新探测"
+        }
         val draft = PcHostDraft(
-            id = h.optString("id"),
             name = h.optString("name", h.optString("id", "USB 电脑")),
             os = h.optString("os", "auto"),
             transport = "usb",
@@ -1612,30 +1604,20 @@ class ComputerUseRepository(
         )
     }
 
-    suspend fun mouseNormalized(
-        hostId: String,
-        action: String,
-        normX: Float,
-        normY: Float,
-        monitor: Int? = null,
-    ) {
-        check(runtime.hubAvailable) { "请先启动本地运行环境" }
-        val params = jsonOf(
-            "hostId" to hostId,
-            "action" to action,
-            "x" to (normX.coerceIn(0f, 1f) * 1000f).toInt(),
-            "y" to (normY.coerceIn(0f, 1f) * 1000f).toInt(),
-            "normalized" to true,
+    private suspend fun desktopInput(frame: PcScreenFrame, tool: String, params: JSONObject) {
+        check(runtime.hubAvailable && !emergencyStop.value) { "遥控连接已暂停" }
+        val result = runtime.hubRequest(
+            "computerUse/execute",
+            jsonOf("action" to tool, "params" to params),
+            timeoutMs = 15_000,
         )
-        if (monitor != null && monitor >= 0) params.put("monitor", monitor)
-        runtime.hubRequest("computerUse/execute", jsonOf("action" to "mouse", "params" to params), timeoutMs = 15_000)
+        checkDesktopResult(result, frame.hostId)
     }
 
-    suspend fun scrollDesktop(hostId: String, deltaY: Int, deltaX: Int = 0) {
-        check(runtime.hubAvailable) { "请先启动本地运行环境" }
-        val params = jsonOf("hostId" to hostId, "action" to "scroll", "deltaY" to deltaY)
+    internal suspend fun scrollDesktop(frame: PcScreenFrame, deltaY: Int, deltaX: Int = 0) {
+        val params = jsonOf("action" to "scroll", "deltaY" to deltaY)
         if (deltaX != 0) params.put("deltaX", deltaX)
-        runtime.hubRequest("computerUse/execute", jsonOf("action" to "mouse", "params" to params), timeoutMs = 12_000)
+        desktopInput(frame, "mouse", frame.withObservation(params))
     }
 
     suspend fun clearDesktopOverlay(hostId: String) {
@@ -1742,26 +1724,14 @@ class ComputerUseRepository(
         runCatching { refreshSwarm(hostId) }
     }
 
-    suspend fun sendText(hostId: String, text: String, pressEnter: Boolean = false) {
-        check(runtime.hubAvailable) { "请先启动本地运行环境" }
-        runtime.hubRequest(
-            "computerUse/execute",
-            jsonOf(
-                "action" to "keyboard",
-                "params" to jsonOf("hostId" to hostId, "action" to "type", "text" to text, "pressEnter" to pressEnter),
-            ),
-            timeoutMs = 15_000,
-        )
+    internal suspend fun sendText(frame: PcScreenFrame, text: String, pressEnter: Boolean = false) {
+        desktopInput(frame, "keyboard", frame.withObservation(jsonOf("action" to "type", "text" to text, "pressEnter" to pressEnter)))
     }
 
-    suspend fun sendHotkey(hostId: String, keys: List<String>) {
-        check(runtime.hubAvailable) { "请先启动本地运行环境" }
-        val params = if (keys.size == 1) {
-            jsonOf("hostId" to hostId, "action" to "key", "key" to keys.first())
-        } else {
-            jsonOf("hostId" to hostId, "action" to "hotkey", "keys" to JSONArray(keys))
-        }
-        runtime.hubRequest("computerUse/execute", jsonOf("action" to "keyboard", "params" to params), timeoutMs = 15_000)
+    internal suspend fun sendHotkey(frame: PcScreenFrame, keys: List<String>) {
+        val params = if (keys.size == 1) jsonOf("action" to "key", "key" to keys.first())
+            else jsonOf("action" to "hotkey", "keys" to JSONArray(keys))
+        desktopInput(frame, "keyboard", frame.withObservation(params))
     }
 
     suspend fun listWindows(hostId: String): List<PcWindowItem> {

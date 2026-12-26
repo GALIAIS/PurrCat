@@ -52,7 +52,7 @@ internal fun PcHostEditorSheet(
         }
     }
     var name by remember(initDraft) { mutableStateOf(initDraft.name) }
-    var idDraft by remember(initDraft) { mutableStateOf(initDraft.id) }
+    var idDraft by remember(initDraft) { mutableStateOf(initial?.id.orEmpty()) }
     var osVal by remember(initDraft) { mutableStateOf(initDraft.os) }
     var transport by remember(initDraft) { mutableStateOf(initDraft.transport) }
     var address by remember(initDraft) { mutableStateOf(initDraft.address) }
@@ -77,29 +77,56 @@ internal fun PcHostEditorSheet(
     val scope = rememberCoroutineScope()
     var saving by remember { mutableStateOf(false) }
 
+    var usbRevision by remember(initDraft) { mutableStateOf(0) }
+    var usbIdentity by remember(initDraft) { mutableStateOf<PcHostDraft?>(null) }
+
+    fun invalidateUsb() {
+        usbRevision++
+        if (usbAutoFilledToken) token = ""
+        usbIdentity?.let { previous ->
+            if (pairId == previous.pairId) pairId = initDraft.pairId
+            if (mac == previous.mac) mac = initDraft.mac
+            if (tlsFingerprint == previous.tlsFingerprint) tlsFingerprint = initDraft.tlsFingerprint
+            if (tls == previous.tls) tls = initDraft.tls
+        }
+        usbIdentity = null
+        usbAutoFilledToken = false
+        usbAutoFillStatus = null
+        usbAutoFillError = null
+    }
+
     suspend fun autoFillUsbToken(silentFailure: Boolean) {
         if (transport != "usb" || usbFetchingToken) return
-        val targetPort = portText.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: 29840
+        val targetPort = portText.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: run {
+            usbAutoFillError = "请填写有效的 USB 端口"
+            return
+        }
+        val revision = usbRevision
+        val requestedPair = pairId
+        val requestedToken = token
+        fun stillCurrent() = !saving && transport == "usb" && revision == usbRevision &&
+            portText.trim().toIntOrNull() == targetPort && requestedPair == pairId && requestedToken == token
         usbFetchingToken = true
         usbAutoFillError = null
         try {
-            val res = app.computerUse.fetchUsbPairingDraft(port = targetPort, pairId = pairId)
-            if (transport != "usb") return
+            val res = app.computerUse.fetchUsbPairingDraft(port = targetPort, pairId = requestedPair)
+            if (!stillCurrent()) return
             val d = res.draft
+            usbIdentity = d
             token = d.token
             usbAutoFilledToken = true
             if (name.isBlank()) name = d.name
-            if (initial == null && idDraft.isBlank()) idDraft = d.id
             if (osVal == "auto" && d.os.isNotBlank()) osVal = d.os
             if (pairId.isBlank() && d.pairId.isNotBlank()) pairId = d.pairId
             if (mac.isBlank() && d.mac.isNotBlank()) mac = d.mac
             tls = d.tls
-            if (d.tls && d.tlsFingerprint.isNotBlank()) tlsFingerprint = d.tlsFingerprint
+            tlsFingerprint = d.tlsFingerprint
             usbAutoFillStatus = "已通过 USB 直连自动填入配对令牌 · ${res.latencyMs} ms"
             error = null
         } catch (cancel: kotlinx.coroutines.CancellationException) {
             throw cancel
         } catch (e: Exception) {
+            if (!stillCurrent()) return
             usbAutoFillStatus = null
             if (!silentFailure) {
                 usbAutoFillError = e.message ?: "未检测到 USB 直连电脑"
@@ -201,14 +228,7 @@ internal fun PcHostEditorSheet(
                     val prevTransport = transport
                     transport = id
                     if (id == "lan" && address == "127.0.0.1") address = ""
-                    if (prevTransport == "usb" && id != "usb") {
-                        if (usbAutoFilledToken) {
-                            token = ""
-                            usbAutoFilledToken = false
-                        }
-                        usbAutoFillStatus = null
-                        usbAutoFillError = null
-                    }
+                    if (prevTransport == "usb" && id != "usb") invalidateUsb()
                 })
             }
         }
@@ -337,7 +357,10 @@ internal fun PcHostEditorSheet(
                 if (method != "relay" && method != "public") {
                     GaliaisTextField(
                         enabled = !saving,
-                        value = portText, onValueChange = { portText = it },
+                        value = portText, onValueChange = {
+                            if (transport == "usb" && portText != it) invalidateUsb()
+                            portText = it
+                        },
                         label = { Text("电脑代理端口，默认 29840") }, singleLine = true,
                         shape = D.fieldShape, colors = galiaisTextFieldColors(),
                         textStyle = SolTheme.typography.bodySmall.copy(fontFamily = Mono), modifier = Modifier.fillMaxWidth(),
@@ -349,6 +372,7 @@ internal fun PcHostEditorSheet(
             enabled = !saving,
             value = token,
             onValueChange = {
+                usbRevision++
                 token = it.trim()
                 usbAutoFilledToken = false
                 usbAutoFillStatus = null

@@ -545,39 +545,29 @@ function normFp(fp) {
   return String(fp || "").replace(/:/g, "").trim().toUpperCase();
 }
 
-function matchSavedHostForUsb(discovered, hosts) {
-  if (!Array.isArray(hosts) || hosts.length === 0) return null;
-  const dFp = normFp(discovered.tlsFingerprint);
-  const dPair = String(discovered.pairId || "").trim().toLowerCase();
-  const dMac = String(discovered.mac || "").trim().toLowerCase();
-  const dId = String(discovered.id || "").trim().toLowerCase();
-  const dHost = String(discovered.hostname || "").trim().toLowerCase();
+function newHostId(hosts) {
+  let id;
+  do { id = `pc-${randomUUID()}`; } while (hosts.some(h => h.id === id));
+  return id;
+}
 
-  if (dFp) {
-    const byFp = hosts.find(h => normFp(h.tlsFingerprint) === dFp);
-    if (byFp) return byFp;
-  }
-  if (dPair) {
-    const byPair = hosts.find(h => String(h.pairId || "").trim().toLowerCase() === dPair);
-    if (byPair) return byPair;
-  }
-  if (dMac) {
-    const byMac = hosts.find(h => String(h.mac || "").trim().toLowerCase() === dMac);
-    if (byMac) return byMac;
-  }
-  return hosts.find(h => {
-    const hId = String(h.id || "").trim().toLowerCase();
-    const hName = String(h.name || "").trim().toLowerCase();
-    const samePort = (Number(h.port) || 29840) === discovered.port;
-    if (hId && dId && hId === dId && samePort) return true;
-    if (hName && dHost && hName === dHost && samePort) return true;
-    if (h.transport === "usb" && samePort) return true;
-    return false;
-  }) || null;
+function matchSavedHostForUsb(device, hosts) {
+  // 发现只筛选候选，随后必须用已保存令牌验证签名。自动配对还须证明持有同一令牌。
+  const matches = hosts.filter(host => {
+    if (host.transport !== "relay" && host.tls && !device.tls) return false;
+    const pin = host.transport === "relay" ? "" : normFp(host.tlsFingerprint);
+    if (pin && (!device.tls || pin !== normFp(device.tlsFingerprint))) return false;
+    if (host.pairId && device.pairId && host.pairId !== device.pairId) return false;
+    if (device.token) return host.token === device.token;
+    if (pin || (host.pairId && host.pairId === device.pairId)) return true;
+    return !host.pairId && host.transport === "usb" && host.port === device.port;
+  });
+  if (device.token && matches.length > 1) throw new Error("已保存多个相同凭据的连接，请按主机 ID 编辑");
+  return matches.length === 1 ? matches[0] : null;
 }
 
 /** 创建手机端 Computer Use 中枢（Root chroot 与免 Root PRoot 通用）。 */
-export function createComputerUseHub({home = process.env.HOME || "/home/agent", onNotify = () => {}, onApproveHighRisk = null} = {}) {
+export function createComputerUseHub({home = process.env.HOME || "/home/agent", onNotify = () => {}, onApproveHighRisk = null, deploySsh = deployNativeOverSsh} = {}) {
   const rootDir = path.join(home, ".galiais", "computer-use");
   const trustDir = path.join(home, ".galiais", "trust");
   const hostsFile = path.join(rootDir, "hosts.json");
@@ -598,6 +588,7 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
   const axBaselines = new AxBaselineStore();
   const swarmStore = new MultiCursorSwarmStore({filePath: path.join(rootDir, "swarm-config.json")});
   let stateCache = null;
+  let stateLoading = null;
   let stopGeneration = 0;
   let stateWrite = Promise.resolve();
 
@@ -646,11 +637,15 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
     return defaultGuardPolicy();
   }
 
-  async function loadState() {
+  function loadState() {
     if (stateCache) return stateCache;
+    stateLoading ||= readState().finally(() => { stateLoading = null; });
+    return stateLoading;
+  }
+
+  async function readState() {
     const raw = await readJsonSafe(hostsFile, {hosts: [], defaultHostId: "", emergencyStop: false, guardPolicy: defaultGuardPolicy()});
     const guardPolicy = await loadSignedGuardPolicy(raw.guardPolicy);
-    if (stateCache) return stateCache;
     stateCache = {
       hosts: Array.isArray(raw.hosts) ? raw.hosts : [],
       defaultHostId: typeof raw.defaultHostId === "string" ? raw.defaultHostId : "",
@@ -832,12 +827,15 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
     return {rpcUrl: `${base}/rpc`, healthUrl: `${base}/health`, via: transport};
   }
 
-  async function resolveHost(hostId) {
-    const st = await loadState();
+  function resolveHost(st, hostId) {
     const id = String(hostId || "").trim();
-    const found = id
-      ? st.hosts.find(h => h.id === id || h.name === id)
-      : (st.hosts.find(h => h.id === st.defaultHostId) || st.hosts[0]);
+    let found = st.hosts.find(h => h.id === (id || st.defaultHostId));
+    if (!id) found ||= st.hosts[0];
+    else if (!found) {
+      const named = st.hosts.filter(h => h.name === id);
+      if (named.length > 1) throw new Error("存在同名电脑，请指定主机 ID");
+      found = named[0];
+    }
     if (!found) {
       throw new Error(
         st.hosts.length === 0
@@ -922,7 +920,7 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
         return await callPcRpcDirect(host, usbEp, method, params, timeoutMs, () => { beforeSend(); sent = true; }, usbFp, operation);
       } catch (err) {
         if (err?.rpcPolicyError) throw err;
-        usbFastPath.delete(host.id);
+        if (usbFastPath.get(host.id) === usbLink) usbFastPath.delete(host.id);
         if (!sent) delete operation.instanceId;
         recoverResult = sent && !readOnly;
         if (recoverResult && !usbLink.opIdInstance) throw new Error("连接中断，执行结果未知", {cause: err});
@@ -962,9 +960,21 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
     return resolved;
   }
 
-  async function hostsAction(params = {}, {origin = "ui"} = {}) {
-    const act = String(params.action || "list").trim().toLowerCase();
+  async function hostsAction(params = {}, {origin = "ui", sshDeployment = false} = {}) {
     const st = await loadState();
+    if (sshDeployment) {
+      // 仅重用同一部署目标，避免别名归一化、改端口、手工设置隧道导致凭据串写。
+      const legacyId = safeId(params.id);
+      const same = st.hosts.filter(h =>
+        (h.sshDeployment || h.id === legacyId) && h.engine === "native-go" &&
+        h.sshAlias === params.sshAlias && h.transport === params.transport && h.port === params.port &&
+        h.address === params.address && h.permissionLevel === params.permissionLevel && !h.url && !h.sshKeyPath && !h.sshHost && h.sshPort === 22 &&
+        h.tls === Boolean(params.tls) && (!h.tlsFingerprint || normFp(h.tlsFingerprint) === normFp(params.tlsFingerprint)) &&
+        (!h.pairId || h.pairId === h.id || h.pairId === params.pairId));
+      const target = same.length === 1 ? same[0] : null;
+      params = {...params, action: target ? "update" : "add", id: target?.id || ""};
+    }
+    const act = String(params.action || "list").trim().toLowerCase();
 
     if (origin === "mcp") {
       if (MCP_FORBIDDEN_HOST_ACTIONS.has(act)) {
@@ -1144,10 +1154,13 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
     }
 
     if (act === "add" || act === "update") {
-      const id = safeId(params.id || params.name) || `pc-${randomUUID().slice(0, 6)}`;
+      const requestedId = String(params.id || "").trim();
+      if (act === "update" && !requestedId) throw new Error("修改主机必须指定原主机 ID");
+      const id = act === "update" ? requestedId : requestedId ? safeId(requestedId) : newHostId(st.hosts);
+      if (!id) throw new Error("主机 ID 无效");
       const existingIdx = st.hosts.findIndex(h => h.id === id);
       const prev = existingIdx >= 0 ? st.hosts[existingIdx] : null;
-      if (act === "add" && params.createOnly === true && prev) throw new Error("主机 ID 已存在，请编辑原主机或更换 ID");
+      if (act === "add" && prev) throw new Error("主机 ID 已存在，请编辑原主机或更换 ID");
       if (act === "update" && !prev) throw new Error("主机不存在，请刷新后重试");
       const transport = String(params.transport || prev?.transport || "lan").toLowerCase();
       if (!VALID_TRANSPORTS.has(transport)) throw new Error(`不支持的传输模式：${transport}，可选 lan / usb / ssh / public / relay`);
@@ -1166,7 +1179,7 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
         url: String(params.url ?? prev?.url ?? "").trim(),
         relayUrl: String(params.relayUrl ?? prev?.relayUrl ?? "").trim(),
         relaySecret: String(params.relaySecret ?? prev?.relaySecret ?? "").trim(),
-        pairId: String(params.pairId ?? prev?.pairId ?? id).trim(),
+        pairId: String(params.pairId ?? prev?.pairId ?? (transport === "relay" ? id : "")).trim(),
         engine: String(params.engine ?? prev?.engine ?? "").trim(),
         sshAlias: String(params.sshAlias ?? prev?.sshAlias ?? "").trim(),
         sshHost: String(params.sshHost ?? prev?.sshHost ?? "").trim(),
@@ -1182,6 +1195,8 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
         token,
         updatedAt: Date.now(),
       };
+      if (sshDeployment || (prev?.sshDeployment && ["sshAlias", "transport", "address", "port", "token", "tlsFingerprint"]
+        .every(key => hostObj[key] === prev[key]))) hostObj.sshDeployment = true;
       if (transport === "relay" && !hostObj.relaySecret) throw new Error("请填写中继密钥，并确保手机、电脑和中继服务器使用相同密钥");
       if (!Number.isInteger(hostObj.port) || hostObj.port < 1 || hostObj.port > 65535) throw new Error("电脑代理端口无效");
       if (!Number.isInteger(hostObj.sshPort) || hostObj.sshPort < 1 || hostObj.sshPort > 65535) throw new Error("SSH 端口无效");
@@ -1199,7 +1214,7 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
     }
 
     if (act === "remove") {
-      const host = await resolveHost(params.hostId || params.id);
+      const host = resolveHost(st, params.hostId || params.id);
       stopSshTunnel(host.id);
       usbFastPath.delete(host.id);
       st.hosts = st.hosts.filter(h => h.id !== host.id);
@@ -1211,7 +1226,7 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
     }
 
     if (act === "set_default") {
-      const host = await resolveHost(params.hostId || params.id);
+      const host = resolveHost(st, params.hostId || params.id);
       st.defaultHostId = host.id;
       await saveState(st);
       onNotify("computerUse/changed", {reason: "set_default", hostId: host.id});
@@ -1219,7 +1234,7 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
     }
 
     if (act === "set_permission") {
-      const host = await resolveHost(params.hostId || params.id);
+      const host = resolveHost(st, params.hostId || params.id);
       const lvl = String(params.permissionLevel || "").trim().toLowerCase();
       if (!VALID_PERMISSIONS.has(lvl)) throw new Error("权限档位必须是 observe / operate / admin");
       host.permissionLevel = lvl;
@@ -1231,18 +1246,18 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
     }
 
     if (act === "ssh_tunnel_start") {
-      const host = await resolveHost(params.hostId || params.id);
+      const host = resolveHost(st, params.hostId || params.id);
       const localPort = await ensureSshTunnel(host);
       return {ok: true, hostId: host.id, localPort};
     }
 
     if (act === "ssh_tunnel_stop") {
-      const host = await resolveHost(params.hostId || params.id);
+      const host = resolveHost(st, params.hostId || params.id);
       return {ok: true, hostId: host.id, stopped: stopSshTunnel(host.id)};
     }
 
     if (act === "ping") {
-      const host = await resolveHost(params.hostId || params.id);
+      const host = resolveHost(st, params.hostId || params.id);
       const started = Date.now();
       const generation = stopGeneration;
       const checkCurrent = () => {
@@ -1285,16 +1300,18 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
         }
       }
       const generation = stopGeneration;
+      const oldLinks = new Map(usbFastPath);
       const probes = await Promise.all([...portSet].map(p => probeUsbLocalPort(p, timeoutMs)));
       const found = probes.filter(Boolean);
       const activeMatchedIds = new Set();
       const results = [];
 
       for (const item of found) {
+        if (generation !== stopGeneration || st.emergencyStop) break;
         const matched = matchSavedHostForUsb(item, st.hosts);
         let verified = false;
         let latencyMs = 0;
-        if (matched && !st.emergencyStop) {
+        if (matched) {
           const started = Date.now();
           const scheme = item.tls ? "https" : "http";
           const usbEp = {
@@ -1316,18 +1333,22 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
               usbFp,
             );
             if (generation !== stopGeneration || st.emergencyStop || !st.hosts.includes(matched)) continue;
+            const expectedPair = item.pairId || matched.pairId;
+            if (expectedPair && ping.data?.pairId && ping.data.pairId !== expectedPair) throw new Error("USB 配对标识不一致");
             item.emergencyStopActive = ping.data?.emergencyStopActive === true;
             item.permissionLevel = ping.data?.permissionLevel || item.permissionLevel;
             verified = true;
             latencyMs = Date.now() - started;
             activeMatchedIds.add(matched.id);
-            usbFastPath.set(matched.id, {
-              port: item.port,
-              tls: item.tls,
-              tlsFingerprint: item.tls ? (item.tlsFingerprint || (matched.transport === "relay" ? "" : matched.tlsFingerprint) || "") : "",
-              opIdInstance: ping.data?.opIdInstance,
-              verifiedAt: Date.now(),
-            });
+            if (usbFastPath.get(matched.id) === oldLinks.get(matched.id)) {
+              usbFastPath.set(matched.id, {
+                port: item.port,
+                tls: item.tls,
+                tlsFingerprint: usbFp,
+                opIdInstance: ping.data?.opIdInstance,
+                verifiedAt: Date.now(),
+              });
+            }
           } catch {}
         }
         results.push({
@@ -1338,8 +1359,8 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
           latencyMs,
         });
       }
-      for (const hid of [...usbFastPath.keys()]) {
-        if (portSet.has(usbFastPath.get(hid).port) && !activeMatchedIds.has(hid)) usbFastPath.delete(hid);
+      for (const [hid, link] of oldLinks) {
+        if (portSet.has(link.port) && usbFastPath.get(hid) === link) usbFastPath.delete(hid);
       }
       if (results.length > 0) {
         onNotify("computerUse/usbDetected", {hosts: results, matchedHostIds: [...activeMatchedIds]});
@@ -1352,13 +1373,19 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
       const port = Number(params.port ?? 29840);
       if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("USB 端口无效");
       const timeoutMs = Math.max(600, Math.min(5000, Number(params.timeoutMs) || 1800));
+      const generation = stopGeneration;
+      const checkPairing = () => {
+        if (generation !== stopGeneration || st.emergencyStop) throw new Error("已急停，USB 配对已取消");
+      };
       const detected = await probeUsbLocalPort(port, timeoutMs);
+      checkPairing();
       if (!detected) {
         throw new Error(`未在 USB 通道 127.0.0.1:${port} 检测到电脑代理，请确认数据线已连接、已开启 USB 调试且电脑代理正在运行`);
       }
       if (detected.emergencyStopActive) throw new Error("电脑端已开启急停保护，请先解除急停");
       const scheme = detected.tls ? "https" : "http";
       const reqPairId = String(params.pairId || detected.pairId || "").trim();
+      if (reqPairId && detected.pairId && reqPairId !== detected.pairId) throw new Error("USB 配对标识已变更，请重新发现");
       const claim = await probeLoopbackPost(
         scheme,
         port,
@@ -1367,6 +1394,7 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
         {"x-galiais-usb-pair": "1"},
         timeoutMs,
       );
+      checkPairing();
       if (!claim || claim.status !== 200 || !claim.json || claim.json.ok !== true || !String(claim.json.token || "").trim()) {
         const reason = claim?.json?.error || (claim?.status === 404
           ? "当前电脑代理版本暂不支持 USB 自动获取配对令牌，请更新电脑代理或手动粘贴配对 JSON"
@@ -1376,11 +1404,11 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
         throw new Error(reason);
       }
       const cj = claim.json;
+      if (reqPairId && reqPairId !== (cj.pairId || detected.pairId)) throw new Error("USB 配对标识已变更，请重新发现");
       const token = String(cj.token).trim();
       const tls = detected.tls || Boolean(cj.tls);
       const tlsFingerprint = normFp(cj.tlsFingerprint || claim.peerFp || detected.tlsFingerprint);
       const tempHost = {
-        id: safeId(params.id || cj.id || detected.id || cj.hostname || detected.hostname) || `usb-${port}`,
         name: String(params.name || cj.name || detected.name || cj.hostname || "USB 电脑").trim(),
         os: String(params.os || cj.os || detected.os || "auto").trim().toLowerCase(),
         transport: "usb",
@@ -1413,10 +1441,15 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
         healthUrl: `${scheme}://127.0.0.1:${port}/health`,
         via: "usb(auto)",
       };
-      const ping = await callPcRpcDirect(tempHost, usbEp, "agent/ping", {}, Math.max(timeoutMs, 2500), () => {}, tls ? tlsFingerprint : "");
+      const ping = await callPcRpcDirect(tempHost, usbEp, "agent/ping", {}, Math.max(timeoutMs, 2500), checkPairing, tls ? tlsFingerprint : "");
+      checkPairing();
+      if (ping.data?.pairId && tempHost.pairId && ping.data.pairId !== tempHost.pairId) throw new Error("USB 配对标识已变更，请重新发现");
+      if (ping.data?.emergencyStopActive) throw new Error("电脑端已开启急停保护，请先解除急停");
+      tempHost.pairId ||= ping.data?.pairId || "";
       const latencyMs = Date.now() - started;
 
       if (act === "usb_fetch_token") {
+        tempHost.id = newHostId(st.hosts);
         await appendAudit({action: "usb_fetch_token", hostId: tempHost.id, via: "usb(auto)", ok: true, ms: latencyMs});
         return {
           ok: true,
@@ -1440,33 +1473,17 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
         };
       }
 
-      // usb_auto_pair: upsert matching host or create new USB host immediately
-      const matched = matchSavedHostForUsb({...detected, pairId: tempHost.pairId, tlsFingerprint: tempHost.tlsFingerprint, mac: tempHost.mac}, st.hosts);
-      let savedHost;
-      if (matched) {
-        matched.token = token;
-        if (tempHost.pairId) matched.pairId = tempHost.pairId;
-        if (tempHost.tls) {
-          matched.tls = true;
-          if (tempHost.tlsFingerprint) matched.tlsFingerprint = tempHost.tlsFingerprint;
-        }
-        if (tempHost.mac && !matched.mac) matched.mac = tempHost.mac;
-        if (ping.data?.platform && matched.os === "auto") matched.os = ping.data.platform;
-        if (ping.data?.engine) matched.engine = ping.data.engine;
-        matched.updatedAt = Date.now();
-        savedHost = matched;
-      } else {
-        let finalId = tempHost.id;
-        let suffix = 2;
-        while (st.hosts.some(h => h.id === finalId)) {
-          finalId = `${tempHost.id}-${suffix++}`;
-        }
-        tempHost.id = finalId;
-        if (ping.data?.platform && tempHost.os === "auto") tempHost.os = ping.data.platform;
-        if (ping.data?.engine) tempHost.engine = ping.data.engine;
-        st.hosts.push(tempHost);
-        savedHost = tempHost;
-      }
+      // 从查重到写入保持同步，避免并发配对为同一设备分配两条记录。
+      const matched = matchSavedHostForUsb(tempHost, st.hosts);
+      const savedHost = matched ? {...matched} : {...tempHost, id: newHostId(st.hosts)};
+      if (savedHost.transport === "usb") Object.assign(savedHost, {port, tls, tlsFingerprint});
+      savedHost.pairId ||= tempHost.pairId;
+      savedHost.mac ||= tempHost.mac;
+      if (ping.data?.platform && savedHost.os === "auto") savedHost.os = ping.data.platform;
+      if (ping.data?.engine) savedHost.engine = ping.data.engine;
+      savedHost.updatedAt = Date.now();
+      if (matched) st.hosts[st.hosts.indexOf(matched)] = savedHost;
+      else st.hosts.push(savedHost);
       if (!st.defaultHostId || params.setDefault !== false) st.defaultHostId = savedHost.id;
       usbFastPath.set(savedHost.id, {
         port,
@@ -1506,7 +1523,7 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
     }
 
     if (act === "deploy_ssh") {
-      const res = await deployNativeOverSsh({
+      const res = await deploySsh({
         home,
         sshAlias: params.sshAlias,
         name: params.name,
@@ -1518,7 +1535,7 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
         forceRebuild: params.force === true,
         autoInstallToolchain: params.autoInstallToolchain !== false,
         onProgress: evt => onNotify("computerUse/buildProgress", evt),
-        registerHost: spec => hostsAction(spec),
+        registerHost: spec => hostsAction(spec, {sshDeployment: true}),
         pingHost: hid => hostsAction({action: "ping", hostId: hid}),
       });
       await appendAudit({action: "deploy_ssh", sshAlias: params.sshAlias, remoteOs: res.remoteOs, remoteArch: res.remoteArch, ok: true});
@@ -1537,13 +1554,13 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
       let broadcast = String(params.broadcast || "255.255.255.255").trim();
       let port = Number(params.port) || 9;
       if (origin === "mcp") {
-        const host = await resolveHost(params.hostId);
+        const host = resolveHost(st, params.hostId);
         if ((host.permissionLevel || host.permission) === "observe") throw new Error("主机处于只读观察模式，已拦截网络唤醒操作");
         mac = String(host.mac || "").trim();
         broadcast = String(host.broadcast || "255.255.255.255").trim();
         port = port === 7 ? 7 : 9;
       } else if (!mac && (params.hostId || st.defaultHostId)) {
-        const host = await resolveHost(params.hostId);
+        const host = resolveHost(st, params.hostId);
         mac = host.mac;
         if (host.broadcast) broadcast = host.broadcast;
       }
@@ -1557,7 +1574,12 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
     if (st.emergencyStop) throw new Error("电脑操控已暂停，请在手机上恢复后重试");
     const generation = stopGeneration;
 
-    const host = await resolveHost(params.hostId);
+    const host = resolveHost(st, params.hostId);
+    // Android pins remote control to the saved record, even if its ID is also a different PC's name.
+    if (params.expectedHostUpdatedAt != null &&
+        (params.hostId !== host.id || params.expectedHostUpdatedAt !== (host.updatedAt ?? 0))) {
+      throw new Error("主机配置已更换，请重新选择电脑");
+    }
     const background = origin === "mcp" && host.allowForeground !== true;
     const dedicated = background && ["screenshot", "ui_tree", "window", "mouse", "keyboard", "observe"].includes(toolAction);
     if (background && !dedicated && !["browser", "files", "shell", "system", "process", "clipboard", "multicursor"].includes(toolAction)) {
@@ -1615,6 +1637,7 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
       throw new Error(`权限不足：主机「${host.name}」当前档位为 ${host.permissionLevel}，此操作需要 ${policy.tier} 权限。`);
     }
     let effectiveParams = params && typeof params === "object" ? {...params} : {};
+    delete effectiveParams.expectedHostUpdatedAt;
     if (origin === "mcp") {
       delete effectiveParams.confirmHighRisk;
       delete effectiveParams.bypassSensitiveAppGuard;
@@ -1882,7 +1905,7 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
       } catch (rpcErr) {
         // Legacy PC agent fallback: synthesize `observe` using core screenshot + ui_tree + monitors RPCs
         const isNotFound = /404|未知电脑代理方法/.test(String(rpcErr?.message || ""));
-        if (!isNotFound || toolAction !== "observe") throw rpcErr;
+        if (dedicated || !isNotFound || toolAction !== "observe") throw rpcErr;
         const shot = forwardParams.includeScreenshot !== false
           ? await callPcRpc(host, "pc/screenshot", {maxWidth: forwardParams.maxWidth || 1080, quality: forwardParams.quality || 68, monitor: forwardParams.monitor ?? 0}, rpcTimeout, assertControlActive)
           : {via: "fallback", data: {}};
@@ -1901,7 +1924,11 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
           ...(shot.data || {}),
         };
       }
-      await appendAudit({action: toolAction, hostId: host.id, via, params: redactParamsForAudit(forwardParams), ms: Date.now() - started, ok: true});
+      const ok = data?.nacked !== true && data?.ok !== false;
+      await appendAudit({
+        action: toolAction, hostId: host.id, via, params: redactParamsForAudit(forwardParams), ms: Date.now() - started, ok,
+        ...(!ok && {blocked: data?.nacked === true ? "input_nack" : "remote_refused"}),
+      });
       const rawImg = data && typeof data === "object" ? (data.imageBase64 || data.base64) : "";
       if (data && typeof data === "object" && typeof rawImg === "string" && rawImg.length > 0) {
         const {imageBase64: _ib, base64: _b64, mimeType, mime, ...rest} = data;
@@ -1921,10 +1948,10 @@ export function createComputerUseHub({home = process.env.HOME || "/home/agent", 
             appContext: appCtx,
             forceFull: effectiveParams.forceFull === true,
           });
-          return {hostId: host.id, via, ...data, uiTreeDiff: diffed, nodes: diffed.mode === "full" ? diffed.nodes : undefined};
+          return {...data, hostId: host.id, via, uiTreeDiff: diffed, nodes: diffed.mode === "full" ? diffed.nodes : undefined};
         }
       }
-      return {hostId: host.id, via, ...(data && typeof data === "object" ? data : {result: data})};
+      return {...(data && typeof data === "object" ? data : {result: data}), hostId: host.id, via};
     } catch (err) {
       await appendAudit({action: toolAction, hostId: host.id, params: redactParamsForAudit(params), ms: Date.now() - started, ok: false, error: redactAndClip(err?.message || String(err), 500)});
       throw err;

@@ -8,6 +8,100 @@ import {createComputerUseHub} from "../runtime/computer-use-hub.mjs";
 import {createPcAgentApp} from "../pc-agent/galiais-pc-agent.mjs";
 import {parseAdbTrackPayload} from "../pc-agent/usb-watcher.mjs";
 
+const hostIdPattern = /^pc-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+
+async function testHostIdentity(home) {
+  const hub = createComputerUseHub({home});
+  const create = (id, name) => hub.hosts({action: "add", id, name, token: "test-only-token"});
+  const created = await Promise.all(["desk", "desk", "桌面", "桌面"].map(name => create("", name)));
+  const ids = created.map(({host}) => host.id);
+  assert.equal(new Set(ids).size, ids.length, "concurrent same-name adds must be independent");
+  for (const id of ids) assert.match(id, hostIdPattern);
+  await assert.rejects(hub.hosts({action: "remove", hostId: "desk"}), /重名|同名/);
+  await create("first", "target");
+  await create("target", "other");
+  assert.equal((await hub.hosts({action: "set_default", hostId: "target"})).defaultHostId, "target");
+  assert.equal((await hub.hosts({action: "set_default", hostId: "other"})).defaultHostId, "target");
+  await assert.rejects(create("target", "changed"), /已存在/);
+  await assert.rejects(hub.hosts({action: "update", name: "target", token: "different"}), /ID/);
+  await assert.rejects(hub.hosts({action: "update", id: "target!", token: "different"}), /不存在/);
+  const updated = await hub.hosts({action: "update", id: ids[0], name: "重命名"});
+  assert.equal(updated.host.id, ids[0]);
+  assert.equal(updated.host.hasToken, true);
+  const reloaded = await createComputerUseHub({home}).hosts();
+  assert.deepEqual(reloaded.hosts.map(h => h.id), [...ids, "first", "target"]);
+  assert.equal(reloaded.hosts.at(-1).name, "other");
+  await assert.rejects(hub.execute("screenshot", {hostId: "other", expectedHostUpdatedAt: 0}), /主机配置/);
+  await assert.rejects(hub.execute("mouse", {action: "click", hostId: "target", expectedHostUpdatedAt: 1}), /主机配置/);
+}
+
+async function testSshDeploymentIdentity(home) {
+  let count = 0;
+  const deploySsh = async ({registerHost, sshAlias, port, transport}) => registerHost({
+    action: "add", id: "ssh-lab", engine: "native-go", sshAlias, port, transport, address: "127.0.0.1",
+    token: `test-token-${++count}`, permissionLevel: "operate",
+  });
+  const hub = createComputerUseHub({home, deploySsh});
+  const deploy = port => hub.hosts({action: "deploy_ssh", port, sshAlias: "lab"});
+  await hub.hosts({
+    action: "add", id: "ssh-lab", sshAlias: "lab", address: "127.0.0.1", port: 29840,
+    transport: "ssh", token: "old-token", engine: "native-go", permissionLevel: "operate",
+  });
+  const first = await deploy(29841);
+  assert.notEqual(first.host.id, "ssh-lab");
+  await hub.hosts({action: "update", id: first.host.id, name: "Renamed"});
+  assert.equal((await deploy(29841)).host.id, first.host.id);
+  assert.equal((await deploy(29840)).host.id, "ssh-lab");
+  assert.deepEqual((await hub.hosts()).hosts.map(h => h.port), [29840, 29841]);
+}
+
+async function testUsbIdentity(home, hello) {
+  const hub = createComputerUseHub({home});
+  const {port, pairId, name, mac} = hello;
+  await hub.hosts({action: "add", id: "old", name, port, mac, pairId: "previous", token: "old-token", transport: "usb"});
+  await hub.hosts({action: "add", id: "other", name, port, mac, pairId, token: "other-token", transport: "usb"});
+  const before = await hub.hosts();
+  const pair = () => hub.hosts({action: "usb_auto_pair", name, port, pairId, setDefault: false});
+  const [a, b] = await Promise.all([pair(), pair()]);
+  const after = await hub.hosts();
+  assert.equal(after.hosts.length, 3, "matching name, port, MAC or public pair ID must not overwrite credentials");
+  assert.equal(a.host.id, b.host.id);
+  assert.match(a.host.id, hostIdPattern);
+  assert.deepEqual(after.hosts.slice(0, 2), before.hosts);
+  assert.equal(after.defaultHostId, "old");
+  await hub.hosts({action: "update", id: a.host.id, name: "自定义名称", port: 1, permissionLevel: "observe"});
+  const repeat = await pair();
+  assert.equal(repeat.host.id, a.host.id);
+  assert.equal(repeat.host.name, "自定义名称");
+  assert.equal(repeat.host.permissionLevel, "observe");
+  assert.equal(repeat.host.port, port);
+  await assert.rejects(hub.hosts({action: "usb_fetch_token", port, pairId: "another-pc"}), /pairId|配对/);
+  const saved = await hub.hosts();
+  await Promise.all([
+    assert.rejects(pair(), /急停/),
+    hub.hosts({action: "emergency_stop", enabled: true}),
+    hub.hosts({action: "emergency_stop", enabled: false}),
+  ]);
+  assert.deepEqual(await hub.hosts(), saved, "a stopped pairing must not commit after emergency stop is released");
+}
+
+async function testInputAudit(hub, calls) {
+  for (const [tool, action] of [["mouse", "click"], ["mouse", "scroll"], ["keyboard", "type"]]) {
+    const result = await hub.execute(tool, {hostId: "office-pc", action, text: "private-test-text"});
+    assert.equal(result.reason, "stale observation");
+    assert.equal(result.hostId, "office-pc");
+    assert.equal(result.via, "usb(auto)");
+    if (action === "click") assert.equal(result.nacked, true);
+    else assert.equal(result.ok, false);
+  }
+  assert.deepEqual(calls, ["click", "scroll", "type"], "refused actions must not be replayed");
+  const {entries} = await hub.hosts({action: "audit"});
+  const inputs = entries.filter(e => ["mouse", "keyboard"].includes(e.action));
+  assert.equal(inputs.length, 3);
+  assert.ok(inputs.every(e => e.ok === false), "refused input must be audited as failed, even on HTTP 200");
+  assert.equal(JSON.stringify(inputs).includes("private-test-text"), false);
+}
+
 export async function testPcUsbAutodetect() {
   const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "galiais-pc-usb-test-"));
   try {
@@ -20,7 +114,24 @@ export async function testPcUsbAutodetect() {
 
     // 2. Node PC Agent /usb-hello loopback discovery + never exposes token
     const usbToken = "usb-auto-token-256bit-test-value";
+    const inputCalls = [];
+    const captures = [];
+    const refuse = async ({action}) => {
+      inputCalls.push(action);
+      return {hostId: "other-pc", via: "unknown", reason: "stale observation", ...(action === "click" ? {nacked: true} : {ok: false})};
+    };
     const usbAgent = createPcAgentApp({
+      dedicatedDesktop: true,
+      backend: {
+        screenshot: async params => {
+          captures.push(params.maxWidth);
+          if (!params.maxWidth) throw Object.assign(new Error("未知电脑代理方法"), {status: 404});
+          return {ok: true};
+        },
+        desktopSecurity: async () => ({secureInput: false}),
+        mouseAction: refuse,
+        keyboardAction: refuse,
+      },
       host: "127.0.0.1",
       port: 0,
       token: usbToken,
@@ -58,6 +169,10 @@ export async function testPcUsbAutodetect() {
       });
       assert.equal(withProxy.status, 403);
 
+      await testHostIdentity(path.join(tmp, "identity"));
+      await testUsbIdentity(path.join(tmp, "identity-usb"), helloJson);
+      await testSshDeploymentIdentity(path.join(tmp, "identity-ssh"));
+
       // 3. Computer Use Hub discover_usb detects unpaired PC first (still without token in discover_usb)
       const hubHome = path.join(tmp, "usb-hub-home");
       await fsp.mkdir(hubHome, {recursive: true});
@@ -80,6 +195,7 @@ export async function testPcUsbAutodetect() {
       assert.equal(fetched.host.transport, "usb");
       assert.equal(fetched.host.address, "127.0.0.1");
       assert.equal(fetched.host.token, usbToken);
+      assert.match(fetched.host.id, hostIdPattern);
 
       // 3c. usb_auto_pair saves & verifies USB host in one step without manual token entry
       const autoPaired = await hub.execute("hosts", {action: "usb_auto_pair", port: startedUsb.port, name: "USB 一键电脑"});
@@ -116,6 +232,12 @@ export async function testPcUsbAutodetect() {
       assert.equal(autoPing.ok, true);
       assert.equal(autoPing.via, "usb(auto)");
       assert.equal(autoPing.remote.pairId, "usb-pair-test-1");
+      const observe = origin => hub.execute("observe", {hostId: "office-pc", includeUiTree: false}, {origin});
+      await assert.rejects(observe("mcp"), /404|未知电脑代理方法/);
+      assert.deepEqual(captures, [undefined], "dedicated desktop must never fall back to foreground capture");
+      assert.equal((await observe("ui")).legacyFallback, true, "foreground legacy fallback remains available");
+      assert.deepEqual(captures, [undefined, undefined, 1080]);
+      await testInputAudit(hub, inputCalls);
       const original = await hub.execute("hosts", {action: "list"});
       await assert.rejects(hub.execute("hosts", {
         action: "add", createOnly: true, id: "office-pc", name: "other", token: "different",

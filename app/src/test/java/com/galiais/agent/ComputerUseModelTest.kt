@@ -1,5 +1,12 @@
 package com.galiais.agent
 
+import com.galiais.agent.engine.PcScreenFrame
+import com.galiais.agent.engine.PcMonitorInfo
+import com.galiais.agent.engine.PcPeekTile
+import com.galiais.agent.engine.mouseParams
+import com.galiais.agent.engine.peekMonitor
+import com.galiais.agent.engine.checkDesktopResult
+import com.galiais.agent.engine.canPoint
 import com.galiais.agent.engine.PcAuditEntry
 import com.galiais.agent.engine.PcAuditIntegrity
 import com.galiais.agent.engine.PcBuildStatus
@@ -22,6 +29,51 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ComputerUseModelTest {
+    @Test fun multiScreenMouseUsesPhysicalBoundsAndObservation() {
+        val frame = PcScreenFrame("pc", byteArrayOf(), 900, 300, 3600, 1200, "usb", -1920, -120,
+            monitors = listOf(PcMonitorInfo(0, "", true, 0, 0, 1680, 1080), PcMonitorInfo(1, "", false, -1920, -120, 1920, 1200)),
+            observationRevision = 212L, monitor = -1, physicalBounds = true)
+        val params = frame.mouseParams("drag", 1f to 1f, 0f to 0f)
+        assertFalse(params.getBoolean("normalized"))
+        assertEquals(-1920, params.getInt("x"))
+        assertEquals(-120, params.getInt("y"))
+        assertEquals(1679, params.getInt("toX"))
+        assertEquals(1079, params.getInt("toY"))
+        assertEquals(212L, params.getLong("expectedObservationRevision"))
+        val tile = PcPeekTile(1, "", -1920, -120, 1800, 600)
+        val peek = frame.copy(peekTiles = listOf(tile))
+        assertEquals(1, peek.peekMonitor(0.49f to 0.49f))
+        assertEquals(null, peek.peekMonitor(0.5f to 0.5f))
+        assertFalse(frame.copy(originX = 0).canPoint)
+        assertFalse(frame.copy(physicalBounds = false).canPoint)
+        assertTrue(runCatching { frame.mouseParams("click", Float.NaN to 0f) }.isFailure)
+        val legacy = frame.copy(monitor = 0, physicalBounds = false, observationRevision = null, monitors = emptyList())
+        val click = legacy.mouseParams("click", 0.5f to 0.25f)
+        assertTrue(click.getBoolean("normalized"))
+        assertFalse(click.has("expectedObservationRevision"))
+        assertEquals(500, click.getInt("x"))
+    }
+
+    @Test fun desktopInputRejectsBusinessErrorsAndWrongTargets() {
+        checkDesktopResult(JSONObject().put("ok", true).put("hostId", "pc"), "pc")
+        listOf(JSONObject().put("ok", false), JSONObject().put("hostId", "other"),
+            JSONObject().put("nacked", true).put("inputGuard", JSONObject().put("reason", "expired"))).forEach {
+            val failure = runCatching { checkDesktopResult(it, "pc") }.exceptionOrNull()
+            assertTrue(failure != null)
+            if (it.has("inputGuard")) assertTrue(failure?.message.orEmpty().contains("expired"))
+        }
+    }
+
+    @Test fun usbDiscoveryDoesNotReuseRemoteIdAsLocalRecord() {
+        val discovered = PcUsbDetectedHost.fromJson(JSONObject().put("id", "shared-pc")
+            .put("name", "lab").put("pairId", "unique-computer").put("port", 29840))
+        val draft = discovered.toDraft("test-token")
+        assertTrue(draft.id.isBlank())
+        assertEquals("unique-computer", draft.pairId)
+        assertEquals("", draft.toRpcParams().getString("id"))
+        assertEquals("manual", draft.copy(id = "manual").toRpcParams().getString("id"))
+    }
+
     @Test
     fun rejectsInvalidPcPairingInsteadOfChangingDestination() {
         listOf("0", "65536", "1.2", "null").forEach { port ->

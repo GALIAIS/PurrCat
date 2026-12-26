@@ -3,7 +3,6 @@ package com.galiais.agent.ui
 import com.galiais.agent.ui.ds.SolTextRole
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.graphics.BitmapFactory
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -45,7 +44,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -54,13 +52,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.withResumed
 import com.galiais.agent.GaliaisApplication
 import com.galiais.agent.engine.PcHostDraft
 import com.galiais.agent.engine.PcHostInfo
+import com.galiais.agent.engine.PcMonitorInfo
+import com.galiais.agent.engine.canPoint
+import com.galiais.agent.engine.peekMonitor
 import com.galiais.agent.engine.PcUsbDetectedHost
 import com.galiais.agent.engine.PcWindowItem
 import kotlinx.coroutines.CancellationException
@@ -81,7 +80,6 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
     val auditEntries by app.computerUse.auditEntries.collectAsState()
     val auditIntegrity by app.computerUse.auditIntegrity.collectAsState()
     var verifyingAudit by remember { mutableStateOf(false) }
-    val liveFrame by app.computerUse.liveFrame.collectAsState()
     val swarmStates by app.computerUse.swarmStates.collectAsState()
     val discoveredHosts by app.computerUse.discoveredHosts.collectAsState()
     val usbDetectedHosts by app.computerUse.usbDetectedHosts.collectAsState()
@@ -110,24 +108,17 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
     var showCoordGrid by rememberSaveable { mutableStateOf(false) }
     var includePeek by rememberSaveable { mutableStateOf(false) }
     var refreshMode by rememberSaveable { mutableStateOf("manual") } // "manual" | "auto2s" | "stream"
-    var selectedMonitor by rememberSaveable { mutableIntStateOf(0) } // 0..N or -1 (all)
-    var zoom by remember { mutableFloatStateOf(1f) }
-    var pan by remember { mutableStateOf(Offset.Zero) }
-    var dragOrigin by remember { mutableStateOf<Pair<Float, Float>?>(null) }
-    var capturing by remember { mutableStateOf(false) }
-    var lastTapMarker by remember { mutableStateOf<Pair<Float, Float>?>(null) }
-    var inputText by remember { mutableStateOf("") }
-    var remoteError by remember { mutableStateOf<String?>(null) }
-    var windowsSheetOpen by remember { mutableStateOf(false) }
-    var windowsLoading by remember { mutableStateOf(false) }
-    var remoteWindows by remember { mutableStateOf<List<PcWindowItem>>(emptyList()) }
     val pingingIds = remember { mutableStateMapOf<String, Boolean>() }
-
     val activeHost = remember(hosts, selectedHostId, defaultHostId) {
-        hosts.firstOrNull { it.id == selectedHostId }
-            ?: hosts.firstOrNull { it.id == defaultHostId }
-            ?: hosts.firstOrNull()
+        if (selectedHostId.isNotBlank()) hosts.firstOrNull { it.id == selectedHostId }
+        else hosts.firstOrNull { it.id == defaultHostId } ?: hosts.firstOrNull()
     }
+    var selectedMonitor by rememberSaveable(activeHost?.id) { mutableIntStateOf(0) }
+    var monitors by remember(activeHost) { mutableStateOf<List<PcMonitorInfo>>(emptyList()) }
+    var inputText by remember(activeHost) { mutableStateOf("") }
+    var windowsSheetOpen by remember(activeHost) { mutableStateOf(false) }
+    var windowsLoading by remember(activeHost) { mutableStateOf(false) }
+    var remoteWindows by remember(activeHost) { mutableStateOf<List<PcWindowItem>>(emptyList()) }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     val ready = runtime.ready && app.runtime.hubAvailable
@@ -153,60 +144,25 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
         }
     }
 
-    LaunchedEffect(section, refreshMode, selectedMonitor, includePeek, activeHost?.id, runtime.ready, emergencyStop, lifecycleOwner) {
-        if (section == "remote" && refreshMode != "manual" && activeHost != null && runtime.ready && !emergencyStop) {
-            val intervalMs = when (refreshMode) { "stream" -> 400L; else -> 2000L }
-            val mw = if (refreshMode == "stream") 960 else 1080
-            val q = if (refreshMode == "stream") 60 else 68
-            // 绑定前台 RESUMED 生命周期：熄屏或切到后台时自动暂停远程截屏拉流，杜绝后台 2.5fps 耗电与流量浪费
-            lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-                while (true) {
-                    if (!capturing) {
-                        capturing = true
-                        try {
-                            app.computerUse.captureScreenshot(
-                                activeHost.id,
-                                maxWidth = mw,
-                                quality = q,
-                                monitor = selectedMonitor,
-                                includePeek = includePeek && selectedMonitor >= 0,
-                            )
-                            remoteError = null
-                        } catch (cancel: CancellationException) {
-                            throw cancel
-                        } catch (e: Exception) {
-                            remoteError = e.message
-                        } finally {
-                            capturing = false
-                        }
-                    }
-                    delay(intervalMs)
-                }
-            }
-        }
-    }
+    val remoteStopped = activeHost != null && pings[activeHost.id]?.emergencyStopActive == true
+    val preview = rememberComputerPreview(
+        app.computerUse,
+        activeHost?.takeIf { section == "remote" && ready && !emergencyStop && !remoteStopped },
+        selectedMonitor, includePeek && selectedMonitor >= 0, refreshMode,
+    ) { monitors = it }
+    val picture = preview?.picture
+    val frameForHost = picture?.frame
+    val canSend = preview?.canSend == true
+    val geometry = remember(frameForHost?.originX, frameForHost?.originY, frameForHost?.screenWidth,
+        frameForHost?.screenHeight, frameForHost?.monitors, frameForHost?.peekTiles) { Any() }
+    var zoom by remember(preview, geometry) { mutableFloatStateOf(1f) }
+    var pan by remember(preview, geometry) { mutableStateOf(Offset.Zero) }
+    var dragOrigin by remember(preview, geometry) { mutableStateOf<Pair<Float, Float>?>(null) }
+    var lastTapMarker by remember(preview, geometry) { mutableStateOf<Pair<Float, Float>?>(null) }
 
-    fun refreshFrameOnce(hostId: String, mon: Int = selectedMonitor, peek: Boolean = includePeek) {
-        if (capturing || !runtime.ready) return
-        scope.launch {
-            capturing = true
-            remoteError = null
-            try {
-                app.computerUse.captureScreenshot(
-                    hostId,
-                    maxWidth = 1080,
-                    quality = 72,
-                    monitor = mon,
-                    includePeek = peek && mon >= 0,
-                )
-            } catch (c: CancellationException) {
-                throw c
-            } catch (e: Exception) {
-                remoteError = e.message ?: "截屏失败"
-            } finally {
-                capturing = false
-            }
-        }
+    fun copyId(label: String, id: String) {
+        app.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText(label, id))
+        app.conversations.notify("已复制$label")
     }
 
     fun triggerLanScan() {
@@ -250,7 +206,7 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
         title = "电脑操控",
         onBack = onBack,
         snackbar = snackbar,
-        loading = capturing,
+        loading = preview?.capturing == true && picture == null,
         scrollable = false,
         contentPadding = PaddingValues(0.dp),
         actions = {
@@ -279,9 +235,7 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
             selected = section,
             onSelect = {
                 section = it
-                if (it == "remote" && runtime.ready && !emergencyStop && activeHost != null && liveFrame?.hostId != activeHost.id) {
-                    refreshFrameOnce(activeHost.id)
-                }
+                if (it == "remote") selectedHostId = activeHost?.id ?: defaultHostId
             },
             modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp),
         )
@@ -349,7 +303,6 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                         onEnterRemote = { hostId ->
                             selectedHostId = hostId
                             section = "remote"
-                            refreshFrameOnce(hostId)
                         },
                         onQuickPair = { u ->
                             val key = "${u.id}:${u.port}"
@@ -420,6 +373,8 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                                     TagPill(h.transportLabel, fg = G.accent, bg = G.accentContainer)
                                 }
                                 Text(h.endpointSummary, style = SolTextRole.CodeCaption.style(), color = G.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("主机 ID · ${h.id}", style = SolTextRole.CodeCaption.style(), color = G.inkMuted,
+                                    modifier = Modifier.clickable { copyId("主机 ID", h.id) })
                                 if (ping != null) {
                                     TagPill(
                                         text = when {
@@ -450,7 +405,6 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                                         CompactActionButton("进入遥控", enabled = !emergencyStop && ping?.emergencyStopActive != true, primary = true, onClick = {
                                             selectedHostId = h.id
                                             section = "remote"
-                                            refreshFrameOnce(h.id)
                                         })
                                         CompactActionButton(if (pinging) "探测中…" else "测速", tonal = true, onClick = {
                                             if (!pinging) {
@@ -507,24 +461,15 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                     if (hosts.size > 1) {
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             hosts.forEach { h ->
-                                SelectableChip(h.name, selected = h.id == activeHost.id, onClick = {
+                                val label = if (hosts.count { it.name == h.name } > 1) "${h.name} · ${h.id.takeLast(8)}" else h.name
+                                SelectableChip(label, selected = h.id == activeHost.id, onClick = {
                                     selectedHostId = h.id
-                                    refreshFrameOnce(h.id)
                                 })
                             }
                         }
                     }
 
-                    // 实时画面视口 + 触控直点映射（JPEG 解码卸载到 Default 后台线程，消除高速流主线程掉帧）
-                    val frameForHost = liveFrame?.takeIf { it.hostId == activeHost.id }
-                    val bitmap by androidx.compose.runtime.produceState<androidx.compose.ui.graphics.ImageBitmap?>(initialValue = null, key1 = frameForHost) {
-                        val decoded = frameForHost?.let { frame ->
-                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                                runCatching { BitmapFactory.decodeByteArray(frame.bytes, 0, frame.bytes.size)?.asImageBitmap() }.getOrNull()
-                            }
-                        }
-                        if (decoded != null || frameForHost == null) value = decoded
-                    }
+                    val bitmap = picture?.image
                     CrispCard(padding = PaddingValues(10.dp)) {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -534,41 +479,54 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                                 } else if (frameForHost != null) {
                                     TagPill("${frameForHost.screenWidth}×${frameForHost.screenHeight}", fg = G.inkMuted, bg = G.surfaceSubtle)
                                 }
-                                TagPill(
-                                    text = when (refreshMode) { "stream" -> "快速刷新"; "auto2s" -> "自动 2s"; else -> "手动" },
-                                    fg = if (refreshMode != "manual") G.success else G.inkMuted,
-                                    bg = if (refreshMode != "manual") G.successTint else G.surfaceSubtle,
-                                    onClick = {
-                                        refreshMode = when (refreshMode) { "manual" -> "auto2s"; "auto2s" -> "stream"; else -> "manual" }
-                                    },
+                                CompactActionButton(
+                                    text = if (preview?.capturing == true && picture == null) "截屏中…" else "刷新画面",
+                                    tonal = true, enabled = preview != null && !preview.sending,
+                                    onClick = { preview?.refresh() },
                                 )
-                                CompactActionButton(text = if (capturing) "截屏中…" else "刷新画面", tonal = true, onClick = { refreshFrameOnce(activeHost.id) })
                             }
-                            if ((frameForHost?.monitors?.size ?: 0) > 1) {
+                            if (preview != null) {
+                                val latency = picture?.let { " · 取帧 ${it.latencyMs} ms" }.orEmpty()
+                                Text("连接 ${preview.id.take(8)}$latency · 复制 ID",
+                                    style = SolTextRole.CodeCaption.style(), color = G.inkMuted,
+                                    modifier = Modifier.clickable { copyId("连接 ID", preview.id) })
+                            }
+                            SegmentedPillBar(
+                                options = listOf("manual" to "手动", "auto2s" to "每 2 秒", "stream" to "实时"),
+                                selected = refreshMode,
+                                onSelect = { refreshMode = it; preview?.changeMode(it) },
+                            )
+                            if (monitors.size > 1 || selectedMonitor != 0) {
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    frameForHost!!.monitors.forEach { m ->
+                                    if (monitors.none { it.index == 0 }) {
+                                        SelectableChip("返回首屏", selected = false, onClick = { selectedMonitor = 0 })
+                                    }
+                                    monitors.forEach { m ->
                                         SelectableChip(
                                             if (m.primary) "主屏 ${m.index + 1}" else "显示器 ${m.index + 1}",
                                             selected = selectedMonitor == m.index,
                                             onClick = {
                                                 selectedMonitor = m.index
-                                                refreshFrameOnce(activeHost.id, m.index)
                                             },
                                         )
                                     }
-                                    SelectableChip("全部屏幕", selected = selectedMonitor == -1, onClick = { selectedMonitor = -1; refreshFrameOnce(activeHost.id, -1, false) })
+                                    SelectableChip("全部屏幕", selected = selectedMonitor == -1, onClick = { selectedMonitor = -1 })
                                     if (selectedMonitor >= 0) {
                                         SelectableChip("副屏画中画", selected = includePeek, onClick = {
                                             val next = !includePeek
                                             includePeek = next
-                                            refreshFrameOnce(activeHost.id, selectedMonitor, next)
                                         })
                                     }
                                 }
                             }
-                            if (remoteError != null) {
-                                Text(remoteError!!, style = SolTheme.typography.bodySmall, color = G.danger)
+                            val warning = when {
+                                remoteStopped -> "电脑端已急停，请在解除后重新测速"
+                                preview?.error != null -> preview.error
+                                activeHost.permissionLevel == "observe" -> "当前只读，可缩放查看"
+                                frameForHost?.canPoint == false -> "无法核对屏幕位置，请切换到单屏后再点按"
+                                else -> null
                             }
+                            if (warning != null) Text(warning, style = SolTheme.typography.bodySmall, color = G.danger)
                             if (tapMode == "drag") {
                                 Text(
                                     if (dragOrigin == null) "拖拽模式：依次轻点起点与终点" else "已设起点，轻点终点完成拖拽",
@@ -583,7 +541,7 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                                     .aspectRatio(ratio)
                                     .clip(D.shape(10.dp))
                                     .background(DarkOverlayTokens.chrome)
-                                    .pointerInput(activeHost.id) {
+                                    .pointerInput(preview, geometry) {
                                         detectTransformGestures { _, panChange, zoomChange, _ ->
                                             val nextZoom = (zoom * zoomChange).coerceIn(1f, 4f)
                                             zoom = nextZoom
@@ -599,63 +557,31 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                                             }
                                         }
                                     }
-                                    .pointerInput(activeHost.id, tapMode, selectedMonitor, frameForHost, runtime.ready, emergencyStop, zoom, pan, dragOrigin) {
+                                    .pointerInput(preview, geometry, tapMode, zoom, pan, dragOrigin) {
                                         detectTapGestures { offset ->
-                                            if (!runtime.ready || emergencyStop || size.width <= 0 || size.height <= 0) return@detectTapGestures
+                                            val frame = preview?.picture?.frame ?: return@detectTapGestures
+                                            if (size.width <= 0 || size.height <= 0) return@detectTapGestures
                                             val cx = size.width / 2f
                                             val cy = size.height / 2f
                                             val ux = cx + (offset.x - cx - pan.x) / zoom
                                             val uy = cy + (offset.y - cy - pan.y) / zoom
                                             val nx = (ux / size.width.toFloat()).coerceIn(0f, 1f)
                                             val ny = (uy / size.height.toFloat()).coerceIn(0f, 1f)
-                                            // 点击右下角多屏画中画缩略图时，直接切换目标显示器
-                                            val hitPeek = frameForHost?.takeIf { it.peekTiles.isNotEmpty() && it.screenWidth > 0 && it.screenHeight > 0 }?.let { f ->
-                                                val physX = f.originX + (nx * f.screenWidth).toInt()
-                                                val physY = f.originY + (ny * f.screenHeight).toInt()
-                                                f.peekTiles.firstOrNull { t ->
-                                                    t.monitorIndex >= 0 && physX in t.x..(t.x + t.width) && physY in t.y..(t.y + t.height)
-                                                }
-                                            }
-                                            if (hitPeek != null) {
-                                                selectedMonitor = hitPeek.monitorIndex
-                                                refreshFrameOnce(activeHost.id, hitPeek.monitorIndex)
+                                            val point = nx to ny
+                                            frame.peekMonitor(point)?.let {
+                                                selectedMonitor = it
                                                 return@detectTapGestures
                                             }
-                                            val targetMon = selectedMonitor.takeIf { it >= 0 }
-                                            if (tapMode == "drag") {
-                                                val start = dragOrigin
-                                                if (start == null) {
-                                                    dragOrigin = nx to ny
-                                                    lastTapMarker = nx to ny
-                                                } else {
-                                                    dragOrigin = null
-                                                    lastTapMarker = nx to ny
-                                                    scope.launch {
-                                                        try {
-                                                            app.computerUse.mouseDragNormalized(activeHost.id, start.first, start.second, nx, ny, monitor = targetMon)
-                                                            delay(350L)
-                                                            refreshFrameOnce(activeHost.id)
-                                                        } catch (c: CancellationException) {
-                                                            throw c
-                                                        } catch (e: Exception) {
-                                                            remoteError = e.message
-                                                        }
-                                                    }
-                                                }
+                                            if (!preview.canSend || !frame.canPoint) return@detectTapGestures
+                                            val start = dragOrigin
+                                            lastTapMarker = point
+                                            if (tapMode == "drag" && start == null) {
+                                                dragOrigin = point
                                                 return@detectTapGestures
                                             }
-                                            lastTapMarker = nx to ny
-                                            scope.launch {
-                                                try {
-                                                    app.computerUse.mouseNormalized(activeHost.id, tapMode, nx, ny, monitor = targetMon)
-                                                    delay(350L)
-                                                    refreshFrameOnce(activeHost.id)
-                                                } catch (c: CancellationException) {
-                                                    throw c
-                                                } catch (e: Exception) {
-                                                    remoteError = e.message
-                                                }
-                                            }
+                                            dragOrigin = null
+                                            val action = tapMode
+                                            preview.send { app.computerUse.mouseOnFrame(it, action, point, start) }
                                         }
                                     },
                                 contentAlignment = Alignment.Center,
@@ -736,12 +662,12 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                                         verticalArrangement = Arrangement.spacedBy(10.dp),
                                     ) {
                                         Text(
-                                            "点「刷新画面」查看远程桌面，可用双指缩放或平移。",
+                                            "连接后可刷新画面，双指缩放或平移。",
                                             style = SolTheme.typography.bodySmall,
                                             color = DarkOverlayTokens.inkMuted,
                                             textAlign = TextAlign.Center,
                                         )
-                                        CompactActionButton(text = "立即截屏", primary = true, onClick = { refreshFrameOnce(activeHost.id) })
+
                                     }
                                 }
                             }
@@ -759,8 +685,8 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                     }
 
                     val hostSwarm = swarmStates[activeHost.id]
-                    LaunchedEffect(section, activeHost.id, runtime.ready) {
-                        if (section == "remote" && runtime.ready && hostSwarm == null) {
+                    LaunchedEffect(preview, swarmCardExpanded) {
+                        if (preview != null && swarmCardExpanded && hostSwarm == null) {
                             runCatching { app.computerUse.refreshSwarm(activeHost.id) }
                         }
                     }
@@ -866,25 +792,16 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                             Text("快捷热键与桌面操作", style = SolTheme.typography.labelMedium, color = G.inkMuted)
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 hotkeys.forEach { (label, keys) ->
-                                    CompactActionButton(text = label, onClick = {
-                                        scope.launch {
-                                            runCatching { app.computerUse.sendHotkey(activeHost.id, keys) }
-                                                .onFailure { app.conversations.notify("按键失败：${it.message}") }
-                                        }
+                                    CompactActionButton(text = label, enabled = canSend, onClick = {
+                                        preview?.send { app.computerUse.sendHotkey(it, keys) }
                                     })
                                 }
-                                CompactActionButton(text = "向上滚动", onClick = {
-                                    scope.launch { runCatching { app.computerUse.scrollDesktop(activeHost.id, 360) } }
-                                })
-                                CompactActionButton(text = "向下滚动", onClick = {
-                                    scope.launch { runCatching { app.computerUse.scrollDesktop(activeHost.id, -360) } }
-                                })
-                                CompactActionButton(text = "向左滚动", onClick = {
-                                    scope.launch { runCatching { app.computerUse.scrollDesktop(activeHost.id, 0, deltaX = -240) } }
-                                })
-                                CompactActionButton(text = "向右滚动", onClick = {
-                                    scope.launch { runCatching { app.computerUse.scrollDesktop(activeHost.id, 0, deltaX = 240) } }
-                                })
+                                listOf("向上滚动" to (360 to 0), "向下滚动" to (-360 to 0),
+                                    "向左滚动" to (0 to -240), "向右滚动" to (0 to 240)).forEach { (label, delta) ->
+                                    CompactActionButton(text = label, enabled = canSend, onClick = {
+                                        preview?.send { app.computerUse.scrollDesktop(it, delta.first, delta.second) }
+                                    })
+                                }
                                 if (activeHost.os.equals("windows", ignoreCase = true) || activeHost.os.equals("auto", ignoreCase = true)) {
                                     CompactActionButton(text = "清空浮层", onClick = {
                                         scope.launch {
@@ -924,24 +841,24 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 SecondaryPillButton(
                                     text = "发送文本",
-                                    enabled = inputText.isNotBlank() && runtime.ready,
+                                    enabled = inputText.isNotBlank() && canSend,
                                     onClick = {
                                         val txt = inputText
-                                        scope.launch {
-                                            runCatching { app.computerUse.sendText(activeHost.id, txt, pressEnter = false); inputText = "" }
-                                                .onFailure { app.conversations.notify("输入失败：${it.message}") }
+                                        preview?.send {
+                                            app.computerUse.sendText(it, txt, pressEnter = false)
+                                            if (inputText == txt) inputText = ""
                                         }
                                     },
                                     modifier = Modifier.weight(1f),
                                 )
                                 PrimaryPillButton(
                                     text = "发送并回车",
-                                    enabled = inputText.isNotBlank() && runtime.ready,
+                                    enabled = inputText.isNotBlank() && canSend,
                                     onClick = {
                                         val txt = inputText
-                                        scope.launch {
-                                            runCatching { app.computerUse.sendText(activeHost.id, txt, pressEnter = true); inputText = "" }
-                                                .onFailure { app.conversations.notify("输入失败：${it.message}") }
+                                        preview?.send {
+                                            app.computerUse.sendText(it, txt, pressEnter = true)
+                                            if (inputText == txt) inputText = ""
                                         }
                                     },
                                     modifier = Modifier.weight(1f),
@@ -1173,7 +1090,7 @@ fun ComputerUseScreen(app: GaliaisApplication, snackbar: SnackbarHostState, onBa
                         if (act == "focus" || act == "maximize") {
                             windowsSheetOpen = false
                             delay(300L)
-                            refreshFrameOnce(activeHost.id)
+                            preview?.refresh()
                         } else {
                             remoteWindows = app.computerUse.listWindows(activeHost.id)
                         }

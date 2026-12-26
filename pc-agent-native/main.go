@@ -783,8 +783,7 @@ func loadOrInitConfig(cfgDir string, cli map[string]any, ephemeral bool) (*Agent
 		cfg.PairID = v
 	}
 	if cfg.PairID == "" {
-		host, _ := os.Hostname()
-		cfg.PairID = strings.ToLower(strings.ReplaceAll(host, " ", "-")) + "-" + randomHex(3)
+		cfg.PairID = randomHex(16)
 	}
 	if v, ok := cli["autoTls"].(bool); ok && v {
 		cfg.TLS = true
@@ -827,7 +826,7 @@ func main() {
 	permFlag := flag.String("permission", "", "权限档位: observe | operate | admin")
 	relayFlag := flag.String("relay", "", "公网中继 URL")
 	relaySecretFlag := flag.String("relay-secret", "", "公网中继通道鉴权密钥")
-	pairIDFlag := flag.String("pair-id", "", "公网中继配对 ID")
+	pairIDFlag := flag.String("pair-id", "", "电脑配对 ID，同时用于公网中继路由")
 	tlsFlag := flag.Bool("tls", false, "启用 TLS")
 	autoTLSFlag := flag.Bool("auto-tls", false, "自动生成并持久化自签 ECDSA TLS 证书")
 	certFlag := flag.String("cert", "", "TLS 证书 PEM 路径")
@@ -905,6 +904,9 @@ func main() {
 		}
 		if *portFlag >= 0 {
 			extraArgs = append(extraArgs, "--port", fmt.Sprintf("%d", *portFlag))
+		}
+		if *pairIDFlag != "" {
+			extraArgs = append(extraArgs, "--pair-id", *pairIDFlag)
 		}
 		if *noDiscFlag {
 			extraArgs = append(extraArgs, "--no-discovery")

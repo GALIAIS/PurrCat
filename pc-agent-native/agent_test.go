@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/sha1"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -480,6 +481,39 @@ func TestPipeBrowserRoutingEvalExceptionAndResizeRGBA(t *testing.T) {
 	}
 }
 
+func TestPairIdentityPersistsAcrossRestartsAndTokenChanges(t *testing.T) {
+	load := func(dir string, options map[string]any) *AgentConfig {
+		t.Helper()
+		cfg, err := loadOrInitConfig(dir, options, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	dir := t.TempDir()
+	first := load(dir, nil)
+	if id, err := hex.DecodeString(first.PairID); err != nil || len(id) < 16 {
+		t.Error("new pair ID must contain at least 128 random bits encoded as hex")
+	}
+	if first.PairID == first.Token || first.PairID == load(t.TempDir(), nil).PairID {
+		t.Error("pair ID must be independent of the token and other installations")
+	}
+	rotated := load(dir, map[string]any{"token": "replacement-token"})
+	reopened := load(dir, nil)
+	if rotated.PairID != first.PairID || reopened.PairID != first.PairID || reopened.Token != "replacement-token" {
+		t.Error("changing the token or restarting replaced the pair ID")
+	}
+	explicit := load(dir, map[string]any{"pairId": "Office-Custom"})
+	session, err := loadOrInitConfig(dir, map[string]any{"pairId": "Session-Only"}, true)
+	if err != nil || session.PairID != "Session-Only" {
+		t.Fatalf("temporary pair ID override failed: %v", err)
+	}
+	reopened = load(dir, nil)
+	if explicit.PairID != "Office-Custom" || reopened.PairID != explicit.PairID || reopened.Token != rotated.Token {
+		t.Error("explicit pair ID or sealed token did not survive restart")
+	}
+}
+
 func TestUsbHelloLoopbackAutostartAndInstanceLock(t *testing.T) {
 	tmp := t.TempDir()
 	cfg := &AgentConfig{
@@ -507,6 +541,27 @@ func TestUsbHelloLoopbackAutostartAndInstanceLock(t *testing.T) {
 	}
 	if usbPayload["magic"] != "GALIAIS_USB_V1" || usbPayload["pairId"] != "desk-usb-1" || usbPayload["usbAutoPair"] != true {
 		t.Fatalf("unexpected /usb-hello payload: %#v", usbPayload)
+	}
+	for _, tc := range []struct{ transport, host, relay string }{
+		{"usb", "127.0.0.1", ""},
+		{"lan", "0.0.0.0", ""},
+		{"relay", "127.0.0.1", "https://relay.invalid"},
+	} {
+		snapshot := *cfg
+		snapshot.Host, snapshot.RelayURL = tc.host, tc.relay
+		var qr map[string]any
+		if err := json.Unmarshal([]byte(buildPairingJSON(&snapshot, "")), &qr); err != nil {
+			t.Fatal(err)
+		}
+		if qr["transport"] != tc.transport || qr["pairId"] != usbPayload["pairId"] || qr["id"] != usbPayload["id"] {
+			t.Errorf("%s pairing JSON does not match the USB identity", tc.transport)
+		}
+		if tc.relay == "" && (qr["relaySecret"] != nil || qr["relayUrl"] != nil) {
+			t.Errorf("%s pairing JSON included relay credentials", tc.transport)
+		}
+		if tc.relay != "" && (qr["relaySecret"] != cfg.RelaySecret || qr["relayUrl"] != tc.relay) {
+			t.Error("relay pairing JSON lost its routing details")
+		}
 	}
 
 	// 1b. /usb-pair-token strictly allows USB loopback POST with header, rejects LAN/GET/browser/proxy/mismatch/STOP.
@@ -585,8 +640,9 @@ func TestUsbHelloLoopbackAutostartAndInstanceLock(t *testing.T) {
 	if err := json.Unmarshal(recUsbOK.Body.Bytes(), &tokPayload); err != nil {
 		t.Fatalf("invalid json from /usb-pair-token: %v", err)
 	}
-	if tokPayload["token"] != cfg.Token || tokPayload["magic"] != "GALIAIS_USB_PAIR_V1" {
-		t.Fatalf("unexpected /usb-pair-token payload: %#v", tokPayload)
+	if tokPayload["token"] != cfg.Token || tokPayload["magic"] != "GALIAIS_USB_PAIR_V1" ||
+		tokPayload["pairId"] != usbPayload["pairId"] || tokPayload["id"] != usbPayload["id"] {
+		t.Fatal("unexpected /usb-pair-token payload")
 	}
 
 	// Disabled auto-pair returns 403.

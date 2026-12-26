@@ -178,7 +178,7 @@ export function createPcAgentApp(options = {}) {
     permissionLevel: VALID_PERMS.has(options.permissionLevel)
       ? options.permissionLevel
       : (VALID_PERMS.has(saved.permissionLevel) ? saved.permissionLevel : "operate"),
-    pairId: options.pairId || saved.pairId || `${os.hostname().toLowerCase().replace(/[^a-z0-9-]+/g, "-")}-${randomBytes(3).toString("hex")}`,
+    pairId: options.pairId || saved.pairId || randomBytes(16).toString("hex"),
     cdpPort: Number(options.cdpPort || saved.cdpPort || 9222),
     relayUrl: options.relayUrl ?? saved.relayUrl ?? "",
     relaySecret: options.relaySecret ?? saved.relaySecret ?? "",
@@ -504,6 +504,12 @@ export function createPcAgentApp(options = {}) {
     }
   }
 
+  function pairingIdentity() {
+    const name = os.hostname();
+    const id = name.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || "desktop";
+    return {id, name, pairId: config.pairId};
+  }
+
   let usbWatcher = null;
   const handler = async (req, res) => {
     const url = new URL(req.url || "/", "http://127.0.0.1");
@@ -531,14 +537,13 @@ export function createPcAgentApp(options = {}) {
         return;
       }
       const sys = collectSystemInfo();
-      const host = os.hostname();
+      const identity = pairingIdentity();
       res.writeHead(200, {"content-type": "application/json; charset=utf-8", "cache-control": "no-store"});
       res.end(JSON.stringify({
         ok: true,
         magic: "GALIAIS_USB_V1",
-        id: host.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || "desktop",
-        name: host,
-        hostname: host,
+        ...identity,
+        hostname: identity.name,
         os: process.platform === "win32" ? "windows" : process.platform,
         arch: process.arch === "x64" ? "amd64" : process.arch,
         port: config.port,
@@ -546,7 +551,6 @@ export function createPcAgentApp(options = {}) {
         mac: sys.networks[0]?.mac || "",
         tls: tlsEnabled,
         tlsFingerprint,
-        pairId: config.pairId,
         permissionLevel: config.permissionLevel,
         emergencyStopActive: fs.existsSync(stopFile),
         usbAutoPair: !config.disableUsbAutoPair,
@@ -610,15 +614,14 @@ export function createPcAgentApp(options = {}) {
           }
         }
         const sys = collectSystemInfo();
-        const host = os.hostname();
+        const identity = pairingIdentity();
         await logAudit({method: "usb/pair_token", ok: true});
         res.writeHead(200, {"content-type": "application/json; charset=utf-8", "cache-control": "no-store"});
         res.end(JSON.stringify({
           ok: true,
           magic: "GALIAIS_USB_PAIR_V1",
-          id: host.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || "desktop",
-          name: host,
-          hostname: host,
+          ...identity,
+          hostname: identity.name,
           os: process.platform === "win32" ? "windows" : process.platform,
           arch: process.arch === "x64" ? "amd64" : process.arch,
           port: config.port,
@@ -626,7 +629,6 @@ export function createPcAgentApp(options = {}) {
           mac: sys.networks[0]?.mac || "",
           tls: tlsEnabled,
           tlsFingerprint,
-          pairId: config.pairId,
           permissionLevel: config.permissionLevel,
           engine: "node",
           version: "1.1.0",
@@ -745,6 +747,27 @@ export function createPcAgentApp(options = {}) {
     tlsFingerprint,
     server,
     handleSignedRpcPayload,
+    pairingPayload(network = collectSystemInfo().networks[0]) {
+      const payload = {
+        action: "add",
+        ...pairingIdentity(),
+        port: config.port,
+        mac: network?.mac || "",
+        permissionLevel: config.permissionLevel,
+        token: config.token,
+      };
+      if (config.relayUrl) {
+        return {...payload, transport: "relay", relayUrl: config.relayUrl, relaySecret: config.relaySecret};
+      }
+      const usb = config.host === "127.0.0.1" || config.host === "localhost";
+      payload.transport = usb ? "usb" : "lan";
+      payload.address = usb ? "127.0.0.1" : network?.address || "127.0.0.1";
+      if (tlsEnabled) {
+        payload.tls = true;
+        if (tlsFingerprint) payload.tlsFingerprint = tlsFingerprint;
+      }
+      return payload;
+    },
     start: () => new Promise((resolve, reject) => {
       server.once("error", reject);
       server.listen(config.port, config.host, () => {
@@ -803,33 +826,8 @@ if (isMain) {
     console.log("----------------------------------------");
     console.log("如需配对参数，请在交互终端使用 --print-pairing 启动。");
     if (!cli.printPairing) return;
-    const pairPayload = {
-      action: "add",
-      id: os.hostname().toLowerCase().replace(/[^a-z0-9-]+/g, "-"),
-      name: os.hostname(),
-      port,
-      mac: sys.networks[0]?.mac || "",
-      permissionLevel: config.permissionLevel,
-      token: config.token,
-    };
-    if (config.relayUrl) {
-      pairPayload.transport = "relay";
-      pairPayload.relayUrl = config.relayUrl;
-      pairPayload.pairId = config.pairId;
-      if (config.relaySecret) pairPayload.relaySecret = config.relaySecret;
-    } else if (host === "127.0.0.1" || host === "localhost") {
-      pairPayload.transport = "usb";
-      pairPayload.address = "127.0.0.1";
-    } else {
-      pairPayload.transport = "lan";
-      pairPayload.address = lanIp;
-    }
-    if (tlsEnabled && !config.relayUrl) {
-      pairPayload.tls = true;
-      if (tlsFingerprint) pairPayload.tlsFingerprint = tlsFingerprint;
-    }
     console.log("手机配对参数");
-    console.log(JSON.stringify(pairPayload));
+    console.log(JSON.stringify(app.pairingPayload(sys.networks[0])));
     console.log("========================================");
   }).catch(err => {
     console.error("PurrCat PC Agent 启动失败:", err.message);

@@ -200,6 +200,58 @@ test("abort interrupts a stalled fetch body without curl", {timeout: 6000}, asyn
   assert.ok(!(await fs.readdir(cacheDir)).some(name => name.endsWith(".ready")));
 });
 
+test("PC pairing identity survives restarts and secret rotation independently of the host name", async t => {
+  const configDir = await temp(t);
+  const first = createPcAgentApp({configDir}).config;
+  assert.match(first.pairId, /^[a-f0-9]{32,}$/);
+  assert.notEqual(first.pairId, first.token);
+  assert.notEqual(createPcAgentApp({configDir: await temp(t)}).config.pairId, first.pairId);
+  t.mock.method(os, "hostname", () => "renamed");
+  const rotated = createPcAgentApp({configDir, rotateSecrets: true}).config;
+  assert.notEqual(rotated.token, first.token);
+  assert.equal(rotated.pairId, first.pairId);
+  assert.equal(createPcAgentApp({configDir}).config.pairId, first.pairId);
+  const explicit = createPcAgentApp({configDir, pairId: "Office-Custom"}).config;
+  assert.equal(explicit.pairId, "Office-Custom");
+  const ephemeral = createPcAgentApp({configDir, pairId: "Session-Only", ephemeralConfig: true});
+  assert.equal(ephemeral.config.pairId, "Session-Only");
+  assert.equal(createPcAgentApp({configDir}).config.pairId, explicit.pairId);
+});
+
+test("PC pairing JSON agrees with USB discovery and token response on every transport", async t => {
+  t.mock.method(os, "hostname", () => " Office PC ");
+  const configDir = await temp(t);
+  const usb = createPcAgentApp({configDir, port: 0, noUsbWatch: true});
+  const {port} = await usb.start();
+  t.after(() => usb.stop());
+  const url = "http://127.0.0.1:" + port;
+  const hello = await (await fetch(url + "/usb-hello")).json();
+  assert.equal(hello.id, "office-pc");
+  assert.equal(hello.pairId, usb.config.pairId);
+  assert.equal(hello.token, undefined);
+  // The native USB client never sends the browser Sec-Fetch headers added by fetch().
+  const req = http.request(url + "/usb-pair-token", {method: "POST", headers: {"X-Galiais-Usb-Pair": "1"}});
+  req.end(JSON.stringify({pairId: hello.pairId}));
+  const [response] = await once(req, "response");
+  assert.equal(response.statusCode, 200);
+  let body = "";
+  for await (const chunk of response.setEncoding("utf8")) body += chunk;
+  const claim = JSON.parse(body);
+  assert.equal(claim.id, hello.id);
+  assert.equal(claim.pairId, hello.pairId);
+  assert.equal(claim.token, usb.config.token);
+  const lan = createPcAgentApp({configDir, host: "0.0.0.0", ephemeralConfig: true});
+  const relay = createPcAgentApp({configDir, relayUrl: "https://relay.invalid", relaySecret: "test-relay", ephemeralConfig: true});
+  for (const [transport, app] of Object.entries({usb, lan, relay})) {
+    const pairing = app.pairingPayload();
+    assert.equal(pairing.transport, transport);
+    assert.equal(pairing.id, hello.id);
+    assert.equal(pairing.pairId, hello.pairId);
+    assert.equal(pairing.token, claim.token);
+    assert.equal(pairing.relaySecret, transport === "relay" ? "test-relay" : undefined);
+  }
+});
+
 test("BOM configuration survives startup, malformed files are preserved, installer supports PS 5.1", async t => {
   const configDir = await temp(t);
   const file = path.join(configDir, "config.json");
