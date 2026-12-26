@@ -348,6 +348,7 @@ data class MobileUseStatus(
     val lastActionAtMs: Long = 0L,
     val actionCount: Int = 0,
     val recentAudit: List<MobileAuditEntry> = emptyList(),
+    val displayConnection: MobilePreviewTarget? = null,
 ) {
     val ready get() = enabled && !emergencyStopped && activeBackend != MobileBackendKind.NONE && (foreground || displaySupported)
     val hasPrivilegedChannel get() = rootAvailable || (shizukuAlive && shizukuGranted)
@@ -482,6 +483,7 @@ data class MobileUseStatus(
         .put("ready", ready)
         .put("controlMode", if (foreground) "foreground" else "background")
         .put("displayId", displayId ?: JSONObject.NULL)
+        .put("displaySessionId", displayConnection?.sessionId ?: JSONObject.NULL)
         .put("hostShell", hostShell.toJson())
         .put("capabilities", capabilitiesJson())
         .put("activeBackend", activeBackend.id)

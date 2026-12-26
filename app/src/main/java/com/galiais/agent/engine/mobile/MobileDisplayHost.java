@@ -75,6 +75,7 @@ public final class MobileDisplayHost {
         HandlerThread worker = new HandlerThread(BuildConfig.APP_NAME + " display");
         worker.start();
         Image[] frame = new Image[1];
+        long[] sequence = new long[1];
         try (ImageReader reader = ImageReader.newInstance(WIDTH, HEIGHT, PixelFormat.RGBA_8888, 4)) {
             reader.setOnImageAvailableListener(source -> {
                 synchronized (frame) {
@@ -82,6 +83,7 @@ public final class MobileDisplayHost {
                     if (image != null) {
                         if (frame[0] != null) frame[0].close();
                         frame[0] = image;
+                        sequence[0]++;
                     }
                 }
             }, new Handler(worker.getLooper()));
@@ -94,10 +96,19 @@ public final class MobileDisplayHost {
                 isolateIme(displayId);
                 output.writeInt(displayId);
                 output.flush();
-                while (input.read() == 'S') {
+                long previewSequence = -1;
+                for (int command; (command = input.read()) != -1;) {
+                    // S = lossless screenshot, P = initial preview, N = preview only if changed.
+                    if (command != 'S' && command != 'P' && command != 'N') return;
+                    boolean preview = command != 'S';
                     Bitmap screenshot;
                     synchronized (frame) {
-                        if (frame[0] == null) { output.writeInt(0); output.flush(); continue; }
+                        if (frame[0] == null || (command == 'N' && previewSequence == sequence[0])) {
+                            output.writeInt(0);
+                            output.flush();
+                            continue;
+                        }
+                        if (preview) previewSequence = sequence[0];
                         Image.Plane plane = frame[0].getPlanes()[0];
                         Bitmap padded = Bitmap.createBitmap(plane.getRowStride()/plane.getPixelStride(), HEIGHT, Bitmap.Config.ARGB_8888);
                         java.nio.ByteBuffer pixels = plane.getBuffer();
@@ -107,8 +118,10 @@ public final class MobileDisplayHost {
                         if (screenshot != padded) padded.recycle();
                     }
                     ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-                    try { screenshot.compress(Bitmap.CompressFormat.PNG, 100, bytes); }
-                    finally { screenshot.recycle(); }
+                    try {
+                        if (!screenshot.compress(preview ? Bitmap.CompressFormat.JPEG : Bitmap.CompressFormat.PNG,
+                                preview ? 75 : 100, bytes)) throw new IllegalStateException("副屏图像编码失败");
+                    } finally { screenshot.recycle(); }
                     output.writeInt(bytes.size());
                     bytes.writeTo(output);
                     output.flush();

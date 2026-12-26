@@ -13,6 +13,12 @@ import com.galiais.agent.engine.mobile.MOBILE_SAFETY_UNRESTRICTED
 import com.galiais.agent.ui.isHighRiskApprovalRequest
 import org.json.JSONObject
 import com.galiais.agent.engine.mobile.MobileUseStatus
+import com.galiais.agent.engine.mobile.MobilePreviewTarget
+import com.galiais.agent.engine.mobile.previewGesture
+import com.galiais.agent.engine.mobile.checkedPreviewFrame
+import com.galiais.agent.engine.mobile.readDisplayFrame
+import com.galiais.agent.engine.mobile.requireNewDisplay
+import com.galiais.agent.engine.mobile.streamMobilePreview
 import com.galiais.agent.engine.RUNTIME_MODE_PROOT
 import com.galiais.agent.engine.RUNTIME_MODE_ROOT
 import com.galiais.agent.engine.mobile.MOBILE_BACKEND_ACCESSIBILITY
@@ -45,6 +51,134 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MobileUseAndParityTest {
+    private val preview = MobilePreviewTarget(7, "session-a", "com.example.notes", MobileBackendKind.ROOT)
+
+    @Test fun previewGesturesBindBothCoordinatesAndSessionToTheDisplayedPixels() {
+        val tap = preview.previewGesture(360, 640, 720, 1280, 180f, 320f, 180f, 320f, 80L, false)
+        assertEquals("tap", tap.action)
+        assertEquals(360, tap.params.getInt("x"))
+        assertEquals(640, tap.params.getInt("y"))
+        assertEquals(7, tap.params.getInt("displayId"))
+        assertEquals("session-a", tap.params.getString("displaySessionId"))
+        val swipe = preview.previewGesture(360, 640, 720, 1280, 359.99f, 639.99f, 0f, 0f, 420L, true)
+        assertEquals("swipe", swipe.action)
+        assertEquals(719, swipe.params.getInt("x1"))
+        assertEquals(1279, swipe.params.getInt("y1"))
+        assertEquals(0, swipe.params.getInt("x2"))
+        assertEquals(0, swipe.params.getInt("y2"))
+        assertEquals(420L, swipe.params.getLong("durationMs"))
+        for (x in listOf(-1f, Float.NaN, 360f)) {
+            assertTrue(runCatching { preview.previewGesture(360, 640, 720, 1280, x, 30f, 0f, 0f, 90L, false) }.isFailure)
+        }
+    }
+
+    @Test
+    fun previewRejectsReusedDisplayIdsMainScreenAndUnavailableDrivers() {
+        val cfg = MobileUseConfig()
+        preview.checkAccess(cfg, preview, preview.backend, preview.packageName, false)
+        for (changed in listOf(null, preview.copy(sessionId = "session-b"), preview.copy(id = 8),
+            preview.copy(packageName = "com.example.other"))) {
+            assertTrue(runCatching { preview.checkAccess(cfg, changed, preview.backend, preview.packageName, false) }.isFailure)
+        }
+        for (backend in listOf(MobileBackendKind.NONE, MobileBackendKind.ACCESSIBILITY, MobileBackendKind.SHIZUKU)) {
+            assertTrue(runCatching { preview.checkAccess(cfg, preview, backend, preview.packageName, false) }.isFailure)
+        }
+        for (config in listOf(cfg.copy(allowForeground = true), cfg.copy(enabled = false))) {
+            assertTrue(runCatching { preview.checkAccess(config, preview, preview.backend, preview.packageName, false) }.isFailure)
+        }
+        assertTrue(runCatching { preview.checkAccess(cfg, preview, preview.backend, preview.packageName, true) }.isFailure)
+    }
+
+    @Test
+    fun previewRequiresKnownUnblockedForegroundWithoutConfirmation() {
+        val cfg = MobileUseConfig()
+        for (config in listOf(cfg.copy(safetyMode = MOBILE_SAFETY_STRICT),
+            cfg.copy(customSensitivePackages = listOf(preview.packageName)),
+            cfg.copy(blockedPackages = listOf(preview.packageName), safetyMode = MOBILE_SAFETY_UNRESTRICTED, bypassBuiltinGuards = true))) {
+            assertTrue(runCatching { preview.checkAccess(config, preview, preview.backend, preview.packageName, false) }.isFailure)
+        }
+        for (pkg in listOf(null, "com.example.other", "")) {
+            assertTrue(runCatching { preview.checkAccess(cfg, preview, preview.backend, pkg, false) }.isFailure)
+        }
+    }
+
+    @Test
+    fun previewChecksBothSidesOfCaptureAndClearsRejectedBytes() = kotlinx.coroutines.runBlocking {
+        var foreground: String? = null
+        val bytes = byteArrayOf(1, 2, 3)
+        var captures = 0
+        suspend fun capture() = checkedPreviewFrame(
+            verify = { preview.checkAccess(MobileUseConfig(), preview, preview.backend, foreground, false) },
+            capture = {
+                captures++
+                foreground = "com.example.other"
+                bytes
+            },
+        )
+        assertTrue(runCatching { capture() }.isFailure)
+        assertEquals(0, captures)
+        foreground = preview.packageName
+        assertTrue(runCatching { capture() }.isFailure)
+        assertEquals(1, captures)
+        assertTrue(bytes.all { it == 0.toByte() })
+    }
+
+    @Test
+    fun previewSessionIsReportedAndConnectCannotReplaceAnExistingDisplayOrSwitchToMain() {
+        val config = MobileUseConfig()
+        config.requireNewDisplay(alreadyConnected = false, operationForeground = false)
+        assertTrue(runCatching { config.requireNewDisplay(alreadyConnected = true, operationForeground = false) }.isFailure)
+        assertTrue(runCatching { config.requireNewDisplay(alreadyConnected = false, operationForeground = true) }.isFailure)
+        for (changed in listOf(config.copy(enabled = false), config.copy(allowForeground = true), config.copy(allowAutoLaunch = false))) {
+            assertTrue(runCatching { changed.requireNewDisplay(alreadyConnected = false, operationForeground = false) }.isFailure)
+        }
+        val active = MobileUseStatus(displayId = preview.id, displayConnection = preview).toJson()
+        assertEquals(preview.sessionId, active.getString("displaySessionId"))
+        assertTrue(MobileUseStatus().toJson().isNull("displaySessionId"))
+    }
+
+    @Test
+    fun previewFrameProtocolSkipsUnchangedImagesAndRejectsMalformedLengths() {
+        fun stream(size: Int) = java.io.DataInputStream(java.io.ByteArrayInputStream(
+            java.nio.ByteBuffer.allocate(10).putInt(0).putInt(size).putShort(123).array(),
+        ))
+        val input = stream(2)
+        assertNull(input.readDisplayFrame())
+        assertTrue(byteArrayOf(0, 123).contentEquals(input.readDisplayFrame()))
+        for (invalid in listOf(-1, 3, 8_000_001)) {
+            val broken = stream(invalid)
+            assertNull(broken.readDisplayFrame())
+            assertTrue(runCatching { broken.readDisplayFrame() }.isFailure)
+        }
+    }
+
+    @Test
+    fun previewStopsOnPauseDuringCaptureOrDecodeAndClearsPixels() = kotlinx.coroutines.runBlocking {
+        for (pauseAt in listOf("before", "capture", "decode", "present")) {
+            val bytes = byteArrayOf(42)
+            var resumed = pauseAt != "before"
+            val shown = mutableListOf<Int?>()
+            var captures = 0
+            streamMobilePreview(
+                resumed = { resumed },
+                capture = { first ->
+                    assertTrue(first)
+                    captures++
+                    if (pauseAt == "capture") resumed = false
+                    bytes
+                },
+                decode = {
+                    if (pauseAt == "decode") resumed = false
+                    it[0].toInt()
+                },
+                present = { shown.add(it); resumed = false },
+            )
+            assertEquals(if (pauseAt == "before") 0 else 1, captures)
+            assertEquals(if (pauseAt == "present") listOf(42, null) else listOf(null), shown)
+            if (captures > 0) assertEquals(0, bytes[0].toInt())
+        }
+    }
+
     @Test
     fun restoredCodexToolKeepsArgumentsAndApprovalChecks() {
         val old = "${PREVIOUS_NAMESPACE}_ctl"
@@ -435,6 +569,8 @@ class MobileUseAndParityTest {
         assertEquals("test.main", focusedPackageOnDisplay(after, 0))
         assertEquals("", focusedPackageOnDisplay(after, 1))
         assertEquals("test.fallback", focusedPackageOnDisplay(after.replace("mCurrentFocus=", ""), 11))
+        assertEquals("test.changed", focusedPackageOnDisplay(after, 11, allowAppFallback = false))
+        assertEquals("", focusedPackageOnDisplay(after.replace("mCurrentFocus=", ""), 11, allowAppFallback = false))
     }
 
     @Test

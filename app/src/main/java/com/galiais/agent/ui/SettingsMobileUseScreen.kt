@@ -800,19 +800,22 @@ fun MobileUseSettingsScreen(app: GaliaisApplication, snackbar: SnackbarHostState
         }
     }, third = {
         SectionLabel("连接检查", Modifier.settingsAnchor(SettingsTarget.CHECK))
+        if (!cfg.allowForeground) MobileDisplayControls(app.mobileUse, cfg, status, stopping, busyLabel != null)
         CrispCard {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     PrimaryPillButton(
-                        text = if (!cfg.allowForeground && status.displayId == null) "等待副屏应用启动" else "检查截屏与控件",
-                        enabled = ready && busyLabel == null && (cfg.allowForeground || status.displayId != null),
+                        text = "检查截屏与控件",
+                        enabled = ready && busyLabel == null && (cfg.allowForeground || status.displayConnection != null),
                         modifier = Modifier.weight(1f),
                         onClick = {
                             scope.launch {
                                 busyLabel = "正在检查截屏与界面树…"
                                 try {
-                                    val shot = app.mobileUse.execute("screenshot", JSONObject().put("includeImage", false).put("displayId", status.displayId))
-                                    val tree = app.mobileUse.execute("ui_tree", JSONObject().put("maxNodes", 80).put("displayId", status.displayId))
+                                    val target = if (cfg.allowForeground) null else checkNotNull(status.displayConnection) { "副屏已关闭" }
+                                    fun request() = JSONObject().put("displayId", target?.id).put("displaySessionId", target?.sessionId)
+                                    val shot = app.mobileUse.execute("screenshot", request().put("includeImage", false))
+                                    val tree = app.mobileUse.execute("ui_tree", request().put("maxNodes", 80))
                                     testSummary = buildString {
                                         appendLine("驱动：${shot.optString("backend")} · 运行模式：${settings.effectiveRuntimeMode}")
                                         appendLine("画面：${shot.optInt("screenWidth")}×${shot.optInt("screenHeight")} → ${shot.optInt("width")}×${shot.optInt("height")} · ${shot.optInt("bytes") / 1024} KB")

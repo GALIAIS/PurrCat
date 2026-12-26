@@ -12,18 +12,43 @@ import java.io.DataInputStream
 import java.io.Closeable
 import java.util.UUID
 
-internal class MobileDisplaySession private constructor(val id: Int, private val socket: LocalSocket) : Closeable {
+internal class MobileDisplaySession private constructor(
+    val id: Int,
+    val sessionId: String,
+    val backend: MobileBackendKind,
+    private val socket: LocalSocket,
+) : Closeable {
+    @Volatile var target: MobilePreviewTarget? = null
+        private set
+
+    fun launched(packageName: String) {
+        target = MobilePreviewTarget(id, sessionId, packageName, backend)
+    }
+
+    // The engine holds its driver mutex across each complete request and response.
+    private fun request(command: Char): ByteArray? = try {
+        socket.outputStream.write(command.code)
+        DataInputStream(socket.inputStream).readDisplayFrame()
+    } catch (failure: Exception) {
+        // A timeout or a short read leaves the stream unframed. Never reuse it.
+        close()
+        throw IllegalStateException("副屏连接中断，请重新启动目标应用", failure)
+    }
+
+    fun preview(first: Boolean): ByteArray? = request(if (first) 'P' else 'N')
+
     fun screenshot(): Bitmap {
-        socket.outputStream.write('S'.code)
-        val input = DataInputStream(socket.inputStream)
-        val size = input.readInt()
-        check(size in 1..8_000_000) { "副屏暂时没有画面，请重试" }
-        val bytes = ByteArray(size)
-        input.readFully(bytes)
+        val bytes = request('S') ?: error("副屏暂时没有画面，请重试")
         return BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: error("副屏图像无效")
     }
 
-    override fun close() { socket.close() }
+    @Volatile var closed = false
+        private set
+
+    override fun close() {
+        closed = true
+        runCatching { socket.close() }
+    }
 
     companion object {
         fun supported(backend: MobileBackendKind) =
@@ -36,7 +61,8 @@ internal class MobileDisplaySession private constructor(val id: Int, private val
             launch: suspend (String) -> Unit,
         ): MobileDisplaySession {
             check(supported(backend)) { "当前系统或驱动不支持独立副屏" }
-            val name = "galiais-display-" + UUID.randomUUID()
+            val sessionId = UUID.randomUUID().toString()
+            val name = "galiais-display-$sessionId"
             val server = LocalServerSocket(name)
             try {
                 // Root 单次命令结束会回收整个进程组。副屏服务由会话套接字管理，断开时释放。
@@ -55,7 +81,7 @@ internal class MobileDisplaySession private constructor(val id: Int, private val
                     val id = input.readInt()
                     if (id < 0) error("无法创建独立副屏：" + input.readUTF())
                     check(id > 0) { "系统未分配独立副屏" }
-                    return MobileDisplaySession(id, socket)
+                    return MobileDisplaySession(id, sessionId, backend, socket)
                 } catch (e: Throwable) { socket.close(); throw e }
             } finally { server.close() }
         }

@@ -4,6 +4,10 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.*
 import androidx.compose.ui.test.*
+import androidx.compose.ui.graphics.asImageBitmap
+import com.galiais.agent.engine.mobile.MobileBackendKind
+import com.galiais.agent.engine.mobile.MobilePreviewGesture
+import com.galiais.agent.engine.mobile.MobilePreviewTarget
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
@@ -256,6 +260,32 @@ class IdleToolsTest {
             assertEquals(listOf("list", "discover_usb", "build_status", "get_guard_policy", "audit"), actions())
         }
     }
+    @Test fun mobilePreviewInputIsOptInAndMapsOnlyVisibleImage() {
+        val frame = android.graphics.Bitmap.createBitmap(720, 1280, android.graphics.Bitmap.Config.ARGB_8888).asImageBitmap()
+        val target = MobilePreviewTarget(17, "fixture-mobile", "com.example.fixture", MobileBackendKind.SHIZUKU)
+        val gestures = mutableListOf<MobilePreviewGesture>()
+        screen({ MobilePreviewImage(target, frame, busy = false) { gestures.add(it) } }) {
+            val image = compose.onNodeWithContentDescription("副屏实时画面")
+            image.performTouchInput { click(center) }
+            compose.runOnIdle { check(gestures.isEmpty()) }
+            compose.onNodeWithText("开启触控").performClick()
+            image.performTouchInput { click(center) }
+            image.performTouchInput { swipeUp() }
+            compose.runOnIdle {
+                assertEquals(listOf("tap", "swipe"), gestures.map { it.action })
+                val params = gestures.first().params
+                assertEquals("fixture-mobile", params.getString("displaySessionId"))
+                assertEquals(17, params.getInt("displayId"))
+                check(params.getInt("x") in 358..362 && params.getInt("y") in 638..642)
+                val swipe = gestures.last().params
+                check(swipe.getInt("y1") > swipe.getInt("y2"))
+            }
+            compose.onNodeWithText("关闭触控").performClick()
+            image.performTouchInput { click(center) }
+            compose.runOnIdle { assertEquals(2, gestures.size) }
+        }
+    }
+
     @Test fun remotePreviewRejectsLateFramesAndPausesOutsideForeground() {
         screen({ ComputerUseScreen(app, remember { SnackbarHostState() }, {}) }) {
             val pc = "computerUse/hosts"

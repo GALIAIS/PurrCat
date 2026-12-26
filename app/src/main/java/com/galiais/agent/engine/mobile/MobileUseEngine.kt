@@ -54,7 +54,7 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 
-internal fun focusedPackageOnDisplay(dump: String, id: Int): String {
+internal fun focusedPackageOnDisplay(dump: String, id: Int, allowAppFallback: Boolean = true): String {
     var selected = false
     var focusedAppFallback = ""
     val pkgRegex = Regex("""\bu\d+ ([A-Za-z0-9_.]+)/""")
@@ -67,39 +67,11 @@ internal fun focusedPackageOnDisplay(dump: String, id: Int): String {
         if (line.contains("mCurrentFocus=")) {
             val current = pkgRegex.find(line)?.groupValues?.get(1).orEmpty()
             if (current.isNotEmpty()) return current
-        } else if (focusedAppFallback.isEmpty() && line.contains("mFocusedApp=")) {
+        } else if (allowAppFallback && focusedAppFallback.isEmpty() && line.contains("mFocusedApp=")) {
             focusedAppFallback = pkgRegex.find(line)?.groupValues?.get(1).orEmpty()
         }
     }
     return focusedAppFallback
-}
-
-internal fun persistMobileShot(root: File, cache: File, jpeg: ByteArray): Pair<String?, File> {
-    val guestDir = "/home/agent/.galiais/mobile-shots"
-    fun save(directory: File): File {
-        directory.mkdirs()
-        val out = File.createTempFile("shot-", ".jpg", directory)
-        try {
-            out.writeBytes(jpeg)
-            out.setReadable(false, false)
-            out.setReadable(true, true)
-            check(out.canRead()) { "无法读取已保存的截图" }
-        } catch (e: Exception) {
-            out.delete()
-            throw e
-        }
-        directory.listFiles { f -> f != out && f.isFile && f.name.endsWith(".jpg") }
-            ?.sortedByDescending { it.lastModified() }
-            ?.drop(29)
-            ?.forEach { it.delete() }
-        return out
-    }
-    return try {
-        val out = save(File(root, guestDir.removePrefix("/")))
-        "$guestDir/${out.name}" to out
-    } catch (_: Exception) {
-        null to save(File(cache, "mobile-shots"))
-    }
 }
 
 internal class MobileDriverStop {
@@ -118,20 +90,6 @@ internal class MobileDriverStop {
         }
     }
 }
-
-internal suspend fun rotateRecordings(directory: File, newest: File, remove: suspend (List<File>) -> Unit = { files ->
-    files.forEach { java.nio.file.Files.deleteIfExists(it.toPath()) }
-}) {
-    val previous = checkNotNull(directory.listFiles { file ->
-        file != newest && file.name.startsWith("rec-") && file.extension == "mp4" &&
-            java.nio.file.Files.isRegularFile(file.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)
-    }) { "无法读取录屏目录" }
-    val expired = previous.sortedByDescending { it.lastModified() }.drop(9)
-    if (expired.isNotEmpty()) remove(expired)
-}
-
-internal suspend fun <T> withRecordingCleanup(cleanup: suspend () -> Unit, record: suspend () -> T): T =
-    try { record() } finally { withContext(NonCancellable) { cleanup() } }
 
 const val SELF_BUILD_INSTALL_APPROVAL_ACTION = "安装自编译 APK"
 
@@ -549,7 +507,7 @@ class MobileUseEngine(
     @Volatile private var authorizedReadPackages: Set<String> = emptySet()
     @Volatile private var enforceHardDenyOnCurrentOp: Boolean = false
     @Volatile private var privateDisplay: MobileDisplaySession? = null
-    private var displayPackage: String? = null
+    private val displayPackage: String? get() = privateDisplay?.target?.packageName
     @Volatile private var operationForeground = false
     data class Approval(val id: String, val action: String, val packageName: String, val details: String, val returnToApp: Boolean = true)
     private val approvalFlow = MutableStateFlow<Approval?>(null)
@@ -696,6 +654,7 @@ class MobileUseEngine(
 
     fun refreshStatus(): MobileUseStatus {
         if (!config.enabled || config.allowForeground || emergencyStoppedFlag.get()) closeDisplay()
+        else privateDisplay?.takeIf { it.closed }?.let { closeDisplay(it) }
         if (!config.enabled || emergencyStoppedFlag.get()) controlDaemon.close()
         if (!config.enabled || !config.showOverlayPill) guardUi.hideButton()
         if (!config.enabled) {
@@ -788,10 +747,12 @@ class MobileUseEngine(
             shizukuReady = shizukuSt.ready,
             needsIndependentDisplay = !cfg.allowForeground,
         )
+        val display = privateDisplay
         return MobileUseStatus(
             enabled = cfg.enabled,
             foreground = cfg.allowForeground,
-            displayId = privateDisplay?.id,
+            displayId = display?.id,
+            displayConnection = display?.target,
             displaySupported = MobileDisplaySession.supported(backend),
             activeBackend = backend,
             preferredBackend = cfg.preferredBackend,
@@ -1099,7 +1060,19 @@ class MobileUseEngine(
         return executeWithGeneration(action, JSONObject(params.toString()), generation)
     }
 
-    private suspend fun executeWithGeneration(action: String, params: JSONObject, generation: Int): JSONObject = withContext(Dispatchers.IO) {
+    internal suspend fun connectDisplay(packageName: String) = executeWithGeneration(
+        "app", JSONObject().put("operation", "launch").put("packageName", packageName),
+        stopGeneration.get(), requireNewDisplay = true,
+    )
+
+    internal suspend fun performPreviewGesture(gesture: MobilePreviewGesture) = executeWithGeneration(
+        gesture.action, gesture.params, stopGeneration.get(), preview = gesture.target,
+    )
+
+    private suspend fun executeWithGeneration(
+        action: String, params: JSONObject, generation: Int, requireNewDisplay: Boolean = false,
+        preview: MobilePreviewTarget? = null,
+    ): JSONObject = withContext(Dispatchers.IO) {
         val act = action.trim().lowercase()
         if (act in setOf("app", "clipboard", "host", "files", "notification", "sms", "contacts", "phone", "data")) {
             val defaultOperation = when (act) {
@@ -1178,12 +1151,19 @@ class MobileUseEngine(
                     throw IllegalStateException(denyReason)
                 }
                 check(!operationForeground || !params.has("displayId")) { "副屏请求不能用于当前屏幕" }
+                if (requireNewDisplay) liveConfig.requireNewDisplay(privateDisplay != null, operationForeground)
+                if (params.has("displaySessionId")) check(!operationForeground &&
+                    params.optString("displaySessionId") == privateDisplay?.sessionId) { "副屏连接已更换，请重新检查连接" }
                 if (act == "host") {
                     ensurePrivilegedChannelProbed(liveConfig, waitForShizukuOnColdStart = true)
                 }
                 val hostAccess = if (act == "host") computeStatus().hostShell.requireReady() else null
                 val backend = hostAccess?.backend ?: resolveActiveBackend(liveConfig, requireUiBackend = requireUiBackend)
                 resolvedBackend = backend
+                if (preview != null) {
+                    check(!operationForeground && backend == preview.backend && act in setOf("tap", "swipe"))
+                    verifyPreview(preview)
+                }
                 if (!operationForeground) {
                     if (act == "app" && opLower == "close_display") {
                         check(params.optInt("displayId", -1) == privateDisplay?.id) { "副屏已关闭或更换" }
@@ -1541,11 +1521,39 @@ class MobileUseEngine(
         ensureMutationAllowed(backend)
     }
 
-    @Synchronized private fun closeDisplay() {
+    private suspend fun verifyPreview(target: MobilePreviewTarget) {
+        ensureOperationActive()
+        val backend = resolveActiveBackend(config, requireUiBackend = true)
+        check(backend == target.backend) { "副屏驱动已变化，请重新连接" }
+        val snapshot = privilegedExec(backend, MOBILE_PREVIEW_FOCUS, timeoutSec = 2)
+        val foreground = snapshot?.takeIf { it.exitCode == 0 }?.let {
+            focusedPackageOnDisplay(it.stdout, target.id, allowAppFallback = false)
+        }
+        ensureOperationActive()
+        target.checkAccess(config, privateDisplay?.target, backend, foreground, emergencyStoppedFlag.get())
+    }
+
+    internal suspend fun previewDisplay(target: MobilePreviewTarget, first: Boolean): ByteArray? =
+        withContext(Dispatchers.IO) {
+            withActiveDriver(stopGeneration.get()) {
+                val session = checkNotNull(privateDisplay) { "独立副屏已关闭" }
+                check(!operationForeground && session.target == target) { "副屏已关闭或更换" }
+                try {
+                    checkedPreviewFrame(
+                        verify = { verifyPreview(target) },
+                        capture = { session.preview(first) },
+                    )
+                } finally {
+                    if (session.closed) refreshStatus()
+                }
+            }
+        }
+
+    @Synchronized private fun closeDisplay(expected: MobileDisplaySession? = null) {
         val session = privateDisplay ?: return
+        if (expected != null && expected !== session) return
         privateDisplay = null
         session.close()
-        displayPackage = null
         lastUiNodes = emptyList()
     }
 
@@ -1602,7 +1610,7 @@ class MobileUseEngine(
             if (mainFg == pkg) {
                 error("目标应用正在主屏前台使用中，请切离该应用、改用主屏或选择其他应用")
             }
-            if (displayPackage != null && displayPackage != pkg) closeDisplay()
+            privateDisplay?.let { if (it.backend != backend || it.target?.packageName != pkg) closeDisplay(it) }
             val create = privateDisplay == null
             if (create) {
                 val session = MobileDisplaySession.start(backend, app.applicationInfo.sourceDir) { command ->
@@ -1614,7 +1622,8 @@ class MobileUseEngine(
             try {
                 // Creating the host can take seconds. Do not reuse the pre-creation sample.
                 awaitMainDisplayImeIdle(backend)
-                val id = requireNotNull(privateDisplay).id
+                val display = requireNotNull(privateDisplay)
+                val id = display.id
                 launching = true
                 val startCmd = if (launchUrl.isNotEmpty()) {
                     "am start -W --display $id --activity-multiple-task -f 0x18000000 -a android.intent.action.VIEW -d ${shQuote(launchUrl)} -p ${shQuote(pkg)}"
@@ -1627,9 +1636,12 @@ class MobileUseEngine(
                     while (detectForegroundPackage(backend) != pkg) { ensureOperationActive(); delay(120) }
                     true
                 } == true) { "系统未将目标窗口放在副屏。请改用主屏或先关闭该应用的主屏任务" }
-                displayPackage = pkg
+                ensureOperationActive()
+                check(privateDisplay === display) { "副屏已关闭" }
+                display.launched(pkg)
                 lastUiNodes = emptyList()
                 return JSONObject().put("ok", true).put("displayId", id).put("packageName", pkg).apply {
+                    put("displaySessionId", display.sessionId)
                     if (launchUrl.isNotEmpty()) put("url", launchUrl)
                 }
             } catch (e: Throwable) {
@@ -1698,7 +1710,7 @@ class MobileUseEngine(
             }
             else -> error("副屏不支持此操作")
         }
-        return result.put("displayId", display.id)
+        return result.put("displayId", display.id).put("displaySessionId", display.sessionId)
     }
 
     private suspend fun awaitMainDisplayImeIdle(
