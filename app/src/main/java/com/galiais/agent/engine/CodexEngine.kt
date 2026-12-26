@@ -1599,8 +1599,8 @@ class CodexEngine(
         val cursors = mutableSetOf<String>()
         var cursor: String? = null
         do {
-            val page = call("experimentalFeature/list", jsonOf("limit" to 100, "cursor" to cursor))
-            result += parseCodexExperimentalFeatures(page.arr("data"))
+            val page = call("experimentalFeature/list", jsonOf("limit" to 100, "cursor" to cursor, "compact" to true))
+            result += parseCodexExperimentalFeatures(page.optJSONArray("states")?.takeIf { it.length() > 0 } ?: page.arr("data"))
             cursor = page.str("nextCursor")?.takeIf { it.isNotBlank() }
             check(cursor == null || cursors.add(cursor)) { "功能列表返回重复分页标识，已停止加载" }
         } while (cursor != null)

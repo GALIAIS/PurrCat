@@ -793,3 +793,9 @@ Codex 0.177.3 默认关闭 `step_model_switching`，会拒绝当前轮更新。�
 
 - JVM `AgentProtocolAdaptationTest.bundledVersionsReflectLatestSyncedManifest`
 - Node `tools/test-agent-protocol-adaptations.mjs`
+
+## Codex 紧凑功能列表
+
+Codex 0.180 的紧凑响应把四元组和完整记录放在 states 数组，data 可以为空。客户端同时处理两种记录并屏蔽上游删除的设置，旧协议仍读取 data。
+
+- JVM `AgentProtocolAdaptationTest.codexCompactFeatureRowsKeepLabelsAndRejectRemovedFlags`

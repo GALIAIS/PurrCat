@@ -23,7 +23,7 @@ const FALLBACK_CODEX_FEATURES = [
   {name: "omit_skill_descriptions", stage: "stable", defaultEnabled: false},
   {name: "skip_host_skill_discovery", stage: "stable", defaultEnabled: false},
   {name: "suppress_model_change_announcements", stage: "stable", defaultEnabled: false},
-  {name: "analytics_plan_history", stage: "experimental", defaultEnabled: false},
+  {name: "incremental_exec_tools", stage: "stable", defaultEnabled: true},
   {name: "apply_patch_streaming_events", stage: "under development", defaultEnabled: false},
   {name: "artifact", stage: "under development", defaultEnabled: false},
   {name: "agent_message_board", stage: "under development", defaultEnabled: false},

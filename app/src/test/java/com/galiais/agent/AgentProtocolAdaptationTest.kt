@@ -78,6 +78,21 @@ class AgentProtocolAdaptationTest {
         assertEquals("1.6.4", BuildConfig.BUNDLED_ANTIGRAVITY_VERSION)
     }
 
+    @Test fun codexCompactFeatureRowsKeepLabelsAndRejectRemovedFlags() {
+        val states = JSONArray()
+            .put(JSONArray("""["memories","stable",true,false]"""))
+            .put(JSONArray("""["incremental_exec_tools","stable",false,true]"""))
+            .put(JSONArray("""["analytics_plan_history","removed",true,true]"""))
+            .put(JSONArray("""["hooks","stable","false",true]"""))
+            .put(JSONArray("""["plugins","stable",true]"""))
+            .put(JSONObject("""{"name":"fresh","stage":"beta","enabled":true,"displayName":"Fresh"}"""))
+        val features = parseCodexExperimentalFeatures(states)
+        assertEquals(listOf("memories", "incremental_exec_tools", "fresh"), features.map { it.name })
+        assertEquals(listOf(true, false, true), features.map { it.enabled })
+        assertEquals("Fresh", features.last().displayName)
+        assertFalse(isToggleableCodexFeatureName("analytics_plan_history"))
+    }
+
     @Test
     fun codexExperimentalFeaturesIncludeCuratedStableAndDynamicBeta() {
         val data = JSONArray()

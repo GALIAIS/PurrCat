@@ -14,7 +14,7 @@ internal fun JSONObject.codexParentThreadId(): String? {
     return parent?.trim()?.takeIf { it.isNotEmpty() && it != str("id") }
 }
 
-private val REMOVED_CODEX_FEATURES = setOf("js_repl", "undo", "defer_environment_context")
+private val REMOVED_CODEX_FEATURES = setOf("js_repl", "undo", "defer_environment_context", "analytics_plan_history", "incremental_tools_legacy_gcp")
 private val DESKTOP_ONLY_CODEX_FEATURES = setOf("respect_system_proxy", "elevated_windows_sandbox", "windows_sandbox")
 
 private data class CuratedCodexFeatureMeta(
@@ -23,6 +23,7 @@ private data class CuratedCodexFeatureMeta(
 )
 
 private val CURATED_CODEX_FEATURES: Map<String, CuratedCodexFeatureMeta> = linkedMapOf(
+    "incremental_exec_tools" to CuratedCodexFeatureMeta("增量命令执行", "使用 Codex 原生增量执行工具运行命令并接收输出"),
     "memories" to CuratedCodexFeatureMeta("长期记忆", "跨会话沉淀项目经验与偏好，并在新会话中自动参考"),
     "external_agent_memory_import" to CuratedCodexFeatureMeta("导入外部 Agent 记忆", "支持将 Claude Code / Antigravity 等外部 Agent 记忆导入 Codex"),
     "chatgpt_account_switching" to CuratedCodexFeatureMeta("多账号会话切换", "支持在同一 Codex 宿主内添加并切换多个 ChatGPT 账号会话"),
@@ -59,7 +60,17 @@ internal fun isToggleableCodexFeatureName(name: String): Boolean {
 
 internal fun parseCodexExperimentalFeatures(items: JSONArray): List<ExperimentalFeatureItem> {
     val out = mutableListOf<ExperimentalFeatureItem>()
-    for (f in items.objects()) {
+    for (index in 0 until items.length()) {
+        // Compact mode mixes full records with [name, stage, enabled, defaultEnabled].
+        val f = when (val row = items.opt(index)) {
+            is JSONObject -> row
+            is JSONArray -> {
+                if (row.length() != 4 || row.opt(0) !is String || row.opt(1) !is String ||
+                    row.opt(2) !is Boolean || row.opt(3) !is Boolean) continue
+                jsonOf("name" to row.getString(0), "stage" to row.getString(1), "enabled" to row.getBoolean(2))
+            }
+            else -> continue
+        }
         val name = f.str("name")?.takeIf { it.isNotBlank() } ?: continue
         if (!isToggleableCodexFeatureName(name)) continue
         val stage = f.str("stage").orEmpty()
