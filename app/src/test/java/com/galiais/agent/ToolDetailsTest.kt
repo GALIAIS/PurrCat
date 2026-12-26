@@ -8,6 +8,38 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ToolDetailsTest {
+    @Test fun finalOnlyPythonCommandKeepsItsWorkspaceAndDoesNotBorrowOtherTurns() {
+        val user = TimelineItem.UserMessage("u", "edit", turnId = "t")
+        val reply = TimelineItem.AgentMessage("r", "done")
+        val cmd = TimelineItem.CommandRun("python", "python3 fix.py", "/work/project", "", 0, ItemStatus.COMPLETED)
+        val base = listOf<TimelineItem>(user, reply)
+        val final = base.withFinalEdits(listOf(cmd), "t")
+        assertEquals(listOf("u", "python", "r"), final.map { it.id })
+        assertEquals(listOf("project"), completedShellProjects(final, listOf("other", "project")))
+        assertEquals(base, base.withFinalEdits(listOf(cmd), "other"))
+        val pending = listOf(user, cmd.copy(status = ItemStatus.RUNNING), reply)
+        assertEquals(final, pending.withFinalEdits(listOf(cmd), "t"))
+        assertEquals(final, final.withFinalEdits(listOf(cmd, cmd), "t"))
+        val result = TimelineItem.ToolCall("exec", "functions.exec", "", "ok", ItemStatus.COMPLETED)
+        assertEquals(emptyList<String>(), completedShellProjects(base.withFinalEdits(listOf(result), "t"), emptyList()))
+        assertNull(completedShellProjects(listOf(result.copy(kind = "delegation")), emptyList()))
+        assertNull(completedShellProjects(listOf(result.copy(kind = "automationSteer")), emptyList()))
+    }
+
+    @Test fun scriptAndNativeDiffUseOneCanonicalFileForTotals() {
+        val user = TimelineItem.UserMessage("u", "edit", turnId = "t")
+        val native = TimelineItem.FileEdit("a", listOf(FileDiff("/work/file.py", "update", "@@ -1 +1 @@\n-a\n+b\n")), ItemStatus.COMPLETED)
+        val cmd = TimelineItem.CommandRun("python", "python3 fix.py", "/work", "", 0, ItemStatus.COMPLETED)
+        val base = listOf<TimelineItem>(user, native, cmd)
+        val step = FileDiff("file.py", "update", "@@ -1 +1,2 @@\n-b\n+c\n+d\n")
+        val live = base.insertShellStepEdit(cmd.id, listOf(step), user.id, "/work")
+        assertEquals("/work/file.py", (live.last() as TimelineItem.FileEdit).changes.single().path)
+        val final = live.withTurnEdits(listOf(step.copy(diff = step.diff.replace("-b", "-a"), worktree = true)), user.id, "/work")
+        val row = groupIntoTurnBlocks(final, emptyMap(), false).single().editedFiles.single()
+        assertEquals(2, row.added)
+        assertEquals(1, row.removed)
+    }
+
     @Test fun nativeTurnSettlementKeepsDenialsDurationsAndUnconfirmedCodexPreviews() {
         val user = TimelineItem.UserMessage("q", "edit")
         val denied = TimelineItem.ToolCall("denied", "write", "{}", null, ItemStatus.DECLINED)
@@ -344,5 +376,111 @@ class ToolDetailsTest {
             .put(JSONObject().put("language", "js").put("code", "return 1"))
             .put(JSONObject().put("language", "py").put("code", "print(2)")))))
         assertFalse(hasToolScriptInput(JSONObject().put("command", "ls -la")))
+    }
+
+    @Test fun codexThreadStatusIdleDuringResumeOrActiveTurnKeepsRunningUntilSettled() {
+        // thread/resume during sendInternal must not clear running and discard ShellTurnEdits baseline.
+        assertTrue(resolveCodexThreadStatusRunning("idle", currentRunning = true, activeTurnId = null, preparingSend = true))
+        // idle arriving right before turn/completed must keep running until turn/completed settles.
+        assertTrue(resolveCodexThreadStatusRunning("idle", currentRunning = true, activeTurnId = "turn-1", preparingSend = false))
+        // notLoaded always detaches and stops.
+        assertFalse(resolveCodexThreadStatusRunning("notLoaded", currentRunning = true, activeTurnId = "turn-1", preparingSend = true))
+        // idle on an inactive thread clears running.
+        assertFalse(resolveCodexThreadStatusRunning("idle", currentRunning = false, activeTurnId = null, preparingSend = false))
+        assertFalse(resolveCodexThreadStatusRunning("idle", currentRunning = true, activeTurnId = null, preparingSend = false))
+        assertTrue(resolveCodexThreadStatusRunning("active", currentRunning = false, activeTurnId = null, preparingSend = false))
+    }
+
+    @Test fun insertShellStepEditPlacesLiveFileRowsAfterCommandDedupesNativeAndRestoresOnReload() {
+        val user = TimelineItem.UserMessage("u1", "修改代码", turnId = "t1")
+        val cmd1 = TimelineItem.CommandRun("cmd1", "python3 fix.py", "file:///repo/PurrCat", "", 0, ItemStatus.COMPLETED)
+        val cmd2 = TimelineItem.CommandRun("cmd2", "python3 add_test.py", "file:///repo/PurrCat", "", 0, ItemStatus.COMPLETED)
+        val native = TimelineItem.FileEdit("native1", listOf(FileDiff("/repo/PurrCat/Native.kt", "update", "@@ -1 +1 @@\n-old\n+new\n")), ItemStatus.COMPLETED)
+        val step1Diff = FileDiff("PurrCat/A.kt", "update", "@@ -1 +1,2 @@\n-a\n+b\n+c\n")
+        val dupNative = FileDiff("PurrCat/Native.kt", "update", "@@ -1 +1 @@\n-old\n+new\n")
+        val step2Diff = FileDiff("PurrCat/Test.kt", "add", "@@ -0,0 +1 @@\n+test\n")
+
+        val base = listOf(user, native, cmd1, cmd2)
+        val after1 = base.insertShellStepEdit("cmd1", listOf(step1Diff, dupNative), user.id, "/repo")
+        val after2 = after1.insertShellStepEdit("cmd2", listOf(step2Diff), user.id, "/repo")
+        // dupNative was skipped; shell-step-cmd1 appears right after cmd1; shell-step-cmd2 right after cmd2.
+        assertEquals(listOf("u1", "native1", "cmd1", "shell-step-cmd1", "cmd2", "shell-step-cmd2"), after2.map { it.id })
+        val step1Item = after2[3] as TimelineItem.FileEdit
+        assertEquals(listOf(step1Diff), step1Item.changes)
+
+        // When turn-end net diff arrives (worktree=true), trace keeps per-step rows without duplicating paths, while summary uses net diff.
+        val netDiff = FileDiff("PurrCat/A.kt", "update", "@@ -1 +1,3 @@\n-a\n+b\n+c\n+d\n", worktree = true)
+        val settled = after2.withTurnEdits(listOf(netDiff), user.id, "/repo")
+        val block = groupIntoTurnBlocks(settled, emptyMap(), running = false).single()
+        assertEquals(listOf("native1", "cmd1", "shell-step-cmd1", "cmd2", "shell-step-cmd2"), block.traceItems.map { it.id })
+        val summaryA = block.editedFiles.single { it.path == "PurrCat/A.kt" }
+        assertEquals(3 to 1, summaryA.added to summaryA.removed)
+
+        // Reloading history from Codex (which only returns user + cmd1 + cmd2) restores shell-step rows and net summary!
+        val cached = settled.associateBy { it.id }
+        val reloaded = listOf(user, native, cmd1, cmd2).restoreTurnEdits(cached, "/repo")
+        val reloadedBlock = groupIntoTurnBlocks(reloaded, emptyMap(), running = false).single()
+        assertEquals(listOf("native1", "cmd1", "shell-step-cmd1", "cmd2", "shell-step-cmd2"), reloadedBlock.traceItems.map { it.id })
+        assertEquals(3 to 1, reloadedBlock.editedFiles.single { it.path == "PurrCat/A.kt" }.let { it.added to it.removed })
+    }
+
+    @Test fun galiaisCtlFileEditAndCreateBecomeConfirmedFileEdits() {
+        val editArgs = jsonOf("action" to "fileEdit", "params" to jsonOf("path" to "/repo/Main.kt", "oldText" to "a", "newText" to "b".repeat(4500)))
+        val largeInput = editToolInput("galiais_ctl", editArgs)
+        assertEquals(4500, JSONObject(largeInput).getJSONObject("params").getString("newText").length)
+        val editCall = TimelineItem.ToolCall(
+            id = "ctl-1", name = "galiais_ctl", input = largeInput,
+            result = jsonOf("ok" to true, "data" to jsonOf("path" to "/repo/Main.kt", "diff" to "@@ -1 +1 @@\n-a\n+b\n", "edited" to true)).toString(),
+            status = ItemStatus.COMPLETED,
+        )
+        val editItem = editCall.confirmedEdit() as TimelineItem.FileEdit
+        assertEquals("/repo/Main.kt", editItem.changes.single().path)
+        assertEquals("update", editItem.changes.single().kind)
+
+        val createArgs = jsonOf("action" to "fileCreate", "params" to jsonOf("path" to "/repo/New.kt", "content" to "line1\nline2\n"))
+        val createCall = TimelineItem.ToolCall(
+            id = "ctl-2", name = "mcp__galiais__galiais_ctl", input = editToolInput("mcp__galiais__galiais_ctl", createArgs),
+            result = jsonOf("ok" to true, "data" to jsonOf("path" to "/repo/New.kt", "created" to true)).toString(),
+            status = ItemStatus.COMPLETED,
+        )
+        val createItem = createCall.confirmedEdit() as TimelineItem.FileEdit
+        assertEquals("/repo/New.kt", createItem.changes.single().path)
+        assertEquals("add", createItem.changes.single().kind)
+        assertTrue(createItem.changes.single().diff.contains("+line1"))
+    }
+
+    @Test fun codexFileUriPathsFrontmatterAddsAndHeaderlessMultiDiffsParseAccurately() {
+        val frontmatter = "---\ntitle: demo\n---\nhello\n"
+        val changes = JSONObject().put("changes", JSONArray()
+            .put(jsonOf("path" to "file:///repo/doc.md", "kind" to jsonOf("type" to "add"), "diff" to frontmatter))
+            .put(jsonOf("path" to "file://localhost/repo/old.kt", "kind" to jsonOf("type" to "update", "move_path" to "file:///repo/new.kt"), "diff" to "@@ -1 +1 @@\n-x\n+y\n"))
+        ).codexChanges()
+        assertEquals("/repo/doc.md", changes[0].path)
+        assertTrue(changes[0].diff.contains("+---") && changes[0].diff.contains("+hello"))
+        assertEquals("/repo/old.kt", changes[1].path)
+
+        val headerless = "--- a/src/A.kt\n+++ b/src/A.kt\n@@ -1 +1 @@\n-old\n+new\n" +
+            "--- /dev/null\n+++ b/src/New.kt\n@@ -0,0 +1 @@\n+created\n"
+        val split = splitMultiFileDiff(headerless)
+        assertEquals(listOf("src/A.kt", "src/New.kt"), split.map { it.path })
+        assertEquals(listOf("update", "add"), split.map { it.kind })
+    }
+
+    @Test fun claudeNotebookEditStagedAndLargeWriteUpdateResultsResolveAccurately() {
+        val nbRaw = JSONObject("""{"tool_use_result":{"notebook_path":"/repo/nb.ipynb","edit_mode":"replace","old_source":"x = 1","new_source":"x = 2\ny = 3"}}""")
+        val nbEdit = TimelineItem.FileEdit("nb", emptyList(), ItemStatus.RUNNING).claudeResult(ItemStatus.COMPLETED, nbRaw, JSONObject(), true)
+        assertEquals("/repo/nb.ipynb", nbEdit.changes.single().path)
+        assertEquals("update", nbEdit.changes.single().kind)
+        assertTrue(nbEdit.changes.single().diff.contains("-x = 1") && nbEdit.changes.single().diff.contains("+y = 3"))
+
+        val stagedRaw = JSONObject("""{"tool_use_result":{"filePath":"/repo/s.kt","staged":true,"structuredPatch":[{"oldStart":1,"oldLines":1,"newStart":1,"newLines":1,"lines":["-a","+b"]}]}}""")
+        val stagedEdit = TimelineItem.FileEdit("st", listOf(FileDiff("/repo/s.kt", "update", "-a\n+b")), ItemStatus.RUNNING)
+            .claudeResult(ItemStatus.COMPLETED, stagedRaw, JSONObject(), true)
+        assertEquals("", stagedEdit.changes.single().diff)
+
+        val largeWriteRaw = JSONObject("""{"tool_use_result":{"type":"update","filePath":"/repo/big.kt","originalFile":null,"structuredPatch":[]}}""")
+        val largeWrite = TimelineItem.FileEdit("w", listOf(FileDiff("/repo/big.kt", "add", "+lots")), ItemStatus.RUNNING)
+            .claudeResult(ItemStatus.COMPLETED, largeWriteRaw, JSONObject(), true)
+        assertEquals("update", largeWrite.changes.single().kind)
     }
 }

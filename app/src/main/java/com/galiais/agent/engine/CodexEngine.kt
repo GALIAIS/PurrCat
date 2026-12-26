@@ -2762,12 +2762,18 @@ class CodexEngine(
             }
             "thread/status/changed" -> threadKey?.let { key ->
                 val type = params.obj("status")?.str("type") ?: return@let
-                val active = type == "active"
                 if (type == "notLoaded") attached -= key.id
-                repo.update(key) { it.copy(
-                    running = active, activeTurnId = if (active) it.activeTurnId else null,
-                    codexGoal = it.codexGoal.copy(detached = type == "notLoaded"),
-                ) }
+                // thread/resume 期间服务端会立刻广播当前 idle 状态，轮末也可能先于 turn/completed 到达 idle；
+                // 本地正准备发送或仍在等待 turn/completed 结算时，保留 running 防止提前丢弃 ShellTurnEdits 基线。
+                val preparingSend = key.id in hydratingThreads || pendingSubmits.containsKey(key)
+                repo.update(key) {
+                    val nextRunning = resolveCodexThreadStatusRunning(type, it.running, it.activeTurnId, preparingSend)
+                    it.copy(
+                        running = nextRunning,
+                        activeTurnId = if (nextRunning) it.activeTurnId else null,
+                        codexGoal = it.codexGoal.copy(detached = type == "notLoaded"),
+                    )
+                }
             }
             "thread/name/updated" -> threadKey?.let { key -> params.str("threadName")?.let { name ->
                 repo.update(key) { it.copy(summary = it.summary.copy(title = ConversationTitlePolicy.mergeTitle(displayThreadTitle(name, it.summary.preview), it.summary.title, it.summary.title))) }
@@ -3039,9 +3045,9 @@ class CodexEngine(
                     }
                 }
                 val finalEdits = turn.arr("items").objects().mapNotNull { raw ->
-                    if (raw.optString("type") !in setOf("fileChange", "mcpToolCall", "dynamicToolCall") ||
+                    if (raw.optString("type") !in setOf("fileChange", "mcpToolCall", "dynamicToolCall", "commandExecution", "functionCallOutput") ||
                         raw.cleanStr("id") == null) return@mapNotNull null
-                    mapItem(key, raw, live = true)
+                    mapItem(key, raw, live = false)
                 }
                 repo.update(key) { state ->
                     state.settleNativeTurn(
@@ -3289,10 +3295,15 @@ class CodexEngine(
                     }
                 }
                 // 工具执行/文件修改结束后重置下一步 LLM 计时起点，排除本地命令执行耗时对 LLM 延迟与吞吐的干扰
-                if (event.method == "item/completed" && item.optString("type") in setOf("commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch")) {
+                if (event.method == "item/completed" && item.optString("type") in setOf("commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch", "functionCallOutput")) {
                     stepStartedAt[key.id] = System.currentTimeMillis()
                     stepFirstTokenAt.remove(key.id)
                     stepLastTokenAt.remove(key.id)
+                    if (merged is TimelineItem.CommandRun || merged is TimelineItem.ToolCall) {
+                        val readOnlyCmd = item.optJSONArray("commandActions")?.objects()?.takeIf { it.isNotEmpty() }
+                            ?.all { it.optString("type") in setOf("read", "listFiles", "search") } == true
+                        repo.shellEdits.onCommandCompleted(key, merged, readOnlyCommand = readOnlyCmd)
+                    }
                 }
             }
             "item/agentMessage/delta" -> threadKey?.let { key ->

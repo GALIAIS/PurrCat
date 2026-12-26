@@ -310,6 +310,34 @@ internal fun splitMultiFileDiff(raw: String): List<FileDiff> {
         path = ""
         kind = "update"
     }
+    if (!raw.contains("diff --git ")) {
+        // 兼容无 `diff --git ` 头的纯 unified diff（如直接以 `--- a/path` / `+++ b/path` 分段）。
+        val lines = raw.lines()
+        var i = 0
+        while (i < lines.size) {
+            val line = lines[i]
+            val next = lines.getOrNull(i + 1)
+            if (line.startsWith("--- ") && next != null && next.startsWith("+++ ")) {
+                flush()
+                val oldHeader = line.removePrefix("--- ").substringBefore('\t').trim().removeSurrounding("\"")
+                val newHeader = next.removePrefix("+++ ").substringBefore('\t').trim().removeSurrounding("\"")
+                kind = when {
+                    oldHeader == "/dev/null" -> "add"
+                    newHeader == "/dev/null" -> "delete"
+                    else -> "update"
+                }
+                val chosen = if (newHeader != "/dev/null") newHeader else oldHeader
+                path = chosen.removePrefix("a/").removePrefix("b/").removePrefix("file://")
+                current.append(line).append('\n').append(next).append('\n')
+                i += 2
+                continue
+            }
+            if (path.isNotBlank()) current.append(line).append('\n')
+            i++
+        }
+        flush()
+        return result
+    }
     for (line in raw.lineSequence()) {
         if (line.startsWith("diff --git ")) {
             flush()

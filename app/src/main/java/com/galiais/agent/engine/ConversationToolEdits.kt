@@ -5,9 +5,22 @@ import org.json.JSONObject
 // Preserve structured editing inputs until a status-only result arrives. Other tools keep the small display limit.
 private fun String.editTool() = substringAfterLast("__").substringAfterLast('.').lowercase()
 private val editTools = setOf("galiais_file_edit", "galiais_file_create", "apply_patch", "edit_file", "write_file", "multiedit")
+private val ctlEditActions = setOf("fileedit", "filecreate")
 
-internal fun editToolInput(name: String, args: Any?): String =
-    if (name.editTool() in editTools) args.pretty(256_000) else args.pretty()
+private fun ctlEditAction(args: Any?): String? {
+    val obj = when (args) {
+        is JSONObject -> args
+        is String -> args.asObject()
+        else -> null
+    } ?: return null
+    return obj.str("action")?.trim()?.lowercase()?.takeIf { it in ctlEditActions }
+}
+
+internal fun editToolInput(name: String, args: Any?): String {
+    val tool = name.editTool()
+    val keepLarge = tool in editTools || (tool == GALIAIS_CTL_TOOL && ctlEditAction(args) != null)
+    return if (keepLarge) args.pretty(256_000) else args.pretty()
+}
 
 private fun String?.asObject(): JSONObject? = this?.takeIf { it.trimStart().startsWith("{") }?.let {
     runCatching { JSONObject(it) }.getOrNull()
@@ -32,9 +45,16 @@ private fun verifiedToolResult(output: String?): JSONObject? {
 /** Only confirmed editor calls become edits. Never search arbitrary shell scripts or log text for patches. */
 internal fun TimelineItem.ToolCall.confirmedEdit(output: String? = result): TimelineItem {
     if (status != ItemStatus.COMPLETED) return this
-    val tool = name.editTool()
+    val rawTool = name.editTool()
+    val rawArgs = input.asObject()
+    val ctlAction = if (rawTool == GALIAIS_CTL_TOOL) ctlEditAction(rawArgs) else null
+    val tool = when (ctlAction) {
+        "fileedit" -> "galiais_file_edit"
+        "filecreate" -> "galiais_file_create"
+        else -> rawTool
+    }
     if (tool !in editTools) return this
-    val args = input.asObject()
+    val args = if (ctlAction != null) rawArgs?.obj("params") ?: rawArgs else rawArgs
     if (args?.optBoolean("dryRun") == true || args?.optBoolean("dry_run") == true) return this
     val data = verifiedToolResult(output) ?: return this
     if (tool == "apply_patch") {

@@ -813,3 +813,11 @@ Codex 0.180 的紧凑响应把四元组和完整记录放在 states 数组，dat
 
 - JVM `AgentProtocolAdaptationTest.antigravityReviewAndAutoHaveDifferentLabels`
 - Node `tools/test-agent-protocol-adaptations.mjs`
+
+## 脚本写入只返回命令回执
+
+Python 与 Shell 不一定上报原生编辑事件。Codex 的命令有时只出现在轮末列表，普通目录没有 Git 基线，连续等长改写还可能保留相同的时间戳。仅在本地、单一会话可归属的目录比较受限文本快照，成功的命令按步骤展示，结束时按原始基线统计净增删。原生编辑和脚本写到同一文件时统一路径，避免重复计数。
+
+- Node `tools/test-turn-file-revert.mjs`
+- JVM `ToolDetailsTest.finalOnlyPythonCommandKeepsItsWorkspaceAndDoesNotBorrowOtherTurns` `ToolDetailsTest.scriptAndNativeDiffUseOneCanonicalFileForTotals`
+- 设备 `ChatTopEdgeTest.codexPythonLiveStatsAndNetSummary` `ChatTopEdgeTest.claudePythonLiveStatsAndNetSummary` `ChatTopEdgeTest.codexFinalOnlyCommandShowsNetSummary`

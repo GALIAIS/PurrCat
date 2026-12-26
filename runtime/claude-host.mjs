@@ -11,7 +11,7 @@ import {loadEffectiveUserEnv, syncEnvironmentSecretsOnly} from "./env-ssh-hub.mj
 import {applyClaudeProviderEnv, resolveCliInstallation, bundledCliInstallation} from "./cli-components.mjs";
 import {readDownloadNetwork, downloadEnvironment} from "./download-network.mjs";
 import {captureFileCheckpoint, resolveSafeHomePath} from "./safe-file-io.mjs";
-import {historyWindow, historyResponse, readHistoryChunk} from "./session-history.mjs";
+import {historyWindow, historyResponse, readHistoryChunk, enrichClaudeHistoryToolUseResults} from "./session-history.mjs";
 import {claudeControlSession, claudeAttachmentMap, claudeAttachmentPrompts, claudeForkCheckpoint, interruptClaudeTurn, reloadClaudeMcp, applyClaudePermissionMode, readClaudeUsageStatsSafe} from "./claude-turn-lifecycle.mjs";
 import {createClaudeCcrQuery, ClaudeRemoteTransport, NativeRemoteControlDaemonManager, RemoteEndpointStore} from "./native-remote-bridges.mjs";
 import {stripLocalOnlyToolsForRemote} from "./security-policy.mjs";
@@ -1478,7 +1478,10 @@ async function readHistory(params) {
     historyExpiry = setTimeout(() => { historySnapshot = null; }, 60_000);
     historyExpiry.unref();
   }
-  return historyResponse(id, {messages: messages.slice(page.start, page.end), nextCursor: page.nextCursor,
+  const pageMessages = await enrichClaudeHistoryToolUseResults({
+    sessionId: id, dir: opts.dir, messages: messages.slice(page.start, page.end),
+  });
+  return historyResponse(id, {messages: pageMessages, nextCursor: page.nextCursor,
     priorState: params.cursor == null && page.start ? priorHistoryState(messages, page.start) : []});
 }
 

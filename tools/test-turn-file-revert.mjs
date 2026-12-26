@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import {execFileSync} from "node:child_process";
 import {createDevToolsHub} from "../runtime/dev-tools-hub.mjs";
+import {enrichClaudeHistoryToolUseResults} from "../runtime/session-history.mjs";
 import path from "node:path";
 import {
   applyUnifiedDiffReverse,
@@ -28,6 +29,58 @@ async function runTest(name, fn) {
 }
 
 try {
+  await runTest("Python and shell use the same per-step text diffs in plain folders and Git", async () => {
+    for (const git of [true, false]) {
+      const dir = path.join(tmpRoot, git ? "git-script" : "plain-script");
+      await fs.mkdir(path.join(dir, "src"), {recursive: true});
+      if (git) execFileSync("git", ["init", "-q"], {cwd: dir});
+      const file = path.join(dir, "src/demo.py");
+      await fs.writeFile(file, "initial\n");
+      const hub = createDevToolsHub({home: tmpRoot});
+      try {
+        const before = await hub.turnFiles({cwd: dir, capture: true});
+        assert.ok(before.token, "missing baseline for " + dir);
+        const step = () => hub.turnFiles({cwd: dir, before, incremental: true});
+        assert.equal((await step()).diff, "");
+        execFileSync("python3", ["-c", "from pathlib import Path; Path('src/demo.py').write_text('second\\nthird\\n')"], {cwd: dir});
+        const python = (await step()).diff;
+        assert.match(python, /diff --git a\/src\/demo.py b\/src\/demo.py/);
+        assert.match(python, /-initial\n\+second\n\+third/);
+        assert.equal((await step()).diff, "");
+        execFileSync("sh", ["-c", "printf 'last\\n' >src/demo.py; printf 'new\\n' >notes.md"], {cwd: dir});
+        const shell = (await step()).diff;
+        assert.match(shell, /-second\n-third\n\+last/);
+        assert.match(shell, /new file mode/);
+        const final = (await hub.turnFiles({cwd: dir, before})).diff;
+        assert.match(final, /-initial\n\+last/);
+        assert.match(final, /\+new/);
+        assert.doesNotMatch(final, /second|third/);
+        assert.equal((await step()).diff, "");
+      } finally { await hub.closeAll(); }
+    }
+  });
+
+  await runTest("plain folder diffs skip links, unrelated folders, credentials and oversized files", async () => {
+    const dir = path.join(tmpRoot, "plain-boundaries");
+    await fs.mkdir(path.join(dir, "other"), {recursive: true});
+    await fs.writeFile(path.join(dir, "drop.py"), "removed\n");
+    const hub = createDevToolsHub({home: tmpRoot});
+    try {
+      const before = await hub.turnFiles({cwd: dir, capture: true});
+      await fs.unlink(path.join(dir, "drop.py"));
+      for (const name of [".env.py", "auth.json", "secret.txt", "other/demo.py", "private-key.ts"]) {
+        await fs.writeFile(path.join(dir, name), "excluded\n");
+      }
+      await fs.symlink(path.join(dir, "auth.json"), path.join(dir, "linked.py"));
+      await fs.writeFile(path.join(dir, "long.py"), "x".repeat(300000));
+      await fs.writeFile(path.join(dir, "binary.txt"), "a\0b");
+      const result = await hub.turnFiles({cwd: dir, before});
+      assert.match(result.diff, /deleted file mode/);
+      assert.match(result.diff, /-removed/);
+      assert.doesNotMatch(result.diff, /excluded|linked|auth|secret|long.py|binary.txt/);
+    } finally { await hub.closeAll(); }
+  });
+
   await runTest("idle reuse rechecks dirty text and never reopens a discarded token", async () => {
     const dir = path.join(tmpRoot, "repeat");
     await fs.mkdir(dir);
@@ -323,6 +376,114 @@ try {
     assert.equal(await fs.readFile(fGit, "utf8"), "git-head\n");
     // Conflict file MUST remain untouched on disk!
     assert.equal(await fs.readFile(fConflict, "utf8"), "manually-rewritten-by-user\n");
+  });
+
+  await runTest("incremental turnFiles reports per-step deltas, survives git commits, supports worktrees and JSON/TOML", async () => {
+    const parent = path.join(tmpRoot, "inc-ws");
+    const repo = path.join(parent, "main-repo");
+    const wt = path.join(parent, "wt-repo");
+    await fs.mkdir(repo, {recursive: true});
+    const git = (dir, ...args) => execFileSync("git", args, {cwd: dir, env: {...process.env, GIT_CONFIG_NOSYSTEM: "1"}});
+    git(repo, "init", "-q");
+    await fs.writeFile(path.join(repo, "a.kt"), "one\n");
+    await fs.writeFile(path.join(repo, "config.json"), "{\"v\":1}\n");
+    git(repo, "add", ".");
+    git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "init");
+    git(repo, "worktree", "add", "-q", "-b", "wt-branch", wt);
+    // Pre-existing dirty JSON config before turn start
+    await fs.writeFile(path.join(wt, "config.json"), "{\"v\":2}\n");
+
+    const hub = createDevToolsHub({home: tmpRoot});
+    try {
+      const before = await hub.turnFiles({cwd: parent, capture: true});
+      assert.ok(before.projects.includes("wt-repo"), `worktree should be discovered: ${JSON.stringify(before.projects)}`);
+
+      // Step 1: edit a.kt and dirty config.json inside worktree
+      await fs.writeFile(path.join(wt, "a.kt"), "one\ntwo\n");
+      await fs.writeFile(path.join(wt, "config.json"), "{\"v\":3}\n");
+      const step1 = await hub.turnFiles({cwd: parent, before, projects: ["wt-repo"], incremental: true});
+      assert.match(step1.diff, /wt-repo\/a\.kt/);
+      assert.match(step1.diff, /\+two/);
+      assert.match(step1.diff, /wt-repo\/config\.json/);
+      assert.match(step1.diff, /-"v":2|-\{"v":2\}/);
+      assert.match(step1.diff, /\+\{"v":3\}/);
+
+      // Step 2: git commit inside turn (no new edits -> incremental delta should be empty!)
+      git(wt, "add", "a.kt", "config.json");
+      git(wt, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "step1");
+      const step2 = await hub.turnFiles({cwd: parent, before, projects: ["wt-repo"], incremental: true});
+      assert.equal(step2.diff, "");
+
+      // Step 3: add new file after commit
+      await fs.writeFile(path.join(wt, "b.kt"), "brand-new\n");
+      const step3 = await hub.turnFiles({cwd: parent, before, projects: ["wt-repo"], incremental: true});
+      assert.match(step3.diff, /wt-repo\/b\.kt/);
+      assert.match(step3.diff, /\+brand-new/);
+      assert.doesNotMatch(step3.diff, /wt-repo\/a\.kt/);
+
+      // Turn end: full net diff from turn start still includes committed a.kt + config.json delta + b.kt!
+      const finalRes = await hub.turnFiles({cwd: parent, before, projects: ["wt-repo"]});
+      assert.match(finalRes.diff, /wt-repo\/a\.kt/);
+      assert.match(finalRes.diff, /\+two/);
+      assert.match(finalRes.diff, /wt-repo\/config\.json/);
+      assert.match(finalRes.diff, /\+\{"v":3\}/);
+      assert.doesNotMatch(finalRes.diff, /\{"v":1\}/);
+      assert.match(finalRes.diff, /wt-repo\/b\.kt/);
+    } finally { await hub.closeAll(); }
+  });
+
+  await runTest("enrichClaudeHistoryToolUseResults hydrates edit patches and NotebookEdit while ignoring read results", async () => {
+    const claudeCfg = path.join(tmpRoot, "claude-cfg");
+    const sessionId = "11111111-2222-3333-4444-555555555555";
+    const projDir = path.join(claudeCfg, "projects", "-workspace-demo");
+    await fs.mkdir(projDir, {recursive: true});
+    const lines = [
+      JSON.stringify({
+        type: "user",
+        uuid: "u-edit",
+        toolUseResult: {
+          filePath: "/workspace/demo/App.kt",
+          structuredPatch: [{oldStart: 1, oldLines: 1, newStart: 1, newLines: 2, lines: ["-old", "+new", "+more"]}],
+          replaceAll: true,
+        },
+        message: {content: [{type: "tool_result", tool_use_id: "t1", content: "ok"}]},
+      }),
+      JSON.stringify({
+        type: "user",
+        uuid: "u-nb",
+        toolUseResult: {
+          notebook_path: "/workspace/demo/nb.ipynb",
+          edit_mode: "replace",
+          old_source: "x = 1",
+          new_source: "x = 2",
+        },
+        message: {content: [{type: "tool_result", tool_use_id: "t2", content: "ok"}]},
+      }),
+      JSON.stringify({
+        type: "user",
+        uuid: "u-read",
+        toolUseResult: {filePath: "/workspace/demo/readme.md", content: "plain read only"},
+        message: {content: [{type: "tool_result", tool_use_id: "t3", content: "plain read only"}]},
+      }),
+    ];
+    await fs.writeFile(path.join(projDir, `${sessionId}.jsonl`), lines.join("\n") + "\n", "utf8");
+    const sdkStripped = [
+      {type: "user", uuid: "u-edit", message: {content: [{type: "tool_result", tool_use_id: "t1", content: "ok"}]}},
+      {type: "user", uuid: "u-nb", message: {content: [{type: "tool_result", tool_use_id: "t2", content: "ok"}]}},
+      {type: "user", uuid: "u-read", message: {content: [{type: "tool_result", tool_use_id: "t3", content: "plain read only"}]}},
+    ];
+    const enriched = await enrichClaudeHistoryToolUseResults({
+      sessionId,
+      dir: "/workspace/demo",
+      messages: sdkStripped,
+      claudeConfigDir: claudeCfg,
+    });
+    assert.equal(enriched[0].tool_use_result?.filePath, "/workspace/demo/App.kt");
+    assert.equal(enriched[0].tool_use_result?.structuredPatch?.length, 1);
+    assert.equal(enriched[0].tool_use_result?.replaceAll, true);
+    assert.equal(enriched[1].tool_use_result?.notebook_path, "/workspace/demo/nb.ipynb");
+    assert.equal(enriched[1].tool_use_result?.old_source, "x = 1");
+    assert.equal(enriched[2].tool_use_result, undefined);
   });
 
   console.log(`\nALL ${passed} TURN FILE REVERT RUNTIME TESTS PASSED`);

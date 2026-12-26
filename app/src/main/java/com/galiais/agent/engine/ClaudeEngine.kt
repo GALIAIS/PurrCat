@@ -2236,7 +2236,15 @@ class ClaudeEngine(
             "Write" -> listOf(FileDiff(path, "add", unifiedDiff(path, "", input.optString("content"))))
             "Edit" -> listOf(FileDiff(path, "update", unifiedDiff(path, input.optString("old_string"), input.optString("new_string"))))
             "MultiEdit" -> input.arr("edits").objects().map { FileDiff(path, "update", unifiedDiff(path, it.optString("old_string"), it.optString("new_string"))) }
-            "NotebookEdit" -> listOf(FileDiff(path, input.str("edit_mode") ?: "update", unifiedDiff(path, "", input.optString("new_source"))))
+            "NotebookEdit" -> {
+                val mode = input.str("edit_mode")?.lowercase()
+                val kind = when (mode) {
+                    "delete" -> "delete"
+                    "insert" -> "add"
+                    else -> "update"
+                }
+                listOf(FileDiff(path, kind, unifiedDiff(path, "", input.optString("new_source"))))
+            }
             else -> emptyList()
         }
     }
@@ -2855,7 +2863,7 @@ class ClaudeEngine(
                         missingClaudeEdit(toolUseId, status, message, result, results.size == 1)?.let { repo.upsertItem(key, it) }
                         continue
                     }
-                    repo.upsertItem(key, when (existing) {
+                    val updated = when (existing) {
                         is TimelineItem.CommandRun -> {
                             val dur = commandStartedAt.remove(existing.id)?.let { (System.currentTimeMillis() - it).coerceAtLeast(0L) }
                             existing.copy(
@@ -2870,7 +2878,11 @@ class ClaudeEngine(
                             status = existing.status.afterClaudeResult(status)).confirmedEdit(output)
                         is TimelineItem.Delegation -> existing.copy(result = output.take(20_000), status = status)
                         else -> existing
-                    })
+                    }
+                    repo.upsertItem(key, updated)
+                    if (live && (updated is TimelineItem.CommandRun || updated is TimelineItem.ToolCall)) {
+                        repo.shellEdits.onCommandCompleted(key, updated)
+                    }
                 }
             }
             "prompt_suggestion" -> {

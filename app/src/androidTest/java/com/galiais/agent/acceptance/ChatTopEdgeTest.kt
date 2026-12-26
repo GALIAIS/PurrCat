@@ -100,11 +100,15 @@ class ChatTopEdgeTest {
 
     @Test fun codexFinalItemRestoresEditSummary() = checkEdge(false, true, EngineKind.CODEX, shell = false)
     @Test fun claudeResultRestoresEditSummary() = checkEdge(true, true, EngineKind.CLAUDE, shell = false)
+    @Test fun codexPythonLiveStatsAndNetSummary() = checkEdge(false, true, EngineKind.CODEX, shell = true, liveScript = true)
+    @Test fun claudePythonLiveStatsAndNetSummary() = checkEdge(true, true, EngineKind.CLAUDE, shell = true, liveScript = true)
+    @Test fun codexFinalOnlyCommandShowsNetSummary() = checkEdge(false, true, EngineKind.CODEX, shell = true, finalOnly = true)
     @Test fun codexShellEditShowsProjectSummary() = checkEdge(false, true, EngineKind.CODEX, shell = true)
     @Test fun claudeShellEditShowsProjectSummary() = checkEdge(true, true, EngineKind.CLAUDE, shell = true)
 
     @Suppress("UNCHECKED_CAST")
-    private fun checkEdge(dark: Boolean, running: Boolean = false, edits: EngineKind? = null, shell: Boolean? = null) {
+    private fun checkEdge(dark: Boolean, running: Boolean = false, edits: EngineKind? = null, shell: Boolean? = null,
+                          liveScript: Boolean = false, finalOnly: Boolean = false) {
         val inst = InstrumentationRegistry.getInstrumentation()
         check(inst.targetContext.packageName == "com.galiais.agent.acceptance")
         check(InstrumentationRegistry.getArguments().getString("liveRuntime") != "true")
@@ -144,7 +148,7 @@ class ChatTopEdgeTest {
                     }
                 }
                 if (edits == null) verifyTimeline(app, dark, running)
-                else if (shell != null) verifyTurnSummary(app, key, checkNotNull(fixture), shell)
+                else if (shell != null) verifyTurnSummary(app, key, checkNotNull(fixture), shell, liveScript, finalOnly)
                 else if (running) verifyLiveEdits(app, key, checkNotNull(fixture))
                 else {
                     val label = "已编辑 1 个文件"
@@ -177,7 +181,8 @@ class ChatTopEdgeTest {
         check(title.lineCount == 1 && title.getLineEnd(0) == label.length) { metrics }
     }
 
-    private fun verifyTurnSummary(app: GaliaisApplication, key: ConversationKey, fixture: ProtocolFixture, shell: Boolean) {
+    private fun verifyTurnSummary(app: GaliaisApplication, key: ConversationKey, fixture: ProtocolFixture, shell: Boolean,
+                                  liveScript: Boolean, finalOnly: Boolean) {
         val inst = InstrumentationRegistry.getInstrumentation()
         fun emit(method: String, fields: JSONObject) = inst.runOnMainSync {
             fixture.emit(key.engine, jsonOf("method" to method, "params" to fields))
@@ -187,16 +192,17 @@ class ChatTopEdgeTest {
             compose.waitUntil(4_000) { fixture.sent("git/turnFiles").size > index }
             return fixture.sent("git/turnFiles")[index]
         }
+        val cmd = "cd Project && python3 fix.py"
+        val command = jsonOf("id" to "sh", "type" to "commandExecution",
+            "command" to cmd, "status" to "completed", "exitCode" to 0)
         val file = "Project/sample.kt"
         val diff = "@@ -1 +1 @@\n-before\n+after\n"
         if (shell) {
             val start = commandRequest(0)
             check(start.getJSONObject("params").getBoolean("capture"))
             fixture.complete(start, jsonOf("token" to "turn", "projects" to JSONArray(listOf("Project", "Other"))))
-            val cmd = "cd Project && python fix.py"
             if (key.engine == EngineKind.CODEX) {
-                emit("item/completed", jsonOf("threadId" to key.id, "item" to jsonOf("id" to "sh", "type" to "commandExecution",
-                    "command" to cmd, "status" to "completed", "exitCode" to 0)))
+                if (!finalOnly) emit("item/completed", jsonOf("threadId" to key.id, "item" to command))
             } else {
                 claude(jsonOf("type" to "assistant", "message" to jsonOf("id" to "m", "content" to JSONArray().put(
                     jsonOf("type" to "tool_use", "id" to "sh", "name" to "Bash", "input" to jsonOf("command" to cmd))))))
@@ -204,8 +210,24 @@ class ChatTopEdgeTest {
                     jsonOf("type" to "tool_result", "tool_use_id" to "sh", "content" to "ok")))))
             }
         }
+        if (liveScript) {
+            val step = commandRequest(1)
+            val params = step.getJSONObject("params")
+            check(params.optBoolean("incremental") && params.getJSONArray("projects").strings() == listOf("Project"))
+            fixture.complete(step, jsonOf("diff" to "diff --git a/$file b/$file\n@@ -1 +1,2 @@\n-before\n+after\n+extra\n"))
+            val row = compose.onNodeWithTag("activity-toggle-shell-step-sh")
+            compose.waitUntil(8_000) {
+                compose.onAllNodesWithTag("activity-toggle-shell-step-sh").fetchSemanticsNodes(false).isNotEmpty()
+            }
+            row.assertIsDisplayed().assert(hasText("sample.kt") and hasText("+2") and hasText("-1"))
+            check(app.conversations.state(key)?.running == true)
+            row.performClick()
+            compose.onNodeWithTag("activity-details-shell-step-sh", useUnmergedTree = true).assertIsDisplayed()
+            row.performClick()
+        }
         if (key.engine == EngineKind.CODEX) {
             val items = JSONArray()
+            if (finalOnly) items.put(command)
             if (!shell) items.put(jsonOf("type" to "fileChange", "status" to "completed", "id" to "end",
                 "changes" to JSONArray().put(jsonOf("path" to file, "diff" to diff))))
             emit("turn/completed", jsonOf("threadId" to key.id, "turn" to jsonOf("id" to "t", "status" to "completed", "items" to items)))
@@ -217,8 +239,9 @@ class ChatTopEdgeTest {
             claude(jsonOf("type" to "result", "subtype" to "success", "is_error" to false, "result" to "完成"))
         }
         if (shell) {
-            val end = commandRequest(1)
+            val end = commandRequest(if (liveScript) 2 else 1)
             val args = end.getJSONObject("params")
+            check(!args.optBoolean("incremental"))
             check(args.getJSONObject("before").getString("token") == "turn")
             check(args.getJSONArray("projects").strings() == listOf("Project"))
             fixture.complete(end, jsonOf("diff" to "diff --git a/$file b/$file\n$diff"))
@@ -228,6 +251,15 @@ class ChatTopEdgeTest {
             compose.onAllNodesWithText(label, useUnmergedTree = true).fetchSemanticsNodes(false).isNotEmpty()
         }
         assertFullSummary(label)
+        if (liveScript) {
+            compose.waitUntil(8_000) {
+                app.conversations.state(key)?.items?.filterIsInstance<TimelineItem.FileEdit>()?.any { it.changes.any { f -> f.worktree } } == true
+            }
+            val block = com.galiais.agent.ui.groupIntoTurnBlocks(checkNotNull(app.conversations.state(key)).items, emptyMap(), false).single()
+            val summary = block.editedFiles.single()
+            check(summary.added == 1 && summary.removed == 1 && summary.path == file)
+            return
+        }
         val edits = checkNotNull(app.conversations.state(key)).items.filterIsInstance<TimelineItem.FileEdit>()
         check(edits.single().changes.single().path == file)
         check(edits.single().changes.single().diff.contains("-before\n+after"))
