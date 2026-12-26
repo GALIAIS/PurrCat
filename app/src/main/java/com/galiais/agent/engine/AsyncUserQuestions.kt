@@ -26,8 +26,25 @@ fun parseAsyncUserQuestions(raw: JSONArray?): List<Question> = raw?.objects().or
         optionDescriptions = descriptions, multiSelect = q.optBoolean("multiSelect", false))
 }
 
+/** Missing metadata uses the session directory. A known non-local or ambiguous origin must not. */
+@androidx.compose.runtime.Immutable
+data class MessageFileEnvironment(val localDirectory: String?)
+
+private fun JSONObject.messageFileEnvironment(): MessageFileEnvironment? {
+    if (isNull("fileEnvironment")) return null
+    val origin = optJSONObject("fileEnvironment")
+    if (origin?.opt("environmentId") != "local") return MessageFileEnvironment(null)
+    val directory = if (!origin.isNull("cwd")) origin.opt("cwd") else {
+        origin.optJSONArray("workspaceRoots")?.takeIf { it.length() == 1 }?.opt(0)
+    }
+    return MessageFileEnvironment((directory as? String)?.takeIf {
+        it.startsWith('/') && !it.startsWith("//") && it.length <= 4096 && it.none(Char::isISOControl)
+    })
+}
+
 fun codexAgentMessage(item: JSONObject, live: Boolean): TimelineItem.AgentMessage = TimelineItem.AgentMessage(
     id = item.optString("id"), text = item.optString("text"),
+    fileEnvironment = item.messageFileEnvironment(),
     streaming = live && item.str("delivery") != "async", phase = item.str("phase"),
     delivery = item.str("delivery"), questions = parseAsyncUserQuestions(item.optJSONArray("questions")),
     timestampMs = parseTimestampMs(item.opt("completedAtMs")) ?: parseTimestampMs(item.opt("startedAtMs")) ?: parseTimestampMs(item.opt("timestamp")),

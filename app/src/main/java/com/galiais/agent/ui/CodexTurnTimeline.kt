@@ -1113,7 +1113,7 @@ private fun CompactToolRow(
     var open by rememberSaveable(item.id) { mutableStateOf(false) }
     val meta = remember(item.name, item.input, item.kind) { describeToolCall(item.name, item.input, item.kind) }
     val widgetArtifact = remember(item.id, item.name, item.input) { extractArtifactsFromItems(listOf(item)).firstOrNull() }
-    val summary = remember(meta.summary, cwd) { stripCwdPrefix(meta.summary, cwd) }
+    val summary = item.progress?.takeIf { item.status == ItemStatus.RUNNING } ?: stripCwdPrefix(meta.summary, cwd)
     Column(Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier

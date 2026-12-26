@@ -100,7 +100,7 @@
       ],
       "device": [
         "ActivityRowsAcceptanceTest", "ActivityStatusAcceptanceTest", "AsyncQuestionAcceptanceTest",
-        "ChatAcceptanceTest", "ChatImageAcceptanceTest", "ChatTopEdgeTest", "TurnHubTest", "IdleToolsTest", "SessionStartupTest", "CodexGoalTest", "ConversationForkTest",
+        "ChatAcceptanceTest", "ChatImageAcceptanceTest", "ChatTopEdgeTest", "TurnHubTest", "AgentUpgradeTest", "IdleToolsTest", "SessionStartupTest", "CodexGoalTest", "ConversationForkTest",
         "DelegationAcceptanceTest", "AgentReloadAcceptanceTest", "ProviderSwitchTest", "ReasoningEffortAcceptanceTest", "ToolDetailsAcceptanceTest",
         "ToolImagePreviewTest"
       ]

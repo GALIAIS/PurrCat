@@ -842,6 +842,7 @@ sealed interface TimelineItem {
         val aborted: Boolean = false,
         val timestampMs: Long? = null,
         val turnBoundaryReached: Boolean = false,
+        val fileEnvironment: MessageFileEnvironment? = null,
     ) : TimelineItem {
         val questionSubmitting get() = pendingQuestionReply != null
     }
@@ -896,6 +897,7 @@ sealed interface TimelineItem {
         val result: String?,
         val status: ItemStatus,
         val kind: String? = null,
+        val progress: String? = null,
     ) : TimelineItem
     @androidx.compose.runtime.Immutable
     data class Delegation(

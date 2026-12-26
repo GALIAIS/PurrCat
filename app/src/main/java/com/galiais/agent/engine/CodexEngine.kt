@@ -2573,7 +2573,7 @@ class CodexEngine(
             "mcpToolCall" -> TimelineItem.ToolCall(id, item.optString("server") + "." + item.optString("tool"), editToolInput(item.optString("tool"), item.opt("arguments")),
                 toolOutputText(item.opt("result")) ?: toolOutputText(item.opt("error")),
                 if (item.obj("result")?.optBoolean("isError") == true || !item.isNull("error")) ItemStatus.FAILED
-                else status(item.str("status") ?: if (!live && !item.isNull("result")) "completed" else null))
+                else status(item.str("status") ?: if (!live && !item.isNull("result")) "completed" else null), kind = "mcp")
             "dynamicToolCall" -> if (item.optString("tool") in setOf(DELEGATE_TO_CLAUDE, DELEGATE_TO_AGENT)) {
                 val args = item.obj("arguments")
                 val resultText = item.optJSONArray("contentItems")?.objects()?.joinToString("\n") { it.optString("text") }
@@ -2669,7 +2669,11 @@ class CodexEngine(
             }
             "functionCallOutput" -> {
                 val fnName = listOfNotNull(item.str("namespace"), item.str("name")).joinToString(".").ifBlank { "function" }
-                TimelineItem.ToolCall(id, fnName, "", toolOutputText(item.opt("output")), ItemStatus.COMPLETED)
+                val output = item.opt("output")
+                val delivery = item.str("kind")?.takeIf {
+                    (it == "delegation" || it == "automation") && (output is String || output is JSONArray)
+                }?.let { if (item.optBoolean("isSteer")) "${it}Steer" else it }
+                TimelineItem.ToolCall(id, fnName, "", toolOutputText(output), ItemStatus.COMPLETED, delivery)
             }
             "imageView" -> TimelineItem.ToolCall(
                 id, "view_image", jsonOf("path" to item.optString("path")).toString(), null,
@@ -3134,8 +3138,25 @@ class CodexEngine(
                 }
             }
             "item/mcpToolCall/progress", "mcpToolCall/progress" -> threadKey?.let { key ->
-                val msg = params.str("message") ?: params.str("status") ?: return
-                repo.update(key) { it.copy(focusText = "MCP：${msg.take(90)}") }
+                val msg = (params.str("message") ?: params.str("status") ?: return)
+                    .take(160).replace('\n', ' ').replace('\r', ' ').trim().ifEmpty { return }
+                val id = params.str("itemId")
+                val turn = params.str("turnId")
+                val state = repo.state(key) ?: return
+                if (!state.running || (turn != null && turn != state.activeTurnId)) return
+                if (id == null) {
+                    if (event.method == "mcpToolCall/progress") repo.update(key) { it.copy(focusText = "MCP：${msg.take(90)}") }
+                    return
+                }
+                val call = state.items.lastOrNull { it.id == id } as? TimelineItem.ToolCall ?: return
+                if (call.kind != "mcp" || call.status != ItemStatus.RUNNING || call.progress == msg) return
+                repo.update(key) { current ->
+                    val index = current.items.indexOfLast { it.id == id }
+                    if (index < 0 || current.items[index] != call) return@update current
+                    val items = current.items.toMutableList()
+                    items[index] = call.copy(progress = msg)
+                    current.copy(items = items, focusText = "MCP：${msg.take(90)}")
+                }
             }
             "modelProvider/authRecoveryStarted", "modelProvider/authRecoveryCompleted",
             "account/authRecovery/started", "account/authRecovery/completed", "account/authRecovery/failed" -> {
@@ -3173,6 +3194,7 @@ class CodexEngine(
                         streaming = mapped.streaming && (previous as? TimelineItem.AgentMessage)?.streaming != false,
                         questions = if (!item.has("questions") && previous is TimelineItem.AgentMessage) previous.questions else mapped.questions,
                         delivery = mapped.delivery ?: (previous as? TimelineItem.AgentMessage)?.delivery,
+                        fileEnvironment = mapped.fileEnvironment ?: (previous as? TimelineItem.AgentMessage)?.fileEnvironment,
                         questionAnswers = mapped.questionAnswers ?: (previous as? TimelineItem.AgentMessage)?.questionAnswers,
                         pendingQuestionReply = (previous as? TimelineItem.AgentMessage)?.pendingQuestionReply, timestampMs = mapped.timestampMs ?: (previous as? TimelineItem.AgentMessage)?.timestampMs ?: System.currentTimeMillis().takeIf { event.method == "item/completed" },
                     )
@@ -3255,6 +3277,10 @@ class CodexEngine(
                     }
                 } else {
                     repo.upsertItem(key, merged)
+                }
+                if (event.method == "item/completed" && previous is TimelineItem.ToolCall && previous.progress != null) {
+                    val focus = "MCP：${previous.progress.take(90)}"
+                    if (repo.state(key)?.focusText == focus) repo.update(key) { it.copy(focusText = null) }
                 }
                 if (event.method == "item/completed" && (merged is TimelineItem.Reasoning || merged is TimelineItem.AgentMessage)) {
                     repo.update(key) { st ->

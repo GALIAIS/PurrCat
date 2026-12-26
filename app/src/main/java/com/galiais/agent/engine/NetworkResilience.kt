@@ -566,10 +566,11 @@ internal fun normalizeSoftErrorAgentMessage(
     aborted: Boolean = false,
     questions: List<Question> = emptyList(),
     timestampMs: Long? = null,
+    fileEnvironment: MessageFileEnvironment? = null,
 ): List<TimelineItem> {
     val sanitized = stripSyntheticAssistantTurnBleed(text)
     if (questions.isNotEmpty()) {
-        return listOf(TimelineItem.AgentMessage(id, sanitized, streaming = false, phase = phase, questions = questions, aborted = aborted, delivery = delivery, timestampMs = timestampMs))
+        return listOf(TimelineItem.AgentMessage(id, sanitized, streaming = false, phase = phase, questions = questions, aborted = aborted, delivery = delivery, timestampMs = timestampMs, fileEnvironment = fileEnvironment))
     }
     if (sanitized.isBlank() || isSyntheticInterruptMarkerText(sanitized)) {
         return emptyList()
@@ -579,11 +580,11 @@ internal fun normalizeSoftErrorAgentMessage(
     }
     splitTrailingSoftAgentError(sanitized)?.let { (body, err) ->
         return listOf(
-            TimelineItem.AgentMessage(id, body, streaming = false, phase = phase, aborted = aborted, delivery = delivery, timestampMs = timestampMs),
+            TimelineItem.AgentMessage(id, body, streaming = false, phase = phase, aborted = aborted, delivery = delivery, timestampMs = timestampMs, fileEnvironment = fileEnvironment),
             TimelineItem.Notice("$id-err", err, error = true),
         )
     }
-    return listOf(TimelineItem.AgentMessage(id, sanitized, streaming = false, phase = phase, aborted = aborted, delivery = delivery, timestampMs = timestampMs))
+    return listOf(TimelineItem.AgentMessage(id, sanitized, streaming = false, phase = phase, aborted = aborted, delivery = delivery, timestampMs = timestampMs, fileEnvironment = fileEnvironment))
 }
 
 private val MID_TURN_TRACE_NOTICE_PREFIXES = listOf(

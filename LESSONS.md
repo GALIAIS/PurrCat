@@ -799,3 +799,10 @@ Codex 0.177.3 默认关闭 `step_model_switching`，会拒绝当前轮更新。�
 Codex 0.180 的紧凑响应把四元组和完整记录放在 states 数组，data 可以为空。客户端同时处理两种记录并屏蔽上游删除的设置，旧协议仍读取 data。
 
 - JVM `AgentProtocolAdaptationTest.codexCompactFeatureRowsKeepLabelsAndRejectRemovedFlags`
+
+## Codex 回复目录、调用进度和任务来源
+
+旧回复的相对链接曾跟随当前目录，导致同名文件误开。消息完成和快照恢复都要保留原始本地目录，远端和不明确的来源不解析成本机路径。MCP 进度仅属于当前轮的对应调用，委派与自动化消息保留工具结果和来源，不新增用户消息。
+
+- JVM `AgentProtocolAdaptationTest.codexFileLinksNeverGuessAnOriginForRemoteOrAmbiguousPaths`
+- 设备 `AgentUpgradeTest.fileLinksKeepTheirOriginalDirectoryAfterCompletionAndSnapshot` `AgentUpgradeTest.mcpProgressFollowsOneCallAndIgnoresLateEvents` `AgentUpgradeTest.deliveriesStayDistinctFromUserMessagesAndToolResults`

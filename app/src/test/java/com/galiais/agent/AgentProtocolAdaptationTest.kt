@@ -5,6 +5,7 @@ import com.galiais.agent.engine.appendClaudeUsageStatsBreakdown
 import com.galiais.agent.engine.applyCodexHydratedImage
 import com.galiais.agent.engine.buildCodexGuardianAssessmentEvent
 import com.galiais.agent.engine.claudeToolResultText
+import com.galiais.agent.engine.codexAgentMessage
 import com.galiais.agent.engine.collectCodexDeferredImageRefs
 import com.galiais.agent.engine.extractClaudeCacheWrite1h
 import com.galiais.agent.engine.formatClaudeApiRetryFocus
@@ -76,6 +77,22 @@ class AgentProtocolAdaptationTest {
         assertEquals("0.180.0", BuildConfig.BUNDLED_CODEX_VERSION)
         assertEquals("2.1.358", BuildConfig.BUNDLED_CLAUDE_VERSION)
         assertEquals("1.6.4", BuildConfig.BUNDLED_ANTIGRAVITY_VERSION)
+    }
+
+    @Test fun codexFileLinksNeverGuessAnOriginForRemoteOrAmbiguousPaths() {
+        fun parse(origin: JSONObject?) = codexAgentMessage(JSONObject().put("fileEnvironment", origin), false).fileEnvironment
+        assertNull(parse(null))
+        val origin = JSONObject().put("environmentId", "local")
+        origin.put("workspaceRoots", JSONArray().put("/a").put("/b"))
+        assertNull(checkNotNull(parse(origin)).localDirectory)
+        origin.put("workspaceRoots", JSONArray().put("/a"))
+        assertEquals("/a", parse(origin)?.localDirectory)
+        for (path in listOf("relative", "//host/foo", "C:/project", "/tmp/\nfoo")) {
+            assertNull(checkNotNull(parse(origin.put("cwd", path))).localDirectory)
+        }
+        origin.put("cwd", "/b")
+        assertEquals("/b", parse(origin)?.localDirectory)
+        assertNull(checkNotNull(parse(origin.put("environmentId", "remote"))).localDirectory)
     }
 
     @Test fun codexCompactFeatureRowsKeepLabelsAndRejectRemovedFlags() {

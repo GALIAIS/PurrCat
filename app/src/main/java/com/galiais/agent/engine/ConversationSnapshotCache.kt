@@ -228,6 +228,7 @@ internal class ConversationSnapshotCache(
                     .put("text", item.text.take(MAX_TEXT_FIELD))
                     .put("phase", item.phase ?: JSONObject.NULL)
                     .put("delivery", item.delivery ?: JSONObject.NULL)
+                    .put("origin", item.fileEnvironment?.let { JSONObject().put("localDirectory", it.localDirectory) })
                     .put("ts", item.timestampMs ?: JSONObject.NULL)
                 is TimelineItem.Reasoning -> o
                     .put("t", "reasoning")
@@ -328,6 +329,7 @@ internal class ConversationSnapshotCache(
                             text = o.optString("text"),
                             phase = optStr(o, "phase"),
                             delivery = optStr(o, "delivery"),
+                            fileEnvironment = o.optJSONObject("origin")?.let { MessageFileEnvironment(optStr(it, "localDirectory")) },
                             timestampMs = optLong(o, "ts"),
                         ),
                     )

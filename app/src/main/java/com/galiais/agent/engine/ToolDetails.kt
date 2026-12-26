@@ -121,11 +121,11 @@ internal fun toolValueText(value: Any?): String {
             return when (value.optString("type").lowercase()) {
                 "diff" -> ""
                 "terminal" -> ""
-                "image", "inputimage", "image_url" -> "[图片]"
+                "image", "inputimage", "input_image", "image_url" -> "[图片]"
                 "audio" -> "[音频]"
                 "content" -> toolValueText(value.opt("content")?.takeUnless { it == JSONObject.NULL } ?: value.str("text"))
                 "resource" -> toolValueText(value.obj("resource")?.let { it.str("text") ?: it.str("uri") })
-                "text", "inputtext", "output_text" -> value.optString("text")
+                "text", "inputtext", "input_text", "output_text" -> value.optString("text")
                 else -> when {
                     (value.has("stdout") || value.has("stderr")) && value.keys().asSequence().all { it in setOf("stdout", "stderr", "exitCode", "exit_code") } -> listOfNotNull(
                         value.str("stdout")?.takeIf { it.isNotBlank() },
@@ -285,6 +285,7 @@ internal fun TimelineItem.preserveToolDetails(previous: TimelineItem?, preserveS
             input = inputOrPrevious(input, previous.input),
             result = result?.takeIf { it.isNotBlank() } ?: previous.result,
             kind = kind ?: previous.kind,
+            progress = progress ?: previous.progress.takeIf { preserveStatus && previous.status == ItemStatus.RUNNING },
             status = statusOrPrevious(status, previous.status),
         )
         this is TimelineItem.CommandRun && previous is TimelineItem.CommandRun -> copy(

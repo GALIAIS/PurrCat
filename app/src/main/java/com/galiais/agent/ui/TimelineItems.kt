@@ -43,6 +43,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
@@ -542,7 +543,7 @@ private fun SmartToolCallCard(
                 )
                 TagPill(parsed.badge, fg = parsed.fg(), bg = parsed.bg())
                 Text(
-                    parsed.summary,
+                    item.progress?.takeIf { item.status == ItemStatus.RUNNING } ?: parsed.summary,
                     style = SolTextRole.Code.style(),
                     color = G.ink,
                     maxLines = 1,
@@ -952,6 +953,14 @@ internal fun controlToolLeaf(name: String): String {
 private val controlWord = Regex("[A-Z]")
 
 internal fun describeToolCall(rawName: String, input: String, kindHint: String? = null): ToolCallMeta {
+    val delivery = when (kindHint) {
+        "delegation" -> "委派任务"
+        "delegationSteer" -> "委派追加"
+        "automation" -> "自动化任务"
+        "automationSteer" -> "自动化追加"
+        else -> null
+    }
+    if (delivery != null) return ToolCallMeta(delivery, rawName, "accent")
     val name = rawName.trim()
     val cleanName = name.replace(TOOL_RUN_PREFIX_RE, "").trim().ifBlank { name }
     val envelope = toolJson(input) as? JSONObject
@@ -1298,12 +1307,25 @@ internal fun AgentMessageView(
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         if (paced.visibleText.isNotEmpty()) {
             if (RPrefs.assistantRichRender) {
-                Markdown(
-                    text = paced.visibleText,
-                    sourceItemId = "${item.id}:$globalOffset",
-                    streaming = paced.visualStreaming,
-                    onOpenArtifact = onOpenArtifact,
-                )
+                val open = LocalFileLinkHandler.current
+                val origin = item.fileEnvironment
+                val handler: ((String, String?) -> Unit)? = remember(open, origin) {
+                    when {
+                        origin == null -> open
+                        open == null || origin.localDirectory == null -> null
+                        else -> { path, line ->
+                            open(resolveChatFileLink(path, line, origin.localDirectory).ref.path, line)
+                        }
+                    }
+                }
+                CompositionLocalProvider(LocalFileLinkHandler provides handler) {
+                    Markdown(
+                        text = paced.visibleText,
+                        sourceItemId = "${item.id}:$globalOffset",
+                        streaming = paced.visualStreaming,
+                        onOpenArtifact = onOpenArtifact,
+                    )
+                }
             } else if (paced.visualStreaming) {
                 val plainAnnotated = remember(paced.visibleText) {
                     androidx.compose.ui.text.AnnotatedString(paced.visibleText)
