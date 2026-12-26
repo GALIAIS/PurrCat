@@ -86,9 +86,9 @@ export async function testLatestThreeAgentProtocolAdaptations() {
 
   // 4. runtime/components.json 三 Agent 默认版本同步检查
   const manifest = JSON.parse(fs.readFileSync(path.resolve("runtime/components.json"), "utf8"));
-  assert.equal(manifest.engines.codex, "0.179.0");
-  assert.equal(manifest.engines.claude, "2.1.354");
-  assert.equal(manifest.sdk.version, "0.3.354");
-  assert.equal(manifest.sdk.archive, "claude-agent-sdk-0.3.354.tgz");
-  assert.equal(manifest.engines.antigravity, "1.6.1");
+  assert.equal(manifest.engines.codex, "0.180.0");
+  assert.equal(manifest.engines.claude, "2.1.358");
+  assert.equal(manifest.sdk.version, "0.3.358");
+  assert.equal(manifest.sdk.archive, "claude-agent-sdk-0.3.358.tgz");
+  assert.equal(manifest.engines.antigravity, "1.6.4");
 }

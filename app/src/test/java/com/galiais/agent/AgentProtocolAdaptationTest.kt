@@ -73,9 +73,9 @@ class AgentProtocolAdaptationTest {
 
     @Test
     fun bundledVersionsReflectLatestSyncedManifest() {
-        assertEquals("0.179.0", BuildConfig.BUNDLED_CODEX_VERSION)
-        assertEquals("2.1.354", BuildConfig.BUNDLED_CLAUDE_VERSION)
-        assertEquals("1.6.1", BuildConfig.BUNDLED_ANTIGRAVITY_VERSION)
+        assertEquals("0.180.0", BuildConfig.BUNDLED_CODEX_VERSION)
+        assertEquals("2.1.358", BuildConfig.BUNDLED_CLAUDE_VERSION)
+        assertEquals("1.6.4", BuildConfig.BUNDLED_ANTIGRAVITY_VERSION)
     }
 
     @Test

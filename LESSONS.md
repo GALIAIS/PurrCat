@@ -786,3 +786,10 @@ Codex 0.177.3 默认关闭 `step_model_switching`，会拒绝当前轮更新。�
 机内 Linux 没有服务列表，悬浮工具也没有可刷新的内容。进程页按目标能力生成选项和切换顺序。选日志源时回调和页面曾各发一次请求，慢响应下可稳定复现。将刷新和自动读取绑定到同一目标、页面和前台生命周期，只有运行检查与性能页持续采样。
 
 - 设备 `IdleToolsTest.vmDropsServiceTabWhenSwitchingFromAndroid` `IdleToolsTest.floatingToolsHaveNoEmptyRefreshAction` `IdleToolsTest.hiddenPanelsDoNotReadVmUntilShown` `IdleToolsTest.logSourceSwitchReadsOnceAndOnlyVisibleMetricsPoll`
+
+## 默认 Agent 版本与下载校验
+
+手机升级后，运行时仍按旧版下载，界面也会继续显示旧版说明。同步三个 CLI、Codex 辅助程序和 Claude SDK 的版本及校验信息，版本说明从清单读取。
+
+- JVM `AgentProtocolAdaptationTest.bundledVersionsReflectLatestSyncedManifest`
+- Node `tools/test-agent-protocol-adaptations.mjs`

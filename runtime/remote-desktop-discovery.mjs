@@ -164,7 +164,7 @@ function accountServiceBase(value, allowedOrigins) {
   return url.origin;
 }
 
-const BUNDLED_CLAUDE_VERSION = readJsonSafe(fileURLToPath(new URL("./components.json", import.meta.url)))?.engines?.claude || "2.1.354";
+const BUNDLED_CLAUDE_VERSION = readJsonSafe(fileURLToPath(new URL("./components.json", import.meta.url)))?.engines?.claude || "2.1.358";
 
 /** 构造官方 Claude Code CCR 请求头（自动同步 components.json 中的 Claude 版本）。 */
 export function buildClaudeCcrHeaders(token, {orgUuid = "", includeBeta = true} = {}) {

@@ -130,7 +130,7 @@ private val CODEX_TOML_SCHEMA = listOf(
 
 private val CLAUDE_SETTINGS_SCHEMA = listOf(
     NativeConfigSectionSpec(
-        "模型、思考与输出（Claude Code 2.1.354）",
+        "模型、思考与输出（Claude Code）",
         "直接管理 settings.json 核心行为选项",
         listOf(
             NativeConfigFieldSpec("/model", "默认模型", "如 claude-sonnet-4-6 / opus", ConfigFieldControl.TEXT),
@@ -201,7 +201,7 @@ private val CLAUDE_SETTINGS_SCHEMA = listOf(
 
 private val AGY_SETTINGS_SCHEMA = listOf(
     NativeConfigSectionSpec(
-        "工作区与执行（Antigravity 1.6.1）",
+        "工作区与执行（Antigravity）",
         "管理信任工作区、执行模式、模型档位与遥测",
         listOf(
             NativeConfigFieldSpec("/trustedWorkspaces", "信任的工作区列表", "trustedWorkspaces", ConfigFieldControl.STRING_LIST, placeholder = "/home/agent/project"),
